@@ -319,10 +319,9 @@ A materialized snapshot's open takes each section's bytes and its decoder's scra
 charge, which it waits for while it holds nothing else of the class. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
-container again within the share it needed. A container another node transferred, whole in memory,
-declares exactly that share, which its open takes first; it then takes the container and its
-decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. A stored window's input and argument sections declare their shares the same way, and the
+container again within the share it needed. A container another node transferred is written to disk
+as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
 a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath
@@ -1437,14 +1436,19 @@ Comparing a replacement's subscription retains URL parse causes beneath `PulsarT
 or uses `InvalidServiceAddress` for an unsupported service scheme or missing host, beneath the
 retirement context. A comparison failure preserves the subscription and is reported separately
 from any failure to start the replacement. A provisioned
-subscription that does not exist is `PulsarTopicIngestorError::MissingSubscription` beneath the ingestor's
-resume context, which the ingestor's transient status shows by its subscription and topic; a check
-that could not learn whether the subscription exists is `VerifySubscription` above the driver's
-error. A join the broker refuses is `SubscriptionRefused`, which holds the subscription, the topic
-and the typed `PulsarRefusal` with no driver error beneath it, so the ingestor's transient status
-shows the broker's server error and reason. `ConsumerBusy` and `ServiceNotReady` hold only for now,
-so at open they leave the instance to its first resume, which reports them; any other refusal fails
-the open. A join that fails without a refusal is `Subscribe` above the driver's error.
+subscription that does not exist is `PulsarTopicIngestorError::MissingSubscription` beneath
+`IngestorError::Misconfigured`, which the ingestor's misconfigured status shows by its subscription
+and topic; a check that could not learn whether the subscription exists is `VerifySubscription`
+above the driver's error. A join or lookup the broker answers with `TopicNotFound` or
+`SubscriptionNotFound` is `MissingTopic` or `MissingSubscription` the same way, with the broker's
+typed `PulsarRefusal` attached. A join the broker refuses otherwise is `SubscriptionRefused`, and a
+refused lookup of the topic's partitions is `LookupRefused`; each holds the topic and the typed
+`PulsarRefusal` with no driver error beneath it, so the ingestor's status shows the broker's server
+error and reason. The ingestor's declared outcomes decide the context above them:
+`AuthenticationError` and `AuthorizationError` are `IngestorError::Misconfigured`, and any other
+refusal stays the transient `IngestorError::Resume`. `ConsumerBusy` and `ServiceNotReady` hold only
+for now, so at open they leave the instance to its first resume, which reports them; any other
+refusal fails the open. A join that fails without a refusal is `Subscribe` above the driver's error.
 
 A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
 delivery report leaves a confirmed publish's record unresolved. A setup refusal is
@@ -1628,13 +1632,21 @@ classification; diagnostics do not quote the row payload.
 
 A Pulsar message refused for good is a `PulsarRecordError`, owned by the Pulsar emitter: a message
 larger than the maximum message size the broker announced, which carries the measured size of its
-metadata and payload and the limit as typed fields, a message the broker answered with
-`NotAllowedError`, which carries the broker's reason, or a record whose envelope sets a time its
+metadata and payload and the limit as typed fields, a message the broker answered with a
+`NotAllowedError` whose reason the emitter's outcomes declare, larger than the topic's
+`maxMessageSize` or due beyond its maximum delivery delay, which carries the broker's reason, or a
+record whose envelope sets a time its
 message cannot carry, which carries the `PulsarMessageTimeError` naming that time: a `TIMESTAMP`
 before the Unix epoch's first millisecond, or a `DELIVER AFTER` past the last timestamp, with the
 batch's execution time and the delay. Each becomes a record rejection with class `refused` and
 operation `publish`. Every other failure of the client, its connection or the broker stays an
-infrastructure failure of the attempt, which the emitter retries.
+infrastructure failure of the attempt, which the emitter retries, unless the emitter's declared
+outcomes make the broker's answer its setup's. A refused credential is
+`EmitterOpenError::DestinationMisconfigured` above the client's `PulsarClientError::Refused`. A
+topic the broker does not have and creates none of, or a role it does not authorize for the topic,
+is `EntityVerificationError::Missing` or `Refused` naming the topic, above the broker's
+`PulsarRefusal`; a resume reports it beneath `EmitterLifecycleError::ResumeMisconfigured`, and a
+write that registered its producer again beneath `EmitterWriteError::Misconfigured`.
 
 The Pulsar emitter preserves the driver's `pulsar::Error` beneath `EmitterWriteError::Publish` for
 enqueue failures and failed receipts, with its description in a printable attachment. Its shared
@@ -2762,8 +2774,12 @@ when MongoDB supplied one. Operator diagnostics omit the driver's free-form resp
 An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
-— a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+because of a timeout or lost connection is an infrastructure failure the host retries. If a gRPC
+response exceeds Nervix's declared 4 MiB receive limit, including after decompression, the
+collector may already have accepted its records. Nervix reports each member as `unavailable` from
+`publish`, sharing one error reference and carrying no `error.external_code`, and never resends that
+request. It holds the members for error delivery across an interrupted drain. An answered status,
+over either OTLP transport, takes
 the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
 nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
 the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE

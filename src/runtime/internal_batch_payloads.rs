@@ -558,6 +558,15 @@ impl<Work> WrittenPayloads<Work> {
         self.first_members.len()
     }
 
+    /// A prefix checked and settled while the caller still needs to identify the request that
+    /// ended the write. The original write continues to own its in-flight observation.
+    pub(super) fn prefix(&self, record: usize) -> Self {
+        Self {
+            first_members: self.first_members[..record].to_vec(),
+            _in_flight: None,
+        }
+    }
+
     /// The records of this write before `record`, which are all a write that ended by dividing
     /// `record` answers for.
     pub(super) fn before(mut self, record: usize) -> Self {

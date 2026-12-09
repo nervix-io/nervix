@@ -389,7 +389,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_8370f3ac3986984e_` keyspaces and `ClusterState`
+Consensus's `raft_72a5cc4f60d6371b_` keyspaces and `ClusterState`
 metadata encoding 81 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
@@ -398,7 +398,7 @@ inferencer working memory, each WASM processor's `MAX TABLE ELEMENTS`, each emit
 that carry no relay watermark count and no request or progress timeout, runtime capabilities that
 carry separate relay memory, checkpoint announcement and replica confirmation cadences and the
 threshold at which a stop still under way is reported, and omit
-state-snapshot and WASM checkpoint deadlines and a fixed ingestor error retry, remote acknowledgement timing that carries only
+state-snapshot and WASM checkpoint deadlines, a fixed ingestor error retry, a checkpoint transfer bound and a per-snapshot staging bound, remote acknowledgement timing that carries only
 the alive interval, the sweep interval and the total relay timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send buffer and reset limits,
 the HTTP/1 header count and the WebSocket write buffer, and the partition
 count of every resolved
@@ -407,8 +407,10 @@ parametrizer whose count changed, and the statements a transaction keeps, includ
 `ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`inherited-partition-origin-checkpoint-index` format identifies the checkpoints it keeps, including the
-unsigned 64-bit instance identity and the unit every branch-aggregated metric series carries.
+`content-addressed-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
+sets named by their revision and digest, and handoff and forced-recovery preparations that
+reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
 native checkpoints and archive records.

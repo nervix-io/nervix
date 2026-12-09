@@ -139,8 +139,8 @@ async fn replicate(
         let offered = record.offered.notified();
         tokio::pin!(offered);
         offered.as_mut().enable();
-        if let Some(snapshot) = state.snapshot_after(Some(0)) {
-            break snapshot.lsm;
+        if let Some(save) = state.published_save_after(Some(0)) {
+            break save.revision();
         }
         offered.await;
     };

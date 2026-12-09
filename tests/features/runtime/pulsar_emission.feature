@@ -928,3 +928,64 @@ Feature: Pulsar emission
       | 3            | ACK SEQUENTIAL ACK TIMEOUT 120s RETRY POLICY BACKOFF 50ms MAX 1s |
       | 1            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                          |
       | 3            | NO ACK RETRY POLICY BACKOFF 50ms MAX 1s                          |
+
+  # The endpoint stalls the connection the emitter's producer was registered on, while it forwards
+  # every other connection, the one its client looks topics up on included, as a broker that
+  # stopped answering on one connection. The record's receipt waits there for the whole ACK
+  # TIMEOUT. The emitter then ends that connection instead of asking it to close the producer,
+  # which would wait as long again for an answer that never comes, so its new connection reaches
+  # the broker one ACK TIMEOUT after the record rather than two. The broker still holds the
+  # producer on the stalled connection, finds that connection no longer answers, and takes the
+  # producer on the new one, which sends the record again.
+  @pulsar_emitter_resume
+  Scenario Outline: A Pulsar emitter ends a connection that stalled instead of waiting on it
+    Given Pulsar is running
+    And a stallable Pulsar endpoint is configured
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Pulsar topic "stalled_{{test_id}}" is observed
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge stalled-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_stallable_addr}}' };
+      CREATE PULSAR TOPIC EMITTER stalled FROM events
+        TO pulsar_sink TOPIC 'stalled_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 20s RETRY POLICY BACKOFF 50ms MAX 1s
+          ENCODE USING event_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And the Pulsar endpoint stalls the connection its producer is registered on within "30s"
+    And http payload is posted to host "stalled-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "32s" the stallable endpoint "pulsar" accepts a connection beyond those it stalled
+    And within "30s" the observed broker receives payloads
+      """
+      {"seq":1}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

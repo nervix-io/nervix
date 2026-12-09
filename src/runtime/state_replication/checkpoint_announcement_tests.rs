@@ -726,33 +726,17 @@ fn holding_a_replica_copy_keeps_the_newer_revision_and_moves_its_payload() {
         "dedup_orders",
         string_branch_key("tenant", "acme"),
     );
-    let payload = vec![7_u8; 64];
-    let payload_address = payload.as_ptr();
     let lifecycle = runtime.replicated_branch_lifecycle(
         &deduplicator
             .branch_lifecycle()
             .assured("a branch state has a lifecycle"),
     );
-    lifecycle.hold_passive_checkpoint(
-        &deduplicator,
-        PersistedRuntimeStateEntry { lsm: 2, payload },
-    );
-    lifecycle.hold_passive_checkpoint(
-        &deduplicator,
-        PersistedRuntimeStateEntry {
-            lsm: 1,
-            payload: vec![1],
-        },
-    );
+    lifecycle.hold_passive_checkpoint(&deduplicator, 2);
+    lifecycle.hold_passive_checkpoint(&deduplicator, 1);
     let held = lifecycle
         .passive_checkpoint(&deduplicator)
         .expect("the replica holds a copy");
-    assert_eq!(held.lsm, 2, "an older copy never replaces a newer one");
-    assert_eq!(
-        held.payload.as_ptr(),
-        payload_address,
-        "holding a copy moves its payload in instead of copying it"
-    );
+    assert_eq!(held, 2, "an older copy never replaces a newer one");
 }
 
 #[test]
@@ -792,13 +776,7 @@ fn a_replica_decodes_each_branch_lifecycle_once_and_prunes_the_branches_it_drops
     let acme_placement = branch_placement(&acme);
     let beta_placement = branch_placement(&beta);
     for placement in [&acme_placement, &beta_placement] {
-        lifecycle.hold_passive_checkpoint(
-            placement,
-            PersistedRuntimeStateEntry {
-                lsm: 1,
-                payload: vec![1],
-            },
-        );
+        lifecycle.hold_passive_checkpoint(placement, 1);
     }
 
     runtime
@@ -901,13 +879,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
             .branch_lifecycle()
             .assured("a guest branch has an entity lifecycle"),
     );
-    lifecycle.hold_passive_checkpoint(
-        &guest,
-        PersistedRuntimeStateEntry {
-            lsm: 9,
-            payload: vec![7],
-        },
-    );
+    lifecycle.hold_passive_checkpoint(&guest, 9);
     let retained = lifecycle
         .passive_checkpoint(&guest)
         .assured("the current generation is held");
@@ -922,13 +894,7 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
         ),
     };
     publish(generations);
-    lifecycle.hold_passive_checkpoint(
-        &current,
-        PersistedRuntimeStateEntry {
-            lsm: 1,
-            payload: vec![8],
-        },
-    );
+    lifecycle.hold_passive_checkpoint(&current, 1);
     runtime
         .purge_stale_runtime_state(&guest.domain)
         .assured("assignment cleanup succeeds");
@@ -936,11 +902,10 @@ fn assignment_replacement_purges_superseded_passive_guest_generations() {
     let held = lifecycle
         .passive_checkpoint(&current)
         .assured("the current generation remains held");
-    assert_eq!(held.payload, vec![8]);
+    assert_eq!(held, 1);
     assert_eq!(
-        retained.payload,
-        vec![7],
-        "an already borrowed checkpoint can finish after cleanup"
+        retained, 9,
+        "the revision read before cleanup stays what it was"
     );
 }
 
