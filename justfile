@@ -6142,12 +6142,18 @@ test-onnxruntime-docker:
     if "enabled=0" not in repository:
         raise SystemExit("NVIDIA's repository must be disabled once the pinned CUDA packages are installed")
 
+    # NVIDIA's packages name no vendor: they are the packages its repository key, D42D0685, signed.
     def cuda_versions(image):
         rows = subprocess.check_output([
             "docker", "run", "--rm", "--entrypoint", "rpm", image,
-            "-qa", "--queryformat", "%{VENDOR}\\t%{NAME}=%{VERSION}-%{RELEASE}\\n",
+            "-qa", "--queryformat", "%{RSAHEADER:pgpsig}\\t%{NAME}=%{VERSION}-%{RELEASE}\\n",
         ], text=True).splitlines()
-        return sorted(row.partition("\t")[2] for row in rows if row.startswith("NVIDIA"))
+        pinned = []
+        for row in rows:
+            signature, _, package = row.partition("\t")
+            if signature.endswith("d42d0685"):
+                pinned.append(package)
+        return sorted(pinned)
     pinned = cuda_versions(cuda_base)
     if not pinned:
         raise SystemExit("The CUDA base must install its pinned packages from NVIDIA's repository")
