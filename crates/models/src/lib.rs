@@ -49,6 +49,7 @@ mod entity_labels;
 mod error_arm;
 mod execution_unit;
 mod expression;
+mod held_memory;
 mod http_request;
 mod inferencer_model_fingerprint;
 mod inferencer_state_summary;
@@ -341,6 +342,7 @@ pub use expression::{
     Invocation, Literal, MaterializedStateDependency, MaterializedStatePolicy, MembershipOperator,
     RangeOperator, RouteConstruction, RouteParametrization, UnaryOperator,
 };
+pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
     HttpApplicationHeaders, HttpBodyMode, HttpHeaderLimits, HttpHeaderName, HttpHeaderValue,
     HttpMethod, HttpOrigin, HttpRequestFieldError, HttpTarget,

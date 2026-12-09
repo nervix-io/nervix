@@ -3367,6 +3367,35 @@ coverage-release-evidence:
     "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" --branch --source=scripts.release_evidence,scripts.tests.test_release_evidence -m unittest scripts.tests.test_release_evidence
     "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" -o "{{ cargo_target_dir }}/release-evidence-coverage/python.lcov"
 
+# Hold tests/fips-module.toml to the repository: Cargo.lock selects exactly the pinned
+# aws-lc-fips-sys version and checksum, the symbol prefix follows that version, every target names
+# a stage its Dockerfile defines, and the crate's source, when Cargo has downloaded it, bundles the
+# pinned AWS-LC commit. The check's own tests run first, so a rule that stopped refusing its
+# negative fixture fails here too.
+validate-fips-module:
+    python3 -m unittest --quiet scripts.tests.test_fips_module
+    python3 -m scripts.fips_module check
+
+# Decide which FIPS image targets a release on a date may claim the validated AWS-LC module for,
+# with every reason one may not. Pass `--image FILE` for each image's evidence, `--target ID` to
+# judge fewer targets and `--json` for a machine-readable verdict; exits 1 when a target may not.
+fips-module-release as_of *args:
+    python3 -m scripts.fips_module release --as-of {{ quote(as_of) }} {{ args }}
+
+# Classify one deployment of a FIPS image, from the image's and the host's evidence, as tested,
+# ported or ported with written confirmation; exits 1 with every reason when it has no claim.
+fips-module-deployment as_of image host *args:
+    python3 -m scripts.fips_module deployment --as-of {{ quote(as_of) }} --image {{ quote(image) }} --host {{ quote(host) }} {{ args }}
+
+# Retain the FIPS module check's own measured line coverage beside the other Python tooling.
+coverage-fips-module:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{ cargo_target_dir }}/fips-module-coverage"
+    coverage=(uvx --from coverage==7.11.0 coverage)
+    "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" --branch --source=scripts.fips_module,scripts.tests.test_fips_module -m unittest scripts.tests.test_fips_module
+    "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" -o "{{ cargo_target_dir }}/fips-module-coverage/python.lcov"
+
 # Exercise line accounting, Git source changes and advisory comment publication.
 test-patch-coverage:
     python3 -m unittest scripts.tests.test_patch_coverage
@@ -4950,7 +4979,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5078,7 +5107,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap

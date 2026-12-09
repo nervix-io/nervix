@@ -247,6 +247,7 @@ mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_http_payloads;
+mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
