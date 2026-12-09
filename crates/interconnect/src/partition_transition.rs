@@ -116,10 +116,29 @@ pub struct PartitionCatalogShard {
 pub struct UnitPartitionHoldings {
     pub entity: NodeRef,
     pub unit: Unit,
-    /// Keys the unit holds outside their partition under the current count.
-    pub pending: u64,
+    pub counts: UnitPartitionCounts,
+}
+
+/// How far one unit has come with its part of a partition transition, by counts of keys.
+#[derive(Debug, Clone, Copy, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnitPartitionCounts {
+    /// Keys the unit holds that the current count places in another unit, a released key
+    /// included until its claimant asks the unit to forget it.
+    pub held: u64,
+    /// Keys whose claim from another unit the unit has in flight.
+    pub claiming: u64,
+    /// Keys whose input waits in the unit for the key to be found or claimed.
+    pub waiting: u64,
     /// Keys the unit claimed from another unit in this epoch.
     pub claimed: u64,
+}
+
+impl UnitPartitionCounts {
+    /// The keys the unit's part of the transition still has to move: those it holds outside
+    /// their partition and those it is claiming.
+    pub fn pending(&self) -> Option<u64> {
+        self.held.checked_add(self.claiming)
+    }
 }
 
 /// What one unit's owner is asked about a branch's partition transition.
@@ -205,7 +224,9 @@ mod properties {
         length: u64,
         incarnation: u64,
         watermark: i64,
-        pending: u64,
+        held: u64,
+        claiming: u64,
+        waiting: u64,
         claimed: u64,
         keys: u8,
         row: Vec<u8>,
@@ -336,8 +357,12 @@ mod properties {
                     UnitPartitionHoldings {
                         entity: self.subject().entity,
                         unit: Unit::partition(self.holder),
-                        pending: self.pending,
-                        claimed: self.claimed,
+                        counts: UnitPartitionCounts {
+                            held: self.held,
+                            claiming: self.claiming,
+                            waiting: self.waiting,
+                            claimed: self.claimed,
+                        },
                     },
                 ])),
                 Err(RemoteOperationFailure::not_ready(
