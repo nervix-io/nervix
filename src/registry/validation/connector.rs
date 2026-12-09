@@ -2234,3 +2234,7 @@ mod lost_in_flight_tests;
 #[cfg(test)]
 #[path = "connector_syslog_tests.rs"]
 mod syslog_tests;
+
+#[cfg(test)]
+#[path = "connector_http_tests.rs"]
+mod http_tests;
