@@ -117,6 +117,16 @@ Feature: Kafka ingestion
   @ingestor_group_programs
   Scenario Outline: Kafka NO ACK executes ingestor programs once for a collected ingest group
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    # Close the group on the sixteenth row, allowing delays between one-message polls.
+    And node-1 starts with runtime-ingest-group-max-rows = 16
+    And node-1 starts with runtime-ingest-group-idle-flush = 30s
+    And node-1 starts with runtime-unacknowledged-poll-batch = 1
+    And node-2 starts with runtime-ingest-group-max-rows = 16
+    And node-2 starts with runtime-ingest-group-idle-flush = 30s
+    And node-2 starts with runtime-unacknowledged-poll-batch = 1
+    And node-3 starts with runtime-ingest-group-max-rows = 16
+    And node-3 starts with runtime-ingest-group-idle-flush = 30s
+    And node-3 starts with runtime-unacknowledged-poll-batch = 1
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

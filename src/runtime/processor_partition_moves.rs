@@ -22,7 +22,7 @@
         lifecycle,
         reason = "a key moves between units once per claim, and a unit's holdings change only \
                   when a key it holds outside its partition is released, forgotten, expires or is \
-                  claimed"
+                  claimed, or when a key's first input parks or its parked input is released"
     )
 )]
 
@@ -250,7 +250,8 @@ impl ProcessorPartitionMoves {
     }
 
     fn publish(&self) {
-        self.holdings.publish(self.claimant.claiming());
+        self.holdings
+            .publish(self.claimant.claiming(), self.claimant.waiting());
     }
 
     /// Takes `input` for a key this unit does not hold, unless the key may lie in another unit:
@@ -281,31 +282,28 @@ impl ProcessorPartitionMoves {
             return Some(input);
         }
         let parked = concrete.clone();
+        // A key's first parked input changes the keys the unit claims and the keys that wait for
+        // it; a further input of a key that already waits changes neither, so it publishes nothing.
+        let first_wait = !self.claimant.is_parked(&concrete);
         match self.claimant.admit(concrete, input) {
-            ClaimAdmission::Begin(input) => Some(input),
+            ClaimAdmission::Begin(input) => return Some(input),
             ClaimAdmission::Parked {
                 start: ClaimStart::Nothing,
-            } => None,
+            } => {}
             ClaimAdmission::Parked {
                 start: ClaimStart::Locate,
-            } => {
-                self.spawn_locate(runtime, domain, parked);
-                None
-            }
+            } => self.spawn_locate(runtime, domain, parked),
             ClaimAdmission::Parked {
                 start: ClaimStart::CatalogRead,
-            } => {
-                self.spawn_catalog_read(runtime, domain);
-                None
-            }
+            } => self.spawn_catalog_read(runtime, domain),
             ClaimAdmission::Parked {
                 start: ClaimStart::Claim { holder },
-            } => {
-                self.spawn_claim(runtime, domain, template, parked, holder);
-                self.publish();
-                None
-            }
+            } => self.spawn_claim(runtime, domain, template, parked, holder),
         }
+        if first_wait {
+            self.publish();
+        }
+        None
     }
 
     fn spawn_locate(&self, runtime: &Runtime, domain: &DomainName, key: BranchKey) {
