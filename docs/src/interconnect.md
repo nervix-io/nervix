@@ -1676,7 +1676,10 @@ Arrow batch reaches the receiver, reconnect to the same process or restart it, a
 reconciliation within this retention contract and an indeterminate result against a new process
 epoch. The three-node `relay_consumer_restart` Cucumber scenario restarts the node that runs a
 relay's consumer while the relay's owner holds a batch for it, and requires that batch and the
-batches of every other branch to arrive exactly once.
+batches of every other branch to arrive exactly once. A second scenario holds the restarted
+consumer's first health round, with the relay owner's node unknown to its gossip, until the
+consumer holds the owner's batch for admission, and requires that round to keep the owner's node
+live and the batch to arrive.
 
 Each attempt carries the channel and admission identities it was granted under. Once the receiver
 has delivered an attempt's terminal outcome, it retires that same attempt: it advances the channel
@@ -2796,9 +2799,15 @@ run or a later one, and otherwise at the endpoint the membership records for it.
 committed record names is **present** to this node from its first answer until its probes have
 failed for the whole node-unavailability interval, or a later run of the node answered. A member
 whose recorded run is present is live to this node whatever gossip says of it: it keeps an outbound
-target and its connections like a discovered peer. Any other member discovery gives no target has
-one for the probe alone, so a member that answers again is found whether or not discovery finds it
-first. That target stays as it is, with its connections, through every health round, so a probe
+target and its connections like a discovered peer. A member whose recorded run this node has not
+probed yet is live to it too, until the first probe of that run ends. A node that has just started,
+or whose member has just recorded another run, has no evidence that the run is gone, and its first
+health round can come before gossip introduces every member. Leaving such a member out would end
+every exchange it has open with this node as if it had left the cluster: a relay batch this node
+already took from it would be cancelled, and its sender, told nothing, would wait for the batch's
+outcome until its admission bound. Any other member discovery gives no target, a member not probed
+yet included, has one for the probe alone, so a member that answers again is found whether or not
+discovery finds it first. That target stays as it is, with its connections, through every health round, so a probe
 never waits for a connection that is being replaced under it. While it is not connected it is
 dialled on the reconnect ladder, and at once when the node's own gossip reaches this one or when it
 becomes live again. A probe is the one exchange besides discovery's own that does not require its
