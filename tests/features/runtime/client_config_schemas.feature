@@ -214,7 +214,8 @@ Feature: Declared connector client configuration
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'sometimes'
+        'bind' = 'sometimes',
+        'max_message_size' = '16777216'
       };
       """
 

@@ -3204,9 +3204,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the frame a peer is sending: unbounded |
+| Buffers | the message a peer is sending, every frame of it with the driver's handle for each frame, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one message from each connected peer, across unlimited connections: unbounded |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -3231,6 +3231,21 @@ Each received message contributes only frame 0 as the payload. Additional multip
 discarded; a message with no frames is skipped. A present but empty first frame is still a payload
 and follows the configured codec and the routes' error arms. ZeroMQ supplies neither transport
 headers nor peer identity or a position to acknowledge.
+
+Every `ZEROMQ` client sets `max_message_size`, the largest message, in bytes, that its sockets
+admit from a peer. The key has no default, and `CREATE CLIENT` refuses a client without it, a
+value that is not a positive whole number, or a value above 9223372036854775807, the most one
+allocation can hold. A message counts the bytes of all of its frames, the discarded ones included,
+plus 32 bytes for each frame, the handle the driver keeps for it, so a peer cannot grow a message
+without bound by sending empty frames. Each frame of the opening handshake, a peer's `READY`
+command included, counts the same way on its own. A ZMTP frame begins with its length, and the
+socket checks that length before it reserves any room for the frame: a peer that announces a frame
+taking its message past `max_message_size` loses its connection, and nothing of that message
+reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
+A PUSH peer usually reconnects and sends the same message again, so a message above the limit
+never gets in until the client's `max_message_size` grows. Each connected peer holds at most one
+such message at a time, and the number of connected peers has no limit, as the **Buffers** row
+above declares.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a

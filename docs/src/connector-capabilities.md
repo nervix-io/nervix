@@ -339,9 +339,9 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | Position class | none |  |
 | Acknowledgement confirmation | none |  |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |  |
-| Buffers | the frame a peer is sending: unbounded |  |
+| Buffers | the message a peer is sending, every frame of it with the driver's handle for each frame, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one message from each connected peer, across unlimited connections: unbounded |  |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |  |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |  |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |  |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |  |
 
 ### SQS QUEUE ingest
@@ -735,9 +735,9 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |  |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |  |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |  |
-| Buffers | bytes queued for a peer: unbounded |  |
+| Buffers | bytes queued for a peer: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |  |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |  |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |  |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |  |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |  |
 
 ### SQS QUEUE emit
@@ -1285,6 +1285,7 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | `addr` | required | string | Nervix; strict | no | none |
 | `bind` | optional | boolean | Nervix; strict | no | none |
 | `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_message_size` | required | positive integer | Nervix; strict | no | none |
 | `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.

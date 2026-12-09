@@ -3002,9 +3002,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | bytes queued for a peer: unbounded |
+| Buffers | bytes queued for a peer: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
@@ -3036,6 +3036,18 @@ configured resolver; see [Name Resolution](name-resolution.md#residual-resolutio
 Each publish sends one payload frame, including when `BATCH` packs several records into one
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
+
+A PUSH socket reads nothing from its peers but their ZMTP handshake. Every `ZEROMQ` client sets
+`max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
+its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
+[Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
+that length before it reserves any room for the frame. A peer whose handshake announces more loses
+its connection: a bound socket keeps serving its other peers, and in connect mode the connect fails
+with the driver's refusal, which `DESCRIBE EMITTER` shows as the transient error `failed to connect
+the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> bytes exceeds the
+maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
+`READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
+same client needs also admits every ordinary peer.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
 refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s

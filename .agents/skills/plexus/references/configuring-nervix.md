@@ -226,7 +226,9 @@ Client CONFIG keys follow the generated schema: lowercase, case-sensitive, prese
 
 For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
 on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. `ZEROMQ PULL`
+also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
+message, or a larger handshake frame, loses its connection before anything is reserved for it. `ZEROMQ PULL`
 and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
 transport headers or peer metadata. Messages with no frames are skipped, while additional frames
 are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For

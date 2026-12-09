@@ -100,7 +100,15 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                             .assured("the chunk policy fits u64"),
                         u64::MAX,
                     ] {
-                        let mut chunk_key = generation::chunk_prefix(&key, revision);
+                        let digest = *blake3::hash(&revision.to_be_bytes()).as_bytes();
+                        let mut chunk_key = generation::chunk_prefix(
+                            &key,
+                            &generation::CheckpointMetadata {
+                                lsm: revision,
+                                length: 0,
+                                digest,
+                            },
+                        );
                         chunk_key.extend_from_slice(&offset.to_be_bytes());
                         let chunks = generation::CheckpointChunkSet::try_from(chunk_key.as_slice())
                             .assured(
@@ -108,6 +116,7 @@ fn bolero_stored_wasm_checkpoints_preserve_bytes_and_typed_placement() {
                             );
                         assert_eq!(chunks.placement_key, key);
                         assert_eq!(chunks.lsm, revision);
+                        assert_eq!(chunks.digest, digest);
                         assert!(chunk_key < chunks.exclusive_end());
                     }
                 }
