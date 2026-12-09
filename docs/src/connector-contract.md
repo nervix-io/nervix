@@ -3960,10 +3960,17 @@ retained request lives with the buffer. Its rows are never mapped or converted a
 `partial_success` still acknowledges the whole request with a warning, because OTLP does not
 identify the rejected members.
 
-An OTLP/gRPC export whose receiver never answered is retried: tonic reports a request timeout, a
-connection lost before the answer, or an answer it cannot read as a status carrying the local
-failure as its source, which no status a receiver sends has. OTLP/HTTP likewise retries a
-connection failure, a timeout and a lost response. An answered status, the decimal gRPC status code
+An OTLP/gRPC export whose receiver never answered because of a timeout or lost connection is
+retried. Tonic gives those failures a local cause. A gRPC response above the declared 4 MiB receive
+bound, including after decompression, can follow an accepted export. OTLP requires that response
+limit to end the export without an automatic resend. The connector distinguishes the local size
+error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking those codes
+when the collector actually sends them in response headers or trailers. The host removes the
+unreadable request from its retryable store, keeps its member rows prepared while it reports one
+shared `unavailable` / `publish` error without an external code for each, and can resume that error
+delivery after an interrupted drain. Later prepared requests remain ready for another write.
+OTLP/HTTP still retries a connection failure, a timeout and a lost response. An answered status,
+the decimal gRPC status code
 or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
 for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
 outcomes`: `400` and `INVALID_ARGUMENT` refuse what the request carries, and so does `413`, which

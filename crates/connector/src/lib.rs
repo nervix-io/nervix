@@ -108,7 +108,7 @@ pub use emitter::{
     PreparedRowRequest, PropertyValue, RecordDestination, RecordEmitter, RecordEnvelope, RecordKey,
     RecordProperty, RejectedEmitterMember, RowEmitter, RowRequestDivision, RowRequestEmitter,
     RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart, RowRequestPreparation,
-    TypedRecordHeader,
+    RowRequestWriteEnd, TypedRecordHeader, UnavailableRowRequest,
 };
 pub use emitter_observation::{EmitterPayloadMeasurement, EmitterPayloadObserver};
 pub use external_entity::{

@@ -7412,6 +7412,8 @@ dependencies = [
  "error-stack",
  "faster-hex",
  "flate2",
+ "futures-util",
+ "http-body",
  "hyper-util",
  "meticulous",
  "nervix-approx-into",

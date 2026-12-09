@@ -310,7 +310,7 @@ mod tests {
         batches: &'a mut [EmitterPublishBatch],
         requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
         payloads: &'a mut PreparedPayloads<EncodedPayload>,
-        row_requests: &'a mut PreparedPayloads<RowRequestBody>,
+        row_requests: &'a mut RowRequestStore,
         client_payloads: &'a mut PreparedPayloads<super::emitter_client::ClientPayload>,
     ) -> EmitterPublication<'a> {
         EmitterPublication {
@@ -348,7 +348,7 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
@@ -367,7 +367,7 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
@@ -414,7 +414,7 @@ mod tests {
                     &mut batches,
                     &mut requests,
                     &mut payloads,
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )
@@ -453,7 +453,7 @@ mod tests {
                     batches,
                     requests,
                     &mut PreparedPayloads::default(),
-                    &mut PreparedPayloads::default(),
+                    &mut RowRequestStore::default(),
                     &mut PreparedPayloads::default(),
                 ),
             )

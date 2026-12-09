@@ -3451,6 +3451,14 @@ async fn given_otlp_receiver_answers_with(
     }
 }
 
+#[given(
+    expr = "OTLP gRPC receiver {string} answers its next log export with an oversized response"
+)]
+fn given_otlp_receiver_oversized_log_response(world: &mut ScenarioWorld, name: String) {
+    assert!(matches!(otlp_transport(world, &name), OtlpTransport::Grpc));
+    grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
+}
+
 #[then(expr = "OTLP receiver {string} eventually receives at least {int} export request(s)")]
 async fn then_otlp_receiver_eventually_receives_requests(
     world: &mut ScenarioWorld,

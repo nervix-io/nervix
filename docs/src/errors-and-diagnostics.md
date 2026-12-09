@@ -2768,8 +2768,12 @@ when MongoDB supplied one. Operator diagnostics omit the driver's free-form resp
 An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
-— a timeout, a lost connection, an unreadable answer — is an infrastructure failure the host
-retries, whatever code tonic reports for it. An answered status, over either OTLP transport, takes
+because of a timeout or lost connection is an infrastructure failure the host retries. If a gRPC
+response exceeds Nervix's declared 4 MiB receive limit, including after decompression, the
+collector may already have accepted its records. Nervix reports each member as `unavailable` from
+`publish`, sharing one error reference and carrying no `error.external_code`, and never resends that
+request. It holds the members for error delivery across an interrupted drain. An answered status,
+over either OTLP transport, takes
 the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
 nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
 the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
