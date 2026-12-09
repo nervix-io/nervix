@@ -1,4 +1,5 @@
-//! Summaries and per-unit state counts for deduplicators and window processors.
+//! Summaries and per-unit state counts for deduplicators, window processors, reorderers and
+//! correlators.
 //!
 //! Layer: control plane.
 //! - **Owns.** The configuration, state-count and metric lines of these processor descriptions.
@@ -122,6 +123,141 @@ impl SessionServiceImpl {
                 &aggregate,
                 scheduled_node.as_ref(),
             ),
+            scheduled_node.as_ref(),
+            output,
+        )
+        .await
+    }
+
+    /// A deduplicator's, window processor's, reorderer's or correlator's description, streamed:
+    /// the description that needs no owner at once, then each unit's counts and the metrics as
+    /// soon as each is ready. The final reply holds the complete description, units in unit order.
+    async fn describe_stateful_processor(
+        &self,
+        domain: &DomainName,
+        processor: NodeRef,
+        description: error_stack::Result<String, nervix_models::CanonicalPlexusError>,
+        scheduled: Option<&NodeSchedule>,
+        output: &mut CommandRecordOutput<'_>,
+    ) -> CommandResult {
+        let head = match description {
+            Ok(head) => head,
+            Err(error) => return command_error(format!("{error:#}")),
+        };
+        let units = match scheduled {
+            Some(node) => {
+                self.processor_unit_summaries(domain, processor.clone(), node)
+                    .await
+            }
+            None => Vec::new(),
+        };
+        let entity = nervix_models::DomainNodeRef::node_in(
+            domain.clone(),
+            processor.kind,
+            processor.identifier.clone(),
+        );
+        let metrics: PendingPart<'_> = Box::pin(async move {
+            let metrics = self
+                .describe_metrics_for_scheduled_node(
+                    domain,
+                    processor.kind,
+                    processor.identifier,
+                    scheduled,
+                )
+                .await;
+            match metrics {
+                Ok(lines) => SummaryPart::Metrics(Ok(lines)),
+                Err(failure) => SummaryPart::Metrics(Err(failure)),
+            }
+        });
+        let streamed = StreamedDescribe {
+            entity,
+            head,
+            unit_count: units.len(),
+            parts: concurrent_parts(units, Some(metrics)),
+        };
+        match streamed.run(output).await {
+            Ok(text) => command_ok(text),
+            Err(failure) => command_error(format!("{failure:#}")),
+        }
+    }
+
+    pub(in crate::application) async fn describe_correlator(
+        &self,
+        domain: &DomainName,
+        describe: DescribeCorrelator,
+        output: &mut CommandRecordOutput<'_>,
+    ) -> CommandResult {
+        let DescribedModel {
+            config: correlator,
+            scheduled: scheduled_node,
+        } = match self
+            .described_model::<CreateCorrelator>(domain, &describe.name)
+            .await
+        {
+            Ok(Some(described)) => described,
+            Ok(None) => {
+                return command_error(format!(
+                    "correlator '{}' does not exist in domain '{}'",
+                    describe.name.as_str(),
+                    domain.as_str()
+                ));
+            }
+            Err(error) => {
+                return command_error(format!(
+                    "failed to read correlator '{}' in domain '{}': {error:?}",
+                    describe.name.as_str(),
+                    domain.as_str()
+                ));
+            }
+        };
+
+        let processor = NodeRef::new(ModelKind::Correlator, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            processor,
+            format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
+            scheduled_node.as_ref(),
+            output,
+        )
+        .await
+    }
+
+    pub(in crate::application) async fn describe_reorderer(
+        &self,
+        domain: &DomainName,
+        describe: DescribeReorderer,
+        output: &mut CommandRecordOutput<'_>,
+    ) -> CommandResult {
+        let DescribedModel {
+            config: reorderer,
+            scheduled: scheduled_node,
+        } = match self
+            .described_model::<CreateReorderer>(domain, &describe.name)
+            .await
+        {
+            Ok(Some(described)) => described,
+            Ok(None) => {
+                return command_error(format!(
+                    "reorderer '{}' does not exist in domain '{}'",
+                    describe.name.as_str(),
+                    domain.as_str()
+                ));
+            }
+            Err(error) => {
+                return command_error(format!(
+                    "failed to read reorderer '{}' in domain '{}': {error:?}",
+                    describe.name.as_str(),
+                    domain.as_str()
+                ));
+            }
+        };
+
+        let processor = NodeRef::new(ModelKind::Reorderer, describe.name.clone());
+        self.describe_stateful_processor(
+            domain,
+            processor,
+            format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
             scheduled_node.as_ref(),
             output,
         )
