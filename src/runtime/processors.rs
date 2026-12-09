@@ -280,6 +280,9 @@ pub(super) struct RelayProcessorNode {
     /// processor reads its committed alive interval here once work it holds waits. It is the
     /// processor's own handle because its correlator dispatch borrows the whole branch meanwhile.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's line for route and collect buffers, resolved when the processor was bound, which
+    /// its input collectors and output routes report what they hold to.
+    pub(super) held_buffers: nervix_execution::HeldLine,
 }
 
 #[derive(Debug)]
@@ -723,6 +726,8 @@ pub(super) struct RelayProcessorOutputNode {
     pub(super) pending: Vec<RelayRecordBatch>,
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
+    /// What `pending` carries, in the node's line for route and collect buffers.
+    pub(super) held: super::held_batches::HeldBatches,
 }
 
 impl RelayProcessorOutputNode {
@@ -756,10 +761,13 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn enqueue(
         &mut self,
-        batch: RelayRecordBatch,
+        mut batch: RelayRecordBatch,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<bool> {
+        // The route's output is new: its buffers count in the node's total from here, and its
+        // bytes in the buffers' line until the route flushes it.
+        self.held.take(&mut batch);
         self.pending.push(batch);
         let Some(policy) = self.flush_policy else {
             return Ok(true);
@@ -787,6 +795,7 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn take_pending(&mut self) -> Vec<RelayRecordBatch> {
         self.flush_timer.clear();
+        self.held.release_all();
         std::mem::take(&mut self.pending)
     }
 }

@@ -11,7 +11,7 @@ use nervix_primitives::sync::{
 };
 use thiserror::Error;
 
-use crate::{CapacityWaits, MemoryClass, executor::SemaphoreRef};
+use crate::{CapacityWaits, HeldBytes, HeldLine, MemoryClass, executor::SemaphoreRef};
 
 /// The smallest charge an incremental writer takes. Charging every byte would put a semaphore
 /// acquisition in the middle of a serializer's inner loop; charging at least this much keeps the
@@ -366,6 +366,7 @@ impl MemoryBudget {
             permits: StdArc::clone(&self.permits),
             permit,
             allowance: self.allowance.clone(),
+            held: None,
         }
     }
 }
@@ -384,6 +385,11 @@ pub struct Reservation {
     /// The permits of the class these bytes took. A charge of no bytes takes none.
     permit: Option<OwnedSemaphorePermit>,
     allowance: Option<StdArc<AllowanceHold>>,
+    /// The line of the node's held memory that counts this charge's bytes too, when the charge
+    /// stands for bytes a graph holds. It follows the charge through every split, merge, growth
+    /// and narrowing, so the line and the class never measure the same bytes twice. Boxed, since
+    /// few charges show in a line and every charge carries the field.
+    held: Option<Box<HeldBytes>>,
 }
 
 impl Reservation {
@@ -423,6 +429,7 @@ impl Reservation {
             permits,
             mut permit,
             allowance,
+            mut held,
         } = self;
         let first_permit = permit.as_mut().map(|permit| {
             permit
@@ -432,6 +439,9 @@ impl Reservation {
         let second = bytes
             .checked_sub(first)
             .verified("the requested first part was checked against the reservation");
+        let first_held = held
+            .as_mut()
+            .map(|held| Box::new(held.split_off(first.into())));
         Ok((
             Self {
                 class,
@@ -440,6 +450,7 @@ impl Reservation {
                 permits: StdArc::clone(&permits),
                 permit: first_permit,
                 allowance: allowance.clone(),
+                held: first_held,
             },
             Self {
                 class,
@@ -448,6 +459,7 @@ impl Reservation {
                 permits,
                 permit,
                 allowance,
+                held,
             },
         ))
     }
@@ -474,11 +486,45 @@ impl Reservation {
                 capacity: self.capacity.into(),
             })
         })?;
-        if let Some(permit) = other.permit {
+        let mut other = other;
+        if let Some(permit) = other.permit.take() {
             self.take(permit);
+        }
+        // What the other charge's line counted is now this charge's to give back; bytes the other
+        // charge did not show in a line join this charge's line, as part of what it stands for.
+        match (&mut self.held, other.held.take()) {
+            (Some(held), Some(other_held)) => {
+                // A part another line counted leaves that line as it joins this one.
+                if let Err(apart) = held.absorb(*other_held) {
+                    drop(apart);
+                }
+                held.resize(u64::from(bytes));
+            }
+            (Some(held), None) => held.resize(u64::from(bytes)),
+            (None, Some(mut other_held)) => {
+                other_held.resize(u64::from(bytes));
+                self.held = Some(other_held);
+            }
+            (None, None) => {}
         }
         self.bytes = bytes;
         Ok(self)
+    }
+
+    /// Show this charge's bytes in `line` of the node's held memory, beside the class that bounds
+    /// them, for as long as the charge lives and at whatever size it grows or narrows to. A charge
+    /// that already shows in a line moves to `line`.
+    ///
+    /// For a charge that stands for bytes a graph holds, such as a delivery's encoded body and the
+    /// room to decode it: the node's total then sees the bytes the class bounds without a second
+    /// measurement that could disagree with it.
+    pub fn held_as(mut self, line: &HeldLine) -> Self {
+        self.hold_as(line);
+        self
+    }
+
+    fn hold_as(&mut self, line: &HeldLine) {
+        self.held = Some(Box::new(line.hold(self.bytes.into())));
     }
 
     /// Hold `permit` beside the permits this charge holds already.
@@ -541,6 +587,9 @@ impl Reservation {
             Ok(extra) => {
                 self.take(extra);
                 self.bytes = target;
+                if let Some(held) = &mut self.held {
+                    held.resize(target.into());
+                }
                 if let Some(hold) = &self.allowance {
                     hold.drawn(self.drawn());
                 }
@@ -619,6 +668,9 @@ impl Reservation {
             && permit.split(excess.arch_into()).is_some()
         {
             self.bytes = target;
+            if let Some(held) = &mut self.held {
+                held.resize(target.into());
+            }
         }
     }
 }
@@ -968,6 +1020,16 @@ impl ChargedBytes {
             return;
         };
         allocation.reservation.shrink_to(kept);
+    }
+
+    /// Show this allocation's charge in `line` of the node's held memory for as long as the
+    /// allocation lives, when this handle is its only one; a shared allocation keeps showing
+    /// wherever its first holder put it. See [`Reservation::held_as`].
+    pub fn held_as(mut self, line: &HeldLine) -> Self {
+        if let Some(allocation) = Arc::get_mut(&mut self.allocation) {
+            allocation.reservation.hold_as(line);
+        }
+        self
     }
 
     /// Freeze what an incremental writer produced. The writer's unused room, and the charge that

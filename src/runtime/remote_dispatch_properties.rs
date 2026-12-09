@@ -123,6 +123,7 @@ impl RoutedCase {
             metadata: RecordMetadataColumns::from_nanos(low, high),
             acks: vec![AckSet::empty(); row_count],
             relay_hold: None,
+            claimed: false,
         };
         let mut channel_incarnation = [0; 16];
         for byte in &mut channel_incarnation {
