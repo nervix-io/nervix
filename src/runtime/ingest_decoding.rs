@@ -25,8 +25,8 @@ use nervix_execution::{ExecutionError, Executor};
 
 use super::*;
 use crate::runtime_schema::{
-    ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd, SetLimit,
-    SourcedStop, ValueLimit,
+    ChargedSet, DecodingStopped, FailedValue, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
+    SetLimit, SourcedStop, ValueBytes, ValueLimit,
 };
 
 /// The bytes of one payload of a batch, which stay in place for as long as the payload is decoded.
@@ -46,14 +46,14 @@ impl BatchPayload<'_> {
         }
     }
 
-    /// The bytes of this payload, which its codec refused, when `kept` keeps them: a lent payload
-    /// is copied and a kept one shared.
-    fn refused(&self, kept: RefusedPayloadBytes) -> Option<Bytes> {
+    /// The bytes of the `value` of this payload its codec refused, when `kept` keeps them: a lent
+    /// payload's are copied and a kept one's shared.
+    fn refused(&self, kept: RefusedPayloadBytes, value: ValueBytes) -> Option<Bytes> {
         match kept {
             RefusedPayloadBytes::Discard => None,
             RefusedPayloadBytes::Keep => match self {
-                Self::Lent(bytes) => Some(Bytes::copy_from_slice(bytes)),
-                Self::Kept(bytes) => Some(bytes.clone()),
+                Self::Lent(bytes) => Some(Bytes::copy_from_slice(value.of(bytes))),
+                Self::Kept(bytes) => Some(bytes.slice_ref(value.of(bytes))),
             },
         }
     }
@@ -69,8 +69,9 @@ pub(in crate::runtime) enum DecodeEvent {
     /// The payload at `payload` was read to its end.
     Ended { payload: usize },
     /// The payload at `payload` failed after the messages accepted before the failure, if any. The
-    /// caller consumes it as a decode rejection, with the payload's `bytes` when the batch keeps
-    /// them for its ingestor's own arms.
+    /// caller consumes it as a decode rejection, with the `bytes` of the value that failed when the
+    /// batch keeps them for its ingestor's own arms: the whole payload of a codec that needs its
+    /// whole text.
     Failed {
         payload: usize,
         ran: bool,
@@ -241,7 +242,7 @@ impl<'p> BatchDecoding<'p> {
                     self.events.push_back(DecodeEvent::Ended { payload });
                 }
                 Err(report) => {
-                    let bytes = bytes.refused(self.refused_bytes);
+                    let bytes = bytes.refused(self.refused_bytes, ValueBytes::WHOLE);
                     self.events.push_back(DecodeEvent::Failed {
                         payload,
                         ran: false,
@@ -262,7 +263,7 @@ impl<'p> BatchDecoding<'p> {
                 });
             }
             Err(report) => {
-                let bytes = bytes.refused(self.refused_bytes);
+                let bytes = bytes.refused(self.refused_bytes, ValueBytes::WHOLE);
                 self.events.push_back(DecodeEvent::Failed {
                     payload,
                     ran: false,
@@ -286,6 +287,11 @@ impl<'p> BatchDecoding<'p> {
             .current
             .as_mut()
             .verified("the caller advances only a payload in progress");
+        // A job that stops judged the value it started at, whose end nothing tells.
+        let job_value = match current.decoding.as_ref() {
+            Some(decoding) => decoding.next_value(),
+            None => ValueBytes::WHOLE,
+        };
         let next = PayloadDecoding::next_set(
             runtime.executor(),
             &mut current.decoding,
@@ -299,7 +305,7 @@ impl<'p> BatchDecoding<'p> {
                 let report = stopped_decoding(&self.codec, stopped)?;
                 let payload = current.payload;
                 let ran = current.ran;
-                let bytes = current.bytes.refused(self.refused_bytes);
+                let bytes = current.bytes.refused(self.refused_bytes, job_value);
                 self.finish_payload();
                 self.events.push_back(DecodeEvent::Failed {
                     payload,
@@ -313,7 +319,7 @@ impl<'p> BatchDecoding<'p> {
         let (messages, failed) = if set.is_whole() {
             match collector.append_whole_set(&self.codec, &mut set) {
                 Ok(messages) => (messages, None),
-                Err(report) => (0, Some(report)),
+                Err(report) => (0, Some(FailedValue::whole(report))),
             }
         } else {
             let appended = collector.append_set(&self.codec, &mut set);
@@ -329,19 +335,19 @@ impl<'p> BatchDecoding<'p> {
         }
         let ran = current.ran;
         let failure = match failed {
-            Some(report) => Some(report),
+            Some(failed) => Some(failed),
             None => match set.into_end() {
                 SetEnd::More => return Ok(()),
                 SetEnd::Ended => None,
-                SetEnd::Failed(report) => Some(report),
+                SetEnd::Failed(failed) => Some(failed),
             },
         };
         let event = match failure {
-            Some(report) => DecodeEvent::Failed {
+            Some(FailedValue { report, value }) => DecodeEvent::Failed {
                 payload,
                 ran,
                 report,
-                bytes: current.bytes.refused(self.refused_bytes),
+                bytes: current.bytes.refused(self.refused_bytes, value),
             },
             None => DecodeEvent::Ended { payload },
         };
@@ -410,8 +416,12 @@ pub(in crate::runtime) enum ArrivingEvent {
     /// The payload was read to its end.
     Ended,
     /// The payload failed after the messages accepted before the failure, if any. The caller
-    /// consumes it as a decode rejection.
-    Failed { report: Report<CodecError> },
+    /// consumes it as a decode rejection, with the `bytes` of the value that failed, as far as
+    /// they arrived, when the decoding keeps them for its ingestor's own arms.
+    Failed {
+        report: Report<CodecError>,
+        bytes: Option<Bytes>,
+    },
 }
 
 /// One payload decoded value by value as it arrives, into ingest groups.
@@ -434,15 +444,19 @@ pub(in crate::runtime) struct ArrivingDecoding {
     events: VecDeque<ArrivingEvent>,
     /// The bytes of the payload that arrived, in all.
     arrived: usize,
+    /// Whether a value the codec refuses keeps its bytes for its ingestor's own arms.
+    refused_bytes: RefusedPayloadBytes,
 }
 
 impl ArrivingDecoding {
     /// Starts decoding a payload that arrives as it is read through `codec`, which reads it value
-    /// by value, with each value bounded by `limit`, into groups that close at `row_bound` rows.
+    /// by value, with each value bounded by `limit`, into groups that close at `row_bound` rows. A
+    /// value the codec refuses keeps its bytes as `refused_bytes` says.
     pub(in crate::runtime) fn new(
         codec: &Arc<CompiledCodec>,
         limit: ValueLimit,
         row_bound: usize,
+        refused_bytes: RefusedPayloadBytes,
     ) -> Result<Self, Report<CodecError>> {
         let decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?;
         Ok(Self {
@@ -452,6 +466,7 @@ impl ArrivingDecoding {
             row_bound: row_bound.max(1),
             events: VecDeque::new(),
             arrived: 0,
+            refused_bytes,
         })
     }
 
@@ -529,6 +544,8 @@ impl ArrivingDecoding {
                 messages: room,
                 before_position: None,
             };
+            // A job that stops judged the value it started at, whose end nothing tells.
+            let job_value = decoding.next_value();
             let next = PayloadDecoding::next_set(
                 runtime.executor(),
                 &mut self.decoding,
@@ -541,14 +558,16 @@ impl ArrivingDecoding {
                 Err(stopped) => {
                     let report = stopped_decoding(&self.codec, stopped)?;
                     self.decoding = None;
-                    self.events.push_back(ArrivingEvent::Failed { report });
+                    let bytes = self.refused(job_value);
+                    self.events
+                        .push_back(ArrivingEvent::Failed { report, bytes });
                     continue;
                 }
             };
             let (messages, failed) = if set.is_whole() {
                 match collector.append_whole_set(&self.codec, &mut set) {
                     Ok(messages) => (messages, None),
-                    Err(report) => (0, Some(report)),
+                    Err(report) => (0, Some(FailedValue::whole(report))),
                 }
             } else {
                 let appended = collector.append_set(&self.codec, &mut set);
@@ -560,22 +579,34 @@ impl ArrivingDecoding {
                 self.events.push_back(ArrivingEvent::Run { messages });
             }
             let failure = match failed {
-                Some(report) => Some(report),
+                Some(failed) => Some(failed),
                 None => match set.into_end() {
                     SetEnd::More => {
                         self.forget_read();
                         continue;
                     }
                     SetEnd::Ended => None,
-                    SetEnd::Failed(report) => Some(report),
+                    SetEnd::Failed(failed) => Some(failed),
                 },
             };
             self.decoding = None;
             let event = match failure {
-                Some(report) => ArrivingEvent::Failed { report },
+                Some(FailedValue { report, value }) => ArrivingEvent::Failed {
+                    report,
+                    bytes: self.refused(value),
+                },
                 None => ArrivingEvent::Ended,
             };
             self.events.push_back(event);
+        }
+    }
+
+    /// The bytes of the `value` the codec refused, as far as they arrived, when the decoding keeps
+    /// them: a copy of what it holds of them.
+    fn refused(&self, value: ValueBytes) -> Option<Bytes> {
+        match self.refused_bytes {
+            RefusedPayloadBytes::Discard => None,
+            RefusedPayloadBytes::Keep => Some(Bytes::copy_from_slice(value.of(&self.held))),
         }
     }
 
@@ -700,7 +731,7 @@ pub(in crate::runtime) async fn unfold_whole_payload<S: PayloadSource>(
         } else {
             let appended = set.append_to(codec, builder);
             if let Some(failed) = appended.failed {
-                return Err(SourcedDecodeFailure::codec(failed));
+                return Err(SourcedDecodeFailure::codec(failed.report));
             }
             appended.messages
         };
@@ -711,7 +742,7 @@ pub(in crate::runtime) async fn unfold_whole_payload<S: PayloadSource>(
         match set.into_end() {
             SetEnd::More => {}
             SetEnd::Ended => return Ok(messages),
-            SetEnd::Failed(failed) => return Err(SourcedDecodeFailure::codec(failed)),
+            SetEnd::Failed(failed) => return Err(SourcedDecodeFailure::codec(failed.report)),
         }
     }
 }

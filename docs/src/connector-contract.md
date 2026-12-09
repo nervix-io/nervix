@@ -2184,7 +2184,8 @@ and transport positions around it: every payload decodes into its group exactly 
 A payload its codec refuses leaves its batch instead of failing it, because presenting it again
 would repeat the refusal. The host consumes it as a decode rejection, which the ingestor's own
 error arms handle and which names the transport position the payload's typed metadata carries; the
-host keeps a copy of the payload's bytes for the arms only while one of them reads `error.payload`.
+host keeps a copy of the refused bytes (the value that failed, for a payload read value by value)
+for the arms only while one of them reads `error.payload`.
 See [When The Codec Refuses A Payload](./ingestors.md#when-the-codec-refuses-a-payload).
 In an acknowledged mode the host gives the refused payload a confirmed root and resolves it once
 the arms are done with it and what they sent is accepted, so its position is acknowledged together

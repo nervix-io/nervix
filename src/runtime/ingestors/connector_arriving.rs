@@ -127,7 +127,13 @@ impl RuntimeIngestorHost {
             "a poll answers with an arriving body only to a plan whose codec reads it value by \
              value, and that plan bounds each value",
         );
-        let mut decoding = match ArrivingDecoding::new(&self.codec, limit, self.group_row_bound()) {
+        let decoding = ArrivingDecoding::new(
+            &self.codec,
+            limit,
+            self.group_row_bound(),
+            self.refused_bytes(),
+        );
+        let mut decoding = match decoding {
             Ok(decoding) => decoding,
             Err(report) => {
                 // Nothing of the answer was read, and nothing waits on an unacknowledged poll.
@@ -198,12 +204,13 @@ impl RuntimeIngestorHost {
                         },
                     });
                 }
-                ArrivingEvent::Failed { report } => {
+                ArrivingEvent::Failed { report, bytes } => {
                     let accepted = std::mem::take(&mut runs);
                     entered |= self
                         .accept_unacknowledged(accepted, actual_utc_now())
                         .await?;
-                    self.consume_refused(&row, &report, actual_utc_now(), None, AckSet::empty())
+                    // Nothing waits on an unacknowledged poll, so nothing waits on its arms.
+                    self.consume_refused(&row, &report, actual_utc_now(), bytes, AckSet::empty())
                         .await;
                     return Ok(ArrivingIntake {
                         entered,

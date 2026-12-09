@@ -823,8 +823,9 @@ ON REJECTED ERROR LOG RETHROW
 
 The `error` scope holds `reference`, `class`, `node`, `node_kind`, `external_code`, `message`,
 `operation`, `operation_index`, `fields`, `occurred_at` and `payload`. `error.payload` is an
-optional `SENSITIVE` `BYTES` value: the bytes of a transport payload its codec or its `RATE LIMIT`
-refused, which only an ingestor's own arms receive, and null otherwise.
+optional `SENSITIVE` `BYTES` value: the bytes a transport payload's codec refused (the value that
+failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, which only an
+ingestor's own arms receive, and null otherwise.
 
 The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
 leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and

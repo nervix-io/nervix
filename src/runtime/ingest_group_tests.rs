@@ -179,8 +179,27 @@ async fn decode_batch(
     codec: &Arc<CompiledCodec>,
     payloads: &[&[u8]],
 ) -> Vec<DecodeEvent> {
+    decode_batch_keeping(
+        runtime,
+        collector,
+        codec,
+        payloads,
+        RefusedPayloadBytes::Discard,
+    )
+    .await
+}
+
+/// Decodes `payloads` as [`decode_batch`] does, keeping the bytes of what the codec refuses as
+/// `refused_bytes` says.
+async fn decode_batch_keeping(
+    runtime: &Runtime,
+    collector: &mut IngestRouteCollector,
+    codec: &Arc<CompiledCodec>,
+    payloads: &[&[u8]],
+    refused_bytes: RefusedPayloadBytes,
+) -> Vec<DecodeEvent> {
     let batch = payloads.iter().map(|payload| BatchPayload::Lent(payload));
-    let mut decoding = BatchDecoding::new(codec, batch, 1_024, RefusedPayloadBytes::Discard);
+    let mut decoding = BatchDecoding::new(codec, batch, 1_024, refused_bytes);
     let mut events = Vec::new();
     loop {
         let event = decoding
@@ -218,6 +237,72 @@ fn failed_payloads(events: &[DecodeEvent]) -> Vec<(usize, &Report<CodecError>)> 
         }
     }
     failed
+}
+
+/// The bytes `events` hands on with each failed payload, in order.
+fn refused_bytes(events: &[DecodeEvent]) -> Vec<Option<bytes::Bytes>> {
+    let mut refused = Vec::new();
+    for event in events {
+        if let DecodeEvent::Failed { bytes, .. } = event {
+            refused.push(bytes.clone());
+        }
+    }
+    refused
+}
+
+/// A batch that keeps refused bytes hands on, with each payload its codec refused, the bytes of
+/// the value that failed: the one value of a payload read value by value, and every byte of one
+/// its codec decodes whole. A batch that discards them hands on none.
+#[nervix_primitives::test]
+async fn a_batch_hands_on_the_bytes_of_the_value_its_codec_refused() {
+    let runtime = Runtime::default();
+    let new_collector = || {
+        IngestRouteCollector::new(
+            IngestMetadataProjection::none(),
+            8,
+            grouped_event_ingestor_metrics(),
+            nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+        )
+    };
+    let lines: [&[u8]; 1] = [b"{\"user_id\":1}\n{\"user_id\":\"two\"}\n{\"user_id\":3}\n"];
+    let whole: [&[u8]; 1] = [br#"{"user_id":"two"}"#];
+
+    let mut collector = new_collector();
+    let by_value = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let read_whole = decode_batch_keeping(
+        &runtime,
+        &mut collector,
+        &grouped_event_codec(),
+        &whole,
+        RefusedPayloadBytes::Keep,
+    )
+    .await;
+    let mut collector = new_collector();
+    let discarded = decode_batch(
+        &runtime,
+        &mut collector,
+        &unfolding_event_codec("."),
+        &lines,
+    )
+    .await;
+
+    assert_eq!(
+        refused_bytes(&by_value),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(
+        refused_bytes(&read_whole),
+        [Some(bytes::Bytes::from_static(br#"{"user_id":"two"}"#))]
+    );
+    assert_eq!(refused_bytes(&discarded), [None]);
 }
 
 /// Accepts runs of messages, each with the ACK set beside it, as an ingestor accepts the runs its

@@ -75,6 +75,71 @@ Feature: Error arms of the node itself
       | 1            | 0             |
       | 3            | 0             |
 
+  # A JAQ JSON payload is read value by value, so its own arm keeps the bytes of the value that
+  # failed: exactly that value when it was read and did not fit the schema, and from its start to
+  # the payload's end when the reader could not read it. The values before the failure move on.
+  @node_error_arms
+  Scenario Outline: An ingestor's own arm keeps the bytes of the value its value-by-value codec refused
+    Given Kafka is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "lines_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (user_id I64);
+      CREATE SCHEMA undecodable_line (source_offset I64 OPTIONAL, body BYTES OPTIONAL);
+      CREATE JAQ JSON CODEC line_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY undecodable SCHEMA undecodable_line UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR line_source
+        FROM kafka_main TOPIC 'lines_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'lines_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING line_codec
+        ON CODEC ERROR SEND TO undecodable
+          SET source_offset = metadata.offset, body = leak_sensitive(error.payload)
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION undecodable_subscription TO undecodable;
+      """
+    And Kafka message with headers "" is published to topic "lines_{{test_id}}" partition 0
+      """
+      {"user_id":1}
+      {"user_id":"two"}
+      {"user_id":3}
+      """
+    And Kafka message with headers "" is published to topic "lines_{{test_id}}" partition 0
+      """
+      {"user_id":4}
+      {bad}
+      {"user_id":6}
+      """
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    # The first body is `{"user_id":"two"}`; the second is `{bad}` and everything after it, the
+    # docstring's last line break included.
+    Then within "60s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "source_offset":0 | "body":"eyJ1c2VyX2lkIjoidHdvIn0="
+      "source_offset":1 | "body":"e2JhZH0KeyJ1c2VyX2lkIjo2fQo="
+      """
+    And within "30s" DESCRIBE INGESTOR "line_source" on the leader node contains
+      """
+      nervix_ingestor_decode_rejections_total: 2
+      """
+    And within "30s" Kafka consumer group "lines_{{test_id}}" next offset for topic "lines_{{test_id}}" partition 0 is "at least 2"
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 0             |
+
   @node_error_arms
   Scenario Outline: An ingestor's own arm keeps a payload its RATE LIMIT can never admit
     Given Kafka is running

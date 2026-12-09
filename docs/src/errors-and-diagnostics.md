@@ -2458,8 +2458,9 @@ code. This record is the error-arm view of the failure, rather than a copy of th
 report. A route's arms may inspect the eligible original input, its captured materialized-state
 snapshot, and an all-optional `partial_output` of construction completed before failure; a node's
 own arms, which receive the failures before any route, read no `partial_output`. The scope's
-`error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes of a transport payload its
-codec or its `RATE LIMIT` refused, and is null for every other error; only an ingestor's own arms
+`error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
+refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
+refused, and is null for every other error; only an ingestor's own arms
 receive such a payload, and the ingestor copies the bytes only while one of them reads the field.
 An error handler whose own construction fails does not recursively invoke itself.
 
@@ -2663,8 +2664,9 @@ message. The class and the operation are the same for every decode rejection, so
 store them. The record never holds the payload, and the codec's contexts name the codec and the
 field, never a value. The host offers the rejection, as a message error whose message is
 `decode rejection <record>`, to the ingestor's own error arms, with the payload's ingest metadata
-row as `metadata` and, only while an arm of the list reads `error.payload`, a copy of the payload's
-bytes. A `LOG` action, or an arm list that does not handle it, publishes `ingestor '<name>' message
+row as `metadata` and, only while an arm of the list reads `error.payload`, a copy of the bytes the
+codec refused: the value that failed of a `JAQ JSON` or `JAQ CBOR` payload, and the whole payload of
+any other codec. A `LOG` action, or an arm list that does not handle it, publishes `ingestor '<name>' message
 error in domain '<domain>': decode rejection <record>` as a runtime event whose typed error names
 the class `codec` and the ingestor, and logs the reference, class, operation and codec as fields;
 an arm that rethrows reports nothing. Whatever the arms do, `nervix_message_errors_total` counts it

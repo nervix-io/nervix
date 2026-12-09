@@ -247,7 +247,7 @@ message, the record reports the first. The scope is the one error record every e
 | `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` or `BY` key part, or null for a `WHERE` |
 | `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
-| `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes of a transport payload its codec or its `RATE LIMIT` refused, offered to its ingestor's own arms; null for every expression failure |
+| `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes a transport payload's codec refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, offered to its ingestor's own arms; null for every expression failure |
 
 Some failures belong to a batch rather than to a message: a UDF trap, an invalid UDF result, or a
 UDF that exceeds its watchdog, a failed key expression of `LOOKUP_HASH_MAP`, and a limit of a

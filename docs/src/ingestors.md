@@ -670,7 +670,9 @@ batch that costs more than a clause's `BURST` is answered `processing_failed` wi
 
 The ingestor's own arms read the `error` scope, the refused payload's `metadata.<field>` values
 and, where the entity has headers, `read_header` and the other header functions. `error.payload`
-holds the bytes of a payload its codec or its `RATE LIMIT` refused, and is null for every other
+holds the bytes its codec refused (the failing value of a payload read value by value, as [When
+The Codec Refuses A Payload](#when-the-codec-refuses-a-payload) describes) or of a payload its
+`RATE LIMIT` refused, and is null for every other
 error, for a `CLIENT PRODUCER` batch and for a message a paced poll's connector could not decode.
 It is an optional, `SENSITIVE` `BYTES` value, so an arm stores it into an optional `SENSITIVE`
 field, or leaks it explicitly with `leak_sensitive(...)`; the registry refuses any other
@@ -731,8 +733,11 @@ it. In `MODE NO ACK` the payload is dropped with its rejection, keeping only wha
 `JAQ JSON` or `JAQ CBOR` codec that refuses one value or message of an unfolding payload ends the
 payload there: the messages before it stay and move on, and nothing after it is read; so does an
 unfolding that panics. A codec that needs a payload's whole text, such as `JAQ YAML` or a protobuf
-`ON INGESTION`, refuses the whole payload. Either way `error.payload` holds the bytes of the whole
-payload the codec refused.
+`ON INGESTION`, refuses the whole payload. `error.payload` holds the bytes of what the codec
+refused: for a `JAQ JSON` or `JAQ CBOR` payload, the value that failed, without the space before
+it, or, when the reader could not read that value and so cannot tell where it ends, everything
+from its start to the end of the payload (to the end of what arrived, for an answer read as it
+arrives); for any other codec, the whole payload.
 
 A paced poll's message its connector cannot decode into a payload before any codec sees it, such
 as a [Prometheus sample](#prometheus-samples) whose value is no number, takes the same path: the

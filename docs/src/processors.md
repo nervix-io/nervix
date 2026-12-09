@@ -1286,8 +1286,9 @@ in one transaction.
 classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and `error.node_kind`
 name the node that failed, and `error.external_code`, when an outside system refused the row with a
 code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
-`error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes of a transport payload its
-codec or its `RATE LIMIT` refused, which only an ingestor's own arms receive, and is null otherwise;
+`error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
+refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
+refused, which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
 original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
