@@ -1515,8 +1515,11 @@ host guides demonstrate their ownership and committed/staged accessors.
 
 Clients MUST preserve the typed `CommandOutcome.node_inspection` independently of the command's
 display message. A successful `SHOW NODES` can contain an empty vector. Keep the node names
-in order, the four membership flags, the optional loss verdict and the optional committed record per
-node. For a verdict, retain its full-width incarnation and term and its exact time. A row without one
+in order, the four membership flags, the optional loss verdict, the optional held memory and the
+optional committed record per node. For a verdict, retain its full-width incarnation and term and its
+exact time. For held memory, retain the reported full-width total and every line's holder and bytes
+in the order received, or the unavailability reason; a line whose holder the client does not know
+is a decode error, as any undeclared choice is. A row without one
 is not lost, whatever its flags say: clients MUST NOT derive a loss from the live flag. For a record,
 retain its full-width revision, optional CPU count and byte limit, typed detection values and
 reasons, exact tags, and the per-device and execution-provider order. Read the typed fields from

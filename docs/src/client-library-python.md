@@ -155,8 +155,8 @@ describe the committed acceptance policy captured with that view. `domain` is `N
 
 `outcome.node_inspection` holds a `NodeInspection` for either presentation of `SHOW NODES`.
 It returns `None` when the outcome has no node inspection. The report outlives the outcome
-and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node
-and committed records.
+and gives the ordered `names` and full `json` projection of membership, the verdict about a lost node,
+each live node's held memory and committed records.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}

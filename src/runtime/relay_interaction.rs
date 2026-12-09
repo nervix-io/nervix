@@ -204,11 +204,14 @@ impl RelayInteractionInput {
         self
     }
 
+    /// An input whose batches collect until `policy` flushes them, counting in `held`, the node's
+    /// line for route and collect buffers, while they wait.
     pub(super) fn collecting(
         relay: RelayName,
         receiver: RelayRuntimeFanIn,
         policy: RuntimeInputCollectPolicy,
         domain_clock: DomainClock,
+        held: nervix_execution::HeldLine,
     ) -> Self {
         Self {
             relay,
@@ -217,6 +220,7 @@ impl RelayInteractionInput {
             collection_mode: RelayInputCollectionMode::Collect {
                 policy,
                 domain_clock,
+                held,
             },
         }
     }
@@ -228,6 +232,8 @@ enum RelayInputCollectionMode {
     Collect {
         policy: RuntimeInputCollectPolicy,
         domain_clock: DomainClock,
+        /// The node's line for route and collect buffers, resolved when the input was bound.
+        held: nervix_execution::HeldLine,
     },
 }
 
@@ -300,12 +306,13 @@ impl RelayInputCollection {
         &mut self,
         batch: RelayRecordBatch,
     ) -> Result<Option<RelayRecordBatch>, RelayInputCollectionFailure> {
-        let (policy, domain_clock) = match &self.mode {
+        let (policy, domain_clock, held) = match &self.mode {
             RelayInputCollectionMode::Immediate => return Ok(Some(batch)),
             RelayInputCollectionMode::Collect {
                 policy,
                 domain_clock,
-            } => (*policy, domain_clock),
+                held,
+            } => (*policy, domain_clock, held),
         };
         let snapshot = match domain_clock.snapshot() {
             Ok(snapshot) => snapshot,
@@ -320,7 +327,7 @@ impl RelayInputCollection {
         let collection = self
             .pending
             .entry(key.clone())
-            .or_insert_with(|| RuntimeInputCollector::new(policy));
+            .or_insert_with(|| RuntimeInputCollector::new(policy, held));
         let size_boundary_reached = collection.push(batch, domain_clock, &snapshot);
         self.pending_batches = self
             .pending_batches
@@ -1352,6 +1359,7 @@ mod tests {
                 receiver,
                 policy,
                 test_domain_clock(&domain("relay_interaction")),
+                nervix_execution::HeldMemory::new().line(nervix_models::HeldMemoryHolder::Buffers),
             ),
             None => RelayInteractionInput::immediate(relay, receiver),
         };
@@ -2756,6 +2764,8 @@ mod tests {
                     max_batch_size: Some(max_batch_size),
                 },
                 domain_clock: test_domain_clock(&domain("relay_interaction")),
+                held: nervix_execution::HeldMemory::new()
+                    .line(nervix_models::HeldMemoryHolder::Buffers),
             },
             None,
         );
@@ -2839,6 +2849,7 @@ mod tests {
             lifecycle
                 .bind()
                 .expect("the fixture installs an unpaced domain clock"),
+            nervix_execution::HeldMemory::new().line(nervix_models::HeldMemoryHolder::Buffers),
         );
         let (_shutdown_tx, shutdown_rx) = nervix_primitives::sync::watch::channel(false);
         let mut interaction = RelayInteraction::<NoRelayInteractionCommand>::new(
@@ -2875,6 +2886,8 @@ mod tests {
                 domain_clock: lifecycle
                     .bind()
                     .expect("the fixture installs an unpaced domain clock"),
+                held: nervix_execution::HeldMemory::new()
+                    .line(nervix_models::HeldMemoryHolder::Buffers),
             },
             None,
         );

@@ -245,10 +245,19 @@ DIAGNOSTIC span=7..12 message=str:756e657870656374656420746f6b656e202752454c4159
 DIAGNOSTIC span=4294967295..4294967295 message=str:616e20656d707479207370616e206d61726b73206120706f736974696f6e
 DIAGNOSTIC span=none message=str:
 NODE name=node-1 live=true voter=true cordoned=false terminating=false
+NODE_HELD_MEMORY total=18446744073709551615
+NODE_HELD_LINE holder=0 bytes=0
+NODE_HELD_LINE holder=1 bytes=1
+NODE_HELD_LINE holder=2 bytes=18446744073709551615
+NODE_HELD_LINE holder=3 bytes=3
+NODE_HELD_LINE holder=4 bytes=4
+NODE_HELD_LINE holder=5 bytes=5
+NODE_HELD_LINE holder=6 bytes=6
 NODE_RECORD revision=18446744073709551615 cpu_count=24 memory_limit=none architecture=str:7838365f3634
 NODE_TAG key=str:6f776e6572 value=str:4461746120ce943d4f7073
 NODE_TAG key=str:7a6f6e65 value=str:6575
 NODE name=node-2 live=true voter=false cordoned=true terminating=true
+NODE_HELD_MEMORY unavailable=str:746865206e6f6465206c656674206265666f726520697420616e737765726564
 NODE_RECORD none
 NODE name=node-3 live=false voter=true cordoned=false terminating=false
 NODE_LOSS incarnation=18446744073709551615 since=1790000000123456789 term=5

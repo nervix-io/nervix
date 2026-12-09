@@ -1615,6 +1615,21 @@ source = "crates/interconnect/src/node_drain.rs"
 test = "node_drain::wire_properties::bolero_stopping_node_drain_messages_round_trip"
 test_target = "lib"
 
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/held_memory__tests__bolero_held_memory_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "held-memory-wire"
+invariant = "A node's request for another node's held memory and every answer, with its full-width total and every line's holder and full-width bytes in the order the answering node listed them, survive the production typed-request payload encoder and decoder unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/held_memory.rs"
+test = "held_memory::tests::bolero_held_memory_messages_round_trip"
+test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/runtime_state__wire_properties__bolero_checkpoint_descriptions_round_trip_through_the_replication_wire/corpus"
@@ -6029,6 +6044,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/application/__fuzz__/application__held_memory__tests__bolero_described_held_memory_reads_back_whole/corpus"
+domain_version = 1
+features = []
+id = "described-held-memory"
+invariant = "The held memory line DESCRIBE CLUSTER and SHOW NODES print for a node reads back to the exact figures: the full-width total and every line's holder and bytes in order, or the whole one-line reason a node gave no figures."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-server"
+random_iterations = 128
+source = "src/application/held_memory.rs"
+test = "application::held_memory::tests::bolero_described_held_memory_reads_back_whole"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/application/session_service/tests/__fuzz__/application__session_service__tests__page_continuation__bolero_completion_page_continuations_round_trip/corpus"
 domain_version = 12
 features = []
@@ -6454,10 +6484,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/node_inspection/__fuzz__/node_inspection__tests__bolero_node_inspection_preserves_every_committed_and_observed_fact/corpus"
-domain_version = 17
+domain_version = 18
 features = []
 id = "client-wire-node-inspection"
-invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict and committed record, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection and the exact ordered tags."
+invariant = "A typed command outcome preserves every membership flag, the presence or absence of each verdict, committed record and held memory, the lost run, time and term of a verdict, all revision and capacity bits, every typed detection, the exact ordered tags, a held memory report's full-width total and every line's holder and bytes in order, and an unavailable node's reason text."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"

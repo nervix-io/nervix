@@ -1320,6 +1320,7 @@ static void test_node_preview_retains_committed_facts(void) {
     nx_node_inspection_json(nodes, &json, &json_len);
     REQUIRE(json_len > 0 && suite_contains(json, json_len, "\"architecture\":"));
     REQUIRE(suite_contains(json, json_len, "\"lost\":null"));
+    REQUIRE(suite_contains(json, json_len, "\"held_memory\":{\"Reported\":{\"total_bytes\":"));
     suite_drop(nodes);
     // ANCHOR_END: node_inspection
     nodes = NULL;

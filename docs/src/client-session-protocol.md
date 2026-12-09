@@ -2827,6 +2827,16 @@ Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit intege
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
 
+A row of a live node carries its `held_memory`, which the answering node asked that node for when
+the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
+each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
+`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
+text only, when the node gave no figures. The total counts a buffer that batches share once; a line
+counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
+need not add up to the total. A row of a node that is not live carries none. The JSON projection
+names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
+`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
+
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
 memory detections and driver detection. The ONNX Runtime observation retains its version,

@@ -343,17 +343,28 @@ pub(super) enum ReingestorOutputFlush {
     All,
 }
 
-#[derive(Default)]
 struct ReingestorBranchOutputBuffer {
     pending: Vec<RelayRecordBatch>,
     estimated_bytes: u64,
     flush_timer: BranchBufferTimer,
+    /// What `pending` carries, in the node's line for route and collect buffers, until the buffer
+    /// is taken or dropped.
+    held: super::held_batches::HeldBatches,
 }
 
 impl ReingestorBranchOutputBuffer {
+    fn new(held: &super::held_batches::HeldBatchLine) -> Self {
+        Self {
+            pending: Vec::new(),
+            estimated_bytes: 0,
+            flush_timer: BranchBufferTimer::default(),
+            held: held.buffer(),
+        }
+    }
+
     fn enqueue(
         &mut self,
-        batch: RelayRecordBatch,
+        mut batch: RelayRecordBatch,
         policy: RuntimeFlushPolicy,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
@@ -364,6 +375,7 @@ impl ReingestorBranchOutputBuffer {
             .estimated_bytes
             .checked_add(batch.estimated_bytes())
             .assured("both counts estimate batches this reingestor already holds in memory");
+        self.held.take(&mut batch);
         self.pending.push(batch);
         self.estimated_bytes = estimated_bytes;
         Ok(deadline_reached || policy.size_boundary_reached(self.estimated_bytes))
@@ -386,15 +398,22 @@ struct ReingestorOutputBuffers {
     )]
     routes: Vec<IndexMap<Option<BranchKey>, ReingestorBranchOutputBuffer>>,
     quiesce: OutputBufferQuiesceGauge,
+    /// The node's line for route and collect buffers, resolved when the reingestor started.
+    held: super::held_batches::HeldBatchLine,
 }
 
 impl ReingestorOutputBuffers {
-    fn new(route_count: usize, quiesce_counters: Arc<NodeQuiesceCounters>) -> Self {
+    fn new(
+        route_count: usize,
+        quiesce_counters: Arc<NodeQuiesceCounters>,
+        held: super::held_batches::HeldBatchLine,
+    ) -> Self {
         Self {
             routes: std::iter::repeat_with(IndexMap::new)
                 .take(route_count)
                 .collect(),
             quiesce: OutputBufferQuiesceGauge::new(quiesce_counters),
+            held,
         }
     }
 
@@ -414,7 +433,7 @@ impl ReingestorOutputBuffers {
         let should_flush = if let Some(buffer) = route.get_mut(&branch) {
             buffer.enqueue(batch, policy, clock, snapshot)?
         } else {
-            let mut buffer = ReingestorBranchOutputBuffer::default();
+            let mut buffer = ReingestorBranchOutputBuffer::new(&self.held);
             let should_flush = buffer.enqueue(batch, policy, clock, snapshot)?;
             route.insert(branch.clone(), buffer);
             should_flush
@@ -1605,8 +1624,14 @@ impl Runtime {
                     return;
                 }
             };
-            let mut task_output_buffers =
-                ReingestorOutputBuffers::new(input.routes.len(), quiesce_counters.clone());
+            let mut task_output_buffers = ReingestorOutputBuffers::new(
+                input.routes.len(),
+                quiesce_counters.clone(),
+                super::held_batches::HeldBatchLine::of(
+                    runtime.executor(),
+                    nervix_models::HeldMemoryHolder::Buffers,
+                ),
+            );
             let output_flush_context = ReingestorOutputFlushContext {
                 domain: &task_domain,
                 reingestor: &task_reingestor,
@@ -1620,6 +1645,10 @@ impl Runtime {
                     receiver,
                     policy,
                     domain_clock.clone(),
+                    runtime
+                        .executor()
+                        .held_memory()
+                        .line(nervix_models::HeldMemoryHolder::Buffers),
                 ),
                 None => RelayInteractionInput::immediate(task_from_relay.clone(), receiver),
             };

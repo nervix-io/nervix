@@ -1261,6 +1261,10 @@ impl EmitterTask {
                         task_work_cancel.send_replace(true);
                     }
                 }));
+            let held_buffers = runtime
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Buffers);
             let mut interaction_inputs = Vec::with_capacity(inputs.len());
             for input in inputs {
                 let interaction_input = match input_collect_policy {
@@ -1269,6 +1273,7 @@ impl EmitterTask {
                         input.fan_in,
                         policy,
                         domain_clock.clone(),
+                        held_buffers.clone(),
                     ),
                     None => RelayInteractionInput::immediate(input.relay, input.fan_in),
                 };

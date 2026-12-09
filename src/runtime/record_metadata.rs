@@ -1,11 +1,13 @@
 //! The ingestion watermarks of a batch's rows, carried as Arrow buffers of Unix nanoseconds.
 
+use arch_into::ArchInto as _;
 use arrow_array::TimestampNanosecondArray;
 use arrow_buffer::ScalarBuffer;
+use meticulous::OptionExt as _;
 use nervix_models::{RemoteRuntimeRecordMetadata, Timestamp};
 use nervix_simd_kernels::latest_instant;
 
-use crate::runtime_schema::RuntimeRecordMetadata;
+use crate::runtime_schema::{HeldArrowPool, RuntimeRecordMetadata};
 
 /// The low and high ingestion watermarks of every row of one batch, row for row with the batch's
 /// payload.
@@ -58,6 +60,20 @@ impl RecordMetadataColumns {
             low: ScalarBuffer::from(low),
             high: ScalarBuffer::from(high),
         }
+    }
+
+    /// The bytes the two watermark columns carry.
+    pub(crate) fn payload_bytes(&self) -> u64 {
+        let low: u64 = self.low.inner().len().arch_into();
+        let high: u64 = self.high.inner().len().arch_into();
+        low.checked_add(high)
+            .assured("two allocations' lengths fit in u64")
+    }
+
+    /// Count the two columns' buffers once in the node's held memory, until they are freed.
+    pub(crate) fn claim(&self, pool: &HeldArrowPool) {
+        self.low.claim(pool);
+        self.high.claim(pool);
     }
 
     /// Ingest rows begin with the same selected instant in both watermark columns.

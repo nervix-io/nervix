@@ -765,6 +765,11 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_read(&self, outcome: IngestorReadOutcome);
     /// Counts raw transport payloads before decoding or graph admission, never internal replay.
     fn record_read_payloads(&self, payloads: usize, bytes: u64);
+    /// Counts `bytes` of raw payloads the loop holds before decoding in its node's held memory,
+    /// for as long as the returned guard lives. A host that reports to no node counts nothing.
+    fn hold_read_payloads(&self, _bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        None
+    }
     /// Takes in a batch whose positions nothing downstream acknowledges.
     async fn intake_unacknowledged(
         &mut self,
@@ -860,6 +865,11 @@ impl IngestorLoopHost {
 
     pub fn record_read_payloads(&self, payloads: usize, bytes: u64) {
         self.services.record_read_payloads(payloads, bytes);
+    }
+
+    /// Counts `bytes` of raw payloads the loop holds before decoding, until the guard is dropped.
+    pub fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        self.services.hold_read_payloads(bytes)
     }
     pub fn new(services: impl IngestorLoopServices) -> Self {
         Self {
