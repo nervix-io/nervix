@@ -74,7 +74,7 @@ fn batch_context<'a>(
         filter_map: None,
         ordering_group: None,
         envelope: None,
-        http_requests: None,
+        without_body: false,
         materialized_state,
         remote_ack_timing: &context.remote_ack_timing,
     }
@@ -390,17 +390,6 @@ fn every_emitter_failure_names_the_class_of_the_rows_it_ends() {
                 row: 2,
                 row_count: 2,
             },
-            MessageErrorClass::INTERNAL,
-        ),
-        (
-            EmitterRuntimeError::HttpRequestCountMismatch {
-                request_count: 1,
-                row_count: 2,
-            },
-            MessageErrorClass::INTERNAL,
-        ),
-        (
-            EmitterRuntimeError::MissingHttpRequest { row: 0 },
             MessageErrorClass::INTERNAL,
         ),
         (

@@ -6737,6 +6737,44 @@ mod http_receiver_tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_body_answer_takes_precedence_over_the_script_for_the_requests_carrying_its_text() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script("respond 201"));
+        receiver.answer_requests_with_body_containing(
+            "\"id\":2".to_string(),
+            "respond 503"
+                .parse()
+                .assured("the answer is a valid receiver response"),
+        );
+        let client = reqwest::Client::new();
+        let mut statuses = Vec::new();
+        for body in [r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":2,"retry":true}"#] {
+            let response = client
+                .post(format!("{}/events", receiver.origin()))
+                .body(body)
+                .send()
+                .await
+                .assured("the receiver answers every request");
+            statuses.push(response.status().as_u16());
+        }
+        assert_eq!(
+            statuses,
+            [201, 503, 503],
+            "the script answers only the request whose body carries no answered text"
+        );
+        let captured = receiver
+            .wait_for_request(
+                "carrying the retry",
+                |request| request.body == br#"{"id":2,"retry":true}"#,
+                WITHIN,
+            )
+            .await
+            .assured("the retry was captured");
+        assert_eq!(captured.len(), 3);
+        assert!(!receiver.stop().await.was_forced());
+    }
+
+    #[nervix_primitives::test]
     async fn a_wait_for_a_request_line_ends_once_that_request_is_captured() {
         let receiver = start(ReceiverTransport::Plain).await;
         let client = reqwest::Client::new();

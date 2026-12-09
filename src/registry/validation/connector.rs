@@ -22,14 +22,13 @@ use nervix_models::{
     ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec, CreateEmitter,
     CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName, EmitterEntity,
     EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm, EnvelopeClauseKind,
-    EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode, HttpEmitter,
-    HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin, HttpRequestEmitter,
-    IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
-    IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
-    ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM,
-    SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName,
-    VhostName, parse_duration_text,
+    EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode, HttpEmitter, HttpMethod,
+    HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter,
+    IngestTimestampSource, IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind,
+    OtelMetricsEmitter, ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction,
+    SQS_DELAY_MAXIMUM, SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter,
+    SqsQueueName, VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -947,130 +946,6 @@ fn validate_sqs_fifo_group_value(
     Ok(())
 }
 
-/// Checks that an HTTP emitter's `METHOD` and `PATH` are exact, non-null and non-sensitive `STRING`
-/// expressions over the scopes its body selection gives them.
-pub(in crate::registry) fn validate_http_request_expressions(
-    domain: &DomainName,
-    identifier: &ModelName,
-    models: &ModelIndex,
-    emitter: &CreateEmitter,
-    input_schema: &CreateSchema,
-    payload_schema: &CreateSchema,
-) -> Result<(), Report<RegistryError>> {
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        emitter.connector.as_ref()
-    else {
-        return Ok(());
-    };
-
-    let request_expressions = [("method", method), ("path", path)];
-    let mut fields = Vec::with_capacity(request_expressions.len());
-    let mut assignments = Vec::with_capacity(request_expressions.len());
-    for (name, expression) in request_expressions {
-        let target = FieldName::parse(name).assured("HTTP request field names are valid literals");
-        fields.push(SchemaField {
-            name: target.clone(),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        });
-        assignments.push(Assignment {
-            target: AssignmentTarget::bare(target),
-            value: expression.clone(),
-        });
-    }
-    let output_schema = CreateSchema {
-        labels: Default::default(),
-        name: SchemaName::parse("http_request")
-            .assured("HTTP request schema name is a valid literal"),
-        fields,
-    };
-    let output_arrow_schema = arrow_schema_for_internal_schema(&output_schema);
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            assignments,
-            ..RouteConstruction::default()
-        },
-        SemanticScopePolicy::read_write("message", "http_request"),
-    )
-    .map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("HTTP METHOD or PATH expression is invalid: {reason}"),
-        })
-    })?;
-    let original_parsed = parsed.clone();
-    let LookupHashMapRewriteResult {
-        program: parsed,
-        fields: lookup_fields,
-    } = rewrite_lookup_hash_map_program(domain, identifier, models, &parsed)?;
-    let mut bindings = vec![
-        readonly_binding_for_internal_schema("input", input_schema),
-        writable_binding_for_internal_schema("http_request", &output_schema),
-    ];
-    let working_schema = if emitter.body.codec().is_some() {
-        bindings.push(readonly_binding_for_internal_schema(
-            "output",
-            payload_schema,
-        ));
-        payload_schema
-    } else {
-        input_schema
-    };
-    bindings.push(readonly_binding_for_internal_schema(
-        "message",
-        working_schema,
-    ));
-    let local_namespaces = HashSet::from_iter([
-        "input".to_string(),
-        "message".to_string(),
-        "output".to_string(),
-        "http_request".to_string(),
-    ]);
-    bindings.extend(referenced_materialized_stream_bindings(
-        domain,
-        identifier,
-        models,
-        &original_parsed,
-        &local_namespaces,
-        "HTTP request expression",
-    )?);
-    bindings.extend(lookup_hash_map_bindings(lookup_fields));
-    {
-        let mapping_input = compile_program_with_options_for_bindings_with_sensitivity(
-            &parsed,
-            output_arrow_schema,
-            schema_sensitivity_for_internal_schema(&output_schema),
-            bindings,
-            udf_compile_options(
-                models,
-                CompileOptions {
-                    output_mode: OutputMode::ExplicitOnly,
-                    allow_sensitive_output: false,
-                    ..CompileOptions::default()
-                },
-            ),
-        );
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let message = error.current_context().message.clone();
-                error.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!(
-                        "HTTP METHOD and PATH require exact non-sensitive STRING values: {}",
-                        message
-                    ),
-                })
-            }),
-        }
-    }?;
-
-    Ok(())
-}
-
 /// Checks that an emitter's entity declares every envelope clause and property the emitter
 /// writes, that it sets each property once, and that each duration it writes is one a transport
 /// can be given.
@@ -1446,87 +1321,49 @@ pub(in crate::registry) fn validate_http_emitter_client(
     Ok(origin)
 }
 
-pub(in crate::registry) fn validate_http_literal_request_fields(
+/// Holds an HTTP emitter's fixed request head to what every request it sends can carry: its
+/// `METHOD` for the body it selects, its `PATH` on `origin`, the origin of its `client`, and its
+/// `HEADERS`, each client secret read from `client`.
+pub(in crate::registry) fn validate_http_request_head(
     domain: &DomainName,
     identifier: &ModelName,
     origin: &HttpOrigin,
+    client: &CreateClientHttp,
     emitter: &CreateEmitter,
 ) -> Result<(), Report<RegistryError>> {
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        emitter.connector.as_ref()
-    else {
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
         return Ok(());
     };
-    let invalid = |reason: String| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason,
-        })
+    let invalid = |reason: &str| RegistryError::InvalidModel {
+        domain: domain.as_str().to_string(),
+        identifier: identifier.as_str().to_string(),
+        reason: reason.to_string(),
     };
-
-    if let Expression::Literal(nervix_models::Literal::String(value)) = method {
-        let body = match emitter.body {
-            nervix_models::EmitterBody::Codec { .. } => HttpBodyMode::Codec,
-            nervix_models::EmitterBody::WithoutBody => HttpBodyMode::WithoutBody,
-            nervix_models::EmitterBody::Values => {
-                return Err(invalid(
-                    "HTTP publish method requires ENCODE USING or WITHOUT BODY".to_string(),
-                ));
-            }
-            nervix_models::EmitterBody::Client => {
-                return Err(invalid(
-                    "HTTP publish method cannot use native CLIENT output".to_string(),
-                ));
-            }
-        };
-        HttpMethod::parse(value, body).map_err(|cause| {
-            cause.change_context(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: "HTTP publish method is invalid".to_string(),
-            })
-        })?;
-    }
-
-    if let Expression::Literal(nervix_models::Literal::String(value)) = path {
-        origin.target(value).map_err(|cause| {
-            cause.change_context(RegistryError::InvalidModel {
-                domain: domain.as_str().to_string(),
-                identifier: identifier.as_str().to_string(),
-                reason: "HTTP publish path is invalid".to_string(),
-            })
-        })?;
-    }
-
-    for (index, invocation) in emitter.construction.invocations.iter().enumerate() {
-        let invocation_index = index
-            .checked_add(1)
-            .assured("an index into an in-memory invocation vector is below isize::MAX");
-        let [name, value] = invocation.arguments.as_slice() else {
-            continue;
-        };
-        if let Expression::Literal(nervix_models::Literal::String(name)) = name {
-            HttpHeaderName::parse(name).map_err(|cause| {
-                cause.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!(
-                        "HTTP invoke #{invocation_index} header name is invalid or reserved"
-                    ),
-                })
-            })?;
+    let body = match emitter.body {
+        nervix_models::EmitterBody::Codec { .. } => HttpBodyMode::Codec,
+        nervix_models::EmitterBody::WithoutBody => HttpBodyMode::WithoutBody,
+        nervix_models::EmitterBody::Values => {
+            return Err(Report::new(invalid(
+                "HTTP publish method requires ENCODE USING or WITHOUT BODY",
+            )));
         }
-        if let Expression::Literal(nervix_models::Literal::String(value)) = value {
-            HttpHeaderValue::parse(value).map_err(|cause| {
-                cause.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!("HTTP invoke #{invocation_index} header value is invalid"),
-                })
-            })?;
+        nervix_models::EmitterBody::Client => {
+            return Err(Report::new(invalid(
+                "HTTP publish method cannot use native CLIENT output",
+            )));
         }
-    }
+    };
+    HttpMethod::parse(&request.method, body)
+        .map_err(|cause| cause.change_context(invalid("HTTP publish method is invalid")))?;
+    origin
+        .target(&request.path)
+        .map_err(|cause| cause.change_context(invalid("HTTP publish path is invalid")))?;
+    request.validate_headers(client).change_context_lazy(|| {
+        RegistryError::InvalidHttpEmitterHeaders {
+            domain: domain.clone(),
+            emitter: identifier.clone(),
+        }
+    })?;
     Ok(())
 }
 
@@ -2397,3 +2234,7 @@ mod lost_in_flight_tests;
 #[cfg(test)]
 #[path = "connector_syslog_tests.rs"]
 mod syslog_tests;
+
+#[cfg(test)]
+#[path = "connector_http_tests.rs"]
+mod http_tests;

@@ -38,9 +38,9 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    ExternalResponseCode, JSON_TEXT_ELEMENTS, LocatorDeclaration, LocatorName, OptionChoice,
-    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding,
-    StoreEncoding, StoreEncodings, StoreScalar,
+    ExternalResponseCode, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding, StoreEncoding,
+    StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(Postgres: pooled, config CLIENT_CONFIG, CreateClientPostgres => PostgresConfigEntry);
@@ -238,58 +238,50 @@ pub const POSTGRES_MESSAGE_SIZE_MAXIMUM: PayloadSizeLimit =
         None => panic!("1,073,741,822 bytes fit in a 64-bit byte count"),
     };
 
-/// How an insert binds each mapped value: as text inside the one text array its column binds,
-/// which the statement then casts to the column's declared type. A list binds as recursive JSON
-/// text, which holds no NaN or infinity. No PostgreSQL column holds a `DURATION` losslessly.
+/// Native SQL parameters for scalars and PostgreSQL array elements, with the same value domain
+/// at every depth. A PostgreSQL timestamp stores whole microseconds, and bigint has no unsigned
+/// range above the largest signed 64-bit integer.
 pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
     use StoreEncoding as E;
     use StoreScalar as S;
-    const INTEGER: StoreEncoding = E::exact("decimal integer text, through the full U64 range");
-    const DURATION: StoreEncoding = E::Rejected {
-        reason: "no PostgreSQL column holds a DURATION losslessly",
-    };
-    StoreEncodings::new(
-        [
-            ScalarEncoding::new(S::Bool, E::exact("text true or false")),
-            ScalarEncoding::new(S::U8, INTEGER),
-            ScalarEncoding::new(S::I8, INTEGER),
-            ScalarEncoding::new(S::U16, INTEGER),
-            ScalarEncoding::new(S::I16, INTEGER),
-            ScalarEncoding::new(S::U32, INTEGER),
-            ScalarEncoding::new(S::I32, INTEGER),
-            ScalarEncoding::new(S::U64, INTEGER),
-            ScalarEncoding::new(S::I64, INTEGER),
-            ScalarEncoding::new(
-                S::F32,
-                E::exact(
-                    "the shortest decimal text that reads back as the same value, widened to F64 \
-                     first; NaN, Infinity or -Infinity for a non-finite value",
-                ),
+    const SMALLINT: StoreEncoding = E::exact("smallint");
+    const INTEGER: StoreEncoding = E::exact("integer");
+    const BIGINT: StoreEncoding = E::exact("bigint");
+    const SCALARS: [ScalarEncoding; StoreScalar::COUNT] = [
+        ScalarEncoding::new(S::Bool, E::exact("boolean")),
+        ScalarEncoding::new(S::U8, SMALLINT),
+        ScalarEncoding::new(S::I8, SMALLINT),
+        ScalarEncoding::new(S::U16, INTEGER),
+        ScalarEncoding::new(S::I16, SMALLINT),
+        ScalarEncoding::new(S::U32, BIGINT),
+        ScalarEncoding::new(S::I32, INTEGER),
+        ScalarEncoding::new(
+            S::U64,
+            E::narrowed("bigint", StorePrecision::SignedSixtyFourBit),
+        ),
+        ScalarEncoding::new(S::I64, BIGINT),
+        ScalarEncoding::new(S::F32, E::exact("real, including NaN and infinities")),
+        ScalarEncoding::new(
+            S::F64,
+            E::exact("double precision, including NaN and infinities"),
+        ),
+        ScalarEncoding::new(S::String, E::exact("UTF-8 text")),
+        ScalarEncoding::new(S::Bytes, E::exact("bytea")),
+        ScalarEncoding::new(
+            S::Datetime,
+            E::narrowed(
+                "timestamptz, in microseconds",
+                StorePrecision::WholeMicroseconds,
             ),
-            ScalarEncoding::new(
-                S::F64,
-                E::exact(
-                    "the shortest decimal text that reads back as the same value; NaN, Infinity \
-                     or -Infinity for a non-finite value",
-                ),
-            ),
-            ScalarEncoding::new(S::String, E::exact("UTF-8 text")),
-            ScalarEncoding::new(
-                S::Bytes,
-                E::exact("bytea hex text: \\x, then two hex digits per octet"),
-            ),
-            ScalarEncoding::new(
-                S::Datetime,
-                E::exact(
-                    "RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; \
-                     the column keeps its own precision",
-                ),
-            ),
-            ScalarEncoding::new(S::Duration, DURATION),
-        ],
-        "recursive JSON text",
-        JSON_TEXT_ELEMENTS,
-    )
+        ),
+        ScalarEncoding::new(
+            S::Duration,
+            E::Rejected {
+                reason: "no PostgreSQL column holds a DURATION losslessly",
+            },
+        ),
+    ];
+    StoreEncodings::new(SCALARS, "native PostgreSQL array", SCALARS)
 };
 
 /// What the connector of a POSTGRES TABLE holds and how long it waits.

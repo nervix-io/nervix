@@ -494,8 +494,9 @@ require their declared batching bounds, and Iceberg requires its catalog, locati
 cadence. External names retain their spelling, and configured client keys remain with the client.
 
 Payload controls choose a compatible encoding codec, direct ordered `VALUES` mappings, native
-client output, or HTTP `WITHOUT BODY`, as the entity permits. HTTP method and path expressions
-and supported header invocations remain editable independently of the body. Ordered construction,
+client output, or HTTP `WITHOUT BODY`, as the entity permits. An HTTP emitter's method, path and
+declared headers, each a literal or a client secret, and other emitters' supported header
+invocations remain editable independently of the body. Ordered construction,
 materialized dependencies, flush, error arms and the general error policy use the same semantic
 Models as the REPL. Materialized-state and error-relay choices must fit every input's
 parametrization. Changing a domain or prerequisite selection invalidates dependent references while
@@ -782,8 +783,8 @@ while an accepted commit continues on the leader without the browser. See
 [Client Session Protocol](client-session-protocol.md).
 
 Connector expression completion follows the same entity declarations as the
-[CLI](./client-tools-cli.md#completion), including filters, HTTP request expressions, `ALTER`
-constructions and typed metadata fields. Header functions are offered only in a supported scope.
+[CLI](./client-tools-cli.md#completion), including filters, `ALTER` constructions and typed
+metadata fields. Header functions are offered only in a supported scope.
 
 `Tab` cycles through completions offered by the server for the current cursor position. `ArrowUp`
 and `ArrowDown` walk the session's command history, `Ctrl`/`Cmd` with `Enter` submits, and `clear`

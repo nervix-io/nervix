@@ -1252,7 +1252,8 @@ The interconnect chapter owns the contract. [Cluster Interconnect](docs/src/inte
 register, the inventory, the check and the count these rules refer to, and their evidence.
 
 - Nervix-authored cryptography (TLS providers, digests used for security, secure randomness,
-  password and key derivation, signing) comes only from the `nervix-crypto` boundary on AWS-LC.
+  password and key derivation, authenticated encryption, key wrapping, keyed lookup tags, signing)
+  comes only from the `nervix-crypto` boundary on AWS-LC.
   `nervix-crypto-policy` names TLS algorithms and `nervix-tls` publishes the outward policy; neither
   implements any. `just ratchet`, in `just validate`, refuses every other authored use, which the
   stable source parser finds in every configuration, `nervix_lint` included; no baseline admits

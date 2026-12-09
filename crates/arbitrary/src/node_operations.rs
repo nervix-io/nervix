@@ -136,6 +136,9 @@ impl Entropy<'_> {
                 model_inspection_timeout: Some(self.operational_duration()),
                 kafka_partition_watch_interval: Some(self.operational_duration()),
                 tls_reload_interval: Some(self.operational_duration()),
+                storage_keys_reload_interval: Some(self.operational_duration()),
+                storage_keys_max_document_bytes: Some(self.operational_count()),
+                storage_keys_max_entries: Some(self.operational_count()),
                 authentication_attempts_per_second: Some(self.operational_count()),
             })
             .assured("all generated local operational values are positive and bounded"),

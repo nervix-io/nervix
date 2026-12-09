@@ -309,6 +309,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod storage_keys;
 mod store_encodings;
 mod subscription_restoration;
 mod unit_stops;
@@ -887,6 +888,12 @@ struct ScenarioWorld {
     /// The authentication counts one node exported before a scenario's attempts, which its
     /// assertions compare the node's later counts with.
     client_authentication_baseline: client_traffic::AuthenticationBaseline,
+    /// The key documents a scenario wrote for its nodes, by name.
+    storage_key_documents: BTreeMap<String, storage_keys::StorageKeyDocument>,
+    /// The lookup token every node derived for a customer.
+    storage_key_tokens: storage_keys::DerivedTokens,
+    /// A data key wrapped under a customer's derived key, with its root.
+    storage_key_wrapped: storage_keys::DerivedWrapped,
 }
 
 impl fmt::Debug for ScenarioWorld {
@@ -2509,6 +2516,28 @@ async fn given_http_receiver_answers_requests_for_target(
     http_receiver(world, &name).answer_requests_for(target, response);
 }
 
+/// Gives every request whose body contains a text its own answer, which it takes instead of the
+/// script. Every request of an HTTP emitter has the head its statement fixes, so a scenario answers
+/// the record of an independent branch or source relay by what its body carries. Given again later
+/// for the same text, the answer replaces the earlier one.
+#[given(
+    expr = "HTTP receiver {string} answers requests whose body contains {string} with {string}"
+)]
+#[when(expr = "HTTP receiver {string} answers requests whose body contains {string} with {string}")]
+async fn given_http_receiver_answers_requests_whose_body_contains(
+    world: &mut ScenarioWorld,
+    name: String,
+    text: String,
+    response: String,
+) {
+    let text = expand_placeholders(world, &text);
+    let response = match expand_placeholders(world, &response).parse::<ReceiverResponse>() {
+        Ok(response) => response,
+        Err(error) => panic!("invalid HTTP receiver response: {error}"),
+    };
+    http_receiver(world, &name).answer_requests_with_body_containing(text, response);
+}
+
 /// Answers every request the receiver holds until released, and every one it holds later, with
 /// the named response. Until this step runs, such a request stays unresolved for as long as the
 /// scenario needs to observe it, bounded only by the client's own timeout.
@@ -2625,43 +2654,50 @@ impl ExpectedHttpRequest {
         }
     }
 
-    /// Whether `request` has this request line, which is how a step finds the one captured request
-    /// a docstring describes when the order requests arrive in is not part of the contract.
-    fn has_request_line_of(&self, request: &CapturedRequest) -> bool {
-        self.request_line == request.request_line()
+    /// Whether `request` has this request line and this body, which is how a step finds the one
+    /// captured request a docstring describes when the order requests arrive in is not part of
+    /// the contract. Every request an HTTP emitter sends has the head its statement fixes, so the
+    /// body is what tells its records apart.
+    fn identifies(&self, request: &CapturedRequest) -> bool {
+        self.request_line == request.request_line() && request.body == self.body.as_bytes()
     }
 
-    /// Asserts that exactly one of the `captured` requests has this request line, and that it is
-    /// the request this docstring describes.
+    /// The request line and body this docstring identifies a request by, as a failure names them.
+    fn identity(&self) -> String {
+        format!("'{}' with body '{}'", self.request_line, self.body)
+    }
+
+    /// Asserts that exactly one of the `captured` requests has this request line and body, and
+    /// that it is the request this docstring describes.
     fn assert_one_captured(&self, receiver: &str, captured: &[CapturedRequest]) {
         let mut matching = Vec::new();
         for request in captured {
-            if self.has_request_line_of(request) {
+            if self.identifies(request) {
                 matching.push(request);
             }
         }
         let [request] = matching.as_slice() else {
             panic!(
-                "HTTP receiver '{receiver}' captured {} request(s) with the request line '{}', \
-                 not exactly one, among {} captured request(s)",
+                "HTTP receiver '{receiver}' captured {} request(s) {}, not exactly one, among {} \
+                 captured request(s)",
                 matching.len(),
-                self.request_line,
+                self.identity(),
                 captured.len()
             );
         };
         self.assert_matches(
-            &format!("HTTP receiver '{receiver}' request '{}'", self.request_line),
+            &format!("HTTP receiver '{receiver}' request {}", self.identity()),
             request,
         );
     }
 
-    /// Asserts that every captured request with this docstring's request line is the request it
-    /// describes.
+    /// Asserts that every captured request with this docstring's request line and body is the
+    /// request it describes.
     fn assert_every_captured(&self, receiver: &str, captured: &[CapturedRequest]) {
         for request in captured {
-            if self.has_request_line_of(request) {
+            if self.identifies(request) {
                 self.assert_matches(
-                    &format!("HTTP receiver '{receiver}' request '{}'", self.request_line),
+                    &format!("HTTP receiver '{receiver}' request {}", self.identity()),
                     request,
                 );
             }
@@ -2672,7 +2708,7 @@ impl ExpectedHttpRequest {
     /// docstring describes.
     fn assert_matches(&self, described: &str, request: &CapturedRequest) {
         assert!(
-            self.has_request_line_of(request),
+            self.request_line == request.request_line(),
             "{described} has another request line than '{}':\n{request}",
             self.request_line
         );
@@ -2827,9 +2863,9 @@ async fn then_http_receiver_request_carries_json_value(
     );
 }
 
-/// Finds the one captured request with the docstring's request line, wherever it arrived, and
-/// compares it with the request the docstring describes. Requests of independent branches or
-/// source relays have no order between them, so a scenario names each by its request line.
+/// Finds the one captured request with the docstring's request line and body, wherever it arrived,
+/// and compares it with the request the docstring describes. Requests of independent branches or
+/// source relays have no order between them, so a scenario names each by its request line and body.
 #[then(expr = "HTTP receiver {string} captured one request that is")]
 async fn then_http_receiver_captured_one_request_that_is(
     world: &mut ScenarioWorld,
@@ -2841,9 +2877,10 @@ async fn then_http_receiver_captured_one_request_that_is(
     expected.assert_one_captured(&name, &captured);
 }
 
-/// Waits until the receiver captures a request with the docstring's request line, then compares
-/// the one such request with the request the docstring describes. A scenario uses it for a request
-/// that follows others whose number it cannot name, such as the attempts of a retried request.
+/// Waits until the receiver captures a request with the docstring's request line and body, then
+/// compares the one such request with the request the docstring describes. A scenario uses it for a
+/// request that follows others whose number it cannot name, such as the attempts of a retried
+/// request.
 #[then(expr = "HTTP receiver {string} eventually captures one request that is")]
 async fn then_http_receiver_eventually_captures_one_request_that_is(
     world: &mut ScenarioWorld,
@@ -2852,7 +2889,11 @@ async fn then_http_receiver_eventually_captures_one_request_that_is(
 ) {
     let expected = ExpectedHttpRequest::from_step(world, step);
     let waited = http_receiver(world, &name)
-        .wait_for_request_line(&expected.request_line, HTTP_RECEIVER_WAIT)
+        .wait_for_request(
+            &expected.identity(),
+            |request| expected.identifies(request),
+            HTTP_RECEIVER_WAIT,
+        )
         .await;
     let captured = match waited {
         Ok(captured) => captured,
@@ -2861,9 +2902,9 @@ async fn then_http_receiver_eventually_captures_one_request_that_is(
     expected.assert_one_captured(&name, &captured);
 }
 
-/// Waits until the receiver captures a request with the docstring's request line, then compares
-/// every such request with the request the docstring describes. A scenario uses it for a request
-/// that repeats, such as a poll on its cadence, whose number it cannot name.
+/// Waits until the receiver captures a request with the docstring's request line and body, then
+/// compares every such request with the request the docstring describes. A scenario uses it for a
+/// request that repeats, such as a poll on its cadence, whose number it cannot name.
 #[then(expr = "HTTP receiver {string} eventually captures requests that are")]
 async fn then_http_receiver_eventually_captures_requests_that_are(
     world: &mut ScenarioWorld,
@@ -2872,7 +2913,11 @@ async fn then_http_receiver_eventually_captures_requests_that_are(
 ) {
     let expected = ExpectedHttpRequest::from_step(world, step);
     let waited = http_receiver(world, &name)
-        .wait_for_request_line(&expected.request_line, HTTP_RECEIVER_WAIT)
+        .wait_for_request(
+            &expected.identity(),
+            |request| expected.identifies(request),
+            HTTP_RECEIVER_WAIT,
+        )
         .await;
     let captured = match waited {
         Ok(captured) => captured,
@@ -2934,6 +2979,26 @@ async fn then_http_receiver_captured_no_request_with_request_line(
         let captured_line = request.request_line();
         assert_ne!(
             captured_line, request_line,
+            "HTTP receiver '{name}' captured a request that must never be sent:\n{request}"
+        );
+    }
+}
+
+/// No captured request carries a body containing the text: the record it names was never sent.
+#[then(expr = "HTTP receiver {string} captured no request whose body contains {string}")]
+async fn then_http_receiver_captured_no_request_whose_body_contains(
+    world: &mut ScenarioWorld,
+    name: String,
+    text: String,
+) {
+    let text = expand_placeholders(world, &text);
+    let captured = http_receiver(world, &name).captured();
+    for request in &captured {
+        assert!(
+            !request
+                .body
+                .windows(text.len().max(1))
+                .any(|window| window == text.as_bytes()),
             "HTTP receiver '{name}' captured a request that must never be sent:\n{request}"
         );
     }
@@ -20104,6 +20169,18 @@ fn given_active_domain_is_saved_as_placeholder(world: &mut ScenarioWorld, placeh
     world.placeholders.insert(placeholder, world.domain.clone());
 }
 
+/// Saves `count` repetitions of `text` as a placeholder, for a literal longer than a step can spell,
+/// such as a request target one byte past its bound.
+#[given(expr = "placeholder {string} holds {int} repetitions of {string}")]
+fn given_placeholder_holds_repetitions(
+    world: &mut ScenarioWorld,
+    placeholder: String,
+    count: usize,
+    text: String,
+) {
+    world.placeholders.insert(placeholder, text.repeat(count));
+}
+
 async fn run_plexus_commands_on_node(
     world: &ScenarioWorld,
     node_id: &str,
@@ -33446,9 +33523,10 @@ async fn when_kafka_message_with_headers_is_published_to_partition(
         .map(str::trim)
         .filter(|header| !header.is_empty())
         .map(|header| {
-            header
+            let (name, value) = header
                 .split_once('=')
-                .expect("kafka header must be written as 'name=value'")
+                .expect("kafka header must be written as 'name=value'");
+            (name.as_bytes(), value)
         })
         .collect::<Vec<_>>();
     world
@@ -33456,6 +33534,48 @@ async fn when_kafka_message_with_headers_is_published_to_partition(
         .publish_kafka_partition_with_headers(&topic, partition, &payload, &headers)
         .await
         .expect("failed to publish kafka message with headers");
+}
+
+/// Publishes a record whose header names are written in hexadecimal, `name_hex=value`, so a name
+/// can hold any byte, a zero byte or bytes that are not UTF-8 included.
+#[when(
+    expr = "Kafka message with hex-named headers {string} is published to topic {string} \
+            partition {int}"
+)]
+async fn when_kafka_message_with_hex_named_headers_is_published_to_partition(
+    world: &mut ScenarioWorld,
+    headers: String,
+    topic: String,
+    partition: usize,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let partition =
+        i32::try_from(partition).assured("Kafka partition ids in cucumber features fit i32");
+    let payload = expand_placeholders(world, docstring(step));
+    let mut decoded = Vec::new();
+    for header in headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+    {
+        let (name_hex, value) = header
+            .split_once('=')
+            .expect("kafka header must be written as 'name_hex=value'");
+        let mut name = vec![0_u8; name_hex.len() / 2];
+        faster_hex::hex_decode(name_hex.as_bytes(), &mut name)
+            .expect("kafka header name must be written as hexadecimal pairs");
+        decoded.push((name, value));
+    }
+    let headers: Vec<(&[u8], &str)> = decoded
+        .iter()
+        .map(|(name, value)| (name.as_slice(), *value))
+        .collect();
+    world
+        .cluster()
+        .publish_kafka_partition_with_headers(&topic, partition, &payload, &headers)
+        .await
+        .expect("failed to publish kafka message with hex-named headers");
 }
 
 #[when(expr = "Kafka topic {string} partition count is changed to {int}")]

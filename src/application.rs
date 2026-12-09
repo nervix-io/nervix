@@ -231,6 +231,7 @@ mod startup;
 mod state_replication_requests;
 mod statement_grammar;
 mod statement_routing;
+mod storage_keys;
 mod subscription;
 mod teardown_report;
 mod termination_signals;
@@ -259,6 +260,7 @@ pub use shutdown::{
     ShutdownPhaseOutcome, ShutdownProgress, ShutdownRequest, ShutdownRequestOutcome,
     ShutdownSettings, ShutdownTimeout, TerminalTeardownStep,
 };
+pub use storage_keys::StorageKeySource;
 use teardown_report::TerminalTeardownReport;
 use tracing::{Instrument as _, debug, error, info, warn};
 pub use transaction::{
@@ -352,6 +354,7 @@ impl Application {
         let cluster_bootstrap_host = self.identity.cluster_bootstrap_host.clone();
         let default_user = self.identity.default_user.clone();
         let init_default_user_password = self.identity.init_default_user_password.clone();
+        let storage_key_source = self.identity.storage_keys.clone();
         let settings = self.settings;
         let parameter_seeds = settings
             .bootstrap_parameters()
@@ -553,6 +556,7 @@ impl Application {
             resource_max_archive_bytes = resource_store_limits.max_archive_bytes,
             resource_max_extracted_bytes = resource_store_limits.max_extracted_bytes,
             resource_max_file_count = resource_store_limits.max_file_count,
+            storage_keys = %storage_key_source.described(),
             "starting nervix server"
         );
 
@@ -885,6 +889,18 @@ impl Application {
         runtime
             .metrics()
             .install_control_plane_cadences(&settings.operational.control_plane);
+        let storage_keys = storage_keys::start(
+            storage_key_source,
+            &settings.operational.control_plane,
+            &runtime.metrics(),
+            shutdown.clone(),
+        )
+        .await;
+        #[cfg(feature = "testing")]
+        fault_injection.observe_storage_keys(node_id.clone(), storage_keys.keys.clone());
+        // Nothing on this node protects data with these keys yet; its metrics and its reload loop
+        // keep the published provider observable and current until that consumer arrives.
+        drop(storage_keys.keys);
         let membership_interval = settings.operational.control_plane.membership_interval();
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
@@ -902,6 +918,7 @@ impl Application {
             .control_plane
             .restore_staging_sweep_interval();
         let mut background_tasks = Vec::new();
+        background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
         let mut failure_detection = None;
