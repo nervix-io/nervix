@@ -125,7 +125,7 @@ fn walked(journal: &HeldRowsJournal<u64>) -> usize {
     };
     let mut group = journal.committed.as_deref();
     while let Some(current) = group {
-        walked += current.changes.len();
+        walked += current.changes.as_slice().len();
         group = current.older.as_deref();
     }
     walked
@@ -176,7 +176,7 @@ fn changes_between_two_snapshots_commit_as_one_group() {
         .as_deref()
         .assured("the snapshot committed the changes since the last one");
     assert_eq!(
-        group.changes.len(),
+        group.changes.as_slice().len(),
         11,
         "ten holds and one release form one group"
     );

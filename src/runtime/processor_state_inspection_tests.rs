@@ -108,7 +108,7 @@ fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
         nervix_vm::VmSettings::default(),
     )
     .assured("the fixture's order key compiles");
-    HeldRowsView::Reorderer(Arc::new(ReordererHeldRows {
+    HeldRowsView::Reorderer(ReordererHeldRows {
         key: Some((
             program.program.clone(),
             program.key_column_offset,
@@ -120,7 +120,7 @@ fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
             batches: buffer.held_snapshot(),
             flush: Some(RouteFlush::Unarmed),
         }],
-    }))
+    })
 }
 
 fn sequences(rows: &[HeldReordererRow]) -> Vec<u64> {
@@ -574,12 +574,12 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
             response,
             7,
             HandledEvents::default(),
-            HeldRowsView::Reorderer(Arc::new(ReordererHeldRows {
+            HeldRowsView::Reorderer(ReordererHeldRows {
                 key: None,
                 max_time: Duration::from_secs(600),
                 taken_at: Timestamp::from_unix_nanos(9_000),
                 routes: Vec::new(),
-            })),
+            }),
         );
     });
     let page = timeout(

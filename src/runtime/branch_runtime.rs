@@ -908,39 +908,19 @@ impl BranchRuntime {
         incoming_relay: &RelayName,
         batch: RelayRecordBatch,
     ) {
-        let Some(batch) = self.prepare_processor_input(batch) else {
+        self.rebind_input_origin(&batch.key);
+        if let Err(error) = self.refresh_domain_routing() {
+            for ack in &batch.acks {
+                ack.no_ack(error.to_string());
+            }
             return;
-        };
+        }
         let Some(processor) = processor else {
             for ack in batch.acks.iter() {
                 ack.no_ack("processor is not instantiated for this branch");
             }
             return;
         };
-        self.run_processor_input(processor_id, processor, incoming_relay, batch)
-            .await;
-    }
-
-    /// Binds this branch to `batch`'s origin and refreshes its routing, refusing the batch when
-    /// the routing cannot be read.
-    fn prepare_processor_input(&mut self, batch: RelayRecordBatch) -> Option<RelayRecordBatch> {
-        self.rebind_input_origin(&batch.key);
-        if let Err(error) = self.refresh_domain_routing() {
-            for ack in &batch.acks {
-                ack.no_ack(error.to_string());
-            }
-            return None;
-        }
-        Some(batch)
-    }
-
-    async fn run_processor_input(
-        &mut self,
-        processor_id: &ModelName,
-        processor: &mut RelayProcessorNode,
-        incoming_relay: &RelayName,
-        batch: RelayRecordBatch,
-    ) {
         // One accepted unit of domain work reads its clock once. Delivery latency compares the
         // batch's domain ingestion watermarks against this same instant, so it stays inside the
         // domain's logical coordinate instead of mixing in wall time.

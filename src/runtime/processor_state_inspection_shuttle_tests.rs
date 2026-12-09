@@ -68,7 +68,7 @@ fn batch(first: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
 
 /// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with.
 fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
-    HeldRowsView::Reorderer(Arc::new(ReordererHeldRows {
+    HeldRowsView::Reorderer(ReordererHeldRows {
         key: None,
         max_time: Duration::from_secs(600),
         taken_at: Timestamp::from_unix_nanos(0),
@@ -76,7 +76,7 @@ fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
             batches: buffer.held_snapshot(),
             flush: Some(RouteFlush::Unarmed),
         }],
-    }))
+    })
 }
 
 /// What one batch waits for before its route takes it, as a batch's program waits for a worker.

@@ -387,16 +387,17 @@ correlator's side keep an immutable journal of the rows they hold, so their bran
 read without waiting for the event it runs: each batch a route takes, and each record a side takes
 or releases, records one change, and the task takes the journal's copy as each of its events begins,
 which commits the changes of the event before as one group: two pointer copies and at most one small
-allocation for each route or side, and one that lists a reorderer's routes. That is the only
-recurring cost inspection adds; `just bench-processor-branches` measures it per batch. An owner
-capture is a cold job on the bounded Bulk executor with cancellation checks between its steps: it
-clones immutable published generations, or, for a reorderer or correlator, receives the snapshot its
-branch task answers with through the task's existing cold-path request channel and copies the
-selected rows from it. A branch task answers a read at once with what it held at the end of its last
-event, also while an event waits for a worker or for memory, so a read never sees a partial batch
-and never waits for one, and a task that has ended refuses it instead. A read never refreshes a
-key's expiry, steps or emits a window, changes what a reorderer releases or in which order, holds up
-a checkpoint, an acknowledgement or a publication, or touches a live guest. [Data-Plane
+allocation for each route or side that holds rows, and, while a reorderer holds rows, one that lists
+its routes. That is the only recurring cost inspection adds; `just bench-processor-branches`
+measures it per batch. An owner capture is a cold job on the bounded Bulk executor with cancellation
+checks between its steps: it clones immutable published generations, or, for a reorderer or
+correlator, receives the snapshot its branch task answers with through the task's existing cold-path
+request channel and copies the selected rows from it. A branch task answers a read at once with what
+it held at the end of its last event, also while an event waits for a worker or for memory, so a
+read never sees a partial batch and never waits for one, and a task that has ended refuses it
+instead. A read never refreshes a key's expiry, steps or emits a window, changes what a reorderer
+releases or in which order, holds up a checkpoint, an acknowledgement or a publication, or touches a
+live guest. [Data-Plane
 Concurrency](./data-plane-concurrency.md#processor-state-inspection-requests) owns these protocols
 and their evidence.
 

@@ -4637,25 +4637,27 @@ room for them now, and the page ends before the first row it has none for. The p
 charge until its rows are presented or carried.
 
 Answering takes the branch task constant time: the copy it answers with is taken as each event
-begins, two pointer copies and at most one small allocation for each route or side, and one that
-lists a reorderer's routes. The reader's copy takes time proportional to the batches a reorderer's
-routes held and the records a correlator's sides held, plus the copied rows: it counts the rows and
-bytes of each held batch, and each batch the pending records keep alive once, by identity, without
-copying or measuring the records themselves. Only the copied rows are measured one by one, and the
-read's row bound limits them.
+begins, two pointer copies and at most one small allocation for each route or side that holds rows,
+and, while a reorderer holds rows, one that lists its routes. The reader's copy takes time
+proportional to the batches a reorderer's routes held and the records a correlator's sides held,
+plus the copied rows: it counts the rows and bytes of each held batch, and each batch the pending
+records keep alive once, by identity, without copying or measuring the records themselves. Only the
+copied rows are measured one by one, and the read's row bound limits them.
 
 A journal is the base of entries it held when the base was built and the groups of changes made
 since, newest first. A route records a change for each batch it takes and empties its journal when
 it releases what it holds; a side records one for each record that starts or stops waiting and
 empties its journal when the drop releases it. The copy taken as the next event begins commits every
-change recorded since the last copy as one group, which takes the list the changes were recorded in,
-and later groups share the earlier ones. Once what a route or a side released since its base
-outnumbers what it holds, that copy rebuilds the base from what is held, so a reader walks at most
-three entries or changes for each one held, and a rebuild costs a constant amortized over the
-releases that start it. An entry is a row view and its arrival time, never an acknowledgement, so
-what a copy keeps alive changes no outcome; a copy keeps only the views a reader still copies from
-alive. `just bench-processor-branches` measures what a branch task spends on each batch, a
-reorderer's and a correlator's included, and what the ready copy adds to a batch alone.
+change recorded since the last copy as one group, which keeps a single change inline and otherwise
+takes the list the changes were recorded in, and later groups share the earlier ones; a copy of a
+journal that holds nothing commits nothing and starts the journal again empty. Once what a route or
+a side released since its base outnumbers what it holds, that copy rebuilds the base from what is
+held, so a reader walks at most three entries or changes for each one held, and a rebuild costs a
+constant amortized over the releases that start it. An entry is a row view and its arrival time,
+never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
+a reader still copies from alive. `just bench-processor-branches` measures what a branch task spends
+on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
+alone.
 
 The request adds no lock or shared map on the record path. The journal is owned by the branch task
 like the buffers it follows, and its snapshots are shared only by reference count. The branch

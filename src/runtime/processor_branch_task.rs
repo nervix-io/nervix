@@ -29,7 +29,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
     materialized_read::MaterializedStateWait,
-    processor_branch_events::BranchCommands,
+    processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
         ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
@@ -2413,7 +2413,9 @@ async fn run_processor_branch_task(
         nervix_primitives::task::consume_budget().await;
         // Commands kept for the end of the last event come before every other, in arrival order,
         // and a drop that threw the last event away ends the branch here.
-        if let Some(stop) = commands.answer_kept(&mut branch, events).await {
+        if commands.keeps_commands()
+            && let Some(stop) = commands.answer_kept(&mut branch, events).await
+        {
             handoff_execution_snapshot = stop.handoff_snapshot;
             stop_mode = Some(stop.mode);
             break;
@@ -2457,11 +2459,9 @@ async fn run_processor_branch_task(
                     .next_deadline()
                     .is_some_and(|deadline| deadline <= now))
         {
-            commands
-                .run(&mut branch, &mut events, now, async |branch, node| {
-                    branch.tick_processor(node, &execution_snapshot).await
-                })
-                .await;
+            beside_commands!(commands, branch, events, now, |node| {
+                branch.tick_processor(node, &execution_snapshot)
+            });
             quiesce_gauges.observe(&branch, &processor);
             continue;
         }
@@ -2526,14 +2526,13 @@ async fn run_processor_branch_task(
             received = input.recv(), if !ownership_frozen => {
                 match received {
                     Some(ProcessorBranchInput { relay, batch, work }) => {
-                        commands.run(&mut branch, &mut events, now, async |branch, node| {
-                            let accepting = branch.owner.node.in_domain(&domain);
-                            let accepted =
-                                branch.accept_processor_input(&processor, node, &relay, batch);
-                            runtime_handle.inner.fault_injection
-                                .run_accepted_processor_input(&accepting, accepted)
-                                .await
-                        }).await;
+                        let accepting = branch.owner.node.in_domain(&domain);
+                        beside_commands!(commands, branch, events, now, |node| {
+                            runtime_handle.inner.fault_injection.run_accepted_processor_input(
+                                &accepting,
+                                branch.accept_processor_input(&processor, node, &relay, batch),
+                            )
+                        });
                         quiesce_gauges.observe(&branch, &processor);
                         drop(work);
                     }
@@ -2550,9 +2549,9 @@ async fn run_processor_branch_task(
                 }
             }, if has_pending_materialized && !ownership_frozen => {
                 materialized_wait.register_again();
-                commands.run(&mut branch, &mut events, now, async |branch, node| {
-                    branch.retry_processor_parked(node).await
-                }).await;
+                beside_commands!(commands, branch, events, now, |node| {
+                    branch.retry_processor_parked(node)
+                });
                 quiesce_gauges.observe(&branch, &processor);
             }
             completion = force_flush.changed(), if !ownership_frozen => {
@@ -2580,9 +2579,9 @@ async fn run_processor_branch_task(
                     materialized_wait.register_again();
                 }
                 let now = flush_snapshot.now();
-                let flushed = commands.run(&mut branch, &mut events, now, async |branch, node| {
-                    branch.force_flush_processor(node, &flush_snapshot).await
-                }).await;
+                let flushed = beside_commands!(commands, branch, events, now, |node| {
+                    branch.force_flush_processor(node, &flush_snapshot)
+                });
                 quiesce_gauges.observe(&branch, &processor);
                 // A dropped branch owes the flush nothing: dropping its completion gives the
                 // generation's claim back, and the loop's next turn ends the branch.

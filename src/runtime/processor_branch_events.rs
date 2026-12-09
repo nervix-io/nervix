@@ -15,7 +15,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{collections::VecDeque, future::Future, pin::Pin, task::Poll};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll},
+};
 
 use super::{
     processor_branch_task::{
@@ -126,6 +131,10 @@ impl DeferredCommands {
         self.queue.pop_front()
     }
 
+    fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
     fn takes_commands(&self) -> bool {
         !self.closed && self.queue.len() < DEFERRED_COMMAND_CAPACITY
     }
@@ -160,6 +169,67 @@ pub(super) enum EventEnd<T> {
         reason = "the retained processor branch answers its commands beside every event it runs"
     )
 )]
+pub(super) async fn run_beside_commands<F: Future>(
+    mut event: Pin<&mut F>,
+    commands: &mut mpsc::Receiver<ProcessorBranchCommand>,
+    boundary: &EventBoundary,
+    deferred: &mut DeferredCommands,
+) -> EventEnd<F::Output> {
+    // Each step polls the event once, and the commands only while the event waits: an event that
+    // ends on its first poll takes no command, and a waiting event is polled once each time it is
+    // woken, as it would be if it were awaited alone.
+    let mut step = std::future::poll_fn(|context| {
+        step_beside_commands(event.as_mut(), commands, deferred, context)
+    })
+    .await;
+    loop {
+        let command = match step {
+            EventStep::Finished(output) => return EventEnd::Finished(output),
+            EventStep::Command(command) => command,
+        };
+        nervix_primitives::task::consume_budget().await;
+        match command {
+            Some(ProcessorBranchCommand::Inspect { response }) => answer_branch_state(
+                response,
+                boundary.incarnation,
+                boundary.events,
+                boundary.held.clone(),
+            ),
+            Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
+                if boundary.checkpoints.answer(purpose) {
+                    response
+                        .send(Ok(()))
+                        .means_peer_left("processor branch checkpoint requester");
+                } else {
+                    deferred.keep(DeferredCommand::Checkpoint { purpose, response });
+                }
+            }
+            Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
+                return EventEnd::Dropped(response);
+            }
+            Some(ProcessorBranchCommand::Stop(mode)) => {
+                deferred.keep(DeferredCommand::Stop(mode));
+            }
+            None => deferred.close(),
+        }
+        step = std::future::poll_fn(|context| {
+            step_beside_commands(event.as_mut(), commands, deferred, context)
+        })
+        .await;
+    }
+}
+
+/// What one step of an event beside the branch's commands came to.
+enum EventStep<T> {
+    /// The event ran to its end.
+    Finished(T),
+    /// The event waits, and the branch took this from its command channel: a command, or the
+    /// channel's end.
+    Command(Option<ProcessorBranchCommand>),
+}
+
+/// Polls `event` once and, while it waits and the branch takes commands, the command channel: the
+/// event comes first, so a command never holds up an event that can go on.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -167,50 +237,44 @@ pub(super) enum EventEnd<T> {
                   checkpoint of the branch's own processor"
     )
 )]
-pub(super) async fn run_beside_commands<F: Future>(
-    mut event: Pin<&mut F>,
+fn step_beside_commands<F: Future>(
+    event: Pin<&mut F>,
     commands: &mut mpsc::Receiver<ProcessorBranchCommand>,
-    boundary: &EventBoundary,
-    deferred: &mut DeferredCommands,
-) -> EventEnd<F::Output> {
-    // Most events need no wait: one that ends on its first poll ends before any command is taken,
-    // as it would have in the select below.
-    let first = std::future::poll_fn(|context| Poll::Ready(event.as_mut().poll(context))).await;
-    if let Poll::Ready(output) = first {
-        return EventEnd::Finished(output);
+    deferred: &DeferredCommands,
+    context: &mut Context<'_>,
+) -> Poll<EventStep<F::Output>> {
+    if let Poll::Ready(output) = event.poll(context) {
+        return Poll::Ready(EventStep::Finished(output));
     }
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        nervix_primitives::select! {
-            biased;
-            output = event.as_mut() => return EventEnd::Finished(output),
-            command = commands.recv(), if deferred.takes_commands() => match command {
-                Some(ProcessorBranchCommand::Inspect { response }) => answer_branch_state(
-                    response,
-                    boundary.incarnation,
-                    boundary.events,
-                    boundary.held.clone(),
-                ),
-                Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
-                    if boundary.checkpoints.answer(purpose) {
-                        response
-                            .send(Ok(()))
-                            .means_peer_left("processor branch checkpoint requester");
-                    } else {
-                        deferred.keep(DeferredCommand::Checkpoint { purpose, response });
-                    }
-                }
-                Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
-                    return EventEnd::Dropped(response);
-                }
-                Some(ProcessorBranchCommand::Stop(mode)) => {
-                    deferred.keep(DeferredCommand::Stop(mode));
-                }
-                None => deferred.close(),
-            },
-        }
+    if !deferred.takes_commands() {
+        return Poll::Pending;
     }
+    commands.poll_recv(context).map(EventStep::Command)
 }
+
+/// Runs one event of a branch task beside the branch's commands, and evaluates to the event's output,
+/// or to `None` once the drop that destroys the processor threw the event away. The branch counts
+/// the event among those it handled.
+///
+/// `$event` builds the event's future over `$node`: the branch's one processor, or `None` when the
+/// branch holds none, which [`BranchCommands::take_processor`] takes out of the branch for the event
+/// and [`BranchCommands::put_back`] returns once the future is gone, also when a drop threw it away.
+/// The future is built where it is pinned, so driving it beside the commands moves it no more than
+/// awaiting it would. A function that took the future, or a closure building it, would move it into
+/// the function's own future, once more for every layer, on every event.
+macro_rules! beside_commands {
+    ($commands:ident, $branch:ident, $events:ident, $now:expr, |$node:ident| $event:expr) => {{
+        let mut taken = $commands.take_processor(&mut $branch);
+        let boundary = $commands.begin(taken.as_mut(), &mut $events, $now);
+        let output = {
+            let $node = taken.as_mut();
+            $commands.beside(::std::pin::pin!($event), &boundary).await
+        };
+        $commands.put_back(&mut $branch, taken);
+        output
+    }};
+}
+pub(super) use beside_commands;
 
 /// The commands of one processor branch task: those it takes between its events, and those it
 /// answers beside each event it runs or keeps for the event's end.
@@ -309,27 +373,60 @@ impl BranchCommands {
         }
     }
 
-    /// Runs `event`, which can change what the branch holds, to its end beside the branch's
-    /// commands, and counts it among the events the branch handled. Inspections answered meanwhile
-    /// read what the branch held at `now`, as the event began. The drop that destroys the processor
-    /// throws the event away where it waits and returns `None`: the branch keeps the drop, and
-    /// [`Self::answer_kept`] ends the branch with it on the loop's next turn.
-    pub(super) async fn run<T>(
-        &mut self,
-        branch: &mut BranchRuntime,
+    /// Takes the branch's one processor out for its next event, or `None` when the branch holds
+    /// none: the event then refuses a batch and finds nothing to tick, retry, flush or checkpoint.
+    /// [`beside_commands!`] runs an event over it and hands it back with [`Self::put_back`].
+    #[inline]
+    pub(super) fn take_processor(&self, branch: &mut BranchRuntime) -> Option<RelayProcessorNode> {
+        branch.processors.remove(&self.processor)
+    }
+
+    /// What the branch answers its commands with while its next event runs over `node`: what the
+    /// processor held at `now`, as the event began. The branch counts the event among those it
+    /// handled.
+    pub(super) fn begin(
+        &self,
+        node: Option<&mut RelayProcessorNode>,
         events: &mut HandledEvents,
         now: Timestamp,
-        event: impl AsyncFnOnce(&mut BranchRuntime, Option<&mut RelayProcessorNode>) -> T,
-    ) -> Option<T> {
+    ) -> EventBoundary {
         let began = *events;
         events.record();
-        match self.drive(branch, began, now, event).await {
+        self.boundary(node, began, now)
+    }
+
+    /// Drives `event`, which runs over the processor [`Self::take_processor`] took, to its end
+    /// beside the branch's commands, answering them from `boundary`. The drop that destroys the
+    /// processor throws the event away where it waits and returns `None`: the branch keeps the drop,
+    /// and [`Self::answer_kept`] ends the branch with it on the loop's next turn.
+    pub(super) async fn beside<F: Future>(
+        &mut self,
+        event: Pin<&mut F>,
+        boundary: &EventBoundary,
+    ) -> Option<F::Output> {
+        match run_beside_commands(event, &mut self.receiver, boundary, &mut self.deferred).await {
             EventEnd::Finished(output) => Some(output),
             EventEnd::Dropped(response) => {
                 self.dropped = Some(response);
                 None
             }
         }
+    }
+
+    /// Puts the processor an event took back into the branch once the event ended or was thrown
+    /// away: an event a drop throws away leaves the processor, with everything it holds, to the
+    /// branch.
+    #[inline]
+    pub(super) fn put_back(&self, branch: &mut BranchRuntime, node: Option<RelayProcessorNode>) {
+        if let Some(node) = node {
+            branch.processors.insert(self.processor.clone(), node);
+        }
+    }
+
+    /// Whether the branch kept a command, or the drop that threw its last event away, for the
+    /// loop's next turn to take up.
+    pub(super) fn keeps_commands(&self) -> bool {
+        self.dropped.is_some() || !self.deferred.is_empty()
     }
 
     /// Takes up the commands kept for the end of the last event, in the order they arrived, and
@@ -395,59 +492,41 @@ impl BranchCommands {
             }
         };
         let now = clock.now();
-        let checkpoint = async |branch: &mut BranchRuntime,
-                                node: Option<&mut RelayProcessorNode>| {
-            let Some(node) = node else {
-                return Ok(());
-            };
-            node.checkpoint_live_state(branch, now, purpose).await
+        let mut node = self.take_processor(branch);
+        // A checkpoint is not one of the events the branch counts.
+        let boundary = self.boundary(node.as_mut(), events, now);
+        let result = {
+            let checkpointed = node.as_mut();
+            let running = &mut *branch;
+            let checkpoint = std::pin::pin!(async move {
+                match checkpointed {
+                    Some(node) => node.checkpoint_live_state(running, now, purpose).await,
+                    None => Ok(()),
+                }
+            });
+            self.beside(checkpoint, &boundary).await
         };
-        match self.drive(branch, events, now, checkpoint).await {
-            EventEnd::Finished(result) => Some(result),
-            EventEnd::Dropped(response) => {
-                self.dropped = Some(response);
-                None
-            }
-        }
+        self.put_back(branch, node);
+        result
     }
 
-    /// Takes the branch's one processor out for `event`, drives it beside the branch's commands and
-    /// puts the processor back: an event a drop throws away leaves the processor, with everything
-    /// it holds, to the branch. Commands answered meanwhile read what the processor held at `now`,
-    /// once the branch had handled `events`. A branch whose processor is not instantiated runs the
-    /// event without one, which refuses a batch and finds nothing to tick, retry, flush or
-    /// checkpoint.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "drives the one event its branch task hands it: a batch, \
-                                   tick, retry, flush or checkpoint of the branch's own \
-                                   processor")
-    )]
-    async fn drive<T>(
-        &mut self,
-        branch: &mut BranchRuntime,
+    /// What the branch answers its commands with while an event runs over `node`: what the
+    /// processor held at `now`, once the branch had handled `events`.
+    fn boundary(
+        &self,
+        node: Option<&mut RelayProcessorNode>,
         events: HandledEvents,
         now: Timestamp,
-        event: impl AsyncFnOnce(&mut BranchRuntime, Option<&mut RelayProcessorNode>) -> T,
-    ) -> EventEnd<T> {
-        let mut node = branch.processors.remove(&self.processor);
-        let held = match node.as_mut() {
+    ) -> EventBoundary {
+        let held = match node {
             Some(node) => node.held_rows_view(now),
             None => HeldRowsView::Unsupported,
         };
-        let boundary = EventBoundary {
+        EventBoundary {
             incarnation: self.incarnation,
             events,
             held,
             checkpoints: self.checkpoints,
-        };
-        let end = {
-            let event = std::pin::pin!(event(branch, node.as_mut()));
-            run_beside_commands(event, &mut self.receiver, &boundary, &mut self.deferred).await
-        };
-        if let Some(node) = node {
-            branch.processors.insert(self.processor.clone(), node);
         }
-        end
     }
 }

@@ -309,7 +309,7 @@ pub(super) struct HeldCorrelatorRecord {
 /// immutable snapshots the reader copies from on its own task. Taking one copies no row.
 #[derive(Debug, Clone)]
 pub(super) enum HeldRowsView {
-    Reorderer(Arc<ReordererHeldRows>),
+    Reorderer(ReordererHeldRows),
     Correlator(CorrelatorHeldRows),
     /// The processor holds no state an inspection of its kind reads.
     Unsupported,
@@ -317,7 +317,7 @@ pub(super) enum HeldRowsView {
 
 /// What a reorderer branch held at the end of one event: every route's batches and what decides
 /// when each route releases them.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ReordererHeldRows {
     /// The `BY` program, the place of its first order-key field among its output fields, and how
     /// many order-key fields follow from there; the fields name and type the order key's parts.
@@ -325,11 +325,11 @@ pub(super) struct ReordererHeldRows {
     max_time: Duration,
     /// When the view was taken: a route whose flush deadline is immediate releases its rows then.
     taken_at: Timestamp,
-    /// Every route's batches, in route order.
+    /// Every route's batches, in route order, or no route at all while none of them holds anything.
     routes: Vec<ReordererRouteHeld>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ReordererRouteHeld {
     batches: HeldRowsSnapshot<HeldReordererBatch>,
     /// When the route's flush releases what it holds, or `None` when the branch has no route at
@@ -395,25 +395,35 @@ impl RelayProcessorNode {
                 compiled_program,
                 output_buffers,
                 ..
-            } => HeldRowsView::Reorderer(Arc::new(ReordererHeldRows {
-                key: compiled_program.as_deref().map(|program| {
-                    (
-                        program.program.clone(),
-                        program.key_column_offset,
-                        program.key_count,
-                    )
-                }),
-                max_time: *max_time,
-                taken_at,
-                routes: output_buffers
-                    .iter_mut()
-                    .enumerate()
-                    .map(|(index, buffer)| ReordererRouteHeld {
-                        batches: buffer.held_snapshot(),
-                        flush: output_routes.routes.get(index).map(RouteFlush::of),
-                    })
-                    .collect(),
-            })),
+            } => {
+                // A reorderer that holds nothing, as one whose routes flush at once does between
+                // its events, lists no route and so allocates nothing for the view.
+                let holds_nothing = output_buffers.iter().all(ReordererOutputBuffer::is_empty);
+                let routes = if holds_nothing {
+                    Vec::new()
+                } else {
+                    output_buffers
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(index, buffer)| ReordererRouteHeld {
+                            batches: buffer.held_snapshot(),
+                            flush: output_routes.routes.get(index).map(RouteFlush::of),
+                        })
+                        .collect()
+                };
+                HeldRowsView::Reorderer(ReordererHeldRows {
+                    key: compiled_program.as_deref().map(|program| {
+                        (
+                            program.program.clone(),
+                            program.key_column_offset,
+                            program.key_count,
+                        )
+                    }),
+                    max_time: *max_time,
+                    taken_at,
+                    routes,
+                })
+            }
             RelayProcessorOperationNode::Correlator {
                 max_time, state, ..
             } => {

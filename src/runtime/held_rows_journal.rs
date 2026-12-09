@@ -66,8 +66,26 @@ impl<E> Default for HeldRowsJournal<E> {
 /// The changes one snapshot committed, oldest first, and the groups committed before them.
 #[derive(Debug)]
 struct ChangeGroup<E> {
-    changes: Vec<Change<E>>,
+    changes: GroupChanges<E>,
     older: Option<Arc<ChangeGroup<E>>>,
+}
+
+/// The changes of one group. An event most often takes or releases one entry, and a group of one
+/// change keeps it inline, so committing it allocates the group alone and the list the change was
+/// recorded in keeps its room.
+#[derive(Debug)]
+enum GroupChanges<E> {
+    One(Change<E>),
+    Many(Vec<Change<E>>),
+}
+
+impl<E> GroupChanges<E> {
+    fn as_slice(&self) -> &[Change<E>] {
+        match self {
+            Self::One(change) => std::slice::from_ref(change),
+            Self::Many(changes) => changes,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -133,9 +151,23 @@ impl<E: Clone> HeldRowsJournal<E> {
     /// Everything held now, which no later change of this journal reaches. Commits the changes
     /// recorded since the last snapshot as one group first.
     pub(super) fn snapshot(&mut self) -> HeldRowsSnapshot<E> {
+        if self.held == 0 {
+            // Everything taken was released, so the snapshot holds nothing: the journal starts
+            // again empty rather than committing changes no reader would walk.
+            self.clear();
+            return HeldRowsSnapshot::default();
+        }
         if !self.pending.is_empty() {
+            let changes = match self.pending.len() {
+                1 => GroupChanges::One(
+                    self.pending
+                        .pop()
+                        .verified("the list was just found to hold one change"),
+                ),
+                _ => GroupChanges::Many(std::mem::take(&mut self.pending)),
+            };
             self.committed = Some(Arc::new(ChangeGroup {
-                changes: std::mem::take(&mut self.pending),
+                changes,
                 older: self.committed.take(),
             }));
             // Releases since the base at most the entries held leave a reader at most three entries
@@ -167,13 +199,6 @@ impl<E: Clone> HeldRowsJournal<E> {
         )
     )]
     fn rebuild(&mut self) {
-        if self.held == 0 {
-            // Everything held was released: the rebuilt base holds nothing, whatever the changes.
-            self.base = None;
-            self.committed = None;
-            self.released_since_base = 0;
-            return;
-        }
         let committed = HeldRowsSnapshot {
             base: self.base.clone(),
             committed: self.committed.clone(),
@@ -257,7 +282,7 @@ impl<E> HeldRowsSnapshot<E> {
         let mut taken = Vec::new();
         let mut group = self.committed.as_deref();
         while let Some(current) = group {
-            for change in current.changes.iter().rev() {
+            for change in current.changes.as_slice().iter().rev() {
                 match change {
                     Change::Held(id, entry) => taken.push((*id, entry)),
                     Change::Released(id) => {
