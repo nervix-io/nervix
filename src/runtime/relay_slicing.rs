@@ -120,7 +120,8 @@ impl RemoteDispatcher {
                         .ok_or_else(|| producer_evicted(node, delivery.sequence))?
                         .change_context(RemoteDispatchError::Send {
                             target: node.clone(),
-                        })?;
+                        })?
+                        .held_as(&self.held_deliveries);
                     if u64::try_from(encoded.len()).assured("body length fits u64")
                         > bounds.relay_batch_bytes.get()
                     {

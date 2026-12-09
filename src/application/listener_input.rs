@@ -467,6 +467,18 @@ impl AccountedBody {
     pub(super) fn len(&self) -> usize {
         self.bytes.len()
     }
+
+    /// The same body, its charge also shown in the node's line for ingest: a payload an
+    /// endpoint holds before it is decoded, for as long as the body lives.
+    fn held_in(self, executor: &Executor) -> Self {
+        let line = executor
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Ingest);
+        Self {
+            bytes: self.bytes,
+            _reservation: self._reservation.held_as(&line),
+        }
+    }
 }
 
 /// The time one body has to arrive. Waiting for its frames and growing its buffer share it.
@@ -838,7 +850,7 @@ pub(super) async fn collect(
             .receive(bytes, declared, growth, executor, &deadline, &guard)
             .await?;
     }
-    Ok(arrived.into_body(guard))
+    Ok(arrived.into_body(guard).held_in(executor))
 }
 
 /// Hyper passes a buffer's spare window to this owner. Admission occurs before reading into a
@@ -946,6 +958,40 @@ mod tests {
             panic!("an allocation the class has room for is charged at once");
         };
         observation.assured("the allocation is charged");
+    }
+
+    /// A collected body is a payload its endpoint holds before decoding: its charge shows in the
+    /// node's line for ingest, as the node's own bytes, for exactly as long as the body lives.
+    #[test]
+    fn a_collected_body_shows_its_charge_in_the_ingest_line_until_it_is_dropped() {
+        let executor = Executor::default();
+        let held = |executor: &Executor| {
+            let report = executor.held_memory().report();
+            let ingest = report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder");
+            (ingest, report.total_bytes)
+        };
+        let reservation = executor
+            .try_reserve(MemoryClass::Intake, 4_096)
+            .assured("an idle executor's intake class has room for 4 KiB");
+        let body = AccountedBody {
+            bytes: Bytes::from_static(br#"{"user_id":7}"#),
+            _reservation: reservation,
+        }
+        .held_in(&executor);
+        assert_eq!(
+            held(&executor),
+            (4_096, 4_096),
+            "the body shows the charge that keeps it, in the line and the total"
+        );
+        assert_eq!(body.len(), 13);
+        drop(body);
+        assert_eq!(
+            held(&executor),
+            (0, 0),
+            "a dropped body gives its charge back"
+        );
     }
 
     #[nervix_primitives::test]

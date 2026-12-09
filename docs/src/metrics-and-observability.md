@@ -423,9 +423,6 @@ Transport pools:
   differs, or a timing is outside the bound two nodes may hold apart
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
-- `nervix_interconnect_quota_failures_total`: requests refused because every place of the shared
-  admission queue was held, by `direction` and `operation`; a request of a reserved subquota waits
-  for a stream slot instead, so only `operation="shared"` counts refusals
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
   requests completed and the round trip they took, by `operation`. Divide the seconds by the count
   for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
@@ -470,6 +467,21 @@ blocking-thread ceiling. Connector interaction metrics describe the outcomes of 
 See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
 lifetimes when a broker stops answering.
 
+- `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
+  every Arrow buffer that batches share counted once: the batches in relays, route and collect
+  buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
+  the bytes it has not decoded yet), batches waiting for room in a relay
+  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
+  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
+  what they prepared from them, and generators' output. A buffer counts from the moment its batch
+  is made or reaches its first counted holder until the buffer is freed, so memory that work
+  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+- `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
+  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`). A
+  line counts the bytes a batch's columns carry, the visible part of each column and its
+  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
+  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
+  not add up to `nervix_held_memory_bytes`. No label names a branch.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:

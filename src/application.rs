@@ -66,14 +66,10 @@ use domain_clock::{
     reconcile_domain_clock_tasks, run_domain_clock_authority_reconciliation,
 };
 use error_stack::{Report, ResultExt};
-use futures_util::{
-    StreamExt,
-    future::join_all,
-    stream::{self, FuturesUnordered},
-};
+use failure_detection::FailureDetection;
+use futures_util::{future::join_all, stream};
 use http_endpoint::{serve_http, serve_https};
 use interconnect_relay::InterconnectRelayPayloadLane;
-use member_probes::{EndedProbe, ScheduledProbe, UnlistedMembers};
 use member_runs::MemberRuns;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::NoticeKind;
@@ -85,6 +81,7 @@ use nervix_interconnect::{
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     ControlEnvelope, DataflowNodeStatusRequest as RemoteDataflowNodeStatusRequest,
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
+    DescribeHeldMemoryRequest as RemoteDescribeHeldMemoryRequest,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
     DescribeLookupResponse as RemoteDescribeLookupResponse,
@@ -101,8 +98,8 @@ use nervix_interconnect::{
     EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
-    Envelope, HealthProbeAnswer, LookupRequest as RemoteLookupRequest,
-    LookupResponse as RemoteLookupResponse, OwnershipHandoffFailure, PeerResolver,
+    Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
+    OwnershipHandoffFailure, PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
     StreamHandlerError, StreamingResponse,
@@ -110,9 +107,7 @@ use nervix_interconnect::{
     SubscriptionInterestVisibilityResponse as RemoteSubscriptionInterestVisibilityResponse,
     Transport, TransportIdentity,
 };
-use nervix_models::{
-    ClusterNodeName, DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, UserName,
-};
+use nervix_models::{DomainName, DomainStatus, ModelKind, NodeEndpoint, NodeServiceUrl, UserName};
 use nervix_primitives::{
     collections::DashMap,
     net::TcpListener,
@@ -173,7 +168,9 @@ mod entity_drop;
 mod entity_gate;
 mod entity_labels;
 mod error;
+mod failure_detection;
 mod gossip_supervision;
+mod held_memory;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
@@ -280,12 +277,6 @@ use crate::{
     },
     task_shutdown::JoinShutdown as _,
 };
-
-/// One live peer whose advertised interconnect endpoint this health round can reach.
-struct ReachablePeer {
-    node_id: ClusterNodeName,
-    endpoint: NodeEndpoint,
-}
 
 /// One node: who it is and where it is reached, the settings it runs with, where its properties
 /// come from, and the shutdown it stops within.
@@ -1653,192 +1644,24 @@ impl Application {
             }
             .spawn(),
         );
-        let interconnect_for_health = interconnect.clone();
-        #[cfg(feature = "testing")]
-        let fault_injection_for_health = fault_injection.clone();
-        let cluster_for_health = cluster.clone();
-        let consensus_for_health = consensus.observer();
-        let mut health_topology = cluster.subscribe_live_node_states().await;
-        let local_node_id = node_id;
-        let mut awaiting_initial_bootstrap_peer = has_bootstrap_candidates;
         // This is the node's failure detection: nothing else publishes which peers are live. The
         // runtime's stop relies on it, since a delivery that stop ends may wait for its receiver to
         // be judged gone, so it outlives every other background task and ends once the runtime has
         // stopped.
-        let health_shutdown = shutdown_coordinator.runtime_support_token();
-        failure_detection = Some(nervix_primitives::task::spawn(async move {
-            if health_shutdown.run_until_cancelled(sleep(startup_delay)).await.is_none() { return; }
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                if health_shutdown.is_cancelled() {
-                    break;
-                }
-                drop(health_topology.borrow_and_update());
-                let recorded_members = consensus_for_health.recorded_members();
-                cluster_for_health.follow_member_runs(
-                    &recorded_members
-                        .iter()
-                        .filter(|(member, _)| **member != local_node_id)
-                        .map(|(member, recorded)| (member.clone(), recorded.run))
-                        .collect(),
-                );
-                let gossip = cluster_for_health.gossip_state().await;
-                let mut probed_nodes = gossip
-                    .live_nodes
-                    .into_iter()
-                    .map(|node| (node.node_id.clone(), node))
-                    .collect::<BTreeMap<_, _>>();
-                let previous_health = cluster_for_health.peer_health_snapshot();
-                let known_nodes = cluster_for_health.known_nodes().await;
-                // Members gossip gives no health target: each is probed at the endpoint gossip last
-                // knew for it, or the one the committed membership records.
-                let unlisted_members = UnlistedMembers::of(
-                    &recorded_members,
-                    &local_node_id,
-                    &probed_nodes,
-                    &known_nodes,
-                    |node| previous_health.retains_known_node(node),
-                );
-                for (node_id, node) in known_nodes {
-                    if !probed_nodes.contains_key(&node_id)
-                        && previous_health.retains_known_node(&node)
-                    {
-                        probed_nodes.insert(node_id, node);
-                    }
-                }
-                let mut live_node_ids = probed_nodes.keys().cloned().collect::<BTreeSet<_>>();
-                // A peer whose interconnect endpoint has never been discovered is neither
-                // observable nor reachable. A previously established target stays reachable
-                // while application health determines whether a gossip miss is a real failure.
-                let mut reachable_peers = Vec::new();
-                let mut health_endpoints = Vec::new();
-                for node in probed_nodes.into_values() {
-                    if node.node_id == local_node_id {
-                        continue;
-                    }
-                    let identity = node.identity();
-                    let Some(endpoint) = node.interconnect_endpoint else {
-                        continue;
-                    };
-                    health_endpoints.push(cluster::PeerHealthEndpoint::new(
-                        identity,
-                        endpoint.clone(),
-                    ));
-                    reachable_peers.push(ReachablePeer {
-                        node_id: node.node_id,
-                        endpoint,
-                    });
-                }
-                let health_targets = cluster_for_health
-                    .replace_peer_health_endpoints(health_endpoints, &live_node_ids)
-                    .into_iter()
-                    .map(|target| (target.node_id().clone(), target))
-                    .collect::<BTreeMap<_, _>>();
-
-                // Every peer is dialled at the endpoint it advertised. The transport resolves that
-                // endpoint for each connection attempt, inside the attempt's setup deadline, so a
-                // name that does not resolve fails the probe as an unreachable peer would.
-                let mut outbound_targets = BTreeMap::new();
-                let mut scheduled_probes = Vec::new();
-                for peer in reachable_peers {
-                    let Some(health_target) = health_targets.get(&peer.node_id).cloned() else {
-                        continue;
-                    };
-                    outbound_targets.insert(peer.node_id.clone(), peer.endpoint);
-                    scheduled_probes.push(ScheduledProbe {
-                        node_id: peer.node_id,
-                        target: Some(health_target),
-                    });
-                }
-                // A member whose recorded run answers is live whatever gossip says of it, so it
-                // keeps its target and its connections like any other. Any other member gossip
-                // does not list keeps a target its probe travels by, at the endpoint it has.
-                let present_members = cluster_for_health
-                    .present_runs()
-                    .into_iter()
-                    .map(|run| run.node_id().clone())
-                    .collect::<BTreeSet<_>>();
-                let mut unanswering_members = BTreeMap::new();
-                for (member, endpoint) in unlisted_members.into_endpoints() {
-                    if present_members.contains(&member) {
-                        live_node_ids.insert(member.clone());
-                        outbound_targets.insert(member.clone(), endpoint);
-                    } else {
-                        unanswering_members.insert(member.clone(), endpoint);
-                    }
-                    scheduled_probes.push(ScheduledProbe {
-                        node_id: member,
-                        target: None,
-                    });
-                }
-                if !outbound_targets.is_empty() {
-                    awaiting_initial_bootstrap_peer = false;
-                }
-                interconnect_for_health.keep_outbound_targets(&unanswering_members);
-                if !awaiting_initial_bootstrap_peer {
-                    interconnect_for_health.replace_live_nodes(&live_node_ids);
-                    #[cfg(feature = "testing")]
-                    fault_injection_for_health
-                        .observe_published_live_targets(&local_node_id, &live_node_ids);
-                    interconnect_for_health.replace_outbound_targets(&outbound_targets);
-                }
-
-                // One round probes every peer together: each peer's management connection
-                // reserves streams of its own for health probes.
-                let probe_results = scheduled_probes
-                    .into_iter()
-                    .map(|probe| probe.send(interconnect_for_health.clone()))
-                    .collect::<FuturesUnordered<_>>();
-                tokio::pin!(probe_results);
-                // Let each bounded probe finish even when gossip publishes another update.
-                // Cancelling the round on every update can indefinitely hide an unreachable
-                // peer's one-second timeout. Publication checks the current incarnation and
-                // endpoint, so a result superseded by discovery is still discarded.
-                loop {
-                    nervix_primitives::task::consume_budget().await;
-                    nervix_primitives::select! {
-                        _ = health_shutdown.cancelled() => return,
-                        result = probe_results.next() => match result {
-                            Some(EndedProbe {
-                                probe,
-                                answered,
-                                observed_at,
-                            }) => {
-                                if let Some(recorded) = recorded_members.get(&probe.node_id) {
-                                    cluster_for_health.record_run_probe(
-                                        &probe.node_id,
-                                        recorded.run,
-                                        &HealthProbeAnswer::of(&answered),
-                                        observed_at,
-                                    );
-                                }
-                                if let Some(target) = probe.target {
-                                    cluster_for_health
-                                        .record_peer_health_result(
-                                            cluster::PeerHealthProbeResult::of_probe(
-                                                target,
-                                                answered,
-                                                observed_at,
-                                            ),
-                                        )
-                                        .await;
-                                }
-                            }
-                            None => break,
-                        }
-                    }
-                }
-                nervix_primitives::select! {
-                    _ = health_shutdown.cancelled() => break,
-                    changed = health_topology.changed() => {
-                        changed.assured(
-                            "the cluster handle retains its Chitchat state sender for the server lifetime",
-                        );
-                    }
-                    _ = sleep(health_interval) => {}
-                }
+        failure_detection = Some(
+            FailureDetection {
+                interconnect: interconnect.clone(),
+                cluster: cluster.clone(),
+                consensus: consensus.observer(),
+                local_node_id: node_id,
+                awaiting_initial_bootstrap_peer: has_bootstrap_candidates,
+                startup_delay,
+                cadence: health_interval,
+                shutdown: shutdown_coordinator.runtime_support_token(),
+                fault_injection: fault_injection.clone(),
             }
-        }));
+            .spawn(),
+        );
         background_tasks.push(completion::spawn_authoritative_progress_recording(
             application_progress.clone(),
             consensus.observer(),
@@ -2191,6 +2014,14 @@ impl Application {
                         result: service.handle_describe_metrics_request(request).await,
                     }
                 }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        let held_memory_service = service.clone();
+        interconnect
+            .register_handler::<RemoteDescribeHeldMemoryRequest, _, _>(move |_context, _request| {
+                let answer = held_memory::describe_local_held_memory(&held_memory_service.inner.runtime);
+                async move { answer }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 

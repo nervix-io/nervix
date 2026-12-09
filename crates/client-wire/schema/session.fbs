@@ -1847,6 +1847,21 @@ table NodeLoss {
   /// The term of the leader that recorded it.
   term: ulong = null;
 }
+/// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
+/// memory.
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators }
+/// What holders of one kind hold on a node now, in bytes.
+table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
+/// What a node's graphs held when the node that answered asked it: the total, every buffer that
+/// batches share counted once, and one line for each kind of holder. A batch that two kinds hold
+/// counts in both lines, so the lines need not add up to the total.
+table NodeHeldMemoryReport { total: ulong = null; lines: [NodeHeldMemoryLine] (required); }
+/// The node that answered asked a live node for its figures and obtained none.
+table NodeHeldMemoryUnavailable {
+  /// Why, as the node that answered describes it. Display text only.
+  reason: string (required);
+}
+union NodeHeldMemory { NodeHeldMemoryReport, NodeHeldMemoryUnavailable }
 table NodeInspectionRow {
   name: string (required);
   live: bool = null;
@@ -1856,6 +1871,9 @@ table NodeInspectionRow {
   /// Present while the node's recorded run is recorded lost.
   lost: NodeLoss;
   record: NodeInspectionRecord;
+  /// What the node's graphs held when the node that answered asked it, or why it has no figures.
+  /// Absent for a node that was not live, which nobody asks.
+  held_memory: NodeHeldMemory;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
 

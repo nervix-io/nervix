@@ -922,8 +922,9 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, then each node's
-  committed record: its detected properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
+  held memory as that node reports it when asked, then each node's committed record: its detected
+  properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read

@@ -48,6 +48,7 @@ pub use relay_slicing::RelaySliceCursor;
 mod connection;
 mod entropy;
 mod health;
+mod held_memory;
 mod identity;
 mod inferencer_description;
 mod kafka_start;
@@ -79,6 +80,7 @@ pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,
 };
+pub use held_memory::{DescribeHeldMemoryRequest, DescribeHeldMemoryResponse};
 pub use identity::{
     ClusterIdError, JoinTerms, MAX_CLUSTER_ID_BYTES, TlsConfigBundle, TransportIdentity,
     validate_cluster_id,
@@ -99,7 +101,7 @@ pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
+    ReleasedKey, ReleasedRow, UnitPartitionCounts, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;

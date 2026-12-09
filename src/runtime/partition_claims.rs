@@ -319,6 +319,13 @@ impl<I> PartitionClaimant<I> {
         self.claiming.len()
     }
 
+    /// How many keys have input parked here, waiting for the key to be found or claimed. It changes
+    /// when a key's first input parks and when its input is released, never for a further input of
+    /// a key that already waits.
+    pub(super) fn waiting(&self) -> usize {
+        self.parked.len()
+    }
+
     /// Whether the claimant parks input for `key`, so a further input for it must wait behind it.
     pub(super) fn is_parked(&self, key: &BranchKey) -> bool {
         self.parked.contains_key(key)
@@ -931,6 +938,31 @@ mod tests {
         );
         assert!(!claimant.is_parked(&eta));
         assert_eq!(claimant.admit(tenant("acme"), 3), ClaimAdmission::Begin(3));
+    }
+
+    #[test]
+    fn a_claimant_counts_the_keys_whose_input_waits_and_not_their_inputs() {
+        let mut claimant = PartitionClaimant::new(8);
+        let beta = tenant("beta");
+        let xi = tenant("xi");
+        assert_eq!(claimant.waiting(), 0);
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(beta.clone(), 2);
+        assert_eq!(
+            claimant.waiting(),
+            1,
+            "a further input of a waiting key adds no key"
+        );
+        claimant.admit(xi.clone(), 3);
+        assert_eq!(claimant.waiting(), 2);
+        // The catalog names beta's holder: beta's input keeps waiting for its claim, while xi,
+        // which no peer holds, begins with its input and waits no longer.
+        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        assert_eq!(claimant.waiting(), 1);
+        assert_eq!(claimant.claiming(), 1);
+        claimant.claim_settled(&beta);
+        assert_eq!(claimant.waiting(), 0);
+        assert_eq!(claimant.claiming(), 0);
     }
 
     #[test]
