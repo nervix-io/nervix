@@ -984,6 +984,9 @@ pub(crate) struct TransportState {
 pub(crate) struct TransportStateInner {
     peer_receive: crate::PeerReceiveSettings,
     executor: Executor,
+    /// The node's line for deliveries between nodes, which a relay grant's charge shows in for as
+    /// long as the delivery holds it.
+    held_deliveries: nervix_execution::HeldLine,
     options: TransportOptions,
     liveness: watch::Sender<crate::InterconnectLiveness>,
     cluster_id: String,
@@ -1089,6 +1092,9 @@ impl TransportState {
         let state = Self {
             inner: Arc::new(TransportStateInner {
                 peer_receive,
+                held_deliveries: executor
+                    .held_memory()
+                    .line(nervix_models::HeldMemoryHolder::Deliveries),
                 executor,
                 cluster_id,
                 node_id,

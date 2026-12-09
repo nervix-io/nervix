@@ -127,7 +127,13 @@ impl RuntimeIngestorHost {
             "a poll answers with an arriving body only to a plan whose codec reads it value by \
              value, and that plan bounds each value",
         );
-        let mut decoding = match ArrivingDecoding::new(&self.codec, limit, self.group_row_bound()) {
+        let decoding = ArrivingDecoding::new(
+            &self.codec,
+            limit,
+            self.group_row_bound(),
+            &self.held_payloads,
+        );
+        let mut decoding = match decoding {
             Ok(decoding) => decoding,
             Err(report) => {
                 self.consume_refused(&row, &report, actual_utc_now());
@@ -269,6 +275,10 @@ impl RuntimeIngestorHost {
             mut body,
         } = answer;
         let mut whole = Vec::new();
+        // The answer's bytes are held, undecoded, from their arrival until the quiesce control
+        // took the answer in: the pause buffer counts what it retains, and a payload it lets
+        // through is counted while it waits to be decoded.
+        let mut counted = self.held_payloads.hold(0);
         loop {
             nervix_primitives::task::consume_budget().await;
             let read = match until_stopped(&mut self.delivery_stop, body.next_bytes()).await {
@@ -300,12 +310,14 @@ impl RuntimeIngestorHost {
                 });
             }
             whole.extend_from_slice(&bytes);
+            counted.resize(whole.len().arch_into());
         }
         let bytes = whole.len();
         let metadata = BufferedIngestMetadata::polled(metadata.retained(bytes), headers);
         let payload = BufferedIngestPayload::batch(vec![(whole, metadata)], actual_utc_now());
         // A paced ingestor's transport needs no service between polls.
         let entered = self.intake_unacknowledged_payload(payload, None).await?;
+        drop(counted);
         Ok(ArrivingIntake {
             entered,
             end: ArrivingAnswerEnd::Read { bytes },

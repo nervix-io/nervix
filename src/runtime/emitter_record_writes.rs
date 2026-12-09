@@ -915,6 +915,95 @@ mod tests {
         assert_eq!(survivors[1].execution_now(), Timestamp::from_unix_nanos(40));
     }
 
+    #[nervix_primitives::test]
+    async fn prepared_payloads_count_in_the_emitters_line_until_they_are_answered_or_cleared() {
+        let context = emitter_context();
+        let memory = nervix_execution::HeldMemory::new();
+        let held = |memory: &nervix_execution::HeldMemory| {
+            let report = memory.report();
+            let emitters = report
+                .bytes_of(nervix_models::HeldMemoryHolder::Emitters)
+                .assured("a report lists every kind of holder");
+            (emitters, report.total_bytes)
+        };
+        let (discard, _) = batch(&[1], 10);
+        let (first, first_acks) = batch(&[2, 3], 20);
+        let (middle, _) = batch(&[4], 30);
+        let (last, last_acks) = batch(&[5], 40);
+        let mut batches = vec![discard, first, middle, last];
+        let mut prepared = PreparedPayloads::observed(&context.interactions)
+            .held_in(&memory.line(nervix_models::HeldMemoryHolder::Emitters));
+        for candidate in [
+            payload(&[position(0, 0)], "[1]"),
+            payload(&[position(1, 0), position(1, 1), position(3, 0)], "[2,3,5]"),
+            payload(&[position(2, 0)], "[4]"),
+        ] {
+            prepared
+                .retain(candidate, &mut batches)
+                .assured("these members name distinct pending rows in the fixture batches");
+        }
+        assert_eq!(
+            held(&memory),
+            (13, 13),
+            "each prepared payload counts its own encoded bytes in the line and the total"
+        );
+        prepared
+            .remap_batches(&[None, Some(0), None, Some(1)])
+            .await;
+        assert_eq!(
+            held(&memory),
+            (7, 7),
+            "the payloads of discarded batches leave the count with them"
+        );
+        let mut survivors = batches
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, batch)| [1, 3].contains(&index).then_some(batch))
+            .collect::<Vec<_>>();
+        let write = prepared.next_write();
+        assert_eq!(
+            held(&memory),
+            (7, 7),
+            "a payload out for writing is still held"
+        );
+        let mut outcome = PerRecordOutcome::with_capacity(1);
+        outcome.deliver(EmitterRecordId::new(0));
+        let answers = prepared
+            .answers(&mut survivors, write.payloads, outcome, None)
+            .assured("the remapped write names the surviving fixture rows");
+        assert!(answers.unresolved.is_none());
+        assert!(prepared.is_empty());
+        assert_eq!(
+            held(&memory),
+            (0, 0),
+            "an answered payload leaves the count"
+        );
+        for completion in first_acks.into_iter().chain(last_acks) {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+
+        let (next, _completions) = batch(&[6], 50);
+        let mut batches = vec![next];
+        prepared
+            .retain(payload(&[position(0, 0)], "[6]"), &mut batches)
+            .assured("the replacement batch has one pending row");
+        assert_eq!(held(&memory), (3, 3));
+        prepared.clear();
+        assert_eq!(held(&memory), (0, 0), "a cleared store holds nothing");
+        let (again, _completions) = batch(&[7], 60);
+        let mut batches = vec![again];
+        prepared
+            .retain(payload(&[position(0, 0)], "[7]"), &mut batches)
+            .assured("the next batch has one pending row");
+        assert_eq!(held(&memory), (3, 3));
+        drop(prepared);
+        assert_eq!(
+            held(&memory),
+            (0, 0),
+            "a dropped store gives back what it counted"
+        );
+    }
+
     #[test]
     fn cancelling_a_write_keeps_its_prepared_work_until_clear_or_store_drop() {
         let context = emitter_context();

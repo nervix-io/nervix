@@ -216,8 +216,9 @@ impl InferencerBranchFixture {
         let mut routes = Vec::new();
         for (relay, flush) in &model.routes {
             let relay = name::<RelayName>(relay);
-            let fanout = RelayBoundaryFanout::direct_with_capacity(
+            let fanout = RelayBoundaryFanout::direct(
                 NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
+                runtime.executor().held_memory(),
             );
             downstream.push(RelayRuntimeFanIn::new(
                 fanout.runtime_consumer_receiver_for_mode(AckMode::Attached),

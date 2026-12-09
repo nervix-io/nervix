@@ -576,6 +576,8 @@ class InventoryTests(unittest.TestCase):
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
             "dns-operation-budget",
+            "held-memory-wire",
+            "described-held-memory",
         })
         self.assertEqual({target.package for target in inventory.targets}, {
             "nervix-cli",
@@ -660,7 +662,7 @@ class InventoryTests(unittest.TestCase):
         }
         for target, version in {
             "client-wire-entity-labels": 10,
-            "client-wire-node-inspection": 16,
+            "client-wire-node-inspection": 17,
             "client-wire-command-reports": 5,
             "client-host-command-reports": 2,
             "client-python-command-reports": 5,

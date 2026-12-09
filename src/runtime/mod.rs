@@ -270,6 +270,7 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
+mod held_batches;
 mod inferencer;
 mod inferencer_admission;
 pub(crate) use inferencer::probe_onnx_runtime;
@@ -281,6 +282,8 @@ mod inferencer_observation;
 mod inferencer_state;
 mod inferencer_state_inspection;
 pub(crate) use inferencer_archive::CapturedInferencer;
+#[cfg(test)]
+mod held_memory_tests;
 mod ingest_decoding;
 mod ingest_group;
 mod ingest_metadata;

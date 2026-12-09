@@ -254,6 +254,9 @@ struct BodyContract {
     max_sections: NonZeroUsize,
     /// The budget and ceilings this body travels under.
     carriage: ArrowBodyCarriage,
+    /// The line of the node's held memory that shows the scratch the decoding takes, when the body
+    /// is a delivery between nodes the node holds while it decodes it.
+    held: Option<nervix_execution::HeldLine>,
 }
 
 impl RuntimeRecordBatch {
@@ -468,6 +471,7 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().relay_decoded_bytes.as_u64(),
                 max_sections: NonZeroUsize::MAX,
                 carriage: ArrowBodyCarriage::Relay,
+                held: None,
             },
         )
         .await
@@ -489,6 +493,7 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().snapshot_section_bytes.as_u64(),
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
+                held: None,
             },
         )
         .await
@@ -513,6 +518,7 @@ impl RuntimeRecordBatch {
                 decoded_limit: executor.limits().snapshot_section_bytes.as_u64(),
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
+                held: None,
             },
             scratch,
         )
@@ -559,12 +565,9 @@ impl RuntimeRecordBatch {
                 &RecordBatchOptions::new().with_row_count(Some(0)),
             )
             .map_err(ArrowBodyError::decoding)?;
-            return Ok(Self { batch });
+            return Ok(Self::of(batch));
         }
-        let sections = batches
-            .into_iter()
-            .map(|batch| Self { batch })
-            .collect::<Vec<_>>();
+        let sections = batches.into_iter().map(Self::of).collect::<Vec<_>>();
         let refs = sections.iter().collect::<Vec<_>>();
         Self::concat(&refs).map_err(ArrowBodyError::decoding)
     }
@@ -808,6 +811,19 @@ impl CompiledSchema {
         body: ChargedBytes,
         decoded_limit: u64,
     ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
+        self.decode_held_arrow_body(executor, body, decoded_limit, None)
+            .await
+    }
+
+    /// As [`Self::decode_arrow_body`], for a body the node holds as a delivery between nodes: the
+    /// scratch the decoding takes shows in `held`, the node's line for deliveries, while it lasts.
+    pub async fn decode_held_arrow_body(
+        &self,
+        executor: &Executor,
+        body: ChargedBytes,
+        decoded_limit: u64,
+        held: Option<&nervix_execution::HeldLine>,
+    ) -> Result<RuntimeRecordBatch, Report<ArrowBodyError>> {
         let decoded = decode_body(
             executor,
             body,
@@ -816,6 +832,7 @@ impl CompiledSchema {
                 decoded_limit,
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::Relay,
+                held: held.cloned(),
             },
         )
         .await?;
@@ -868,6 +885,10 @@ async fn decode_body(
         }
     }
     .change_context(ArrowBodyError::Admission)?;
+    let reservation = match &contract.held {
+        Some(line) => reservation.held_as(line),
+        None => reservation,
+    };
     let (batch, reservation) = decode_body_within(executor, body, contract, reservation).await?;
     drop(reservation);
     Ok(batch)
@@ -1570,6 +1591,7 @@ mod decoding_charge_tests {
                 decoded_limit: u64::MAX,
                 max_sections: NonZeroUsize::MIN,
                 carriage: ArrowBodyCarriage::SnapshotSection,
+                held: None,
             };
             let (held, decoded) = executor
                 .run_cpu(
