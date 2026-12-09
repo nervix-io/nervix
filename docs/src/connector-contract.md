@@ -1506,7 +1506,7 @@ statement divider keeps every insert within, and its conflict rule is the vocabu
 grammar applies at `CREATE`. The pool reads `pool_acquire_timeout_ms`, `pool_idle_timeout_ms`,
 `pool_max_lifetime_ms` and `pool_test_before_acquire` from the client's effective entries, so each
 default is written once, in the client schema, and the same value reaches inspection and the pool.
-The [Postgres manual](emitters.md#postgres) gives its text binding and conflict semantics.
+The [Postgres manual](emitters.md#postgres) gives its native value bindings and conflict semantics.
 
 Offline refusals keep their driver cause beneath `OfflineClientConfigError`; lapin's URI parser
 exposes only a string, which remains an attached diagnostic. Public command outcomes select reviewed
@@ -3801,8 +3801,8 @@ while the connector divides the unresolved rows on the next attempt.
 The database emitters divide the whole run. ClickHouse measures the `JSONEachRow` body of an insert,
 each row's line encoded once and sent as a slice of one buffer, before its driver compresses the body
 with LZ4. Postgres measures the one `unnest` statement every insert of the write executes and the
-text arrays it binds, exactly as the driver
-encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
+native parameters it binds, including the bounds of each list within its typed array, exactly as
+the driver encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
 protocol message the server reads, so the measure also bounds the Bind message that carries the
 arrays. MySQL measures each multi-row statement and every
 value's binary-protocol encoding, and narrows the row limit to the rows whose placeholders fit the

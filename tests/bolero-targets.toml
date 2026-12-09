@@ -4873,10 +4873,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "postgres-insert-measures"
-invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text, the table, column names and column types its check binds, and the text arrays the driver encodes for that run, and never less than the Bind message carrying those parameters and arrays."
+invariant = "For every run of rows, the measured Postgres insert is the SQL statement, the catalog-check parameters and all native arrays that SQLx encodes, including byte lists and their slice bounds. The measure also bounds the complete Bind message."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-postgres"
