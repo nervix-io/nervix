@@ -229,7 +229,7 @@ Feature: Declared public listener bounds
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY releases SCHEMA event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;

@@ -2344,3 +2344,53 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         .expect("a group without refusals comes back whole");
     assert_eq!(untouched.len(), 2);
 }
+
+/// An open group reports exactly what its record builder holds in the node's line for ingest, as
+/// the node's own bytes, and gives them back when it closes into rows; the finished rows count
+/// through their claim instead.
+#[nervix_primitives::test]
+async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
+    let runtime = Runtime::default();
+    let memory = runtime.executor().held_memory().clone();
+    let ingest = || {
+        let report = memory.report();
+        (
+            report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder"),
+            report.total_bytes,
+        )
+    };
+    let codec = grouped_event_codec();
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+    .held_in(runtime.executor());
+    assert_eq!(ingest(), (0, 0));
+    for user_id in 0..3i64 {
+        let payload = format!(r#"{{"user_id":{user_id}}}"#);
+        decode_batch(&runtime, &mut collector, &codec, &[payload.as_bytes()]).await;
+        accept_runs(&mut collector, vec![(1, AckSet::empty())])
+            .expect("each decoded payload should be accepted");
+    }
+    let (open, total) = ingest();
+    assert!(open > 0, "the open group's builder holds three rows");
+    assert_eq!(open, total, "the builder is the group's own memory");
+    let (_, rows) = collector
+        .take_pending()
+        .expect("the group must close")
+        .expect("the group holds rows");
+    assert_eq!(
+        ingest().0,
+        0,
+        "the closed group gives its builder's bytes back; its rows count where they are held"
+    );
+    assert_eq!(
+        open,
+        rows.batch.held_bytes(),
+        "the builder reported exactly what its batch carries"
+    );
+}

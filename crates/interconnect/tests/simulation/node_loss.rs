@@ -128,7 +128,8 @@ struct Judge {
 
 impl Judge {
     /// One health round over members no gossip lists: a member whose recorded run is present is
-    /// live and keeps its target, and any other has a target for its probe alone.
+    /// live and keeps its target, one whose recorded run this judge has not probed yet is live and
+    /// has a target for its probe alone, and any other has a target for its probe alone.
     async fn round(&mut self) {
         let recorded = self.recorded.borrow().clone();
         let followed = recorded
@@ -144,15 +145,20 @@ impl Judge {
         let present = self
             .probes
             .present_runs(nervix_primitives::time::Instant::now(), interval());
+        let unprobed = self.probes.unprobed_runs();
         let mut live = BTreeSet::from([self.transport.node_id().clone()]);
         let mut answering = BTreeMap::new();
         let mut unanswering = BTreeMap::new();
         for (node, run) in &recorded.runs {
             let endpoint = NodeEndpoint::new(*node, PORT);
-            if present.contains(&run_of(node, run.incarnation)) {
+            let run = run_of(node, run.incarnation);
+            if present.contains(&run) {
                 live.insert(node_name(node));
                 answering.insert(node_name(node), endpoint);
             } else {
+                if unprobed.contains(&run) {
+                    live.insert(node_name(node));
+                }
                 unanswering.insert(node_name(node), endpoint);
             }
         }

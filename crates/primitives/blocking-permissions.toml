@@ -488,6 +488,13 @@ path = "crates/tls/src/shuttle_tests.rs"
 reason = "These finite synchronous model contenders exercise the owner directly, outside node execution jobs."
 
 [[permission]]
+bound = "Two modeled threads per execution, one replacement publication and one keyed use, both joined before the final assertions and execution completion."
+items = ["thread::spawn"]
+owner = "The storage key provider's replacement-versus-use Shuttle check."
+path = "crates/storage-keys/src/shuttle_tests.rs"
+reason = "The participants race the production publication owner inside Shuttle; they run no node work admitted to the executor."
+
+[[permission]]
 bound = "Two modeled threads per execution, one applied publication writer and one metadata reader, both joined before final assertions and execution completion."
 items = ["thread::spawn"]
 owner = "The entity-label production publication reader's Shuttle check."

@@ -449,8 +449,11 @@ pub(super) fn wasm_instance_next_deadline(
 }
 
 impl RelayProcessorTemplate {
+    /// An output route whose pending batches count in `held`, the line for route and collect
+    /// buffers.
     pub(super) fn instantiate_output(
         output: &RelayProcessorOutputTemplate,
+        held: &super::held_batches::HeldBatchLine,
     ) -> RelayProcessorOutputNode {
         RelayProcessorOutputNode {
             relay: output.output_relay.clone(),
@@ -459,17 +462,19 @@ impl RelayProcessorTemplate {
             pending: Vec::new(),
             flush_timer: BranchBufferTimer::default(),
             compiled_program: output.compiled_program.clone(),
+            held: held.buffer(),
         }
     }
 
     pub(super) fn instantiate_outputs(
         outputs: &RelayProcessorOutputsTemplate,
+        held: &super::held_batches::HeldBatchLine,
     ) -> RelayProcessorOutputsNode {
         RelayProcessorOutputsNode {
             routes: outputs
                 .routes
                 .iter()
-                .map(Self::instantiate_output)
+                .map(|output| Self::instantiate_output(output, held))
                 .collect(),
         }
     }
@@ -495,6 +500,14 @@ impl RelayProcessorTemplate {
             key,
             incarnation,
         } = branch;
+        let held_buffers = runtime
+            .executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Buffers);
+        let held_outputs = super::held_batches::HeldBatchLine::of(
+            runtime.executor(),
+            nervix_models::HeldMemoryHolder::Buffers,
+        );
         Ok(RelayProcessorNode {
             unit,
             kind: self.kind,
@@ -503,7 +516,12 @@ impl RelayProcessorTemplate {
             input_collectors: self
                 .input_collect_policies
                 .iter()
-                .map(|(relay, policy)| (relay.clone(), RuntimeInputCollector::new(*policy)))
+                .map(|(relay, policy)| {
+                    (
+                        relay.clone(),
+                        RuntimeInputCollector::new(*policy, &held_buffers),
+                    )
+                })
                 .collect(),
             general_error_policy: self.general_error_policy.clone(),
             from_where: self.from_where.clone(),
@@ -533,15 +551,28 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
-                    let state = runtime
-                        .replicated_deduplicator_state(placement)
+                    // A copy a transfer left is read whole under one charge of its exact
+                    // length, which waits for room before the read starts and covers the copy
+                    // until it is decoded.
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
+                    let state = runtime
+                        .resumed_deduplicator_state(placement, resumed)
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    drop(charge);
                     RelayProcessorOperationNode::Deduplicator {
-                        output_routes: Self::instantiate_outputs(output_routes),
+                        output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         deduplicate_on: deduplicate_on.clone(),
                         max_time: *max_time,
                         compiled_key_program: compiled_key_program.clone().map(Box::new),
@@ -573,8 +604,17 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
                     let replicated_state = runtime
-                        .replicated_window_processor_state(placement)
+                        .resumed_window_processor_state(placement, resumed)
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
@@ -587,8 +627,9 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    drop(charge);
                     RelayProcessorOperationNode::WindowProcessor {
-                        output_routes: Self::instantiate_outputs(output_routes),
+                        output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         width_messages: *width_messages,
                         step_messages: *step_messages,
                         width_duration: *width_duration,
@@ -606,7 +647,7 @@ impl RelayProcessorTemplate {
                     max_time,
                     compiled_program,
                 } => {
-                    let output_routes = Self::instantiate_outputs(output_routes);
+                    let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
                     let output_buffers = (0..output_routes.routes.len())
                         .map(|_| ReordererOutputBuffer::default())
                         .collect();
@@ -630,7 +671,7 @@ impl RelayProcessorTemplate {
                     compiled_where_program,
                     compiled_output_programs,
                 } => {
-                    let output_routes = Self::instantiate_outputs(output_routes);
+                    let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
                     RelayProcessorOperationNode::Correlator {
                         output_routes,
                         left_relays: left_relays.clone(),
@@ -650,7 +691,7 @@ impl RelayProcessorTemplate {
                 }
                 RelayProcessorOperationTemplate::Junction { output_routes } => {
                     RelayProcessorOperationNode::Junction {
-                        output_routes: Self::instantiate_outputs(output_routes),
+                        output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                     }
                 }
                 RelayProcessorOperationTemplate::Inferencer {
@@ -705,7 +746,7 @@ impl RelayProcessorTemplate {
                         None => None,
                     };
                     RelayProcessorOperationNode::Inferencer {
-                        output_routes: Self::instantiate_outputs(output_routes),
+                        output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         resource: resource.clone(),
                         resource_version: *resource_version,
                         file: file.clone(),
@@ -737,15 +778,25 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
-                    let replicated_state = runtime
-                        .replicated_wasm_processor_state(placement)
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
+                    let replicated_state = runtime
+                        .resumed_wasm_processor_state(placement, resumed)
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    drop(charge);
                     RelayProcessorOperationNode::WasmProcessor {
-                        output_routes: Self::instantiate_outputs(output_routes),
+                        output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         resource: resource.clone(),
                         resource_version: *resource_version,
                         file: file.clone(),
@@ -763,6 +814,7 @@ impl RelayProcessorTemplate {
             },
             applied_revision: revision.clone(),
             remote_ack_timing: runtime.remote_ack_timing().clone(),
+            held_buffers,
         })
     }
 }

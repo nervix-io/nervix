@@ -205,7 +205,6 @@ mod tests {
             executor.clone(),
             SnapshotStagingLimits {
                 staging_bytes: u64::try_from(length).assured("length fits"),
-                snapshot_bytes: u64::try_from(length).assured("length fits"),
             },
         );
         let selected = artifact(&executor, &staging, vec![7; length]).await;

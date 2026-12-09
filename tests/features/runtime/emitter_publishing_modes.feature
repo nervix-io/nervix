@@ -38,7 +38,8 @@ Feature: Emitter publishing modes
       };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'tcp://127.0.0.1:63001',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:9324',
@@ -631,7 +632,8 @@ Feature: Emitter publishing modes
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
@@ -686,7 +688,8 @@ Feature: Emitter publishing modes
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

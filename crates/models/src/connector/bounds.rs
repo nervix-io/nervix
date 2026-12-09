@@ -161,6 +161,9 @@ pub enum BufferOverflow {
     DropUncounted,
     /// A hand-over that does not fit fails the publish, and the host retries it on its policy.
     FailPublish,
+    /// An unreadable response ends an export with unknown delivery and reports its source rows
+    /// as unavailable without retrying the export.
+    FailExport,
     /// The connector tells its peer the capacity, and the peer discards what does not fit instead
     /// of sending it, so it never reaches the connector, which cannot count it: a maximum packet
     /// size a protocol lets a client advertise when it connects.

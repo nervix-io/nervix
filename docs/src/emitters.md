@@ -619,8 +619,8 @@ counters remain on that node across emitter restarts.
 The [HTTP Emitter Architecture](./http-emitter-architecture.md) chapter follows the validated
 request through host preparation, the connector, retry, lifecycle and qualification evidence.
 
-An HTTP emitter uses an existing `HTTP CLIENT` and declares the request method, path and body
-selection in this order:
+An HTTP emitter uses an existing `HTTP CLIENT` and declares the request method, path, optional
+headers and body selection in this order:
 
 <!-- connector-matrix:emit-http-request:start -->
 ```plexus,ignore
@@ -629,6 +629,7 @@ CREATE HTTP REQUEST EMITTER <name>
   TO <client>
   (METHOD 'POST')
   (PATH '/events')
+  [HEADERS { 'content-type' = 'application/json' }]
     MODE <mode>
     ENCODE USING <codec> | WITHOUT BODY
   <construction>
@@ -641,10 +642,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Capability | Declaration |
 | --- | --- |
 | Reference | HTTP client |
-| Locator and validation rule | Not offered: The client's endpoint names the origin, and each record's PATH expression names its target beneath it; PATH is a request option rather than an external-name locator. |
+| Locator and validation rule | Not offered: The client's endpoint names the origin, and the statement's PATH names the target of every request beneath it; PATH is a request option rather than an external-name locator. |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
-| Options in statement order | `METHOD 'POST'` (expression); required<br>`PATH '/events'` (expression); required |
-| Headers | `write_header`; `sorted_by_name`, lowercase names: one value per name, the last one written for it; names in ascending byte order; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
+| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset |
+| Headers | Not offered: The statement's HEADERS, literals or client secrets, are the fields of every request the emitter sends, so no record writes a header with write_header. |
 | Connector events | None declared. |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |
 | Body | ENCODE USING &lt;codec&gt; \| WITHOUT BODY |
@@ -664,10 +665,12 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [HTTP REQUEST capability and mirror reference](connector-capabilities.md#http-request-emit).
 <!-- connector-matrix:emit-http-request:end -->
 
-`METHOD` and `PATH` are structured expressions. They may read qualified source fields such as
-`input.method` and `input.path`; parentheses, arrays and string literals keep clause words inside
-the expression. `MODE ACK` has no acknowledgement window or `ACK TIMEOUT`, and `NO ACK` is not
-available. The ordinary route-local `FLUSH` clause is required.
+The statement fixes the request head: `METHOD` and `PATH` are string literals, and the optional
+`HEADERS { … }` follows `PATH` in the form the
+[HTTP polling ingestor's `HEADERS`](ingestors.md#http-polling-requests) has. Every request the
+emitter sends has that head, and a record supplies only its body. `MODE ACK` has no
+acknowledgement window or `ACK TIMEOUT`, and `NO ACK` is not available. The ordinary route-local
+`FLUSH` clause is required.
 
 The referenced client must be an `HTTP CLIENT` in the same domain, and
 [`HTTP CLIENT`](ingestors.md#http-client) describes every key it declares for polling and emitting
@@ -677,107 +680,113 @@ positive, schedulable `timeout_ms`. HTTPS retains certificate and hostname verif
 The optional `tls_cert_file` and `tls_key_file` settings must be supplied together, and mounted TLS
 files use the client's pinned resource version. The optional `follow_redirects` and `proxy`
 settings mean for the emitter what they mean for HTTP polling, as
-[HTTP client transport](#http-client-transport) describes. The client's `secret.<name>` keys are
-for [polling headers](ingestors.md#http-polling-requests) and the emitter sends none of them.
-Validation does not probe the destination.
+[HTTP client transport](#http-client-transport) describes. A header sends one of the client's
+`secret.<name>` keys only through `CLIENT SECRET '<key>'`. Validation does not probe the
+destination.
 
-Method, path and `write_header` name and value expressions must each be exact, non-null `STRING`
-values. Request expressions read the original `input` and, with a codec, finalized `output` and
-`message`. Without a body, `message` is the source and `output` is unavailable. Sensitive values
-in any request field or body require explicit leakage. Branch fields and source-envelope header
-reads are unavailable. A literal invalid method, target or header rejects configuration; the same
-rules are checked per record for computed values before publication.
+`CREATE` and `ALTER` check the whole head and refuse an invalid part, naming the emitter, so no
+record can carry one. Methods are ASCII HTTP tokens of at most 64 bytes. `CONNECT` and `TRACE` are
+unavailable, and `GET` and `HEAD` require `WITHOUT BODY`; both rules apply to every ASCII case
+variant, while any other method is sent with exactly the spelling it is written in. `PATH` begins
+with exactly one `/` and is parsed against the client origin. It cannot include a fragment,
+backslash, invalid percent escape, whitespace or control character; normalization must keep it on
+that origin and must not produce a leading `//`. The normalized target is limited to 8 KiB, and
+every request goes to it.
 
-Methods are ASCII HTTP tokens of at most 64 bytes. `CONNECT` and `TRACE` are unavailable, and `GET`
-and `HEAD` require `WITHOUT BODY`; both rules apply to every ASCII case variant, while any other
-method is sent with exactly the spelling it evaluated to. `PATH` begins with exactly one `/` and is
-parsed against the client origin. It cannot include a fragment, backslash, invalid percent escape,
-whitespace or control character; normalization must keep it on that origin and must not produce a
-leading `//`. The normalized target is limited to 8 KiB. `write_header` accepts valid HTTP field
-names and UTF-8 values without control characters or leading/trailing whitespace in a nonempty
-value. The request carries those values as their exact UTF-8 bytes, including non-ASCII characters.
-Transport-owned headers cannot be written. After case-insensitive replacement, application headers
-use the committed field-count and byte caps, 128 fields and 32 KiB by default.
+A header name is an HTTP field name, compared without ASCII case; a name written twice and the
+names the transport owns, `host`, `content-length`, `transfer-encoding`, `connection`,
+`keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade` and `expect`, are refused. A value is
+a string literal or `CLIENT SECRET '<key>'`, and what it sends is UTF-8 text with no control
+character but a tab and no space or tab at either end, carried as its exact bytes, non-ASCII
+characters included; an empty value is sent empty. The declared headers use the committed
+`HTTP_HEADER_FIELDS` and `HTTP_HEADER_BYTES` caps, 128 fields and 32 KiB by default, which
+`CREATE`, `ALTER` and `ALTER CLUSTER SET` hold them to. A refusal names the emitter and the header
+and never quotes a value, such as
+`emitter 'deliver_event' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
+A literal is part of the statement, so `SHOW CREATE EMITTER` and `DESCRIBE EMITTER` print it, and a
+credential belongs in a client secret, which they print as its reference. `CREATE` and `ALTER`
+refuse a reference to a key the client does not hold, to a key that is not a secret and to a value
+that cannot be a header. A secret whose value keeps a `{{ … }}` template is rendered and checked
+where the emitter opens, against the cluster's header caps at that moment: one that cannot be a
+header refuses the emitter's configuration, which `DESCRIBE EMITTER` shows, and Nervix does not open
+the emitter again until it is replaced.
 
 `ENCODE USING` permits the ordinary transforming construction clauses. `WITHOUT BODY` selects an
-absent request body and permits `WHERE` and `INVOKE` but no `INHERIT`, `SET` or `VALUES`. HTTP
-emitters publish one request per eligible source record, so they do not accept the optional
-`BATCH` clause. `SHOW CREATE EMITTER` preserves both request expressions and the explicit body
-selection.
+absent request body and permits `WHERE` but no `INHERIT`, `SET` or `VALUES`. An HTTP emitter's
+records write no header of their own, so `write_header` is refused with
+`HTTP REQUEST emitters do not support write_header`. HTTP emitters publish one request per eligible
+source record, so they do not accept the optional `BATCH` clause. `SHOW CREATE EMITTER` preserves
+the request head and the explicit body selection.
 
-For example, the first emitter below sends each record of `outgoing` with its own method, path and
-tenant header and a JSON body of two of its fields, and the second deletes without a body.
-`api.example.com` stands for an endpoint the operator has already provisioned.
+For example, the first emitter below sends every record of `outgoing` as the same `POST` with two
+declared headers and a JSON body of two of its fields, and the second sends a bodyless `POST` for
+each record of one tenant. `api.example.com` stands for an endpoint the operator has already
+provisioned.
 
 ```plexus
 CREATE HTTP CLIENT api CONFIG {
   'endpoint' = 'https://api.example.com',
-  'timeout_ms' = 5000
+  'timeout_ms' = 5000,
+  'secret.api_token' = 'Bearer example-token'
 };
 
 CREATE HTTP REQUEST EMITTER deliver_event
   FROM outgoing
   ATTACHED
   TO api
-    METHOD input.request_method
-    PATH input.request_path
+    METHOD 'POST'
+    PATH '/v1/events?source=nervix'
+    HEADERS {
+      'content-type' = 'application/json',
+      'authorization' = CLIENT SECRET 'secret.api_token'
+    }
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING event_body_codec
   INHERIT event_id, payload
-  INVOKE write_header('Content-Type', 'application/json'),
-         write_header('X-Tenant', input.tenant),
-         write_header('Idempotency-Key', input.event_id)
   FLUSH EACH 100ms MAX BATCH SIZE 1MiB
   ON GENERAL ERROR LOG;
 
-CREATE HTTP REQUEST EMITTER delete_event
-  FROM outgoing WHERE input.request_method = 'DELETE'
+CREATE HTTP REQUEST EMITTER notify_north
+  FROM outgoing WHERE input.tenant = 'north'
   TO api
-    METHOD 'DELETE'
-    PATH input.request_path
+    METHOD 'POST'
+    PATH '/v1/tenants/north/notifications'
+    HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
     MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
     WITHOUT BODY
-  INVOKE write_header('Idempotency-Key', input.event_id)
   FLUSH IMMEDIATE
   ON GENERAL ERROR LOG;
 ```
+
+Which request a record causes depends on the emitters whose filters keep it, never on a value of
+the record: requests to another path come from another emitter with its own `WHERE` and `PATH`.
 
 #### HTTP requests
 
 An HTTP emitter sends one request for each eligible record. For each batch it admits, it resolves
 its materialized dependencies once and uses one execution snapshot, and every expression below
 reads that snapshot. Each record then passes, in order: its source `WHERE`; construction and
-finalization of its codec record; route `WHERE`; `METHOD`; `PATH`; and each `write_header`
-invocation as it is written. A record that route `WHERE` filters evaluates no request field and
-sends nothing, even when one of its request fields would fail.
+finalization of its codec record; and route `WHERE`. A record that route `WHERE` filters sends
+nothing.
 
-The first request field that fails rejects its record through the error arms before any part of
-its request is sent. A failed expression keeps its `evaluation` class; a value that is not a valid
-request field has the class `validation`. A method or path failure has the operation `publish` and
-names the request field, `method` or `path`, beside the fields its expression reads. A header write
-failure has the operation `invoke` and the zero-based position of its invocation. A record whose
-body the codec cannot encode when a flush releases it is rejected the same way with the operation
-`encode`. The message never quotes a method, target or header value. The error handler of every
-such rejection, and of any later rejection, failed publish or give-up of an admitted request, reads
+A record whose body the codec cannot encode when a flush releases it is rejected through the error
+arms with the operation `encode`, before any part of its request is sent. The error handler of
+that rejection, and of any later rejection, failed publish or give-up of an admitted request, reads
 the original input and the materialized state its batch was admitted with; with a codec it also
 reads the attempted record as `partial_output`.
 
-The method keeps its spelling. The request goes to exactly the normalized target: encoded
-separators such as `%2F`, repeated query parameters, a literal `+`, and the empty query of a
-trailing `?` stay as they are. Header names compare without ASCII case and a later write replaces an
-earlier value, so the request carries each name once, in lowercase and in ascending order of name;
-an empty string is sent as an empty value. Two writes whose names are string literals naming the
-same field, such as `write_header('X-Tenant', …)` and `write_header('x-tenant', …)`, are refused when
-the statement is validated, because the earlier one could never be sent; a name an expression
-computes is replaced at run time. An invalid or reserved write rejects its record even when a later
-write would replace it, and the publication's captured committed field-count and byte caps apply after every replacement. The body is exactly the bytes the codec produced, with no wrapper, array,
-newline, form encoding or compression added; Nervix adds no `Content-Type`, and a declared
-`Content-Encoding` does not transform the bytes. `WITHOUT BODY` sends zero content bytes.
+The request goes to exactly the normalized target: encoded separators such as `%2F`, repeated
+query parameters, a literal `+`, and the empty query of a trailing `?` stay as they are. It carries
+each declared header once; header-name casing and order on the wire are not guaranteed. The body
+is exactly the bytes
+the codec produced, with no wrapper, array, newline, form encoding or compression added; Nervix
+adds no `Content-Type`, and a declared `Content-Encoding` does not transform the bytes.
+`WITHOUT BODY` sends zero content bytes.
 
-A prepared request, with its method, target, headers and body, is kept until the endpoint answers
-for it, so every retry resends it byte for byte: neither the request expressions nor the codec run
-again, including volatile calls such as `uuid_v4()`. Retained bodies occupy node memory, which
-memory pressure accounts for, until their requests complete.
+A prepared request is kept until the endpoint answers for it, so every retry resends its body byte
+for byte with the emitter's head: the codec does not run again, and a volatile call the
+construction makes, such as `uuid_v4()`, keeps its value. Retained bodies occupy node memory,
+which memory pressure accounts for, until their requests complete.
 
 One active emitter execution has at most one request awaiting final response headers, across all
 source relays and branches it serves. It sends the requests a flush releases in publication order.
@@ -801,9 +810,9 @@ Over HTTP/1.1 the transport writes `Host` and `Connection: close`, and over HTTP
 authority as `:authority`. The request declares `Content-Length`: the body's length when a body
 exists, and `0` for a `POST`, `PUT` or `PATCH` declared `WITHOUT BODY`, as servers that require
 a length expect; any other method declared `WITHOUT BODY` carries no `Content-Length`. It adds
-`Accept: */*` only when the application did not write `Accept`. It adds no `Accept-Encoding` or
-`Content-Type`. The application may write `Accept`, `Content-Type`, `Authorization`, and `Cookie`
-with `write_header`. Response cookies are
+`Accept: */*` only when the statement declares no `Accept`. It adds no `Accept-Encoding` or
+`Content-Type`. The statement may declare `Accept`, `Content-Type`, `Authorization`, and `Cookie`
+in `HEADERS`. Response cookies are
 not retained; an authentication challenge sends no additional request. There is no library retry:
 every repeat is a separate emitter attempt under its declared policy, and a redirect is followed
 only as [HTTP client transport](#http-client-transport) describes.
@@ -823,8 +832,8 @@ headers are also infrastructure failures, and so are a declared proxy that canno
 tunnel the proxy refuses. Other `300`–`499` statuses and `101` reject only their record through
 the error arms; later records proceed once the arms resolved it. A redirect the client does
 not follow is such a status, `304` is not delivery, and `409` never implies an earlier delivery.
-Rejection diagnostics include the numeric status but no evaluated URL, header value, request body
-or response body.
+Rejection diagnostics include the numeric status but no target, header value, request body or
+response body.
 
 #### HTTP client transport
 
@@ -912,26 +921,27 @@ An endpoint can apply a request whose outcome Nervix never learns: the response 
 connection fails, or the attempt times out after the endpoint acted. The retry then sends the same
 request again, so the endpoint can receive it twice. Nervix generates no idempotency key and does
 not interpret an endpoint's deduplication protocol. An endpoint that must recognize duplicates
-should receive a stable key taken from the record, such as
-`write_header('Idempotency-Key', input.event_id)`. A value generated during evaluation, such as
-`uuid_v4()`, stays the same across these retries but not across an upstream redelivery.
+should receive a stable key taken from the record in the body, such as an `event_id` field the
+codec writes. A value generated during evaluation, such as `uuid_v4()`, stays the same across these
+retries but not across an upstream redelivery.
 
-`ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, mode and body selection.
-`SET CLIENT` changes the referenced client, `SET METHOD` and `SET PATH` change what each request
-names, `SET MODE` changes the retry policy, and `SET ENCODE USING` selects a codec body. `DROP ENCODE` is invalid for HTTP; use a complete `SET TO <client> METHOD ...
-WITHOUT BODY` replacement. The retained construction and error scopes must be valid for the new
-selection.
+`ALTER HTTP REQUEST EMITTER ... SET TO` restates the complete method, path, headers, mode and body
+selection. `SET CLIENT` changes the referenced client, `SET METHOD`, `SET PATH`, `SET HEADERS` and
+`DROP HEADERS` change the head of every request, `SET MODE` changes the retry policy, and
+`SET ENCODE USING` selects a codec body. `ALTER` checks each change as `CREATE` checks the head.
+`DROP ENCODE` is invalid for HTTP; use a complete `SET TO <client> METHOD ... WITHOUT BODY`
+replacement. The retained construction and error scopes must be valid for the new selection.
 
-Changing the HTTP emitter, method, path, client reference, body selection, or publishing mode uses
-`ENTITY_PAUSE`. The emitter drains every admitted request with the client and request fields that
-prepared it before the replacement starts. If that drain fails, the change fails and the old
+Changing the HTTP emitter, method, path, headers, client reference, body selection, or publishing
+mode uses `ENTITY_PAUSE`. The emitter drains every admitted request with the client and request
+head that prepared it before the replacement starts. If that drain fails, the change fails and the old
 definition remains active; an unanswered request is never sent to the proposed destination.
 Changing only `FLUSH` is `DYNAMIC`, while adding or removing a source relay uses `DOMAIN_PAUSE`.
 Changing the `CLIENT` definition itself follows the domain-pause configuration lifecycle.
 
 `ALTER` retains construction and error clauses when a replacement omits construction, so a body-mode
-change must remain valid with them. A complete `SET TO` body may replace construction and header
-invocations along with the destination. The complete candidate is
+change must remain valid with them. A complete `SET TO` body may replace construction along with
+the destination. The complete candidate is
 validated before the transaction commits and has the same effective drain obligation as an
 `ALTER` replacement. A destination that remains unavailable can prevent that drain. The operator
 can repair it, or `STOP` the domain, change the emitter while stopped, and `START` again. A graceful
@@ -950,15 +960,16 @@ its declared confirmations and retries for error visibility and backpressure.
 
 #### HTTP inspection and metrics
 
-`SHOW CREATE EMITTER` and canonical formatting render the method and path expressions, the header
-invocations and the construction in canonical Plexus, with the explicit body selection. A configured
-expression is rendered as Plexus under the ordinary sensitivity rules, so an explicitly leaked field
-appears as its `leak_sensitive(...)` call and never as a value. `DESCRIBE EMITTER`
-reports the request contract of the `deliver_event` example above in these lines:
+`SHOW CREATE EMITTER` and canonical formatting render the method, the path, the declared headers and
+the construction in canonical Plexus, with the explicit body selection; a client secret appears as
+its `CLIENT SECRET` reference and never as its value. A configured expression is rendered as Plexus
+under the ordinary sensitivity rules, so an explicitly leaked field appears as its
+`leak_sensitive(...)` call and never as a value. `DESCRIBE EMITTER` reports the request contract of
+the `deliver_event` example above in these lines:
 
 ```text
 to: HTTP REQUEST api
-options: METHOD input.request_method PATH input.request_path
+options: METHOD 'POST' PATH '/v1/events?source=nervix' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
 mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
 quiesce: none
 envelope: none
@@ -972,7 +983,6 @@ body: codec
 ```
 
 `body` reads `codec` for `ENCODE USING`, and `without body`, with `codec: none`, for `WITHOUT BODY`.
-Header invocations appear in `SHOW CREATE EMITTER` rather than in `DESCRIBE`.
 
 While a request is pending after a failed attempt — waiting out its backoff or `Retry-After`,
 or sent again and not yet answered — `DESCRIBE EMITTER` reports that failure on its
@@ -991,22 +1001,19 @@ or response-header failure keeps the cause beneath it, such as the resolver's
 response: a retryable failure stays pending and keeps attached acknowledgements alive, and a
 refusal follows the error arms, even with `ON GENERAL ERROR IGNORE`.
 
-A record's message error names the operation that rejected it and where applicable the request
-field or invocation: `publish` with the field `method` or `path`, `invoke` with the zero-based
-position of the header write, `encode` for a body the codec cannot produce, and, for a refused
-request, the operation `publish` and a message carrying the numeric status, such as
-`HTTP endpoint answered with status 404`, with the class `destination_limit` for `413 Content Too
-Large`, which refuses a request larger than the endpoint takes, and `refused` for every other
-status. Message errors, emitter status, runtime events,
-logs and metric labels never carry an evaluated target, a header value, a credential, a request body
-or a response body.
+A record's message error names the operation that rejected it: `encode` for a body the codec cannot
+produce, and, for a refused request, the operation `publish` and a message carrying the numeric
+status, such as `HTTP endpoint answered with status 404`, with the class `destination_limit` for
+`413 Content Too Large`, which refuses a request larger than the endpoint takes, and `refused` for
+every other status. Message errors, emitter status, runtime events, logs and metric labels never
+carry the target, a header value, a credential, a request body or a response body.
 
 The emitter's `sent` counters count each record once, when its request is delivered, however many
 attempts that took, and never a record the endpoint refused. `messages_total` counts delivered
 records, not attempts. `bytes_total` counts a codec body's record with the ordinary emitter payload
 accounting, the logical Arrow data of the finalized record, while a request without a body adds
-no payload bytes. A request's method, target and headers and the response add nothing to either
-counter, and the counters carry only the ordinary graph labels, never a request value.
+no payload bytes. The request head and the response add nothing to either counter, and the
+counters carry only the ordinary graph labels, never a request value.
 
 The `destination:` section of `DESCRIBE EMITTER` separately reports host publish and commit
 attempts and their elapsed wall durations. Retried host attempts each count once, while the
@@ -1231,8 +1238,11 @@ framing, so such a message is written and refused afterwards. In `MODE ACK` the 
 every member the same way, as `destination_limit` with the broker's reason and its server error
 `NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
 Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
-tells it from the broker's other `NotAllowedError` refusals, such as a delivery delay beyond what
-its namespace allows, which stay `refused`, by the reason Pulsar's broker gives it. In `MODE NO ACK`
+tells it from the broker's other `NotAllowedError` refusals by the reason Pulsar's broker gives it.
+A delivery delay beyond what the namespace or topic allows rejects its record as `refused`. A
+`NotAllowedError` with a reason the emitter's outcomes do not name, such as a shadow topic's refusal
+of every message sent to it, says nothing about the record: the emitter keeps it, shows the refusal
+as its transient error and sends it again on its `RETRY POLICY`. In `MODE NO ACK`
 the message was already delivered when the producer accepted it, so the refusal is reported at
 finish through the emitter's typed failure, after that earlier completion.
 
@@ -1271,7 +1281,7 @@ destination schema changes.
 | Emitter | One write | `MAX SIZE` measures |
 | --- | --- | --- |
 | ClickHouse | One `INSERT INTO <table> FORMAT JSONEachRow` request | The request body, one JSON line and newline per row, before the driver compresses it with LZ4 |
-| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement binding one text array per mapped column, after the table, its mapped columns and their types, which the statement checks | The statement text, the table's name, and the mapped columns' names, their types and every bound array as the extended-query protocol encodes each array: a 20-byte array header, then a four-byte length and the element's text for each element |
+| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement with native typed arrays and the table's column-type check | The statement text and the encoded parameters. These include the table name, mapped column names and types, values, and the slice bounds and strides used to reconstruct list values. Each parameter array includes its 20-byte header and a four-byte length per element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
 | MongoDB | One unordered `insert_many`, or one unordered bulk write of upserts under `ON CONFLICT` | Each inserted document as the driver writes it, with the `_id` it adds to a document that has none, or each upsert's filter and update documents |
 
@@ -1409,8 +1419,8 @@ The other operations change one part of the stored emitter and keep the rest of 
   `SET FIFO GROUP tenant`, `SET SEND BATCH`, `SET METHOD 'PUT'`, `SET ROUTING KEY input.region`,
   `SET ON CONFLICT ('id') DO UPDATE`, `SET NAMESPACE 'Analytics.Events'`, `SET COMMIT EACH 1m MAX
   SIZE 512MiB`, `SET ATTRIBUTES { … }` or `SET METRIC '…' UNIT '…' GAUGE`. `DROP <option>` removes
-  an optional option, such as `DROP FIFO GROUP`, `DROP PLATFORM`, `DROP ON CONFLICT` or
-  `DROP SCOPE`. Dropping an option the stored body does not write is refused, for example with
+  an optional option, such as `DROP FIFO GROUP`, `DROP PLATFORM`, `DROP HEADERS`,
+  `DROP ON CONFLICT` or `DROP SCOPE`. Dropping an option the stored body does not write is refused, for example with
   `the stored SQS QUEUE emitter writes no FIFO GROUP, so there is no FIFO GROUP to drop`, and a
   required option has no `DROP`. An `ON CONFLICT` clause is checked against the stored `VALUES`
   mapping as the body that writes both would be.
@@ -1540,7 +1550,7 @@ the row does not retry. A null is stored as the null it is.
 
 | Store | Values it refuses |
 | --- | --- |
-| `POSTGRES TABLE` | A NaN or infinite element of an `ARRAY` or `VEC`, which JSON cannot carry |
+| `POSTGRES TABLE` | A `U64` above `i64::MAX`, a `DATETIME` finer than whole microseconds, or a list that the destination cannot hold as a PostgreSQL array |
 | `MYSQL TABLE` | A NaN or infinite float, at the top level or as a list element |
 | `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
 | `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
@@ -1565,7 +1575,6 @@ Each emitter that writes transport headers declares a
 <!-- connector-matrix:emit-headers:start -->
 | Emitter | Header model | What a record's `write_header` calls become |
 | --- | --- | --- |
-| `HTTP REQUEST` | `sorted_by_name`, lowercase names | one value per name, the last one written for it; names in ascending byte order; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | `KAFKA TOPIC` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `PULSAR TOPIC` | `last_wins`, exact names | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included |
 | `RABBITMQ QUEUE` | `sorted_by_name`, exact names | one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
@@ -1575,7 +1584,7 @@ Each emitter that writes transport headers declares a
 | `NATS STREAM` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `SQS QUEUE` | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
 
-`CLIENT CONSUMER`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` write no transport headers and refuse `write_header`.
+`CLIENT CONSUMER`, `HTTP REQUEST`, `REDIS PUBSUB`, `ZEROMQ PUSH`, `SENTRY EVENT`, `SYSLOG COLLECTOR`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `CLICKHOUSE TABLE`, `POSTGRES TABLE`, `MYSQL TABLE`, `MONGODB COLLECTION`, `ICEBERG TABLE` refuse `write_header`: their records write no headers of their own.
 <!-- connector-matrix:emit-headers:end -->
 
 Where an emitter keeps one value per name, a second `write_header` whose name is a string literal equal,
@@ -2040,6 +2049,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`NotAllowedError with text containing Exceed maximum message size`: record rejection<br>`NotAllowedError with text containing Exceeds max allowed delivery delay`: record rejection<br>`maxMessageSize exceeded`: record rejection |
 | Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its connection: driver default, 100 messages; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
 | Driver limits | Messages above the broker's announced maximum are rejected. |
@@ -2050,8 +2060,12 @@ See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md
 
 The emitter uses the same [Pulsar topic names](ingestors.md#pulsar-topic-names) as the ingestor:
 short names use the client's namespace and fully qualified persistent or non-persistent names are
-sent as written. Provision the output topic before starting the emitter. `SUBSCRIPTION` and
-`TYPE` configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
+sent as written. Nervix creates no topic: a broker whose namespace creates topics creates the output
+topic when the emitter's producer first registers on it, which is Pulsar's default. On a broker
+whose namespace creates none, the emitter shows `misconfigured: topic
+'persistent://public/orders/events' does not exist`, keeps its records, and registers again at its
+`RETRY POLICY`'s maximum delay until an operator creates the topic. `SUBSCRIPTION` and `TYPE`
+configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
 clause follows its input list, as every emitter's does; see [emitter instances](#emitter-instances).
 
 `ACK` waits for each broker receipt, for up to `ACK TIMEOUT` after that record's hand-over. The
@@ -2140,9 +2154,14 @@ as and what each TLS key relaxes, and `CREATE PULSAR CLIENT` refuses the five TL
 `pulsar://...` address and a `namespace` that is not exactly a tenant and a namespace.
 
 The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry
-on the emitter's `RETRY POLICY`. An emitter whose client cannot connect shows why as its transient
-error, as in `the PULSAR broker refused the connection with AuthenticationError: ...`, and opens
-again on that policy.
+on the emitter's `RETRY POLICY`. A credential the broker refuses, and a role it does not authorize
+for the topic, are the emitter's setup: it shows them as `misconfigured:` with the broker's answer,
+as in `the PULSAR broker refused the connection with AuthenticationError: ...` or `access to topic
+'persistent://public/default/orders' was refused: the PULSAR broker answered AuthorizationError:
+...`, and opens again at that policy's maximum delay until an operator repairs them. An emitter
+whose client cannot connect for another reason shows why as its transient error and opens again on
+that policy. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-emit) list every broker
+answer the emitter takes as its setup's or as a record's rejection.
 
 An emitter instance opens one producer and keeps it. After a broker restart, a lost connection, or a
 broker that closed the producer to unload or move its topic, the emitter registers the same producer
@@ -2152,6 +2171,13 @@ topic at its `maxProducers`, the emitter keeps its records in either mode, shows
 transient error and tries again on its `RETRY POLICY`. A record on its way when the connection or the
 producer ended has an unknown outcome: `ACK` sends it again, and `NO ACK` acknowledged it when the
 producer took it.
+
+A connection can also stall without ending, so that a record's receipt misses its `ACK TIMEOUT`,
+or its operation timeout under `NO ACK`. The driver then stops using that connection and ends it
+when the producer next registers, instead of asking it to close the producer and waiting there for
+an answer that does not come. The broker lets go of a producer once it sees its connection end.
+Until then it refuses the producer on a new connection, which the emitter shows as its transient
+error and tries again on its `RETRY POLICY`.
 
 ### RabbitMQ
 
@@ -3002,9 +3028,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | bytes queued for a peer: unbounded |
+| Buffers | bytes queued for a peer: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
@@ -3036,6 +3062,18 @@ configured resolver; see [Name Resolution](name-resolution.md#residual-resolutio
 Each publish sends one payload frame, including when `BATCH` packs several records into one
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
+
+A PUSH socket reads nothing from its peers but their ZMTP handshake. Every `ZEROMQ` client sets
+`max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
+its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
+[Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
+that length before it reserves any room for the frame. A peer whose handshake announces more loses
+its connection: a bound socket keeps serving its other peers, and in connect mode the connect fails
+with the driver's refusal, which `DESCRIBE EMITTER` shows as the transient error `failed to connect
+the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> bytes exceeds the
+maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
+`READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
+same client needs also admits every ordinary peer.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
 refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
@@ -3518,9 +3556,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | LOGS `time`: DATETIME; required; not before the Unix epoch<br>LOGS `severity_text`: STRING; optional; no additional value constraint<br>LOGS `severity_number`: I32; optional; 0..=24<br>LOGS `body`: STRING; required; no additional value constraint<br>LOGS `trace_id`: STRING; optional; 32 hexadecimal characters; not all zero<br>LOGS `span_id`: STRING; optional; 16 hexadecimal characters; not all zero |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3568,9 +3606,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | TRACES `trace_id`: STRING; required; 32 hexadecimal characters; not all zero<br>TRACES `span_id`: STRING; required; 16 hexadecimal characters; not all zero<br>TRACES `parent_span_id`: STRING; optional; 16 hexadecimal characters; not all zero<br>TRACES `name`: STRING; required; no additional value constraint<br>TRACES `kind`: STRING; optional; SERVER, CLIENT, INTERNAL, PRODUCER or CONSUMER; case-sensitive<br>TRACES `start_time`: DATETIME; required; not before the Unix epoch<br>TRACES `end_time`: DATETIME; required; not before the Unix epoch<br>TRACES `status_code`: STRING; optional; OK, ERROR or UNSET; case-sensitive<br>TRACES `status_message`: STRING; optional; no additional value constraint |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3619,9 +3657,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | GAUGE / SUM `time`: DATETIME; required; not before the Unix epoch<br>GAUGE / SUM `start_time`: DATETIME; required for DELTA; optional otherwise; not before the Unix epoch<br>GAUGE / SUM `value`: an integer-family, F32, or F64 value; required; integer values must fit I64; floating-point values use OTLP as_double<br>HISTOGRAM `time`: DATETIME; required; not before the Unix epoch<br>HISTOGRAM `start_time`: DATETIME; required for DELTA; optional otherwise; not before the Unix epoch<br>HISTOGRAM `count`: U64; required; the complete U64 range<br>HISTOGRAM `sum`: F32 or F64; optional; no additional value constraint<br>HISTOGRAM `bucket_counts`: a U64 ARRAY or VEC; required; no NULL elements; length equals explicit_bounds length plus one<br>HISTOGRAM `explicit_bounds`: an F32 or F64 ARRAY or VEC; required; no NULL elements<br>HISTOGRAM `min`: F32 or F64; optional; no additional value constraint<br>HISTOGRAM `max`: F32 or F64; optional; no additional value constraint |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3770,9 +3808,9 @@ the Arrow batch.
 
 Nervix prepares each Export request once. It stamps log `observed_time_unix_nano` from the node's
 actual UTC clock when it prepares the request, and keeps the request's exact protobuf bytes, and
-the records they carry, until the receiver answers for it. A request whose outcome Nervix did not
-learn — the connection closed before the answer, the request timed out, or the receiver asked for a
-retry — is sent again with the same bytes: the same records in the same order, the same resource,
+the records they carry, until the receiver answers for it or Nervix cannot read its response. A
+request whose outcome Nervix did not learn because its connection closed, it timed out, or the
+receiver asked for a retry is sent again with the same bytes: the same records in the same order, the same resource,
 scope and observed timestamps, compressed the same way. The retry follows the requests the receiver
 already answered, never sends them again, and never regroups the kept records with records that
 arrived later. A receiver therefore sees a duplicate only as a repeat of a request it may already
@@ -3786,6 +3824,7 @@ many records the request contains.
 | Receiver answer or connection result | What happens to the records |
 | --- | --- |
 | Connection failure, timeout, lost response, HTTP `429` or `5xx`, or gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS` | Nervix retries the request with backpressure. HTTP `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. |
+| The collector accepted a gRPC Export request but its response exceeds Nervix's 4 MiB receive limit, including after decompression | Nervix cannot tell whether the collector saved the records. It reports each record as `unavailable` from `publish`, without a collector status code, and does not send that request again. Later requests can still be sent. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, one record | The record follows the error arms as a `refused` error of the `publish` operation. `error.external_code` holds the status. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, several records | Nervix sends each record again on its own, immediately and ahead of later requests. Each request keeps the original resource, scope and observed timestamp. The receiver's answer to each separate request determines what happens to that record. |
 | HTTP `413 Payload Too Large`, one record | Nervix rejects the record as `destination_limit` with `error.external_code` set to `413`. |
@@ -3795,7 +3834,8 @@ many records the request contains.
 For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Each retry
 waits the retry policy's `MAX` until the receiver accepts the request or `GIVE UP AFTER` passes.
 An oversized request reported by gRPC as `RESOURCE_EXHAUSTED` follows the retry rule in the first
-row.
+row. A collector's `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status remains a collector answer; the
+local response-size failure is never treated as either status.
 
 An OTLP `partial_success` response can include records the receiver already accepted. Nervix
 acknowledges the whole request and logs a warning. Records the receiver rejected in that response
@@ -4077,32 +4117,32 @@ table's lookup name that same relation. A one-part name resolves through the con
 column and is sent as one quoted identifier with its case kept: the key `createdAt` writes the
 column `"createdAt"`, and a dot in a key belongs to the column's name.
 
-Each mapped value is bound as text, in the one text array its column binds, and the statement casts
-it to the column's declared type:
+An insert binds scalar values and list elements with their native types.
 
-| Plexus type | Bound text |
+| Plexus type | PostgreSQL parameter type |
 | --- | --- |
-| `BOOL` | `true` or `false` |
-| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Decimal integer text, through the full `U64` range |
-| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; NaN, `+Inf` and `-Inf` bind as `NaN`, `Infinity` and `-Infinity` |
-| `STRING` | The UTF-8 text |
-| `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
-| `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
-| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64; a NaN or infinite element, which JSON cannot carry, refuses its row |
+| `BOOL` | `boolean` |
+| `I8`, `U8`, `I16` | `smallint` |
+| `U16`, `I32` | `integer` |
+| `U32`, `I64`, `U64` | `bigint`. A `U64` above the signed 64-bit maximum rejects its row |
+| `F32`, `F64` | `real` and `double precision` respectively, including NaN and infinities |
+| `STRING` | `text` |
+| `BYTES` | `bytea` |
+| `DATETIME` | `timestamptz`. An instant finer than a whole microsecond rejects its row |
+| `DURATION` | Refused at `CREATE` or `ALTER`, including as a list element |
 
-A typed null binds as a `NULL` element. A `real` or `double precision` column stores NaN and the
-infinities as they are; a column of another type reads the words as its own type would. A mapping without a supported concrete column type is refused at `CREATE` and
-`ALTER`; an untyped `NULL` cannot infer one.
+Give every `ARRAY` or `VEC` mapping a PostgreSQL array column. For example, a `VEC<BYTES>` maps
+to `bytea[]` and each element preserves its original octets. A nested list can have up to six
+dimensions. Its sublists must have equal lengths at each level. A null list, an empty outer list
+and a null scalar element each keep their own meaning. Null or empty *inner* lists cannot be
+represented, so they reject their rows. A list mapped to a JSON or text column also rejects its
+row and names that column. The same integer and timestamp limits apply to values at every depth.
 
-The cast names the column's type without its modifiers, and storing the cast value applies them as
-any insert does: a `varchar(n)` column refuses longer text, and a `numeric(p, s)` column rounds to
-its scale. A timestamp column keeps at most microseconds, so a `DATETIME`'s nanoseconds are rounded
-to the nearest microsecond; a `timestamp with time zone` column stores the instant, and a
-`timestamp` column stores its UTC wall-clock time. An `ARRAY` or `VEC` value is JSON text, which a
-`json`, `jsonb` or `text` column reads; a native Postgres array column, such as `integer[]`, refuses
-it as a malformed array literal. A value the column cannot read from its text, such as `U64` above a
-`bigint`'s range or `true` for an `integer` column, is a row Postgres rejects.
+The insert casts its bound values using the column types reported by PostgreSQL. The database then
+applies the column's constraints and modifiers. For example, `varchar(n)` can reject longer text
+and `numeric(p, s)` sets the stored scale. A scalar `timestamp without time zone` column receives
+a `DATETIME` as its UTC wall-clock time. A mapping needs a concrete supported Plexus type at
+`CREATE` and `ALTER`. An untyped `NULL` cannot infer one.
 
 Postgres emitters may include an insert conflict policy after `VALUES`:
 
@@ -4144,8 +4184,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
-| VALUES held at the top level | `BOOL`: text true or false; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: decimal integer text, through the full U64 range; every value<br>`F32`: the shortest decimal text that reads back as the same value, widened to F64 first; NaN, Infinity or -Infinity for a non-finite value; every value<br>`F64`: the shortest decimal text that reads back as the same value; NaN, Infinity or -Infinity for a non-finite value; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea hex text: \x, then two hex digits per octet; every value<br>`DATETIME`: RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
-| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
+| VALUES held in a list (native PostgreSQL array) | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
 
 See the [POSTGRES TABLE capability and mirror reference](connector-capabilities.md#postgres-table-emit).
 <!-- connector-matrix:emit-postgres-table:end -->
@@ -5317,7 +5357,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Syslog COLLECTOR | Retry after a connection or write failure, including a partial frame write or timeout; lost upstream ACK or attached sibling failure can repeat an accepted frame | Local socket acceptance and flush do not establish remote receipt or durable storage; UDP can lose datagrams | None |
 | Sentry | Retry after an ambiguous HTTP result, which sends the same envelope and `event_id` again; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; an accepted event can still be subject to Sentry service policy | None |
 | OTEL | Retry after an ambiguous Export result, which resends the same request bytes; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; `partial_success` acknowledges the whole request, so receiver-rejected records in that response are lost | None |
-| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the emitter writes with `write_header` |
+| HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the codec writes into the body |
 | ClickHouse | `ON LOST IN FLIGHT RESEND` can repeat rows after an insert starts uploading and loses its result. A lost upstream ACK or attached sibling failure can also lead to a retry. | `ASSUME DELIVERED` acknowledges rows ClickHouse may have missed. `FAIL` sends uncertain rows to the error arms. Detached relay acceptance can precede a later delivery failure. | None |
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
