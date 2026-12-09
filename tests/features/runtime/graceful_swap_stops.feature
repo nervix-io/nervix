@@ -274,6 +274,13 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       {"event_id":"g-2","tenant":"beta","content":"c-g-2"}
       """
+    # The endpoint answers a post before its row reaches the state, so the change starts only once
+    # the state holds both rows: every generator a failed swap puts back then samples both.
+    Then within "30s" node "{{dedup_owner}}" eventually reports materialized state for relay "swap_state" containing
+      """
+      {"branch":{"tenant":"acme"},"fields":{"event_id":"g-1","tenant":"acme","content":"c-g-1"}}
+      {"branch":{"tenant":"beta"},"fields":{"event_id":"g-2","tenant":"beta","content":"c-g-2"}}
+      """
     # Each failed swap puts the previous generator back; its task starts again and samples both
     # branches at once, and the rows rest in its one-hour flush until the next swap stops it. The
     # replacement marks the rows it generates and sends them at once, so they stay apart from the
@@ -293,11 +300,17 @@ Feature: A change stops the parts it replaces without cutting what they hold
       COMMIT;
       """
     Then the background Plexus execution fails with "injected entity-level schedule apply failure"
-    When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
-    Then within "60s" the relay subscription receives payloads
+    # A failed swap stops the generator the previous failed swap put back, before it holds any
+    # relay, and the generator delivers the rows it sampled as it ends. The fault clears only once
+    # those rows have come out, however late a put-back generator's task got to sample them.
+    And within "60s" the relay subscription receives payloads
       """
       "content":"c-g-1"
       "content":"c-g-2"
+      """
+    When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
+    Then within "60s" the relay subscription receives payloads
+      """
       "content":"replaced","event_id":"g-1"
       "content":"replaced","event_id":"g-2"
       """
