@@ -263,6 +263,7 @@ mod listener_bounds;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod mongodb_lookup_log;
 mod mongodb_pool;
 mod mqtt_fixtures;
 mod mqtt_properties;
@@ -712,6 +713,8 @@ struct ScenarioWorld {
     /// Independent MySQL sessions holding the table locks of this scenario's pool contention.
     mysql_table_locks: BTreeMap<String, mysql_isolation::HeldTableLock>,
     mongodb_collection: Option<PreparedMongoDbCollection>,
+    /// The lookups of the scenario's collection, followed from its start marker on.
+    mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
     domain: String,
     test_id: String,
@@ -1442,6 +1445,52 @@ async fn given_kafka_is_running(world: &mut ScenarioWorld) {
         .await
         .expect("Kafka test container should start");
     refresh_dependency_configuration(world);
+}
+
+/// Starts the token server whose tokens the broker's OAUTHBEARER listener accepts, and names its
+/// token endpoint `{{kafka_token_url}}`, its token endpoint that refuses without a reason
+/// `{{kafka_unexplained_token_url}}`, and the scope of an accepted token `{{kafka_token_scope}}`.
+#[given("the Kafka token server is running")]
+async fn given_the_kafka_token_server_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_kafka_token_server(&world.test_id)
+        .await
+        .expect("the Kafka token server's containers should start");
+    refresh_dependency_configuration(world);
+}
+
+/// Gives a user a SCRAM-SHA-512 credential on the suite's broker, as an operator does before a
+/// client signs in as that user on `{{kafka_scram_addr}}`.
+#[given(expr = "Kafka SCRAM user {string} exists with password {string}")]
+async fn given_kafka_scram_user_exists(world: &mut ScenarioWorld, user: String, password: String) {
+    let user = expand_placeholders(world, &user);
+    let password = expand_placeholders(world, &password);
+    world
+        .dependencies
+        .create_kafka_scram_user(&user, &password)
+        .await
+        .expect("the Kafka broker should give the user a SCRAM credential");
+}
+
+/// Registers a client with the token server, as an operator registers a confidential client, so
+/// that its token endpoints issue it a token for its secret and refuse any other secret. Admitted
+/// while a client already runs, it lets that client sign in at its next token request.
+#[given(expr = "the Kafka token server admits client {string} with secret {string}")]
+#[when(expr = "the Kafka token server admits client {string} with secret {string}")]
+async fn given_the_kafka_token_server_admits_client(
+    world: &mut ScenarioWorld,
+    client: String,
+    secret: String,
+) {
+    let client = expand_placeholders(world, &client);
+    let secret = expand_placeholders(world, &secret);
+    world
+        .dependencies
+        .admit_kafka_token_client(&client, &secret)
+        .await
+        .expect("the Kafka token server should admit the client");
 }
 
 #[given("Pulsar is running")]
@@ -32666,25 +32715,32 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
     collection: String,
 ) {
     let prepared = prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+    assert!(
+        prepared.name.starts_with("batch_mongodb_"),
+        "the profiled collection {} must belong to the batch_mongodb_ family the filter names",
+        prepared.name
+    );
     let client = prepared.client(world.dependencies.endpoints()).await;
+    // The filter profiles and logs only the commands naming a collection of this fixture's
+    // `batch_mongodb_` family, where `slowms: 0` would log every command of every scenario
+    // sharing this server; every scenario using it sets the same filter. The collector still
+    // follows the log from the marker on, since connection lines of other scenarios also fill
+    // the 1,024 lines `getLog` returns.
     client
         .database("nervix")
         .run_command(mongodb_doc! {
             "profile": 2,
-            "slowms": 0,
-            "sampleRate": 1.0,
+            "filter": {
+                "$or": [
+                    { "ns": { "$regex": "^nervix\\.batch_mongodb_" } },
+                    { "command.filter.name": { "$regex": "^batch_mongodb_" } },
+                ],
+            },
         })
         .await
         .expect("failed to enable MongoDB command profiling");
-    client
-        .database("nervix")
-        .run_command(mongodb_doc! {
-            "find": &prepared.name,
-            "limit": 1,
-            "comment": &prepared.name,
-        })
-        .await
-        .assured("the profiler records a marker before the writer starts");
+    world.mongodb_lookup_log =
+        Some(mongodb_lookup_log::Collector::start(client, prepared.name.clone()).await);
 }
 
 #[given(expr = "MongoDB TLS collection {string} exists")]
@@ -39633,49 +39689,13 @@ async fn then_mongodb_recorded_exactly_collection_lookups(
     world: &mut ScenarioWorld,
     expected: u64,
 ) {
-    let prepared = world
-        .mongodb_collection
-        .as_ref()
-        .assured("the scenario prepared a collection and enabled its profiler");
-    let client = prepared.client(world.dependencies.endpoints()).await;
     // MongoDB 8.2 logs these metadata commands in its slow-query log. Its system.profile
     // collection records the inserts, but does not contain the collection lookups.
-    let result = client
-        .database("admin")
-        .run_command(mongodb_doc! { "getLog": "global" })
-        .await
-        .assured("the fixture administrator can read the profiling log");
-    let lines = result
-        .get_array("log")
-        .assured("getLog returns its retained entries");
-    let collection = prepared.name.as_str();
-    let mut marked = false;
-    let mut lookups = 0;
-    for line in lines {
-        let Some(line) = line.as_str() else {
-            continue;
-        };
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let command = &entry["attr"]["command"];
-        if command["find"].as_str() == Some(collection)
-            && command["comment"].as_str() == Some(collection)
-        {
-            marked = true;
-        }
-        if marked
-            && command["listCollections"].as_u64() == Some(1)
-            && command["filter"]["name"].as_str() == Some(collection)
-        {
-            lookups += 1;
-        }
-    }
-    assert!(
-        marked,
-        "the profiling log lost the start marker for {collection}"
-    );
-    assert_eq!(lookups, expected, "lookups of collection {}", prepared.name);
+    let log = world
+        .mongodb_lookup_log
+        .as_ref()
+        .assured("the scenario prepared a collection and follows its lookups");
+    assert_eq!(log.lookups().await, expected, "lookups of the collection");
 }
 
 #[then(expr = "within {string} the Iceberg table {string} contains a row")]

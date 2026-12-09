@@ -67,6 +67,8 @@ Feature: Runtime persistence
       | 3            | 0             |
       | 3            | 1             |
 
+  # With three nodes, the first relay forwards to the reingestor on node-2.
+  # The output relay on node-2 then forwards to the subscription on node-1.
   Scenario Outline: Persisted ingestors and reingestors run their planned routes after a full cluster restart
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -104,17 +106,23 @@ Feature: Runtime persistence
         PARAMETRIZED BY by_restart_sensor
         SET sensor = message.sensor
         FLUSH IMMEDIATE;
+      CREATE PLACEMENT restart_ingress_owner FOR readings REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT restart_sensor_owner FOR sensor_partition, sensor_readings REQUIRE NODES WHERE node.name = '<sensor_node>';
       START;
       """
     When the cluster is restarted
     Then node "node-1" eventually observes a stable leader
-    When these Plexus commands are executed on the leader node
+    When these Plexus commands are executed on node "node-1"
       """
       CREATE SUBSCRIPTION sensor_readings_subscription TO sensor_readings;
       """
-    Then within "10s" repeatedly posting http payload to host "http-{{test_id}}-restart-readings.example.com" path "/readings" yields a relay subscription payload
+    When http payload is posted to host "http-{{test_id}}-restart-readings.example.com" path "/readings"
       """
       {"tenant":"acme","sensor":"warmup","value":11}
+      """
+    Then the relay subscription receives a payload within "10s" after it was published
+      """
+      key={"sensor":"warmup"} payload={"sensor":"warmup","tenant":"acme","value":11}
       """
     When http payload is posted to host "http-{{test_id}}-restart-readings.example.com" path "/readings"
       """
@@ -128,15 +136,15 @@ Feature: Runtime persistence
       """
       {"tenant":"beta","sensor":"kept","value":20}
       """
-    Then within "10s" the relay subscription receives payloads containing all fragments
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"sensor":"kept"} | "tenant":"beta" | "value":20
+      key={"sensor":"kept"} payload={"sensor":"kept","tenant":"beta","value":20}
       """
 
     Examples:
-      | cluster_size | replica_count |
-      | 1            | 0             |
-      | 3            | 0             |
+      | cluster_size | replica_count | sensor_node |
+      | 1            | 0             | node-1      |
+      | 3            | 0             | node-2      |
 
   Scenario Outline: Persisted models reload from the on-disk tables a node flushed them into
     Given a <cluster_size> node nervix cluster is started
