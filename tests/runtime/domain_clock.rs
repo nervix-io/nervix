@@ -989,6 +989,69 @@ async fn due_logical_wait_returns_due_time_and_a_fresh_snapshot() {
     );
 }
 
+/// A held clock reads exactly the instant its check holds it at, whatever the time on the host. A
+/// wait for a later instant ends only when the check holds the clock there, which wakes the waiter
+/// at once. It paces nothing, so an observer and ingestion see an unpaced clock of its generation.
+#[nervix_primitives::test]
+async fn a_held_clock_moves_only_when_its_check_holds_it_at_another_instant() {
+    use futures_util::FutureExt as _;
+
+    let runtime = Runtime::new();
+    let domain_id = domain("held");
+    let mut state = unpaced_domain_state("held");
+    state.start_version = 3;
+    runtime.sync_domains(&BTreeMap::from([(domain_id.clone(), state)]));
+    let lifecycle = runtime
+        .domain_clock_lifecycle(&domain_id)
+        .assured("the synchronized domain owns its clock");
+    let observer = runtime
+        .observe_domain_clock(&domain_id)
+        .assured("the synchronized domain is observable");
+    let held = lifecycle
+        .execution_snapshot()
+        .assured("the fixture installs an unpaced clock")
+        .now();
+    lifecycle.hold(held);
+    let bound = lifecycle
+        .bind()
+        .assured("holding the clock keeps its generation installed");
+
+    assert_eq!(bound.snapshot().assured("a held clock reads").now(), held);
+    assert_eq!(
+        observer.current(),
+        Some(DomainClockObservation {
+            generation: 3,
+            state: DomainClockObservedState::Unpaced,
+        })
+    );
+    let DomainIngestionRead::Available(ingestion) = lifecycle
+        .ingestion_read()
+        .assured("a running domain's clock reads")
+    else {
+        panic!("a running domain admits ingestion");
+    };
+    assert!(
+        ingestion.window.is_none(),
+        "a held clock paces no admission"
+    );
+
+    let later = held
+        .checked_add(Duration::from_secs(3600))
+        .assured("an hour after now fits a timestamp");
+    let cancellation = CancellationToken::new();
+    let mut wait = Box::pin(bound.wait_until(bound.deadline_at(later), &cancellation));
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "the held clock has not reached the deadline"
+    );
+    lifecycle.hold(later);
+    let reached = nervix_primitives::time::timeout(Duration::from_secs(10), wait)
+        .await
+        .expect("holding the clock at the deadline wakes its waiter")
+        .assured("the held clock reaches the deadline");
+    assert_eq!(reached.snapshot().now(), later);
+}
+
 #[test]
 fn cadence_coalesces_missed_occurrences_to_the_newest_due_boundary() {
     let clock = test_domain_clock(&domain("cadence"));
