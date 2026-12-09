@@ -37,10 +37,12 @@ enum CheckpointStreamCase {
     UnboundedLength,
 }
 
+/// An owner reached over a real loopback transport, beside a replica that keeps what it receives in
+/// the state store in the returned directory.
 async fn remote_owner(
     answer_delay: Duration,
     stream_case: CheckpointStreamCase,
-) -> (RemoteStateOwner, RuntimeStatePlacement) {
+) -> (RemoteStateOwner, RuntimeStatePlacement, tempfile::TempDir) {
     observed_remote_owner(answer_delay, stream_case, Arc::default()).await
 }
 
@@ -49,8 +51,13 @@ async fn observed_remote_owner(
     answer_delay: Duration,
     stream_case: CheckpointStreamCase,
     opened_streams: Arc<AtomicUsize>,
-) -> (RemoteStateOwner, RuntimeStatePlacement) {
-    let runtime = Runtime::default();
+) -> (RemoteStateOwner, RuntimeStatePlacement, tempfile::TempDir) {
+    let directory = tempfile::tempdir().expect("the replica state directory opens");
+    let db = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the replica state database opens");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("the replica runtime opens its state store");
     let node = named::<ClusterNodeName>("node-1");
     attach_loopback_cluster(&runtime, &node).await;
     let dispatcher = runtime
@@ -138,19 +145,37 @@ async fn observed_remote_owner(
         )
         .expect("the published identity places the branch lifecycle");
     let owner = RemoteStateOwner::new(runtime, node);
-    (owner, placement)
+    (owner, placement, directory)
 }
 
 #[nervix_primitives::test]
 async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) =
+        remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let checkpoint = owner
         .checkpoint_after(&placement, Some(6))
         .await
         .expect("a checkpoint answer inside its operation deadline is accepted")
         .expect("the owner holds a newer checkpoint");
-    assert_eq!(checkpoint.lsm, 7);
-    assert_eq!(checkpoint.payload, [1, 2, 3]);
+    assert_eq!(checkpoint.metadata().lsm, 7);
+    assert_eq!(checkpoint.metadata().length, 3);
+    assert_eq!(
+        checkpoint
+            .install_if_newer()
+            .await
+            .expect("the received copy installs"),
+        Some(7)
+    );
+    assert_eq!(
+        owner
+            .runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the installed copy reads"),
+        Some(PersistedRuntimeStateEntry {
+            lsm: 7,
+            payload: vec![1, 2, 3],
+        })
+    );
     owner
         .runtime
         .inner
@@ -162,14 +187,15 @@ async fn checkpoint_answer_after_the_poll_interval_uses_its_operation_deadline()
         .await;
 }
 
-/// A checkpoint's fetch waits for its payload's restore metadata before it opens the stream, so it
+/// A lifecycle's fetch, which decodes it at once, waits for its payload's restore metadata before it
+/// opens the stream, so it
 /// holds no bulk stream's slot or receive window meanwhile. Other fetches hold restore metadata
 /// while they open theirs, and a stream that waited for that class could keep them from ever opening
 /// one. The fetch opens its stream once room frees.
 #[nervix_primitives::test]
-async fn a_checkpoint_fetch_waits_for_restore_metadata_before_it_opens_its_stream() {
+async fn a_lifecycle_fetch_waits_for_restore_metadata_before_it_opens_its_stream() {
     let opened_streams = Arc::new(AtomicUsize::new(0));
-    let (owner, placement) = observed_remote_owner(
+    let (owner, placement, _directory) = observed_remote_owner(
         Duration::ZERO,
         CheckpointStreamCase::Complete,
         opened_streams.clone(),
@@ -197,7 +223,7 @@ async fn a_checkpoint_fetch_waits_for_restore_metadata_before_it_opens_its_strea
         .clone();
     let fetch =
         nervix_primitives::task::spawn(
-            async move { owner.checkpoint_after(&placement, Some(6)).await },
+            async move { owner.lifecycle_after(&placement, Some(6)).await },
         );
     timeout(Duration::from_secs(30), async {
         while executor.memory(class).available_bytes() != 0 {
@@ -213,7 +239,7 @@ async fn a_checkpoint_fetch_waits_for_restore_metadata_before_it_opens_its_strea
         "a fetch that waits for restore metadata holds no open stream"
     );
     drop(held);
-    let checkpoint = timeout(Duration::from_secs(30), fetch)
+    let (checkpoint, _charge) = timeout(Duration::from_secs(30), fetch)
         .await
         .assured("the fetch ends once room frees")
         .assured("the fetch joins")
@@ -226,9 +252,73 @@ async fn a_checkpoint_fetch_waits_for_restore_metadata_before_it_opens_its_strea
         .await;
 }
 
+/// A replica's receive takes the one chunk it holds in memory before it opens the stream, so it holds
+/// no bulk stream's slot or receive window while it waits for that room. It opens its stream once
+/// room frees, and the copy it receives goes to its store.
+#[nervix_primitives::test]
+async fn a_checkpoint_receive_waits_for_its_chunk_before_it_opens_its_stream() {
+    let opened_streams = Arc::new(AtomicUsize::new(0));
+    let (owner, placement, _directory) = observed_remote_owner(
+        Duration::ZERO,
+        CheckpointStreamCase::Complete,
+        opened_streams.clone(),
+    )
+    .await;
+    let executor = owner.runtime.inner.executor.clone();
+    let class = nervix_execution::MemoryClass::Bulk;
+    let capacity = executor.memory(class).capacity_bytes;
+    // One byte free, and a charge that waits for room takes every byte its class has.
+    let held = executor
+        .try_reserve(
+            class,
+            capacity
+                .checked_sub(1)
+                .assured("the bulk class holds more than one byte"),
+        )
+        .assured("the test holds the bulk class but one byte");
+    let transport = owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("joining the loopback cluster attached the dispatcher")
+        .interconnect
+        .clone();
+    let fetch =
+        nervix_primitives::task::spawn(
+            async move { owner.checkpoint_after(&placement, Some(6)).await },
+        );
+    timeout(Duration::from_secs(30), async {
+        while executor.memory(class).available_bytes() != 0 {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .assured("the receive waits for room for its chunk");
+    assert_eq!(
+        opened_streams.load(Ordering::Acquire),
+        0,
+        "a receive that waits for room for its chunk holds no open stream"
+    );
+    drop(held);
+    let checkpoint = timeout(Duration::from_secs(30), fetch)
+        .await
+        .assured("the receive ends once room frees")
+        .assured("the receive joins")
+        .assured("the owner's checkpoint is received")
+        .assured("the owner holds a newer checkpoint");
+    assert_eq!(checkpoint.metadata().length, 3);
+    assert_eq!(opened_streams.load(Ordering::Acquire), 1);
+    transport
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
 #[nervix_primitives::test]
 async fn checkpoint_stream_with_a_different_digest_never_becomes_installable() {
-    let (owner, placement) = remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::WrongDigest).await;
     let failure = owner
         .checkpoint_after(&placement, Some(6))
         .await
@@ -260,10 +350,10 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
         (CheckpointStreamCase::ExcessBytes, None),
         (
             CheckpointStreamCase::UnboundedLength,
-            Some("above the 268435456-byte transfer bound"),
+            Some("described 18446744073709551615 bytes but opened a 3-byte stream"),
         ),
     ] {
-        let (owner, placement) = remote_owner(Duration::ZERO, stream_case).await;
+        let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
         let failure = owner
             .checkpoint_after(&placement, Some(6))
             .await
@@ -296,7 +386,8 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
 
 #[nervix_primitives::test]
 async fn catalog_answer_after_the_poll_interval_uses_its_operation_deadline() {
-    let (owner, placement) = remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
+    let (owner, placement, _directory) =
+        remote_owner(OWNER_ANSWER_DELAY, CheckpointStreamCase::Complete).await;
     let listing = owner
         .checkpoint_listing(&placement, None)
         .await
@@ -318,7 +409,7 @@ async fn catalog_answer_after_the_poll_interval_uses_its_operation_deadline() {
 /// recreating state that source may hold newer than any other.
 #[nervix_primitives::test]
 async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
-    let (owner, placement) =
+    let (owner, placement, _directory) =
         remote_owner(Duration::from_secs(6), CheckpointStreamCase::Complete).await;
     let source = owner.node.clone();
     let deadline = Instant::now() + Duration::from_millis(500);
@@ -351,14 +442,14 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
 async fn a_checkpoint_request_waits_for_an_owner_that_answers_slowly() {
     // The owner reads, admits and hashes its state before it answers. While it lives, a slow
     // answer costs the replica latency, never the checkpoint.
-    let (owner, placement) =
+    let (owner, placement, _directory) =
         remote_owner(Duration::from_secs(6), CheckpointStreamCase::Complete).await;
     let checkpoint = owner
         .checkpoint_after(&placement, Some(6))
         .await
         .expect("a live owner's slow answer arrives")
         .expect("the owner holds a checkpoint after revision 6");
-    assert_eq!(checkpoint.lsm, 7);
+    assert_eq!(checkpoint.metadata().lsm, 7);
     owner
         .runtime
         .inner

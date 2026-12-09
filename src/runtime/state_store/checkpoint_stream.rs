@@ -113,12 +113,12 @@ impl CheckpointStreamWriter {
             {
                 return Ok(());
             }
-            let current_lsm = writer.latest_lsm(placement)?;
-            if current_lsm.is_some_and(|revision| revision >= metadata.lsm) {
+            let placement_key = namespace.key(placement)?;
+            let current = writer.selected(&writer.db.snapshot(), &placement_key)?;
+            if current.lsm.is_some_and(|revision| revision >= metadata.lsm) {
                 return Ok(());
             }
-            let placement_key = namespace.key(placement)?;
-            let prefix = chunk_prefix(&placement_key, metadata.lsm);
+            let prefix = chunk_prefix(&placement_key, &metadata);
             let mut buffer = vec![0; RESTORE_STATE_CHUNK_BYTES];
             let mut offset = 0_u64;
             let mut hasher = blake3::Hasher::new();
@@ -157,23 +157,13 @@ impl CheckpointStreamWriter {
                 ));
             }
             writer.persist(PersistMode::SyncAll)?;
-            let mut batch = writer.db.batch();
-            batch.insert(
-                &writer.latest,
-                placement_key.clone(),
+            writer.select_header(
+                &placement_key,
+                current,
+                metadata.lsm,
                 StoredCheckpoint::Segmented(metadata).encode()?,
-            );
-            if let Some(previous_lsm) = current_lsm {
-                batch.remove(&writer.lsm_index, index_key(&placement_key, previous_lsm));
-            }
-            batch.insert(
-                &writer.lsm_index,
-                index_key(&placement_key, metadata.lsm),
-                placement_key,
-            );
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+                Some(metadata),
+            )?;
             writer.persist(PersistMode::SyncAll)
         })
     }

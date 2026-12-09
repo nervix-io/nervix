@@ -267,13 +267,6 @@ impl WasmGuestState {
             bytes: &self.bytes,
         })
     }
-
-    fn snapshot(&self) -> PersistedRuntimeStateEntry {
-        PersistedRuntimeStateEntry {
-            lsm: self.revision,
-            payload: self.bytes.clone(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -510,30 +503,31 @@ impl ReplicatedWasmProcessorState {
     }
 
     /// The committed checkpoint, as an ownership handoff transfers it.
-    pub(super) fn latest_snapshot(&self) -> PersistedRuntimeStateEntry {
-        self.committed.load_full().snapshot()
+    /// The newest guest save this branch committed, shared rather than copied.
+    pub(super) fn latest_save(&self) -> StdArc<WasmGuestState> {
+        self.committed.load_full()
     }
 
-    /// Serve a retained committed revision without cloning a large save when the request names
-    /// the newer published checkpoint instead.
-    pub(super) fn committed_snapshot_at(&self, lsm: u64) -> Option<PersistedRuntimeStateEntry> {
-        let committed = self.committed.load();
-        (committed.revision == lsm).then(|| committed.snapshot())
+    /// The committed guest save when its revision is `lsm`, shared rather than copied.
+    pub(super) fn committed_save_at(&self, lsm: u64) -> Option<StdArc<WasmGuestState>> {
+        let committed = self.committed.load_full();
+        (committed.revision == lsm).then_some(committed)
     }
 
-    /// The newest checkpoint on this node's stable storage when its revision is after `after_lsm`,
-    /// as a replica synchronizes it.
-    pub(super) fn snapshot_after(
+    /// The newest guest save when its revision is after `after_lsm`, shared rather than copied, as
+    /// a replica synchronizes it. It is on this node's stable storage, since a save is published
+    /// only once it is written.
+    pub(super) fn published_save_after(
         &self,
         after_lsm: Option<u64>,
-    ) -> Option<PersistedRuntimeStateEntry> {
+    ) -> Option<StdArc<WasmGuestState>> {
         let published = self.published.load_full();
         if let Some(after_lsm) = after_lsm
             && published.revision <= after_lsm
         {
             return None;
         }
-        Some(published.snapshot())
+        Some(published)
     }
 
     /// This branch's replication: what each replica reported holding, and the offer of its newest
@@ -725,11 +719,13 @@ mod tests {
         assert_eq!(state.committed_revision(), 1);
         assert_eq!(state.restore_guest_state().bytes(), [1_u8].as_slice());
         assert_eq!(
-            state.snapshot_after(Some(1)).map(|snapshot| snapshot.lsm),
+            state
+                .published_save_after(Some(1))
+                .map(|save| save.revision()),
             Some(2),
             "a replica keeps being offered the newest checkpoint on this node's storage"
         );
-        assert_eq!(state.latest_snapshot().lsm, 1);
+        assert_eq!(state.latest_save().revision(), 1);
 
         let retried = state.capture(vec![3], WasmCheckpointBoundary::LocalStorage);
         assert_eq!(retried.revision(), 3);

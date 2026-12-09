@@ -183,7 +183,7 @@ smallest memory limit that holds the total is a little over 510 MiB. An explicit
 reduced to fit: lower it, or give the node more memory.
 
 The node also measures the volumes of its database directory, `--db-path`, and its temporary
-directory, `--temp-dir`. The restore-staging quota and the snapshot staging quotas follow those
+directory, `--temp-dir`. The restore-staging quota and the snapshot staging quota follow those
 volumes unless given, and the committed resource quotas must fit the database volume. The measured
 database volume is part of the node's capability claim, so `ALTER CLUSTER SET` refuses a
 `RESOURCE_MAX_ARCHIVE_BYTES` or `RESOURCE_MAX_EXTRACTED_BYTES` above the database volume any

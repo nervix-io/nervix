@@ -1,0 +1,1064 @@
+//! Checkpoint copies kept in pieces while they move between nodes.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** Holding a copy's chunk set against reclamation, receiving a copy one chunk at a time
+//!   and selecting it only once its length and digest match, writing a copy a node offers another
+//!   node or keeps for a preparation, and selecting a held copy as a placement's checkpoint.
+//! - **Depends on.** The state store's namespace fence, installation barrier, chunk encoding and
+//!   durability barrier.
+//! - **Must not know.** Interconnect streams, archive layouts or runtime activation.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        engine,
+        reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+
+use std::num::NonZeroUsize;
+
+use nervix_primitives::collections::{DashMap, dash_map::Entry};
+
+use super::{generation::*, *};
+
+/// The chunk sets something other than a selected header still needs: a receive in progress, a
+/// prepared handoff or forced recovery, or a copy offered to another node, each counted by the
+/// chunk prefix it is stored under. A hold is registered under the installation barrier, which
+/// every sweep and every replaced header holds while it removes a chunk set, so neither removes a
+/// set that a registration it raced with is about to write. Releasing a hold needs only this map:
+/// it lets a later removal take the set.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a receive, a preparation, an offered copy or a projected slice registers and \
+                  releases one chunk set's hold, and a header switch or a sweep reads it before \
+                  it removes that set",
+        key = "one chunk set's prefix",
+        bound = "one shard guard for one count change or read; no guard across await or a storage \
+                 call; entries bounded by the copies held at once"
+    )
+)]
+pub(in crate::runtime) struct CopyHolds {
+    held: DashMap<Vec<u8>, NonZeroUsize>,
+}
+
+impl CopyHolds {
+    pub(super) fn holds(&self, address: &[u8]) -> bool {
+        self.held.contains_key(address)
+    }
+
+    pub(super) fn add(&self, address: Vec<u8>) {
+        match self.held.entry(address) {
+            Entry::Occupied(mut held) => {
+                let count = held.get().checked_add(1).assured("holds fit usize");
+                held.insert(count);
+            }
+            Entry::Vacant(free) => {
+                free.insert(NonZeroUsize::MIN);
+            }
+        }
+    }
+
+    pub(super) fn release(&self, address: &[u8]) {
+        let Entry::Occupied(mut held) = self.held.entry(address.to_vec()) else {
+            return;
+        };
+        let remaining = held
+            .get()
+            .get()
+            .checked_sub(1)
+            .assured("a registered hold counts at least one");
+        match NonZeroUsize::new(remaining) {
+            Some(fewer) => {
+                held.insert(fewer);
+            }
+            None => {
+                held.remove();
+            }
+        }
+    }
+}
+
+/// The key and value bytes of the chunk sets removed because a newer checkpoint replaced the
+/// header that selected them, since the last completed maintenance sweep reported them. A sweep
+/// reports them with the bytes it reclaimed itself, so replaced chunks count as reclaimed whether
+/// their header switch or a sweep removed them.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        bounded,
+        reason = "a header switch counts the replaced chunk set it removes, and a completed \
+                  maintenance sweep reports and clears the count",
+        key = "the store's replaced chunk bytes",
+        bound = "one read-modify-write per removal or sweep; no guard"
+    )
+)]
+pub(in crate::runtime) struct ReplacedChunkBytes {
+    pending: AtomicU64,
+}
+
+impl ReplacedChunkBytes {
+    pub(super) fn add(&self, bytes: u64) {
+        self.pending.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn take(&self) -> u64 {
+        self.pending.swap(0, Ordering::Relaxed)
+    }
+}
+
+/// One hold on a chunk set, released when the last clone of its copy is dropped.
+#[derive(Debug)]
+struct CopyHold {
+    holds: Arc<CopyHolds>,
+    address: Vec<u8>,
+}
+
+impl Drop for CopyHold {
+    fn drop(&mut self) {
+        self.holds.release(&self.address);
+    }
+}
+
+/// A checkpoint copy this node's store keeps in pieces in one namespace of a placement's domain,
+/// and the hold that keeps its chunks from being reclaimed. Clones share the one hold.
+#[derive(Debug, Clone)]
+pub(in crate::runtime) struct HeldCopy {
+    metadata: CheckpointMetadata,
+    namespace: StateNamespace,
+    hold: Arc<CopyHold>,
+}
+
+impl PartialEq for HeldCopy {
+    fn eq(&self, other: &Self) -> bool {
+        self.metadata == other.metadata && self.namespace == other.namespace
+    }
+}
+
+impl HeldCopy {
+    pub(in crate::runtime) fn metadata(&self) -> CheckpointMetadata {
+        self.metadata
+    }
+
+    pub(in crate::runtime) fn lsm(&self) -> u64 {
+        self.metadata.lsm
+    }
+
+    pub(in crate::runtime) fn length(&self) -> u64 {
+        self.metadata.length
+    }
+
+    pub(super) fn namespace(&self) -> StateNamespace {
+        self.namespace
+    }
+}
+
+/// Write `payload` as the chunks that follow `prefix`, one bounded write each. Nothing selects
+/// them until a header names them, and every write lands in the database's one journal before
+/// that header, so a header that survives a crash finds its chunks.
+pub(super) fn write_chunks(
+    chunks: &Keyspace,
+    prefix: &[u8],
+    payload: &[u8],
+) -> error_stack::Result<(), RuntimePersistenceError> {
+    let mut offset = 0_u64;
+    for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
+        write_chunk(chunks, prefix, offset, chunk)?;
+        offset = offset
+            .checked_add(u64::try_from(chunk.len()).verified("one chunk fits u64"))
+            .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
+    }
+    Ok(())
+}
+
+/// Copy the chunk set `metadata` names from under the placement key `from` to under `to`, one
+/// chunk at a time, reading through `view`.
+pub(super) fn copy_chunks(
+    view: &fjall::Snapshot,
+    chunks: &Keyspace,
+    from: &[u8],
+    to: &[u8],
+    metadata: &CheckpointMetadata,
+) -> error_stack::Result<(), RuntimePersistenceError> {
+    let source = chunk_prefix(from, metadata);
+    let target = chunk_prefix(to, metadata);
+    for item in view.prefix(chunks, &source) {
+        let (key, bytes) = item
+            .into_inner()
+            .change_context(RuntimePersistenceError::ReadValue)?;
+        let Some(offset) = key.strip_prefix(source.as_slice()) else {
+            return Err(Report::new(
+                RuntimePersistenceError::InvalidCheckpointChunks,
+            ));
+        };
+        let mut copied = target.clone();
+        copied.extend_from_slice(offset);
+        chunks
+            .insert(copied, bytes)
+            .change_context(RuntimePersistenceError::WriteValue)?;
+    }
+    Ok(())
+}
+
+fn write_chunk(
+    chunks: &Keyspace,
+    prefix: &[u8],
+    offset: u64,
+    chunk: &[u8],
+) -> error_stack::Result<(), RuntimePersistenceError> {
+    let mut key = prefix.to_vec();
+    key.extend_from_slice(&offset.to_be_bytes());
+    chunks
+        .insert(key, chunk)
+        .change_context(RuntimePersistenceError::WriteValue)
+}
+
+impl LatestSnapshotWriter {
+    /// Hold the chunk set `metadata` names for `placement` in the namespace its domain selects
+    /// now, and return it with the chunk prefix it is written under. Runs on a storage worker,
+    /// under the installation barrier.
+    fn hold_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<(HeldCopy, Vec<u8>), RuntimePersistenceError> {
+        self.with_installation(|| {
+            let namespace = backup::active_namespace(
+                &self.db.snapshot(),
+                &self.restore_publications,
+                &placement.domain,
+            )?;
+            let held = self.hold_in(namespace, placement, metadata)?;
+            let prefix = held.hold.address.clone();
+            Ok((held, prefix))
+        })
+    }
+
+    /// Hold the chunk set the header of `placement` selects when it is `metadata`, stored in
+    /// pieces, without copying it. `None` when the placement selects anything else.
+    fn hold_selected(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            let namespace =
+                backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+            let selected = self.selected(&view, &namespace.key(placement)?)?;
+            if selected.chunks != Some(metadata) {
+                return Ok(None);
+            }
+            self.hold_in(namespace, placement, metadata).map(Some)
+        })
+    }
+
+    /// Hold the chunk set `metadata` names for `placement` in `namespace`. Runs under the
+    /// installation barrier.
+    pub(super) fn hold_in(
+        &self,
+        namespace: StateNamespace,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
+        let prefix = chunk_prefix(&namespace.key(placement)?, &metadata);
+        self.copy_holds.add(prefix.clone());
+        Ok(HeldCopy {
+            metadata,
+            namespace,
+            hold: Arc::new(CopyHold {
+                holds: self.copy_holds.clone(),
+                address: prefix,
+            }),
+        })
+    }
+
+    /// Select `copy` as the checkpoint of `placement`: in place of whatever it selected, with
+    /// [`CopySelection::Replace`], or only while it selects an older revision or none, with
+    /// [`CopySelection::Newer`]. Returns whether it selected the copy. A restore that replaced the
+    /// copy's namespace since makes a newer-only selection inert and refuses a replacement.
+    fn select_held_copy_now(
+        &self,
+        placement: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        self.with_installation(|| {
+            let view = self.db.snapshot();
+            if backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
+                != copy.namespace
+            {
+                return match when {
+                    CopySelection::Replace => {
+                        Err(Report::new(RuntimePersistenceError::StalePreparedCopies))
+                    }
+                    CopySelection::Newer => Ok(false),
+                };
+            }
+            let key = copy.namespace.key(placement)?;
+            let current = self.selected(&view, &key)?;
+            if matches!(when, CopySelection::Newer)
+                && current.lsm.is_some_and(|lsm| lsm >= copy.lsm())
+            {
+                return Ok(false);
+            }
+            self.select_header(
+                &key,
+                current,
+                copy.lsm(),
+                StoredCheckpoint::Segmented(copy.metadata).encode()?,
+                Some(copy.metadata),
+            )?;
+            Ok(true)
+        })
+    }
+}
+
+/// When a held copy is selected as its placement's checkpoint.
+#[derive(Debug, Clone, Copy)]
+enum CopySelection {
+    /// Only in place of an older revision, or of none.
+    Newer,
+    /// In place of whatever the placement selected, as a key that moved into it is.
+    Replace,
+}
+
+impl RuntimeStateStore {
+    /// Hold the chunk set the header of `placement` selects when it is `metadata`, stored in
+    /// pieces, without copying it. `None` when the placement selects anything else.
+    pub(in crate::runtime) fn hold_selected(
+        &self,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
+        self.latest_snapshot_writer()
+            .hold_selected(placement, metadata)
+    }
+
+    /// Begin receiving the copy of `placement` that `metadata` describes. The copy's chunks are
+    /// held from now until the returned receiver, or what it becomes, is dropped.
+    pub(in crate::runtime) async fn receive_copy(
+        store: &Arc<Self>,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+    ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
+        // One chunk is all a receive holds of a copy in memory.
+        let charge = store
+            .executor
+            .reserve(MemoryClass::Bulk, CopyReceiver::chunk_charge(&metadata))
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        Self::receive_copy_within(store, placement, metadata, charge).await
+    }
+
+    /// [`Self::receive_copy`] under `charge`, which its caller took for the receiver's chunk,
+    /// [`CopyReceiver::chunk_charge`] bytes, together with whatever else its operation holds.
+    ///
+    /// Non-security BLAKE3: checks the received copy against the description its owner sent over
+    /// the authenticated interconnect; peer and placement admission are separate.
+    pub(in crate::runtime) async fn receive_copy_within(
+        store: &Arc<Self>,
+        placement: &RuntimeStatePlacement,
+        metadata: CheckpointMetadata,
+        charge: Reservation,
+    ) -> error_stack::Result<CopyReceiver, RuntimePersistenceError> {
+        let writer = store.latest_snapshot_writer();
+        let owned = placement.clone();
+        let (held, prefix) = store
+            .executor
+            .run_blocking(
+                store.executor.charge_nothing(MemoryClass::Bulk),
+                move |_charge, _cancellation| writer.hold_copy(&owned, metadata),
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        Ok(CopyReceiver {
+            store: store.clone(),
+            placement: placement.clone(),
+            held,
+            prefix,
+            pending: Vec::new(),
+            written: 0,
+            hasher: Box::new(blake3::Hasher::new()),
+            _charge: charge,
+        })
+    }
+
+    /// Write `entry`, a copy of `placement` this node offers another node or keeps for a
+    /// preparation, in chunks it holds until the returned copy's last clone is dropped, and return
+    /// once it is on stable storage. The caller's charge covers `entry` until it is written.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
+    pub(in crate::runtime) async fn write_held_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        entry: PersistedRuntimeStateEntry,
+        charge: Reservation,
+    ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
+        let metadata = CheckpointMetadata {
+            lsm: entry.lsm,
+            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
+            digest: *blake3::hash(&entry.payload).as_bytes(),
+        };
+        let writer = self.latest_snapshot_writer();
+        let owned = placement.clone();
+        let held = self
+            .executor
+            .run_blocking(charge, move |_charge, _cancellation| {
+                let (held, prefix) = writer.hold_copy(&owned, metadata)?;
+                write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
+                Ok::<_, Report<RuntimePersistenceError>>(held)
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        self.synchronize().await?;
+        Ok(held)
+    }
+
+    /// [`Self::write_held_copy`] on the calling thread, for owner tests that build preparations.
+    ///
+    /// Non-security BLAKE3: names and checks node-owned checkpoint chunks.
+    #[cfg(test)]
+    pub(in crate::runtime) fn held_copy_of(
+        &self,
+        placement: &RuntimeStatePlacement,
+        entry: &PersistedRuntimeStateEntry,
+    ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
+        let metadata = CheckpointMetadata {
+            lsm: entry.lsm,
+            length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
+            digest: *blake3::hash(&entry.payload).as_bytes(),
+        };
+        let writer = self.latest_snapshot_writer();
+        let (held, prefix) = writer.hold_copy(placement, metadata)?;
+        write_chunks(&self.checkpoint_chunks, &prefix, &entry.payload)?;
+        Ok(held)
+    }
+
+    /// A reader of `copy`, a copy of `placement` this store holds, one chunk at a time from one
+    /// database view, checking its length and digest as it reads.
+    pub(in crate::runtime) fn held_copy_reader(
+        &self,
+        placement: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+    ) -> error_stack::Result<checkpoint_reader::CheckpointReader, RuntimePersistenceError> {
+        let key = copy.namespace.key(placement)?;
+        Ok(checkpoint_reader::CheckpointReader::of_chunks(
+            self.db.snapshot(),
+            self.checkpoint_chunks.clone(),
+            &key,
+            copy.metadata,
+        ))
+    }
+
+    /// Read all of `copy`, a copy of `placement` this store holds, on a storage worker into one
+    /// buffer that `charge`, which covers the copy's exact length, keeps charged.
+    pub(in crate::runtime) async fn read_held_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+        charge: Reservation,
+    ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
+    {
+        let reader = self.held_copy_reader(placement, copy)?;
+        self.read_whole(reader, copy.metadata(), charge).await
+    }
+
+    /// Read all of `selected` through the database view that selected it, so a copy selected
+    /// since is not what it reads, on a storage worker into one buffer that `charge`, which covers
+    /// the copy's exact length, keeps charged.
+    pub(in crate::runtime) async fn read_selected_copy(
+        &self,
+        selected: checkpoint_reader::SelectedCopy,
+        charge: Reservation,
+    ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
+    {
+        let checkpoint_reader::SelectedCopy { metadata, reader } = selected;
+        self.read_whole(reader, metadata, charge).await
+    }
+
+    /// Read all of the copy `metadata` describes from `reader` on a storage worker into one buffer
+    /// that `charge`, which covers the copy's exact length, keeps charged.
+    async fn read_whole(
+        &self,
+        mut reader: checkpoint_reader::CheckpointReader,
+        metadata: CheckpointMetadata,
+        charge: Reservation,
+    ) -> error_stack::Result<(PersistedRuntimeStateEntry, Reservation), RuntimePersistenceError>
+    {
+        let capacity = usize::try_from(metadata.length)
+            .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
+        let lsm = metadata.lsm;
+        self.executor
+            .run_blocking(charge, move |charge, _cancellation| {
+                let mut payload = Vec::new();
+                payload.try_reserve_exact(capacity).map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
+                std::io::Read::read_to_end(&mut reader, &mut payload)
+                    .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
+                Ok::<_, Report<RuntimePersistenceError>>((
+                    PersistedRuntimeStateEntry { lsm, payload },
+                    charge,
+                ))
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)?
+    }
+
+    /// Select `copy`, a copy of `placement` this store holds, as the placement's checkpoint, and
+    /// return once that is on stable storage. Returns whether it selected the copy.
+    async fn select_held_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        let owned = placement.clone();
+        let copy_owned = copy.clone();
+        let selected = self
+            .executor
+            .run_blocking(
+                self.executor.charge_nothing(MemoryClass::Bulk),
+                move |_charge, _cancellation| {
+                    writer.select_held_copy_now(&owned, &copy_owned, when)
+                },
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        if selected {
+            self.synchronize().await?;
+        }
+        Ok(selected)
+    }
+}
+
+/// A copy being received, at most one chunk of which is in memory at a time.
+pub(in crate::runtime) struct CopyReceiver {
+    store: Arc<RuntimeStateStore>,
+    placement: RuntimeStatePlacement,
+    held: HeldCopy,
+    prefix: Vec<u8>,
+    /// What arrived after the last written chunk, less than one chunk.
+    pending: Vec<u8>,
+    written: u64,
+    /// Non-security BLAKE3: checks the received bytes against the copy's description.
+    hasher: Box<blake3::Hasher>,
+    /// Covers `pending`.
+    _charge: Reservation,
+}
+
+impl CopyReceiver {
+    /// What a receive of the copy `metadata` describes holds in memory: one chunk, or the whole
+    /// copy when it is smaller.
+    pub(in crate::runtime) fn chunk_charge(metadata: &CheckpointMetadata) -> u64 {
+        u64::try_from(RESTORE_STATE_CHUNK_BYTES)
+            .verified("the chunk policy fits u64")
+            .min(metadata.length)
+            .max(1)
+    }
+
+    /// The bytes the copy's description still expects.
+    pub(in crate::runtime) fn remaining(&self) -> u64 {
+        self.held
+            .length()
+            .checked_sub(self.received())
+            .assured("a receive never takes more than its copy's length")
+    }
+
+    fn received(&self) -> u64 {
+        self.written
+            .checked_add(u64::try_from(self.pending.len()).verified("one chunk fits u64"))
+            .assured("received bytes fit u64")
+    }
+
+    /// Take `bytes`, the next bytes of the copy, writing each chunk they complete. The caller
+    /// never passes more than [`Self::remaining`].
+    pub(in crate::runtime) async fn write(
+        &mut self,
+        mut bytes: &[u8],
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        if u64::try_from(bytes.len()).verified("a received chunk fits u64") > self.remaining() {
+            return Err(Report::new(
+                RuntimePersistenceError::InvalidCheckpointChunks,
+            ));
+        }
+        self.hasher.update(bytes);
+        while !bytes.is_empty() {
+            let room = RESTORE_STATE_CHUNK_BYTES
+                .checked_sub(self.pending.len())
+                .verified("a pending chunk is written as soon as it is full");
+            let (taken, rest) = bytes.split_at(room.min(bytes.len()));
+            self.pending.extend_from_slice(taken);
+            bytes = rest;
+            if self.pending.len() == RESTORE_STATE_CHUNK_BYTES {
+                self.write_pending().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn write_pending(&mut self) -> error_stack::Result<(), RuntimePersistenceError> {
+        let chunk = std::mem::take(&mut self.pending);
+        let length = u64::try_from(chunk.len()).verified("one chunk fits u64");
+        let chunks = self.store.checkpoint_chunks.clone();
+        let prefix = self.prefix.clone();
+        let offset = self.written;
+        let executor = self.store.executor.clone();
+        let mut chunk = executor
+            .run_blocking(
+                executor.charge_nothing(MemoryClass::Bulk),
+                move |_charge, _cancellation| {
+                    write_chunk(&chunks, &prefix, offset, &chunk).map(|()| chunk)
+                },
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        chunk.clear();
+        self.pending = chunk;
+        self.written = self
+            .written
+            .checked_add(length)
+            .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
+        Ok(())
+    }
+
+    /// End the receive: the copy is complete once every described byte arrived and its digest
+    /// matches. A copy of at most one chunk is still in memory; a larger one is written.
+    pub(in crate::runtime) async fn finish(
+        mut self,
+    ) -> error_stack::Result<ReceivedCopy, CopyReceiveError> {
+        if self.remaining() != 0 {
+            return Err(Report::new(CopyReceiveError::Truncated {
+                received: self.received(),
+            }));
+        }
+        if self.hasher.finalize().as_bytes() != &self.held.metadata.digest {
+            return Err(Report::new(CopyReceiveError::DigestMismatch));
+        }
+        let whole = if self.held.length()
+            <= u64::try_from(RESTORE_STATE_CHUNK_BYTES).verified("the chunk policy fits u64")
+        {
+            Some(std::mem::take(&mut self.pending))
+        } else {
+            if !self.pending.is_empty() {
+                self.write_pending()
+                    .await
+                    .change_context(CopyReceiveError::Storage)?;
+            }
+            None
+        };
+        Ok(ReceivedCopy {
+            store: self.store,
+            placement: self.placement,
+            held: self.held,
+            prefix: self.prefix,
+            whole,
+            _charge: self._charge,
+        })
+    }
+}
+
+/// Why a received copy did not become complete.
+#[derive(Debug, thiserror::Error)]
+pub(in crate::runtime) enum CopyReceiveError {
+    #[error("the copy ended after {received} bytes, before its described length")]
+    Truncated { received: u64 },
+    #[error("the received copy does not have its described digest")]
+    DigestMismatch,
+    #[error("the received copy could not be written")]
+    Storage,
+}
+
+/// A received copy whose length and digest match its description, still held.
+pub(in crate::runtime) struct ReceivedCopy {
+    store: Arc<RuntimeStateStore>,
+    placement: RuntimeStatePlacement,
+    held: HeldCopy,
+    prefix: Vec<u8>,
+    /// The whole copy, when it fits one chunk and was never written.
+    whole: Option<Vec<u8>>,
+    _charge: Reservation,
+}
+
+impl std::fmt::Debug for ReceivedCopy {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ReceivedCopy")
+            .field("placement", &self.placement)
+            .field("metadata", &self.held.metadata)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReceivedCopy {
+    pub(in crate::runtime) fn metadata(&self) -> CheckpointMetadata {
+        self.held.metadata
+    }
+
+    /// Select the copy as its placement's checkpoint unless the placement already selects this
+    /// revision or a newer one, and return once that is on stable storage. Returns the revision
+    /// selected, or `None` when the placement kept what it had. A copy of at most one chunk is
+    /// stored whole.
+    pub(in crate::runtime) async fn install_if_newer(
+        self,
+    ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
+        let lsm = self.held.lsm();
+        let installed = match self.whole {
+            Some(payload) => self
+                .store
+                .persist_replica_snapshot_if_newer(
+                    &self.placement,
+                    PersistedRuntimeStateEntry { lsm, payload },
+                )
+                .await?
+                .is_some(),
+            None => {
+                self.store
+                    .select_held_copy(&self.placement, &self.held, CopySelection::Newer)
+                    .await?
+            }
+        };
+        Ok(installed.then_some(lsm))
+    }
+
+    /// Select the copy as its placement's checkpoint whatever revision the placement held before,
+    /// as a key that moved into a placement holding no live state is, and return once that is on
+    /// stable storage. A copy of at most one chunk is stored whole.
+    pub(in crate::runtime) async fn install_replacing(
+        self,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
+        let lsm = self.held.lsm();
+        match self.whole {
+            Some(payload) => {
+                self.store
+                    .install_moved_snapshot(
+                        &self.placement,
+                        PersistedRuntimeStateEntry { lsm, payload },
+                    )
+                    .await
+            }
+            None => self
+                .store
+                .select_held_copy(&self.placement, &self.held, CopySelection::Replace)
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// Keep the copy held in chunks, writing the one chunk of a copy that fits one, and return it
+    /// once it is on stable storage.
+    pub(in crate::runtime) async fn into_held(
+        self,
+    ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
+        if let Some(payload) = self.whole {
+            let chunks = self.store.checkpoint_chunks.clone();
+            let prefix = self.prefix.clone();
+            self.store
+                .executor
+                .run_blocking(
+                    self.store.executor.charge_nothing(MemoryClass::Bulk),
+                    move |_charge, _cancellation| write_chunks(&chunks, &prefix, &payload),
+                )
+                .await
+                .change_context(RuntimePersistenceError::StorageExecution)??;
+        }
+        self.store.synchronize().await?;
+        Ok(self.held)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use nervix_models::{
+        DomainName, ModelKind, ModelName, SchemaFingerprint, SettingDefinition as _,
+    };
+
+    use super::*;
+    use crate::runtime::RestoreStagingMaxBytes;
+
+    fn store(path: &std::path::Path) -> Arc<RuntimeStateStore> {
+        let db = Database::builder(path)
+            .open()
+            .assured("the state database opens");
+        Arc::new(
+            RuntimeStateStore::from_database(
+                db,
+                Executor::default(),
+                RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            )
+            .assured("the state store opens"),
+        )
+    }
+
+    fn placement() -> RuntimeStatePlacement {
+        RuntimeStatePlacement {
+            domain: DomainName::parse("testing").assured("the domain name is valid"),
+            state: RuntimeState::Deduplicator {
+                schema: SchemaFingerprint::from_digest([3; 32]),
+            },
+            kind: ModelKind::Deduplicator,
+            identifier: ModelName::parse("orders").assured("the model name is valid"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+        }
+    }
+
+    fn metadata(lsm: u64, payload: &[u8]) -> CheckpointMetadata {
+        CheckpointMetadata {
+            lsm,
+            length: u64::try_from(payload.len()).assured("the payload length fits"),
+            digest: *blake3::hash(payload).as_bytes(),
+        }
+    }
+
+    /// A payload several chunks long whose bytes differ from chunk to chunk.
+    fn payload(chunks: usize, tail: usize) -> Vec<u8> {
+        (0..chunks * RESTORE_STATE_CHUNK_BYTES + tail)
+            .map(|index| u8::try_from(index % 251).assured("a residue fits a byte"))
+            .collect()
+    }
+
+    fn chunk_keys(store: &RuntimeStateStore) -> usize {
+        store
+            .checkpoint_chunks
+            .len()
+            .assured("the chunk count reads")
+    }
+
+    /// The key and value bytes every stored chunk takes, as a removal counts them.
+    fn chunk_bytes(store: &RuntimeStateStore) -> u64 {
+        store.checkpoint_chunks.iter().fold(0_u64, |total, item| {
+            let (key, value) = item.into_inner().assured("a chunk reads");
+            let bytes = u64::try_from(key.len() + value.len()).verified("one chunk fits u64");
+            total.checked_add(bytes).assured("the chunk bytes fit u64")
+        })
+    }
+
+    /// A receive writes each chunk as it completes and holds less than one chunk between writes,
+    /// charged to bulk, however the bytes arrive.
+    #[nervix_primitives::test]
+    async fn a_receive_holds_at_most_one_chunk_and_writes_the_rest() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        let bytes = payload(3, 513);
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
+            .await
+            .assured("the receive begins");
+        for piece in bytes.chunks(10_007) {
+            receiver.write(piece).await.assured("a piece is received");
+            assert!(receiver.pending.len() < RESTORE_STATE_CHUNK_BYTES);
+            assert!(
+                store.executor.snapshot().bulk_memory.reserved_bytes
+                    <= u64::try_from(RESTORE_STATE_CHUNK_BYTES).assured("the chunk fits u64"),
+                "a receive charges one chunk, not the copy"
+            );
+        }
+        let received = receiver
+            .finish()
+            .await
+            .assured("the complete copy verifies");
+        assert_eq!(chunk_keys(&store), 4, "every chunk of the copy is written");
+        assert_eq!(
+            received
+                .install_if_newer()
+                .await
+                .assured("the copy installs"),
+            Some(4)
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .assured("the installed checkpoint reads"),
+            Some(PersistedRuntimeStateEntry {
+                lsm: 4,
+                payload: bytes,
+            })
+        );
+    }
+
+    /// A copy whose bytes do not have the described digest never becomes the placement's
+    /// checkpoint: the placement keeps the one it held.
+    #[nervix_primitives::test]
+    async fn a_copy_with_another_digest_leaves_the_previous_checkpoint() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        store
+            .persist_latest_snapshot(&placement, 1, b"previous")
+            .assured("the previous checkpoint persists");
+        let bytes = payload(2, 7);
+        let mut described = metadata(2, &bytes);
+        described.digest[0] ^= 1;
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, described)
+            .await
+            .assured("the receive begins");
+        receiver.write(&bytes).await.assured("every byte arrives");
+        let refused = receiver
+            .finish()
+            .await
+            .expect_err("a copy with another digest is refused");
+        assert!(matches!(
+            refused.current_context(),
+            CopyReceiveError::DigestMismatch
+        ));
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .assured("the previous checkpoint reads"),
+            Some(PersistedRuntimeStateEntry {
+                lsm: 1,
+                payload: b"previous".to_vec(),
+            })
+        );
+    }
+
+    /// A transfer cut short leaves the previous checkpoint in place. Its chunks are held while the
+    /// receive lives, so a sweep keeps them, and reclaimed once it ends.
+    #[nervix_primitives::test]
+    async fn a_cut_receive_keeps_the_previous_checkpoint_and_is_reclaimed_once_it_ends() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        store
+            .persist_latest_snapshot(&placement, 1, b"previous")
+            .assured("the previous checkpoint persists");
+        let bytes = payload(4, 0);
+        let mut receiver = RuntimeStateStore::receive_copy(&store, &placement, metadata(2, &bytes))
+            .await
+            .assured("the receive begins");
+        receiver
+            .write(&bytes[..2 * RESTORE_STATE_CHUNK_BYTES])
+            .await
+            .assured("half of the copy arrives");
+        assert_eq!(chunk_keys(&store), 2);
+        store
+            .reclaim_restore_staging(|_, _| false, || Ok(()))
+            .assured("a sweep runs");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "a sweep keeps the chunks of a live receive"
+        );
+        let cut = receiver
+            .finish()
+            .await
+            .expect_err("a cut copy is incomplete");
+        assert!(matches!(
+            cut.current_context(),
+            CopyReceiveError::Truncated { .. }
+        ));
+        store
+            .reclaim_restore_staging(|_, _| false, || Ok(()))
+            .assured("a sweep runs");
+        assert_eq!(
+            chunk_keys(&store),
+            0,
+            "the ended receive's chunks are reclaimed"
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .assured("the previous checkpoint reads")
+                .map(|snapshot| snapshot.lsm),
+            Some(1)
+        );
+    }
+
+    /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a
+    /// preparation still holds them.
+    #[nervix_primitives::test]
+    async fn a_replaced_copy_is_removed_unless_something_holds_it() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        let first = payload(2, 1);
+        store
+            .persist_latest_snapshot(&placement, 1, &first)
+            .assured("the first checkpoint persists");
+        assert_eq!(chunk_keys(&store), 3);
+        let held = store
+            .write_held_copy(
+                &placement,
+                PersistedRuntimeStateEntry {
+                    lsm: 1,
+                    payload: first.clone(),
+                },
+                store.executor.charge_nothing(MemoryClass::Bulk),
+            )
+            .await
+            .assured("a preparation holds the same copy");
+        let second = payload(1, 3);
+        store
+            .persist_latest_snapshot(&placement, 2, &second)
+            .assured("the second checkpoint persists");
+        assert_eq!(chunk_keys(&store), 5, "the held copy keeps its chunks");
+        drop(held);
+        let third = payload(1, 9);
+        store
+            .persist_latest_snapshot(&placement, 3, &third)
+            .assured("the third checkpoint persists");
+        store
+            .reclaim_restore_staging(|_, _| false, || Ok(()))
+            .assured("a sweep runs");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "only the selected checkpoint's chunks remain"
+        );
+        assert_eq!(
+            store
+                .latest_snapshot(&placement)
+                .assured("the third checkpoint reads"),
+            Some(PersistedRuntimeStateEntry {
+                lsm: 3,
+                payload: third,
+            })
+        );
+    }
+
+    /// The chunk set a newer checkpoint replaced is removed by its header switch, and the next
+    /// completed sweep reports its bytes as reclaimed, once.
+    #[nervix_primitives::test]
+    async fn a_sweep_reports_the_chunk_sets_a_header_switch_removed() {
+        let directory = tempfile::tempdir().assured("the test directory opens");
+        let store = store(directory.path());
+        let placement = placement();
+        store
+            .persist_latest_snapshot(&placement, 1, &payload(2, 1))
+            .assured("the first checkpoint persists");
+        let replaced = chunk_bytes(&store);
+        store
+            .persist_latest_snapshot(&placement, 2, &payload(1, 3))
+            .assured("the second checkpoint persists");
+        assert_eq!(
+            chunk_keys(&store),
+            2,
+            "the header switch removed the first chunk set"
+        );
+        let swept = store
+            .reclaim_restore_staging(|_, _| true, || Ok(()))
+            .assured("a sweep runs");
+        assert_eq!(
+            swept.reclaimed_bytes, replaced,
+            "the sweep reports the chunk set the second checkpoint replaced"
+        );
+        let again = store
+            .reclaim_restore_staging(|_, _| true, || Ok(()))
+            .assured("a second sweep runs");
+        assert_eq!(
+            again.reclaimed_bytes, 0,
+            "a replaced chunk set is reported once"
+        );
+    }
+}

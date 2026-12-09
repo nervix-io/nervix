@@ -58,6 +58,8 @@ pub struct BranchSnapshot {
     pub incarnation: u64,
 }
 pub struct PayloadRow(pub Vec<u8>);
+/// A reference to a payload a store holds, as a record carries it in place of the payload.
+pub struct StoredPayload(pub u64);
 
 use nervix_primitives::{
     collections::DashMap,

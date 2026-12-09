@@ -22,7 +22,7 @@ mod liveness;
 
 #[cfg(feature = "deloxide")]
 pub(super) fn diagnostic_active_chunk_reclamation() {
-    ordinary_replacement_reclaims_chunks_and_keeps_complete_snapshot_readers();
+    ordinary_replacement_removes_restored_chunks_and_keeps_complete_snapshot_readers();
     entity_purge_reclaims_chunks_after_reopen();
     active_reclamation_retains_future_installations_and_exact_publication_retries();
     cancellation_during_active_deletion_preserves_snapshot_and_resumes_after_restart();
@@ -31,7 +31,7 @@ pub(super) fn diagnostic_active_chunk_reclamation() {
     writers::retiring_a_scheduled_identity_reclaims_only_its_checkpoint_chunks();
     liveness::selected_segmented_revisions_are_retained_while_other_chunk_sets_are_reclaimed();
     liveness::segmented_replacement_reclaims_incomplete_revisions_in_every_active_namespace();
-    liveness::large_inline_replacement_needs_no_large_caller_owned_header_copy();
+    liveness::large_replacement_is_stored_in_chunks_beside_a_small_header();
     liveness::malformed_active_chunks_and_headers_fail_before_deletion();
 }
 
@@ -51,7 +51,7 @@ fn publish(store: &RuntimeStateStore, placement: &RuntimeStatePlacement, payload
 }
 
 #[test]
-pub(super) fn ordinary_replacement_reclaims_chunks_and_keeps_complete_snapshot_readers() {
+pub(super) fn ordinary_replacement_removes_restored_chunks_and_keeps_complete_snapshot_readers() {
     let directory = tempfile::tempdir().assured("the test directory opens");
     let store = store(
         directory.path(),
@@ -76,10 +76,14 @@ pub(super) fn ordinary_replacement_reclaims_chunks_and_keeps_complete_snapshot_r
     store
         .persist_latest_snapshot(&checkpoint, 4, b"resumed")
         .assured("ordinary checkpoint replaces the restored header");
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        0,
+        "the replacement removes the chunks of the checkpoint it replaced"
+    );
     let swept = store
         .reclaim_restore_staging(|_, _| false, || Ok(()))
         .assured("maintenance completes");
-    assert!(swept.reclaimed_bytes > u64::try_from(payload.len()).verified("test payload fits"));
     assert_eq!(
         store.checkpoint_chunks.len().assured("chunk count reads"),
         0
@@ -248,6 +252,19 @@ pub(super) fn cancellation_during_active_deletion_preserves_snapshot_and_resumes
     );
     let payload = vec![5; RESTORE_STATE_CHUNK_BYTES * 1200];
     publish(&store, &checkpoint, &payload);
+    // A copy offered to another node holds the restored chunks while the header moves on, so
+    // they are left for maintenance once the hold ends.
+    let offered = store
+        .hold_selected(
+            &checkpoint,
+            CheckpointMetadata {
+                lsm: 3,
+                length: u64::try_from(payload.len()).verified("test payload fits u64"),
+                digest: *blake3::hash(&payload).as_bytes(),
+            },
+        )
+        .assured("the restored copy holds")
+        .assured("the restored copy is selected");
     let reader = store.db.snapshot();
     let key = StateNamespace::Restored(19)
         .key(&checkpoint)
@@ -259,6 +276,15 @@ pub(super) fn cancellation_during_active_deletion_preserves_snapshot_and_resumes
     store
         .persist_latest_snapshot(&checkpoint, 4, b"resumed")
         .assured("the ordinary header replacement completes");
+    assert_eq!(
+        store
+            .checkpoint_chunks
+            .len()
+            .assured("held chunks are measurable"),
+        1200,
+        "a held copy outlives the replacement"
+    );
+    drop(offered);
     let mut checks = 0;
     let Err(error) = store.reclaim_restore_staging(
         |_, _| false,

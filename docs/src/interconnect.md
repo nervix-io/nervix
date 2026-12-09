@@ -2318,8 +2318,10 @@ A replica catches the branch-keyed entities it replicates up in rounds, one repl
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
 A state synchronization request names one placement and the revision the replica holds of it. The
 owner answers through the actual state handle published when that placement was installed: with
-the newer checkpoint's revision, length and BLAKE3 digest, or with nothing when it is current.
-The owner reads storage only when it holds no live state for the placement.
+the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
+nothing when the replica is current. An owner stores a revision before it announces or offers it,
+so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
+carries its length and digest in its header, and one stored whole is at most one chunk.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
@@ -2328,13 +2330,23 @@ The replica opens a Snapshot-subquota bulk stream for the described revision; th
 holds. Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
 receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
-round trips rather than 640. Each side admits the whole captured or received allocation against
-`restore_metadata`, up to a 256 MiB checkpoint transfer bound. The replica checks the stream's
-declared length, received length and digest before the checkpoint can reach its assignment-fenced
-installation and stable-storage acknowledgement.
+round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
+the transfer. The owner reads the described revision from its state store one chunk at a time, or
+slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
+flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
+waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
+only once the last one has arrived and the stream's declared length, received length and digest
+all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
+or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
+Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
+reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
+nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
+than a checkpoint it would have to decode refuses to prepare the move, naming itself and both
+sizes, before anything commits.
 An ingestor layout handoff captures each preceding unit once. Later projection requests carry
 that frozen cut's descriptors; the source verifies their scope, revision, length and digest before
-describing the target slice. Receivers fetch the slice through the same bounded bulk path.
+describing the target slice. It stores each projected slice once, before describing it, and serves
+every fetch of that slice from its store. Receivers fetch the slice through the same bulk path.
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
@@ -2344,8 +2356,9 @@ connection before admitting any read, proposal or acknowledgement; runtime admis
 checks its live membership incarnation. The current local run is checked against its installed
 incarnation directly, including before membership is first published; remote runs use the
 membership publication. Candidate revisions belong to the offered body. Candidate
-and pending-seed bytes travel through the Snapshot bulk subquota under the existing transfer
-limit and memory admission. Instance zero selects and persists one canonical start before
+and pending-seed bytes travel through the Snapshot bulk subquota like any checkpoint: the proposer
+stores its candidate and the coordinator its pending seed before describing them, and each side
+holds one chunk at a time. Instance zero selects and persists one canonical start before
 answering another unit. A recipient persists and replicates its slice before acknowledging it.
 Pending seed descriptions carry the coordinator's conservative native revision and explicit-start
 generation. An unchanged slice remains readable across newer commits to the coordinator's own

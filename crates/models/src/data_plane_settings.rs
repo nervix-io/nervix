@@ -29,8 +29,6 @@ pub enum DataPlaneSettingsError {
     Bytes { setting: &'static str },
     #[error("runtime-reconnect-initial must not exceed runtime-reconnect-max")]
     ReconnectOrder,
-    #[error("runtime-snapshot-bytes must not exceed runtime-snapshot-staging-bytes")]
-    SnapshotOrder,
     #[error("{setting} ({quota} bytes) exceeds the temporary volume capacity ({capacity} bytes)")]
     SnapshotVolume {
         setting: &'static str,
@@ -102,7 +100,6 @@ macro_rules! runtime_capabilities {
         pub struct DataPlaneSettings {
             $(pub $field: Setting<$definition>,)+
             snapshot_staging_explicit: bool,
-            snapshot_explicit: bool,
         }
         /// Explicit operator values, resolved through their definitions.
         #[derive(Debug, Default, Clone, Copy)]
@@ -112,19 +109,12 @@ macro_rules! runtime_capabilities {
         pub struct DataPlaneCapabilities { $(pub $field: $value,)+ }
         impl DataPlaneSettings {
             pub fn resolve(values: DataPlaneSettingOverrides) -> Result<Self, Report<DataPlaneSettingsError>> {
-                let mut settings = Self {
+                let settings = Self {
                     $($field: Setting::resolve(values.$field, &())?,)+
                     snapshot_staging_explicit: values.snapshot_staging_bytes.is_some(),
-                    snapshot_explicit: values.snapshot_bytes.is_some(),
                 };
-                if !settings.snapshot_explicit {
-                    settings.snapshot_bytes = Setting::resolve(Some(settings.snapshot_bytes().min(settings.snapshot_staging_bytes())), &())?;
-                }
                 if settings.reconnect_initial() > settings.reconnect_max() {
                     return Err(Report::new(DataPlaneSettingsError::ReconnectOrder));
-                }
-                if settings.snapshot_bytes() > settings.snapshot_staging_bytes() {
-                    return Err(Report::new(DataPlaneSettingsError::SnapshotOrder));
                 }
                 Ok(settings)
             }
@@ -149,9 +139,6 @@ macro_rules! runtime_capabilities {
 macro_rules! setting_derivation {
     (snapshot_staging_bytes) => {
         Some("without an override, limited by the temporary volume capacity")
-    };
-    (snapshot_bytes) => {
-        Some("without an override, limited by the staging quota and temporary volume capacity")
     };
     ($field:ident) => {
         None
@@ -208,9 +195,6 @@ macro_rules! setting_name {
     (snapshot_staging_bytes) => {
         "runtime-snapshot-staging-bytes"
     };
-    (snapshot_bytes) => {
-        "runtime-snapshot-bytes"
-    };
     (event_capacity) => {
         "runtime-event-capacity"
     };
@@ -219,9 +203,6 @@ macro_rules! setting_name {
     };
     (immediate_flush_minimum) => {
         "runtime-immediate-flush-minimum"
-    };
-    (checkpoint_bytes) => {
-        "runtime-checkpoint-bytes"
     };
     (wasm_epoch_tick_interval) => {
         "runtime-wasm-epoch-tick-interval"
@@ -270,16 +251,12 @@ runtime_capabilities! {
     retained_removals: RuntimeRetainedRemovals(u64) = 1024 => count,
     /// Concurrent temporary snapshot staging quota.
     snapshot_staging_bytes: RuntimeSnapshotStagingBytes(u64) = 128 * 1024 * 1024 * 1024 => bytes,
-    /// Largest snapshot staged by one transfer.
-    snapshot_bytes: RuntimeSnapshotBytes(u64) = 64 * 1024 * 1024 * 1024 => bytes,
     /// Runtime events retained for a lagging observer.
     event_capacity: RuntimeEventCapacity(u64) = 256 => count,
     /// Guest-state recovery requests awaiting a decision.
     wasm_recovery_capacity: RuntimeWasmRecoveryCapacity(u64) = 32 => count,
     /// Minimum timer interval for immediate branch flushes.
     immediate_flush_minimum: RuntimeImmediateFlushMinimum(Duration) = Duration::from_micros(100) => duration,
-    /// Largest state checkpoint accepted by an in-memory transfer.
-    checkpoint_bytes: RuntimeCheckpointBytes(u64) = 256 * 1024 * 1024 => bytes,
     /// WASM epoch preemption quantum.
     wasm_epoch_tick_interval: RuntimeWasmEpochTickInterval(Duration) = Duration::from_millis(1) => duration,
     /// WASM epoch ticks before an asynchronous yield.
@@ -304,16 +281,8 @@ impl DataPlaneSettings {
         }
     }
 
-    pub fn requested_snapshot_bytes(&self) -> Option<u64> {
-        if self.snapshot_explicit {
-            Some(self.snapshot_bytes())
-        } else {
-            None
-        }
-    }
-
-    /// Resolve omitted disk quotas once the startup owner has measured the temporary volume.
-    /// Explicit values are never reduced; they must fit both the volume and the staging quota.
+    /// Resolve the omitted staging quota once the startup owner has measured the temporary
+    /// volume. An explicit value is never reduced; it must fit the volume.
     pub fn for_temporary_volume(
         mut self,
         capacity: u64,
@@ -322,29 +291,14 @@ impl DataPlaneSettings {
             Some(value) => value,
             None => RuntimeSnapshotStagingBytes::default_value(&()).min(capacity),
         };
-        let snapshot = match self.requested_snapshot_bytes() {
-            Some(value) => value,
-            None => RuntimeSnapshotBytes::default_value(&())
-                .min(staging)
-                .min(capacity),
-        };
-        for (setting, quota) in [
-            (RuntimeSnapshotStagingBytes::NAME, staging),
-            (RuntimeSnapshotBytes::NAME, snapshot),
-        ] {
-            if quota > capacity {
-                return Err(Report::new(DataPlaneSettingsError::SnapshotVolume {
-                    setting,
-                    quota,
-                    capacity,
-                }));
-            }
+        if staging > capacity {
+            return Err(Report::new(DataPlaneSettingsError::SnapshotVolume {
+                setting: RuntimeSnapshotStagingBytes::NAME,
+                quota: staging,
+                capacity,
+            }));
         }
         self.snapshot_staging_bytes = Setting::resolve(Some(staging), &())?;
-        self.snapshot_bytes = Setting::resolve(Some(snapshot), &())?;
-        if snapshot > staging {
-            return Err(Report::new(DataPlaneSettingsError::SnapshotOrder));
-        }
         Ok(self)
     }
 }
@@ -404,11 +358,6 @@ mod tests {
                 ..Default::default()
             },
             DataPlaneSettingOverrides {
-                snapshot_staging_bytes: Some(1),
-                snapshot_bytes: Some(2),
-                ..Default::default()
-            },
-            DataPlaneSettingOverrides {
                 delivery_capacity: Some(0),
                 ..Default::default()
             },
@@ -420,14 +369,13 @@ mod tests {
             assert!(DataPlaneSettings::resolve(overrides).is_err());
         }
         let settings = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
-            snapshot_bytes: Some(1024),
             snapshot_staging_bytes: Some(2048),
             reconnect_initial: Some(Duration::from_millis(1)),
             reconnect_max: Some(Duration::from_millis(2)),
             ..Default::default()
         })
         .assured("ordered capacities validate");
-        assert_eq!(settings.snapshot_bytes(), 1024);
+        assert_eq!(settings.snapshot_staging_bytes(), 2048);
         assert_eq!(settings.reconnect_max(), Duration::from_millis(2));
     }
 
@@ -437,58 +385,44 @@ mod tests {
             .for_temporary_volume(1024)
             .assured("defaults fit a small volume");
         assert_eq!(settings.snapshot_staging_bytes(), 1024);
-        assert_eq!(settings.snapshot_bytes(), 1024);
         assert_eq!(settings.capabilities().snapshot_staging_bytes, 1024);
         assert_eq!(settings.requested_snapshot_staging_bytes(), None);
-        assert_eq!(settings.requested_snapshot_bytes(), None);
         let explicit = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
             snapshot_staging_bytes: Some(512),
             ..Default::default()
         })
-        .assured("the omitted snapshot bound follows staging")
+        .assured("an explicit staging quota resolves")
         .for_temporary_volume(1024)
         .assured("explicit staging fits");
-        assert_eq!(explicit.snapshot_bytes(), 512);
+        assert_eq!(explicit.snapshot_staging_bytes(), 512);
         assert_eq!(explicit.requested_snapshot_staging_bytes(), Some(512));
-        assert_eq!(explicit.requested_snapshot_bytes(), None);
         let large = DataPlaneSettings::default()
             .for_temporary_volume(u64::MAX)
-            .assured("a large volume keeps the ceilings");
+            .assured("a large volume keeps the ceiling");
         assert_eq!(
             large.snapshot_staging_bytes(),
             RuntimeSnapshotStagingBytes::default_value(&())
-        );
-        assert_eq!(
-            large.snapshot_bytes(),
-            RuntimeSnapshotBytes::default_value(&())
         );
     }
 
     #[test]
     fn explicit_snapshot_quotas_above_the_volume_are_refused_without_reduction() {
-        for overrides in [
-            DataPlaneSettingOverrides {
-                snapshot_staging_bytes: Some(2048),
-                ..Default::default()
-            },
-            DataPlaneSettingOverrides {
-                snapshot_bytes: Some(2048),
-                ..Default::default()
-            },
-        ] {
-            let settings =
-                DataPlaneSettings::resolve(overrides).assured("the configured group is ordered");
-            assert!(matches!(
-                settings
-                    .for_temporary_volume(1024)
-                    .expect_err("the explicit quota exceeds disk")
-                    .current_context(),
-                DataPlaneSettingsError::SnapshotVolume {
-                    quota: 2048,
-                    capacity: 1024,
-                    ..
-                }
-            ));
-        }
+        let overrides = DataPlaneSettingOverrides {
+            snapshot_staging_bytes: Some(2048),
+            ..Default::default()
+        };
+        let settings =
+            DataPlaneSettings::resolve(overrides).assured("the configured group is ordered");
+        assert!(matches!(
+            settings
+                .for_temporary_volume(1024)
+                .expect_err("the explicit quota exceeds disk")
+                .current_context(),
+            DataPlaneSettingsError::SnapshotVolume {
+                quota: 2048,
+                capacity: 1024,
+                ..
+            }
+        ));
     }
 }

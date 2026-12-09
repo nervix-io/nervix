@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 151,
+  "branch_inversions": 150,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 107,
   "non_aws_lc_crypto": 60,
@@ -122,13 +122,12 @@
     "nervix_server::runtime::state_replication::checkpoint_listing::{impl#1}::to_remote::removed",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::captured",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::deduplicators",
-    "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::described",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::kafka_offsets",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::materialized",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::wasm_processors",
     "nervix_server::runtime::state_replication::handoff_capture::{impl#0}::capture_frozen_ownership_handoff_state::windows",
     "nervix_server::runtime::state_replication::ingestor_unit_layout::merge_checkpoints::branches",
-    "nervix_server::runtime::state_replication::ingestor_unit_layout::{impl#0}::read_handoff_unit::placements",
+    "nervix_server::runtime::state_replication::ingestor_unit_layout::{impl#1}::read_handoff_unit::placements",
     "nervix_server::runtime::state_replication::lifecycle::{impl#0}::purge_deduplicator_state::placements",
     "nervix_server::runtime::state_replication::lifecycle::{impl#0}::purge_materialized_relay_state::placements",
     "nervix_server::runtime::state_replication::replica_branch_checkpoints::ReplicaBranchCheckpoints::held",
@@ -153,8 +152,8 @@
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_presences",
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_wasm",
     "nervix_server::runtime::state_replication::tasks::{impl#6}::purge_stale_runtime_state::stale_windows",
-    "nervix_server::runtime::state_replication::{impl#1}::checkpoint_entrypoint_branch_lifecycle::entries",
-    "nervix_server::runtime::state_replication::{impl#1}::expected_ownership_handoff_placements::expected",
+    "nervix_server::runtime::state_replication::{impl#2}::checkpoint_entrypoint_branch_lifecycle::entries",
+    "nervix_server::runtime::state_replication::{impl#2}::expected_ownership_handoff_placements::expected",
     "nervix_server::runtime::wasm_guest_state_reset::PendingGuestWasmStateResets::requests",
     "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
   ]

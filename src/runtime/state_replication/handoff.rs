@@ -34,7 +34,8 @@ pub(in crate::runtime) struct PreparedRuntimeStateHandoff {
     pub(in crate::runtime) target_schedule_fingerprint: [u8; 32],
     pub(in crate::runtime) activation_authorization: OwnershipHandoffActivationAuthorization,
     pub(in crate::runtime) activation: watch::Sender<OwnershipHandoffActivation>,
-    pub(in crate::runtime) checkpoints: Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>,
+    /// The copies this node's store holds for the move, never their payloads.
+    pub(in crate::runtime) checkpoints: Vec<(RuntimeStatePlacement, HeldCopy)>,
 }
 
 /// What lets the node's application of a schedule activate a prepared handoff state.

@@ -101,17 +101,26 @@ const MAX_STORAGE_KEY_BYTES: usize = (1_usize << u16::BITS) - 1;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "stored chunk coordinates contain two u64 words and two separators"
+        reason = "stored chunk coordinates contain the revision, the BLAKE3 digest and the \
+                  offset, each after a separator"
     )
 )]
-pub(super) const CHUNK_COORDINATE_BYTES: usize = 2 * std::mem::size_of::<u64>() + 2;
+pub(super) const CHUNK_COORDINATE_BYTES: usize =
+    2 * std::mem::size_of::<u64>() + CHECKPOINT_DIGEST_BYTES + 3;
+/// Non-security BLAKE3: the length of the digest that names and checks a node-owned chunk set.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "a BLAKE3 digest is thirty-two bytes")
+)]
+const CHECKPOINT_DIGEST_BYTES: usize = blake3::OUT_LEN;
 const _: () = assert!(MAX_PLACEMENT_BYTES + CHUNK_COORDINATE_BYTES <= MAX_STORAGE_KEY_BYTES);
 const _: () = assert!(StoredCheckpoint::SEGMENTED_BYTES <= RESTORE_STATE_CHUNK_BYTES);
 /// The shape of everything the runtime state store keeps. It changes whenever a stored checkpoint,
-/// key or payload changes shape, such as the unit every branch-aggregated metric series carries or
-/// the one revision-index entry a placement keeps for its selected checkpoint, so a store written
-/// in an earlier shape fails to open instead of being read as the current one.
-pub(super) const STORAGE_FORMAT: &[u8] = b"inherited-partition-origin-checkpoint-index";
+/// key or payload changes shape, such as the digest that names every chunk set, the references a
+/// prepared handoff or forced recovery keeps instead of payloads, or the one revision-index entry a
+/// placement keeps for its selected checkpoint, so a store written in an earlier shape fails to
+/// open instead of being read as the current one.
+pub(super) const STORAGE_FORMAT: &[u8] = b"content-addressed-checkpoint-pieces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StateNamespace {
@@ -258,8 +267,13 @@ pub(super) fn latest_indexed_revision(
     Ok(revision)
 }
 
-pub(super) fn chunk_prefix(placement_key: &[u8], lsm: u64) -> Vec<u8> {
-    let mut prefix = index_key(placement_key, lsm);
+/// The prefix of every chunk of the checkpoint copy `metadata` names under `placement_key`. A
+/// copy is named by its revision and digest, so two copies of one revision that differ never share
+/// a chunk, and identical copies share theirs.
+pub(super) fn chunk_prefix(placement_key: &[u8], metadata: &CheckpointMetadata) -> Vec<u8> {
+    let mut prefix = index_key(placement_key, metadata.lsm);
+    prefix.push(0);
+    prefix.extend_from_slice(&metadata.digest);
     prefix.push(0);
     prefix
 }
@@ -331,11 +345,13 @@ impl StoredCheckpoint {
     }
 }
 
-/// One placement/revision segment set. Its exclusive cursor skips referenced chunks without
-/// visiting their payloads or allocating a collection proportional to the checkpoint length.
+/// One placement's chunk set of one revision and digest. Its exclusive cursor skips referenced
+/// chunks without visiting their payloads or allocating a collection proportional to the
+/// checkpoint length.
 pub(super) struct CheckpointChunkSet<'a> {
     pub(super) placement_key: &'a [u8],
     pub(super) lsm: u64,
+    pub(super) digest: [u8; 32],
 }
 
 impl<'a> TryFrom<&'a [u8]> for CheckpointChunkSet<'a> {
@@ -348,7 +364,8 @@ impl<'a> TryFrom<&'a [u8]> for CheckpointChunkSet<'a> {
             .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
         let (placement_key, coordinates) = key.split_at(start);
         let revision_end = 1 + std::mem::size_of::<u64>();
-        if coordinates[0] != 0 || coordinates[revision_end] != 0 {
+        let digest_end = revision_end + 1 + CHECKPOINT_DIGEST_BYTES;
+        if coordinates[0] != 0 || coordinates[revision_end] != 0 || coordinates[digest_end] != 0 {
             return Err(Report::new(
                 RuntimePersistenceError::InvalidCheckpointChunks,
             ));
@@ -359,13 +376,28 @@ impl<'a> TryFrom<&'a [u8]> for CheckpointChunkSet<'a> {
                 .try_into()
                 .verified("the chunk coordinate contains exactly eight revision bytes"),
         );
-        Ok(Self { placement_key, lsm })
+        let digest = coordinates[revision_end + 1..digest_end]
+            .try_into()
+            .verified("the chunk coordinate contains exactly one digest");
+        Ok(Self {
+            placement_key,
+            lsm,
+            digest,
+        })
     }
 }
 
 impl CheckpointChunkSet<'_> {
+    pub(super) fn metadata_prefix(&self) -> Vec<u8> {
+        let mut prefix = index_key(self.placement_key, self.lsm);
+        prefix.push(0);
+        prefix.extend_from_slice(&self.digest);
+        prefix.push(0);
+        prefix
+    }
+
     pub(super) fn exclusive_end(&self) -> Vec<u8> {
-        let mut end = chunk_prefix(self.placement_key, self.lsm);
+        let mut end = self.metadata_prefix();
         *end.last_mut()
             .verified("a constructed chunk prefix ends with a zero separator") = 1;
         end
@@ -393,7 +425,9 @@ impl CheckpointChunkSet<'_> {
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         match StoredCheckpoint::decode(&raw)? {
-            StoredCheckpoint::Segmented(metadata) => Ok(metadata.lsm == self.lsm),
+            StoredCheckpoint::Segmented(metadata) => {
+                Ok(metadata.lsm == self.lsm && metadata.digest == self.digest)
+            }
             StoredCheckpoint::Inline(_) => Ok(false),
         }
     }
@@ -426,15 +460,12 @@ pub(super) fn visit_chunks(
     checkpoint: &StoredCheckpoint,
     mut consume: impl FnMut(&[u8]) -> error_stack::Result<(), RuntimePersistenceError>,
 ) -> error_stack::Result<(), RuntimePersistenceError> {
-    let StoredCheckpoint::Segmented(CheckpointMetadata {
-        lsm,
-        length,
-        digest,
-    }) = checkpoint
+    let StoredCheckpoint::Segmented(metadata @ CheckpointMetadata { length, digest, .. }) =
+        checkpoint
     else {
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     };
-    let prefix = chunk_prefix(placement_key, *lsm);
+    let prefix = chunk_prefix(placement_key, metadata);
     let mut offset = 0_u64;
     let mut hasher = blake3::Hasher::new();
     for item in view.prefix(chunks, &prefix) {

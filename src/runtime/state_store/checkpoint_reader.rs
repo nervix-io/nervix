@@ -53,7 +53,7 @@ impl CheckpointReader {
         match checkpoint {
             StoredCheckpoint::Inline(entry) => Self::Inline(Cursor::new(entry.payload)),
             StoredCheckpoint::Segmented(metadata) => Self::Segmented {
-                prefix: chunk_prefix(key, metadata.lsm),
+                prefix: chunk_prefix(key, &metadata),
                 metadata,
                 view,
                 chunks,
@@ -62,6 +62,16 @@ impl CheckpointReader {
                 hasher: Box::new(blake3::Hasher::new()),
             },
         }
+    }
+
+    /// The reader of the chunk set `metadata` names under `key`, whose chunks `view` holds.
+    pub(in crate::runtime) fn of_chunks(
+        view: fjall::Snapshot,
+        chunks: Keyspace,
+        key: &[u8],
+        metadata: CheckpointMetadata,
+    ) -> Self {
+        Self::select(view, chunks, key, StoredCheckpoint::Segmented(metadata))
     }
 
     /// Read the checkpoint again from its first byte, its checksum started afresh.
@@ -151,7 +161,55 @@ impl Read for CheckpointReader {
     }
 }
 
+/// The checkpoint a placement selects in one database view: its revision, length and digest, and a
+/// reader of its bytes through that same view, which keeps them readable whatever is selected
+/// later.
+pub(in crate::runtime) struct SelectedCopy {
+    pub(in crate::runtime) metadata: CheckpointMetadata,
+    pub(in crate::runtime) reader: CheckpointReader,
+}
+
 impl RuntimeStateStore {
+    /// The checkpoint `placement` selects now, described without reading a payload stored in
+    /// pieces: its header carries their length and digest, and a payload stored whole is at most
+    /// one chunk.
+    ///
+    /// Non-security BLAKE3: describes a node-owned checkpoint stored whole to the node that
+    /// receives it, which checks the bytes against it; the interconnect authenticates the peer.
+    pub(in crate::runtime) fn selected_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<SelectedCopy>, RuntimePersistenceError> {
+        let view = self.db.snapshot();
+        let namespace =
+            backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+        let key = namespace.key(placement)?;
+        let Some(raw) = view.get(&self.latest, &key).map_err(|cause| {
+            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+        })?
+        else {
+            return Ok(None);
+        };
+        let checkpoint = StoredCheckpoint::decode(&raw)?;
+        let metadata = match &checkpoint {
+            StoredCheckpoint::Inline(entry) => CheckpointMetadata {
+                lsm: entry.lsm,
+                length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
+                digest: *blake3::hash(&entry.payload).as_bytes(),
+            },
+            StoredCheckpoint::Segmented(metadata) => *metadata,
+        };
+        Ok(Some(SelectedCopy {
+            metadata,
+            reader: CheckpointReader::select(
+                view,
+                self.checkpoint_chunks.clone(),
+                &key,
+                checkpoint,
+            ),
+        }))
+    }
+
     /// Select once, keeping the same namespace and chunk view through every section read.
     pub(in crate::runtime) fn checkpoint_reader(
         &self,
@@ -511,7 +569,14 @@ pub(super) mod tests {
             let key = StateNamespace::Restored(authority.generation)
                 .key(&placement)
                 .assured("key is bounded");
-            let mut chunk = chunk_prefix(&key, 8);
+            let mut chunk = chunk_prefix(
+                &key,
+                &CheckpointMetadata {
+                    lsm: 8,
+                    length: u64::try_from(bytes.len()).assured("the fixture length fits"),
+                    digest: *blake3::hash(&bytes).as_bytes(),
+                },
+            );
             chunk.extend_from_slice(&0_u64.to_be_bytes());
             match fault {
                 "missing" => state

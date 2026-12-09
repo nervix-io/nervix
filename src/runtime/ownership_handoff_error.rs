@@ -27,6 +27,18 @@ pub(crate) enum OwnershipHandoffError {
     /// new placement destination, whatever its coordinator's view still shows.
     #[error("destination node '{node}' is terminating")]
     DestinationTerminating { node: ClusterNodeName },
+    /// The copy is larger than the whole pool its destination decodes it in, so the destination
+    /// could never run the unit from it.
+    #[error(
+        "{placement} needs {length} bytes to restore, more than the {capacity} bytes node {node} \
+         can reserve to restore it"
+    )]
+    Unrestorable {
+        placement: String,
+        node: ClusterNodeName,
+        length: u64,
+        capacity: u64,
+    },
     #[error("ownership handoff schedule validation failed: {0}")]
     Schedule(String),
     #[error("ownership handoff state validation failed: {0}")]

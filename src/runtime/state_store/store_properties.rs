@@ -83,8 +83,9 @@ fn open_store(path: &std::path::Path) -> RuntimeStateStore {
 /// How a generated checkpoint reaches the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Writer {
-    /// A sealed snapshot, stored inline beside its header.
-    Inline,
+    /// A sealed snapshot, stored whole beside its header when it fits one chunk and in chunks
+    /// otherwise.
+    Sealed,
     /// A periodic checkpoint stream, stored in chunks.
     Streamed,
     /// A restore's staged checkpoint, stored in chunks and selected when its generation publishes.
@@ -117,7 +118,7 @@ impl GeneratedCheckpoint {
     /// value, which holds the payload beside its header, or a chunked checkpoint's payload.
     fn stored_bytes(&self) -> u64 {
         match self.writer {
-            Writer::Inline => {
+            Writer::Sealed if self.payload.len() <= RESTORE_STATE_CHUNK_BYTES => {
                 let entry = PersistedRuntimeStateEntry {
                     lsm: self.lsm,
                     payload: self.payload.clone(),
@@ -127,7 +128,7 @@ impl GeneratedCheckpoint {
                     .assured("an inline checkpoint of a bounded payload encodes");
                 u64::try_from(stored.len()).assured("a stored value's length fits in u64")
             }
-            Writer::Streamed | Writer::Restored => self.length(),
+            Writer::Sealed | Writer::Streamed | Writer::Restored => self.length(),
         }
     }
 }
@@ -168,9 +169,9 @@ impl GeneratedDomain {
             let writer = if restore.is_some() {
                 arbitrary
                     .entropy()
-                    .pick([Writer::Inline, Writer::Streamed, Writer::Restored])
+                    .pick([Writer::Sealed, Writer::Streamed, Writer::Restored])
             } else {
-                arbitrary.entropy().pick([Writer::Inline, Writer::Streamed])
+                arbitrary.entropy().pick([Writer::Sealed, Writer::Streamed])
             };
             let lsm = arbitrary.entropy().any_u64();
             let payload = payload(arbitrary);
@@ -227,13 +228,13 @@ impl GeneratedDomain {
         }
         for checkpoint in self.checkpoints.values() {
             match checkpoint.writer {
-                Writer::Inline => store
+                Writer::Sealed => store
                     .publish_sealed_snapshot(
                         &checkpoint.placement,
                         checkpoint.lsm,
                         &checkpoint.payload,
                     )
-                    .assured("a bounded checkpoint stores inline"),
+                    .assured("a bounded sealed checkpoint stores"),
                 Writer::Streamed => store
                     .checkpoint_stream_writer()
                     .publish_checkpoint_stream(

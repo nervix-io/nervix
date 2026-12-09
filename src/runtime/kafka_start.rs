@@ -26,7 +26,7 @@ use nervix_interconnect::{
     StateCheckpointRead, StateSnapshotEnvelope,
 };
 use nervix_models::ConnectorKind;
-use nervix_primitives::publication::ArcSwapOption;
+use nervix_primitives::{collections::DashMap, publication::ArcSwapOption};
 
 use super::{
     kafka_offset_state::{
@@ -46,11 +46,13 @@ pub(super) struct KafkaStartCapture<'a> {
     _guard: nervix_primitives::sync::MutexGuard<'a, Option<DurableKafkaStart>>,
 }
 
+/// A candidate this proposer offers the coordinator, written to its store and held there until
+/// the exchange that offers it ends.
 #[derive(Debug)]
 struct KafkaStartOffer {
     assignment: StateAssignmentToken,
     descriptor: StateSnapshotEnvelope,
-    bytes: ChargedBytes,
+    copy: HeldCopy,
 }
 
 /// The mutex serializes cold start selection and its durability boundary. Recorded-partition
@@ -61,6 +63,19 @@ pub(super) struct KafkaStartCoordination {
     durable: Mutex<Option<DurableKafkaStart>>,
     next_offer: AtomicU64,
     offer: ArcSwapOption<KafkaStartOffer>,
+    /// The pending seed this coordinator described for each unit's selection, written to its
+    /// store once and held there until that unit acknowledges it or a newer seed replaces it.
+    seeds: DashMap<IngestorUnitSelection, KafkaStartSeed>,
+}
+
+/// The pending seed a coordinator described for one unit's selection.
+#[derive(Debug)]
+struct KafkaStartSeed {
+    /// The start generation the seed belongs to.
+    generation: u64,
+    /// The seed, written to the coordinator's store and held there until the unit acknowledges
+    /// it.
+    copy: HeldCopy,
 }
 
 impl Default for KafkaStartCoordination {
@@ -69,6 +84,7 @@ impl Default for KafkaStartCoordination {
             durable: Mutex::new(None),
             next_offer: AtomicU64::new(0),
             offer: ArcSwapOption::empty(),
+            seeds: DashMap::new(),
         }
     }
 }
@@ -420,6 +436,14 @@ impl Runtime {
                     .change_context(StateReplicationError::ReplaceKafkaOffsets {
                         placement: state.placement().clone(),
                     })?;
+                // The recipient holds its slice now, so this coordinator no longer offers it.
+                state
+                    .read()
+                    .start_coordination()
+                    .seeds
+                    .remove_if(&admission.selection, |_, seed| {
+                        seed.generation <= *start_generation
+                    });
             }
             KafkaStartAction::Read => {}
         }
@@ -434,7 +458,7 @@ impl Runtime {
             assignment: state.assignment_token(),
         };
         if *durable != Some(expected) {
-            let checkpoint = self
+            let (checkpoint, _charge) = self
                 .capture_kafka_start_checkpoint(&self.inner.executor, state.read(), None)
                 .await?;
             self.persist_kafka_offset_snapshot(
@@ -451,16 +475,15 @@ impl Runtime {
         {
             return Ok(KafkaStartResponse::Current { generation });
         }
-        let checkpoint = self
-            .capture_kafka_start_checkpoint(
+        let seed = self
+            .kafka_start_seed_copy(
                 &self.inner.executor,
-                state.read(),
-                Some((generation, admission.selection)),
+                state.placement(),
+                generation,
+                admission.selection,
             )
             .await?;
-        let snapshot = self
-            .describe_state_checkpoint(state.placement(), checkpoint)
-            .await?;
+        let snapshot = super::state_checkpoint_transfer::envelope_of(seed.metadata());
         self.kafka_start_still_admitted(&request, &admission)?;
         Ok(KafkaStartResponse::Seed {
             generation,
@@ -469,13 +492,17 @@ impl Runtime {
     }
 
     /// Capture `state`'s start checkpoint, or the seed of one of its instances, charging its working
-    /// memory through `executor`, which may draw from its caller's allowance.
+    /// memory through `executor`, which may draw from its caller's allowance. The checkpoint comes
+    /// back with the part of that charge that covers its payload.
     async fn capture_kafka_start_checkpoint(
         &self,
         executor: &nervix_execution::Executor,
         state: &KafkaOffsetStateRead,
         seed: Option<(u64, IngestorUnitSelection)>,
-    ) -> error_stack::Result<PersistedRuntimeStateEntry, StateReplicationError> {
+    ) -> error_stack::Result<
+        (PersistedRuntimeStateEntry, nervix_execution::Reservation),
+        StateReplicationError,
+    > {
         let failure = || StateReplicationError::Capture {
             placement: state.placement().clone(),
         };
@@ -494,24 +521,32 @@ impl Runtime {
             .await
             .change_context_lazy(failure)?;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;
-                match seed {
+                let checkpoint = match seed {
                     Some((generation, selection)) => {
                         captured.start_seed(generation, selection, || {
                             cancellation
                                 .check()
                                 .change_context(RuntimePersistenceError::Cancelled)
-                        })
+                        })?
                     }
                     None => captured.snapshot(|| {
                         cancellation
                             .check()
                             .change_context(RuntimePersistenceError::Cancelled)
-                    }),
-                }
+                    })?,
+                };
+                // The working memory goes back; the payload keeps its own charge.
+                let (payload_charge, _working) = charge
+                    .split(
+                        u64::try_from(checkpoint.payload.len())
+                            .assured("a payload length fits u64"),
+                    )
+                    .change_context(RuntimePersistenceError::StorageAdmission)?;
+                Ok::<_, Report<RuntimePersistenceError>>((checkpoint, payload_charge))
             })
             .await
             .change_context_lazy(failure)?
@@ -768,31 +803,44 @@ impl Runtime {
             .reserve(MemoryClass::RestoreMetadata, capacity)
             .await
             .change_context_lazy(failure)?;
-        let payload = self
+        let (payload, charge) = self
             .inner
             .executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(RuntimePersistenceError::Cancelled)?;
-                encode_start_candidate(generation, positions)
+                let payload = encode_start_candidate(generation, positions)?;
+                // The working memory goes back; the payload keeps its own charge.
+                let (payload_charge, _working) = charge
+                    .split(u64::try_from(payload.len()).assured("a payload length fits u64"))
+                    .change_context(RuntimePersistenceError::StorageAdmission)?;
+                Ok::<_, Report<RuntimePersistenceError>>((payload, payload_charge))
             })
             .await
             .change_context_lazy(failure)?
             .change_context_lazy(failure)?;
         let coordination = state.read().start_coordination();
         let id = coordination.next_offer_id().change_context_lazy(failure)?;
-        let described = self
-            .describe_retained_state_checkpoint(
+        // The candidate goes to this node's store before it is offered, and is read from there
+        // when the coordinator fetches it.
+        let store =
+            self.inner.state_store.as_ref().ok_or_else(|| {
+                Report::new(KafkaStartError::OfferEnded).change_context(failure())
+            })?;
+        let copy = store
+            .write_held_copy(
                 state.placement(),
                 PersistedRuntimeStateEntry { lsm: id, payload },
+                charge,
             )
-            .await?;
-        let snapshot = described.descriptor;
+            .await
+            .change_context_lazy(failure)?;
+        let snapshot = super::state_checkpoint_transfer::envelope_of(copy.metadata());
         coordination.offer.store(Some(StdArc::new(KafkaStartOffer {
             assignment: state.assignment_token(),
             descriptor: snapshot.clone(),
-            bytes: ChargedBytes::from_owned(described.snapshot.payload, described.reservation),
+            copy,
         })));
         let lease = KafkaStartOfferLease {
             state: state.read().clone(),
@@ -853,11 +901,11 @@ impl Runtime {
                       only the admitted charged bytes"
         )
     )]
-    pub(super) fn offered_kafka_start_bytes(
+    pub(super) fn offered_kafka_start_copy(
         &self,
         placement: &RuntimeStatePlacement,
         lsm: u64,
-    ) -> error_stack::Result<ChargedBytes, StateReplicationError> {
+    ) -> error_stack::Result<HeldCopy, StateReplicationError> {
         let failure = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
@@ -876,20 +924,39 @@ impl Runtime {
         }
         read.authorize_start_offer(offer.assignment)
             .change_context_lazy(failure)?;
-        Ok(offer.bytes.clone())
+        Ok(offer.copy.clone())
     }
 
-    /// The seed `placement` keeps for one of its instances, captured through `executor`, which may
-    /// draw from its caller's allowance.
-    pub(super) async fn kafka_start_seed_checkpoint(
+    /// The pending seed of `selection` this coordinator offers for `generation`, written to its
+    /// store the first time it is described and read from there by every fetch until the unit
+    /// acknowledges it. A seed captured here is captured through `executor`, which may draw from
+    /// its caller's allowance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "a pending seed is written once per start generation and selection, and each \
+                      fetch of it resolves it once; its stream chunks read the stored copy",
+            key = "one ingestor instance's selection and start generation",
+            bound = "one shard read before the capture and one write after the copy is stored; no \
+                     guard across await; entries bounded by the source's instances"
+        )
+    )]
+    pub(super) async fn kafka_start_seed_copy(
         &self,
         executor: &nervix_execution::Executor,
         placement: &RuntimeStatePlacement,
         generation: u64,
         selection: IngestorUnitSelection,
-    ) -> error_stack::Result<PersistedRuntimeStateEntry, StateReplicationError> {
+    ) -> error_stack::Result<HeldCopy, StateReplicationError> {
         let state = self.kafka_start_seed_originator(placement, selection)?;
-        let checkpoint = self
+        let coordination = state.read().start_coordination();
+        if let Some(seed) = coordination.seeds.get(&selection)
+            && seed.generation == generation
+        {
+            return Ok(seed.copy.clone());
+        }
+        let (checkpoint, charge) = self
             .capture_kafka_start_checkpoint(executor, state.read(), Some((generation, selection)))
             .await?;
         let current = self.kafka_start_seed_originator(placement, selection)?;
@@ -898,7 +965,26 @@ impl Runtime {
                 placement: placement.clone(),
             }));
         }
-        Ok(checkpoint)
+        let failure = || StateReplicationError::Capture {
+            placement: placement.clone(),
+        };
+        let store = self
+            .inner
+            .state_store
+            .as_ref()
+            .ok_or_else(|| Report::new(failure()))?;
+        let copy = store
+            .write_held_copy(state.placement(), checkpoint, charge)
+            .await
+            .change_context_lazy(failure)?;
+        coordination.seeds.insert(
+            selection,
+            KafkaStartSeed {
+                generation,
+                copy: copy.clone(),
+            },
+        );
+        Ok(copy)
     }
 
     #[cfg_attr(

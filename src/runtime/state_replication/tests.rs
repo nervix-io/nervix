@@ -188,6 +188,17 @@ impl EmptyRelayHandoffFixture {
     }
 }
 
+/// `prepared`, written to `store` as the held copy of `placement` a stored preparation references.
+fn held(
+    store: &RuntimeStateStore,
+    placement: &RuntimeStatePlacement,
+    prepared: &PersistedRuntimeStateEntry,
+) -> HeldCopy {
+    store
+        .held_copy_of(placement, prepared)
+        .expect("the prepared copy should be written")
+}
+
 #[nervix_primitives::test]
 async fn restarted_destination_reclaims_an_uncommitted_handoff_preparation() {
     let dir = tempdir().expect("temporary runtime state directory should open");
@@ -598,8 +609,12 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
             .iter()
             .find(|(retained, _)| retained == &placement)
             .expect("every state component should be retained");
-        assert_eq!(retained.lsm, checkpoint.lsm);
-        assert_eq!(retained.payload, checkpoint.payload);
+        assert_eq!(retained.lsm(), checkpoint.lsm);
+        assert_eq!(
+            retained.metadata().digest,
+            *blake3::hash(&checkpoint.payload).as_bytes(),
+            "the retained copy holds the checkpoint's exact bytes"
+        );
     }
     assert!(matches!(
         runtime
@@ -705,7 +720,10 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
             .as_ref()
             .expect("runtime should own a state store");
         store
-            .persist_forced_recovery_preparation(&recovery, &[(placement.clone(), prepared)])
+            .persist_forced_recovery_preparation(
+                &recovery,
+                &[(placement.clone(), held(store, &placement, &prepared))],
+            )
             .expect("forced recovery preparation should persist");
         runtime
             .rebuild_domain_from_schedule(
@@ -1072,7 +1090,10 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         store
             .persist_forced_recovery_preparation(
                 &kafka_recovery,
-                &[(kafka_placement.clone(), kafka_prepared.clone())],
+                &[(
+                    kafka_placement.clone(),
+                    held(&store, &kafka_placement, &kafka_prepared),
+                )],
             )
             .expect("Kafka recovery preparation should persist");
         store
@@ -1081,11 +1102,11 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
                 &[
                     (
                         deduplicator_placement.clone(),
-                        deduplicator_prepared.clone(),
+                        held(&store, &deduplicator_placement, &deduplicator_prepared),
                     ),
                     (
                         sibling_branch_placement.clone(),
-                        deduplicator_prepared.clone(),
+                        held(&store, &sibling_branch_placement, &deduplicator_prepared),
                     ),
                 ],
             )
@@ -1147,13 +1168,19 @@ fn forced_recovery_replay_preserves_source_offsets_and_branch_processor_state() 
         store
             .persist_forced_recovery_preparation(
                 &replayed_kafka_recovery,
-                &[(kafka_placement.clone(), kafka_prepared)],
+                &[(
+                    kafka_placement.clone(),
+                    held(&store, &kafka_placement, &kafka_prepared),
+                )],
             )
             .expect("completed Kafka recovery should accept a repeated preparation request");
         store
             .persist_forced_recovery_preparation(
                 &replayed_deduplicator_recovery,
-                &[(deduplicator_placement.clone(), deduplicator_prepared)],
+                &[(
+                    deduplicator_placement.clone(),
+                    held(&store, &deduplicator_placement, &deduplicator_prepared),
+                )],
             )
             .expect("completed branch recovery should accept a repeated preparation request");
         assert!(
@@ -2005,7 +2032,12 @@ fn a_metrics_update_after_a_flush_took_its_snapshot_is_persisted_by_the_next_flu
 
 #[nervix_primitives::test]
 async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
-    let runtime = Runtime::default();
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime with persistence should open");
     let placement = RuntimeStatePlacement {
         domain: domain("default"),
         state: RuntimeState::Deduplicator {
@@ -2024,7 +2056,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("initial state sync request should succeed")
         .expect("an explicit empty checkpoint should be returned");
-    assert_eq!(initial.lsm, 0);
+    assert_eq!(initial.lsm(), 0);
     let unchanged_initial = runtime
         .capture_state_checkpoint(&placement, Some(0))
         .await
@@ -2052,7 +2084,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("state sync request should succeed")
         .expect("snapshot should be returned");
-    assert_eq!(first.lsm, lsm);
+    assert_eq!(first.lsm(), lsm);
 
     let none = runtime
         .capture_state_checkpoint(&placement, Some(lsm))
@@ -2124,8 +2156,8 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .capture_state_checkpoint(&held, Some(0))
         .await
         .expect("a held window answers");
-    assert_eq!(
-        answered, None,
+    assert!(
+        answered.is_none(),
         "a placement with state is answered from that state, not from storage"
     );
     let stored = runtime
@@ -2133,12 +2165,12 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .await
         .expect("a stored checkpoint answers")
         .expect("storage holds a newer checkpoint of a placement without state");
-    assert_eq!(stored.lsm, 3);
+    assert_eq!(stored.lsm(), 3);
     let nothing_newer = runtime
         .capture_state_checkpoint(&unheld, Some(3))
         .await
         .expect("a stored checkpoint answers");
-    assert_eq!(nothing_newer, None);
+    assert!(nothing_newer.is_none());
 
     let lifecycle = owned_placement(
         RuntimeState::BranchLru {
@@ -2161,9 +2193,9 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .capture_state_checkpoint(&lifecycle, Some(2))
         .await
         .expect("a held lifecycle answers");
-    assert_eq!(
-        held_lifecycle, None,
-        "a held lifecycle is answered from memory, not from storage"
+    assert!(
+        held_lifecycle.is_none(),
+        "a held lifecycle is answered from its own revision, not from storage"
     );
 }
 

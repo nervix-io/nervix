@@ -266,12 +266,18 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         base_schedule_fingerprint: base,
         target_schedule_fingerprint: revision.ownership_target(&source_unit),
     };
-    let checkpoints = vec![(placement.clone(), snapshot)];
-    runtime
+    let store = runtime
         .inner
         .state_store
         .as_ref()
-        .assured("the fixture uses native storage")
+        .assured("the fixture uses native storage");
+    let checkpoints = vec![(
+        placement.clone(),
+        store
+            .held_copy_of(&placement, &snapshot)
+            .assured("the regroup checkpoint is written"),
+    )];
+    store
         .persist_handoff_preparation(&transition, &checkpoints)
         .assured("the regroup checkpoint is durably prepared");
     runtime.inner.prepared_runtime_state_handoffs.insert(
@@ -588,6 +594,23 @@ fn local_node() -> ClusterNodeName {
     ClusterNodeName::parse("node-1").assured("the loopback node has a valid name")
 }
 
+/// The description of the checkpoint `fixture`'s runtime keeps for `placement`, read from its store.
+fn stored_description(
+    fixture: &Fixture,
+    placement: &RuntimeStatePlacement,
+) -> nervix_interconnect::StateSnapshotEnvelope {
+    let copy = fixture
+        .runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the fixture's runtime has a state store")
+        .selected_copy(placement)
+        .assured("the stored checkpoint reads")
+        .assured("the instance persisted its start");
+    crate::runtime::state_checkpoint_transfer::envelope_of(copy.metadata)
+}
+
 /// A node that fetches a checkpoint it holds itself describes it within the share its caller holds.
 /// A class full but for that share never makes the fetch wait beside it, where what the fetch waits
 /// for can be what another such fetch holds.
@@ -600,11 +623,7 @@ async fn a_checkpoint_this_node_holds_is_fetched_within_the_share_its_caller_hol
         .stored_runtime_state_snapshot(&placement)
         .assured("the native checkpoint reads")
         .assured("the instance persisted its start");
-    let descriptor = fixture
-        .runtime
-        .describe_state_checkpoint(&placement, stored.clone())
-        .await
-        .assured("a small checkpoint is described");
+    let descriptor = stored_description(&fixture, &placement);
     let executor = fixture.runtime.inner.executor.clone();
     let class = MemoryClass::RestoreMetadata;
     let share = executor
@@ -648,11 +667,11 @@ async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_unc
         .stored_runtime_state_snapshot(&placement)
         .assured("the native checkpoint reads")
         .assured("the instance persisted its start");
-    let mut descriptor = fixture
-        .runtime
-        .describe_state_checkpoint(&placement, stored)
-        .await
-        .assured("a small checkpoint is described");
+    let mut descriptor = stored_description(&fixture, &placement);
+    assert_eq!(
+        Some(descriptor.length),
+        u64::try_from(stored.payload.len()).ok()
+    );
     descriptor.length = 1;
     let executor = fixture.runtime.inner.executor.clone();
     let class = MemoryClass::RestoreMetadata;
@@ -683,8 +702,9 @@ async fn a_checkpoint_of_another_length_than_its_descriptor_names_is_refused_unc
     fixture.runtime.shutdown().await;
 }
 
-/// A seed this node keeps for one of its own instances is captured, like the checkpoint it becomes,
-/// within the share the instance holds for it.
+/// A seed this node keeps for one of its own instances is captured, and written to its store,
+/// within the share the instance holds for it, and the instance fetches it from that store within
+/// the same share.
 #[nervix_primitives::test]
 async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds() {
     let fixture = fixture_with_a_pending_seed().await;
@@ -693,16 +713,6 @@ async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds(
         unit: fixture.states[2].placement().unit,
         count: std::num::NonZeroU64::new(3).assured("the fixture has three instances"),
     };
-    let seed = fixture
-        .runtime
-        .kafka_start_seed_checkpoint(&fixture.runtime.inner.executor, &root, 7, selection)
-        .await
-        .assured("the first instance keeps the seed");
-    let descriptor = fixture
-        .runtime
-        .describe_state_checkpoint(&root, seed)
-        .await
-        .assured("a small seed is described");
     let executor = fixture.runtime.inner.executor.clone();
     let class = MemoryClass::RestoreMetadata;
     let share = executor
@@ -712,6 +722,16 @@ async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds(
     let held = executor
         .try_reserve(class, executor.memory(class).available_bytes())
         .assured("the test holds the class but the instance's share");
+    let seed = nervix_primitives::time::timeout(
+        PROGRESS,
+        fixture
+            .runtime
+            .kafka_start_seed_copy(&share, &root, 7, selection),
+    )
+    .await
+    .expect("the seed is captured from the share instead of waiting beside it")
+    .assured("the first instance keeps the seed");
+    let descriptor = crate::runtime::state_checkpoint_transfer::envelope_of(seed.metadata());
 
     let (fetched, charge) = nervix_primitives::time::timeout(
         PROGRESS,
@@ -727,14 +747,14 @@ async fn a_seed_this_node_keeps_is_captured_within_the_share_its_instance_holds(
         ),
     )
     .await
-    .expect("the seed is captured from the share instead of waiting beside it")
+    .expect("the stored seed is fetched within the share instead of waiting beside it")
     .assured("the seed is fetched");
 
     assert_eq!(
         u64::try_from(fetched.payload.len()).ok(),
         Some(descriptor.length)
     );
-    drop((charge, share, held));
+    drop((charge, seed, share, held));
     assert_eq!(executor.memory(class).reserved_bytes, 0);
     fixture.runtime.shutdown().await;
 }

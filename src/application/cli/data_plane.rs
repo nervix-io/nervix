@@ -48,16 +48,12 @@ pub struct DataPlaneArgs {
     pub retained_removals: Option<u64>,
     #[arg(id = nervix_models::RuntimeSnapshotStagingBytes::NAME, long = nervix_models::RuntimeSnapshotStagingBytes::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotStagingBytes>("Concurrent temporary snapshot staging quota", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeSnapshotStagingBytes as nervix_models::SettingDefinition>::default_value(&())))))]
     pub snapshot_staging_bytes: Option<HumanBytes>,
-    #[arg(id = nervix_models::RuntimeSnapshotBytes::NAME, long = nervix_models::RuntimeSnapshotBytes::NAME, env = "NERVIX_RUNTIME_SNAPSHOT_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeSnapshotBytes>("Largest snapshot staged by one transfer", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeSnapshotBytes as nervix_models::SettingDefinition>::default_value(&())))))]
-    pub snapshot_bytes: Option<HumanBytes>,
     #[arg(id = nervix_models::RuntimeEventCapacity::NAME, long = nervix_models::RuntimeEventCapacity::NAME, env = "NERVIX_RUNTIME_EVENT_CAPACITY", help = super::settings::capability_help::<nervix_models::RuntimeEventCapacity>("Runtime events retained for a lagging observer", <nervix_models::RuntimeEventCapacity as nervix_models::SettingDefinition>::default_value(&())))]
     pub event_capacity: Option<u64>,
     #[arg(id = nervix_models::RuntimeWasmRecoveryCapacity::NAME, long = nervix_models::RuntimeWasmRecoveryCapacity::NAME, env = "NERVIX_RUNTIME_WASM_RECOVERY_CAPACITY", help = super::settings::capability_help::<nervix_models::RuntimeWasmRecoveryCapacity>("Guest-state recovery requests awaiting a decision", <nervix_models::RuntimeWasmRecoveryCapacity as nervix_models::SettingDefinition>::default_value(&())))]
     pub wasm_recovery_capacity: Option<u64>,
     #[arg(id = nervix_models::RuntimeImmediateFlushMinimum::NAME, long = nervix_models::RuntimeImmediateFlushMinimum::NAME, env = "NERVIX_RUNTIME_IMMEDIATE_FLUSH_MINIMUM", help = super::settings::capability_help::<nervix_models::RuntimeImmediateFlushMinimum>("Minimum timer interval for immediate branch flushes", HumanDuration(<nervix_models::RuntimeImmediateFlushMinimum as nervix_models::SettingDefinition>::default_value(&()))))]
     pub immediate_flush_minimum: Option<HumanDuration>,
-    #[arg(id = nervix_models::RuntimeCheckpointBytes::NAME, long = nervix_models::RuntimeCheckpointBytes::NAME, env = "NERVIX_RUNTIME_CHECKPOINT_BYTES", help = super::settings::capability_help::<nervix_models::RuntimeCheckpointBytes>("Largest state checkpoint accepted by an in-memory transfer", HumanBytes(ubyte::ByteUnit::Byte(<nervix_models::RuntimeCheckpointBytes as nervix_models::SettingDefinition>::default_value(&())))))]
-    pub checkpoint_bytes: Option<HumanBytes>,
     #[arg(id = nervix_models::RuntimeWasmEpochTickInterval::NAME, long = nervix_models::RuntimeWasmEpochTickInterval::NAME, env = "NERVIX_RUNTIME_WASM_EPOCH_TICK_INTERVAL", help = super::settings::capability_help::<nervix_models::RuntimeWasmEpochTickInterval>("WASM epoch preemption quantum", HumanDuration(<nervix_models::RuntimeWasmEpochTickInterval as nervix_models::SettingDefinition>::default_value(&()))))]
     pub wasm_epoch_tick_interval: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeWasmEpochDeadlineTicks::NAME, long = nervix_models::RuntimeWasmEpochDeadlineTicks::NAME, env = "NERVIX_RUNTIME_WASM_EPOCH_DEADLINE_TICKS", help = super::settings::capability_help::<nervix_models::RuntimeWasmEpochDeadlineTicks>("WASM epoch ticks before an asynchronous yield", <nervix_models::RuntimeWasmEpochDeadlineTicks as nervix_models::SettingDefinition>::default_value(&())))]
@@ -91,11 +87,9 @@ impl DataPlaneArgs {
             catch_up_pages: self.catch_up_pages,
             retained_removals: self.retained_removals,
             snapshot_staging_bytes: self.snapshot_staging_bytes.map(|value| value.0.as_u64()),
-            snapshot_bytes: self.snapshot_bytes.map(|value| value.0.as_u64()),
             event_capacity: self.event_capacity,
             wasm_recovery_capacity: self.wasm_recovery_capacity,
             immediate_flush_minimum: self.immediate_flush_minimum.map(|value| value.0),
-            checkpoint_bytes: self.checkpoint_bytes.map(|value| value.0.as_u64()),
         })
     }
     pub(super) fn from_settings(settings: DataPlaneSettings) -> Self {
@@ -129,15 +123,9 @@ impl DataPlaneArgs {
             snapshot_staging_bytes: settings
                 .requested_snapshot_staging_bytes()
                 .map(|value| HumanBytes(ubyte::ByteUnit::Byte(value))),
-            snapshot_bytes: settings
-                .requested_snapshot_bytes()
-                .map(|value| HumanBytes(ubyte::ByteUnit::Byte(value))),
             event_capacity: Some(settings.event_capacity()),
             wasm_recovery_capacity: Some(settings.wasm_recovery_capacity()),
             immediate_flush_minimum: Some(HumanDuration(settings.immediate_flush_minimum())),
-            checkpoint_bytes: Some(HumanBytes(ubyte::ByteUnit::Byte(
-                settings.checkpoint_bytes(),
-            ))),
         }
     }
     pub(super) fn render(&self, command_line: &mut CommandLine) {
@@ -217,10 +205,6 @@ impl DataPlaneArgs {
             self.snapshot_staging_bytes,
         );
         command_line.optional(
-            nervix_models::RuntimeSnapshotBytes::NAME,
-            self.snapshot_bytes,
-        );
-        command_line.optional(
             nervix_models::RuntimeEventCapacity::NAME,
             self.event_capacity,
         );
@@ -231,10 +215,6 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeImmediateFlushMinimum::NAME,
             self.immediate_flush_minimum,
-        );
-        command_line.optional(
-            nervix_models::RuntimeCheckpointBytes::NAME,
-            self.checkpoint_bytes,
         );
     }
 }

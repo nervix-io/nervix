@@ -17,6 +17,7 @@ use nervix_arbitrary::{Arbitrary, Domain};
 
 use super::{
     key_properties::{generated_placement, generated_unit},
+    preparation_records::StoredHandoffPreparation,
     *,
 };
 
@@ -28,23 +29,38 @@ fn remote_bits(placement: &nervix_interconnect::StatePlacementEnvelope) -> Vec<u
         .to_vec()
 }
 
-/// One checkpoint a transition carries: a placement of any kind and the entry stored for it.
-fn checkpoint(
-    arbitrary: &mut Arbitrary<'_>,
-) -> (RuntimeStatePlacement, PersistedRuntimeStateEntry) {
+/// One checkpoint a transition carries: a placement of any kind and the reference to the copy
+/// held for it.
+fn checkpoint(arbitrary: &mut Arbitrary<'_>) -> (RuntimeStatePlacement, CheckpointMetadata) {
     let placement = generated_placement(arbitrary);
-    let lsm = arbitrary.entropy().any_u64();
-    let payload = arbitrary.string().into_bytes();
-    (placement, PersistedRuntimeStateEntry { lsm, payload })
+    let mut digest = [0_u8; 32];
+    for byte in &mut digest {
+        *byte = arbitrary.entropy().byte();
+    }
+    let copy = CheckpointMetadata {
+        lsm: arbitrary.entropy().any_u64(),
+        length: arbitrary.entropy().any_u64(),
+        digest,
+    };
+    (placement, copy)
 }
 
-/// Asserts that `stored` carries exactly the placements and entries of `checkpoints`, in order.
+/// Any namespace a preparation's copies are written in.
+fn namespace(arbitrary: &mut Arbitrary<'_>) -> StateNamespace {
+    if arbitrary.entropy().flag() {
+        StateNamespace::Restored(arbitrary.entropy().any_u64())
+    } else {
+        StateNamespace::Initial
+    }
+}
+
+/// Asserts that `stored` carries exactly the placements and references of `checkpoints`, in order.
 fn assert_same_checkpoints(
     stored: &[(
         nervix_interconnect::StatePlacementEnvelope,
-        PersistedRuntimeStateEntry,
+        CheckpointMetadata,
     )],
-    checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+    checkpoints: &[(RuntimeStatePlacement, CheckpointMetadata)],
 ) {
     assert_eq!(stored.len(), checkpoints.len());
     for ((envelope, entry), (placement, expected)) in stored.iter().zip(checkpoints) {
@@ -71,7 +87,8 @@ struct Transition {
     unit: nervix_models::Unit,
     base_schedule_fingerprint: [u8; 32],
     target_schedule_fingerprint: [u8; 32],
-    checkpoints: Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>,
+    namespace: StateNamespace,
+    checkpoints: Vec<(RuntimeStatePlacement, CheckpointMetadata)>,
 }
 
 impl Transition {
@@ -97,6 +114,7 @@ impl Transition {
             unit: generated_unit(arbitrary),
             base_schedule_fingerprint: arbitrary.digest(),
             target_schedule_fingerprint: arbitrary.digest(),
+            namespace: namespace(arbitrary),
             checkpoints: arbitrary.records(checkpoint),
         }
     }
@@ -161,8 +179,9 @@ fn bolero_runtime_state_identity_records_round_trip() {
             let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
             let transition = Transition::generated(&mut arbitrary);
 
-            let encoded = RuntimeStateStore::encode_handoff_preparation(
+            let encoded = RuntimeStateStore::encode_handoff_record(
                 &transition.handoff(),
+                transition.namespace,
                 &transition.checkpoints,
             )
             .assured("a bounded handoff preparation encodes");
@@ -189,11 +208,13 @@ fn bolero_runtime_state_identity_records_round_trip() {
                 stored.target_schedule_fingerprint,
                 transition.target_schedule_fingerprint
             );
+            assert_eq!(stored.namespace, transition.namespace);
             assert_same_checkpoints(&stored.checkpoints, &transition.checkpoints);
 
             let forced = transition.forced_recovery();
-            let encoded = RuntimeStateStore::encode_forced_recovery_preparation(
+            let encoded = RuntimeStateStore::encode_forced_recovery_record(
                 &forced,
+                transition.namespace,
                 &transition.checkpoints,
             )
             .assured("a bounded forced-recovery preparation encodes");
@@ -293,11 +314,14 @@ fn bolero_malformed_runtime_state_identity_records_fail_typed() {
                             // Startup refuses such a preparation with its typed placement error.
                             return;
                         };
-                        checkpoints.push((placement, entry.clone()));
+                        checkpoints.push((placement, *entry));
                     }
-                    let encoded =
-                        RuntimeStateStore::encode_handoff_preparation(&handoff, &checkpoints)
-                            .assured("a decoded handoff preparation encodes again");
+                    let encoded = RuntimeStateStore::encode_handoff_record(
+                        &handoff,
+                        stored.namespace,
+                        &checkpoints,
+                    )
+                    .assured("a decoded handoff preparation encodes again");
                     let again = RuntimeStateStore::decode_handoff_preparation(&encoded)
                         .assured("a re-encoded handoff preparation decodes");
                     assert_eq!(again.coordination, stored.coordination);
@@ -326,8 +350,9 @@ fn a_handoff_refusing_its_second_checkpoint_frees_the_first() {
     transition.checkpoints[1].0.identifier =
         ModelName::parse("second_checkpoint").assured("the second checkpoint name is valid");
 
-    let mut encoded = RuntimeStateStore::encode_handoff_preparation(
+    let mut encoded = RuntimeStateStore::encode_handoff_record(
         &transition.handoff(),
+        transition.namespace,
         &transition.checkpoints,
     )
     .assured("the current handoff preparation archives");

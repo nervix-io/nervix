@@ -499,7 +499,7 @@ pub struct CaptureOwnershipHandoffStateRequest {
 }
 
 /// The part of a frozen intake's state that belongs to one published instance layout.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct IngestorUnitSelection {
     pub unit: Unit,
     pub count: std::num::NonZeroU64,
