@@ -1263,7 +1263,7 @@ where
                 .map_err(|error| RemoteRequestFailure::ResponseEncode(error.to_string()))?;
             let frames = responses.into_stream().then(move |response| {
                 // The encoding starts here, so the answer keeps no borrow of the codec. It waits for
-                // a place on a full class, and the stream's reset ends that wait.
+                // a permit or for room in a full class, and the stream's reset ends that wait.
                 let encoding = response.map(|response| codec.encode(response));
                 async move {
                     let encoded = encoding?.await.map_err(StreamHandlerError::with_cause)?;

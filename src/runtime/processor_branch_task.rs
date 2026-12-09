@@ -444,7 +444,7 @@ pub(super) async fn run_processor_node_runtime(
     // The task restores its branches before it takes any input. Until one attempt installs every
     // branch, its input stays queued in its relays, so no record starts a new lifetime for a branch
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
-    // it; one that waits for a place in a full worker class, or for room in a memory class, keeps
+    // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
     let restore_context = ProcessorRuntimeContext::new(runtime_handle.clone(), domain.clone());
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(

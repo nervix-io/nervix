@@ -322,9 +322,9 @@ impl InferenceSession {
         self.carried.as_ref()
     }
 
-    /// Load the model at `path` on the node's bulk workers and resolve each of its ports to the
-    /// declaration it serves. A full bulk class waits, because the branch already holds the batch
-    /// that needs the session.
+    /// Load the model at `path` behind the node's data-path semaphore and resolve each of its ports
+    /// to the declaration it serves. A held permit or a full bulk memory class waits, because the
+    /// branch already holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
         executor: &Executor,
@@ -335,7 +335,7 @@ impl InferenceSession {
         let definition = prepared.clone();
         // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
         // inferencer holds the session, which no transient budget can stand for, so the load takes
-        // only the admission token onto the bulk workers.
+        // only the admission token behind the data-path semaphore.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await

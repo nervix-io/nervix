@@ -828,16 +828,15 @@ pub async fn execute_predicate_in_context(
 
 /// Executes `program` over `batch`, deciding where it runs.
 ///
-/// A small batch whose program calls no function that must leave the caller's task runs inline.
-/// A program that calls operator-supplied code, which the node cannot bound, runs behind the
-/// node's data-path semaphore whatever the batch size, so code that never returns holds only its
-/// own permit and never takes the data workers. Any other large batch is admitted onto the data
-/// workers. Either way it runs
-/// through `executor` under a relay charge of the bytes the batch's columns hold, which is the
-/// usual order of what the program builds from them. The charge never exceeds what one relay batch
-/// may decode into, so a program over any batch the node accepted can be admitted, and a batch
-/// Arrow cannot measure is charged that bound. An admitted execution checks between its
-/// instructions whether its caller stopped waiting, and stops there if it did.
+/// A small batch whose program calls no function that must leave the caller's task runs inline. A
+/// program that calls operator-supplied code, which the node cannot bound, runs behind the node's
+/// data-path semaphore whatever the batch size, so code that never returns holds only its own
+/// permit and never an async worker. Any other large batch runs behind the data-path semaphore too.
+/// Either way it runs through `executor` under a relay charge of the bytes the batch's columns
+/// hold, which is the usual order of what the program builds from them. The charge never exceeds
+/// what one relay batch may decode into, so a program over any batch the node accepted can be
+/// admitted, and a batch Arrow cannot measure is charged that bound. An admitted execution checks
+/// between its instructions whether its caller stopped waiting, and stops there if it did.
 pub async fn execute_program_with_selection_in_context(
     executor: &Executor,
     program: &nervix_primitives::sync::Arc<CompiledProgram>,

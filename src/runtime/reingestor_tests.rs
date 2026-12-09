@@ -257,7 +257,7 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
     )
     .await;
     let ReingestorFilter::Kept(output) = filtered else {
-        panic!("the reingestor retains its accepted input while the class is full");
+        panic!("the reingestor retains its accepted input while every data-path permit is held");
     };
     assert_eq!(output.message_count(), 1025);
     assert_eq!(
@@ -281,7 +281,7 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
     assert_no_runtime_events(&mut events).await;
 }
 
-/// Waits until `waiting` jobs wait for a place on the data class of `executor`.
+/// Waits until `waiting` jobs wait for a data-path permit of `executor`.
 async fn wait_until_data_jobs_wait(executor: &Executor, waiting: usize) {
     timeout(Duration::from_secs(10), async {
         while executor.snapshot().data_path.waiting < waiting {
@@ -290,10 +290,10 @@ async fn wait_until_data_jobs_wait(executor: &Executor, waiting: usize) {
         }
     })
     .await
-    .expect("the work reaches its wait for a data worker within its test deadline");
+    .expect("the work reaches its wait for a data-path permit within its test deadline");
 }
 
-/// A drop that comes while a reingestor's input predicate waits for a data worker ends the
+/// A drop that comes while a reingestor's input predicate waits for a data-path permit ends the
 /// wait: the predicate keeps nothing, and every message of its batch is released as done and
 /// counted once.
 #[nervix_primitives::test]
@@ -356,10 +356,10 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
             }
         })
         .await
-        .expect("the predicate reaches its wait for a data worker within its test deadline");
+        .expect("the predicate reaches its wait for a data-path permit within its test deadline");
         assert!(
             waited,
-            "the predicate waits for the data worker the filler holds"
+            "the predicate waits for the data-path permit the filler holds"
         );
 
         signal.send_replace(Some(answer));
@@ -1346,9 +1346,9 @@ impl BufferingReingestor {
     /// Requests the drop just as the held batch's program has run to its end, and keeps what the
     /// drop answered and what the ended task leaves behind.
     ///
-    /// The batch's first poll ends where its program waits for a data worker of `executor`,
-    /// whose only worker `filled` holds, and the barrier holds the batch there. Releasing the
-    /// class lets the worker run the program to its end while the batch stays held. Then the
+    /// The batch's first poll ends where its program waits for a data-path permit of `executor`,
+    /// whose only permit `filled` holds, and the barrier holds the batch there. Releasing the
+    /// permit lets the program run to its end while the batch stays held. Then the
     /// drop's coordinator raises the drop's signal, which wakes the task's forwarder before the
     /// barrier's release wakes the task, so the drop is requested by the time the batch resumes.
     /// The wait the batch resumes began before the drop and polls its work first, so it keeps
@@ -1473,9 +1473,9 @@ async fn drop_reingestor_task(
     released
 }
 
-/// A drop of a reingestor whose batch waits for a data worker on a full class is answered at
-/// once, while the class stays full: the drop ends the batch's wait and releases each of its
-/// messages as done once, and nothing of the batch reaches its route, even after the class
+/// A drop of a reingestor whose batch waits for a data-path permit while every permit is held is
+/// answered at once, while the permits stay held: the drop ends the batch's wait and releases each
+/// of its messages as done once, and nothing of the batch reaches its route, even after a permit
 /// frees.
 #[nervix_primitives::test]
 async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message_once() {
@@ -1760,7 +1760,7 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
             RuntimeSettings::default(),
         )
         .assured("the test executor is valid"),
-        // The predicate's program runs on a data worker.
+        // The predicate's program runs behind the data-path semaphore.
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the predicate rejects it with an error.
@@ -1800,7 +1800,7 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
             RuntimeSettings::default(),
         )
         .assured("the test executor is valid"),
-        // The route's program runs on a data worker.
+        // The route's program runs behind the data-path semaphore.
         vm: offloaded_vm_settings(),
         flush: FlushPolicy::Immediate,
         // A row whose user id is zero divides by zero, so the route fails it with an error.
@@ -1826,10 +1826,11 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
     assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
-/// A drop of a reingestor whose route's arm waits for a data worker on a full class, to decide
-/// whether it handles the first row the route failed, is answered at once while the class stays
-/// full: the arm releases its row, and the drop releases the other failed row's share and the
-/// output the route built, each message once; nothing is reported and nothing reaches the route.
+/// A drop of a reingestor whose route's arm waits for a data-path permit while every permit is
+/// held, to decide whether it handles the first row the route failed, is answered at once while the
+/// permits stay held: the arm releases its row, and the drop releases the other failed row's share
+/// and the output the route built, each message once; nothing is reported and nothing reaches the
+/// route.
 #[nervix_primitives::test]
 async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_rows_once() {
     let executor = single_worker_executor();
@@ -1843,7 +1844,7 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         // The route's program runs inline. A row whose user id is zero divides by zero, so the
         // route fails it with an error.
         route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
-        // The arm's condition runs on a data worker.
+        // The arm's condition runs behind the data-path semaphore.
         route_arms: Some(FixtureRouteArms {
             plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
             vm: offloaded_vm_settings(),
@@ -2441,7 +2442,7 @@ mod drop_shuttle {
             let releasing = nervix_primitives::task::spawn(filled.release());
 
             let released = dropping.await.assured("the drop's requester ends");
-            releasing.await.assured("the full class is released");
+            releasing.await.assured("the held permits are released");
             let BufferingReingestor {
                 mut output_rx,
                 task,

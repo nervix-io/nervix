@@ -1117,17 +1117,17 @@ mod tests {
                             ready.send(()).means_peer_left(
                                 "the listener-owner test withdrew its readiness waiter",
                             );
-                            // The test keeps its sole data worker occupied until the sender
+                            // The test keeps its sole data-path permit held until the sender
                             // drops, including during unwinding; no product callback parks this
                             // way.
                             held.recv().discarded(
-                                "dropping the test's sender releases its occupied worker, \
-                                 including on unwinding",
+                                "dropping the test's sender releases its held permit, including \
+                                 on unwinding",
                             );
                         },
                     )
                     .await
-                    .assured("the occupied worker finishes when released");
+                    .assured("the occupying job finishes when released");
             }));
             started.await.assured("the data-path permit is held");
             Self { release, holder }

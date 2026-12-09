@@ -841,7 +841,7 @@ pub(super) struct WindowSnapshotSchemas<'a> {
 }
 
 /// Decode a sealed window checkpoint for the branch lifetime `lifetime` names, its decoding jobs
-/// waiting for places on the bulk workers.
+/// above the inline size waiting for data-path permits.
 pub(super) async fn decode_window_processor_snapshot(
     payload: &[u8],
     executor: &Executor,
@@ -971,8 +971,8 @@ pub(in crate::runtime) struct AdmittedWindowSnapshot {
     pub(in crate::runtime) metadata: Option<nervix_execution::Reservation>,
 }
 
-/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs waiting for
-/// places on the bulk workers.
+/// Open the two Arrow sections of a parsed window checkpoint, their decoding jobs above the inline
+/// size waiting for data-path permits.
 ///
 /// The rows of both sections keep their state-read memory until the window is dropped, and the
 /// opening takes it as one share before it opens either section. So any number of windows reopen
@@ -1085,8 +1085,9 @@ impl ReplicatedWindowProcessorState {
     }
 
     /// Build the live window a branch task owns from the window published last, opening a sealed
-    /// window on `executor`, whose decoding jobs wait for places on the bulk workers. The rows of a
-    /// window reopened this way give their state-read memory back once they are the live window's.
+    /// window on `executor`, whose decoding jobs above the inline size wait for data-path permits.
+    /// The rows of a window reopened this way give their state-read memory back once they are the
+    /// live window's.
     pub(super) async fn restore_state(
         &self,
         plan: &WindowAccumulatorPlan,

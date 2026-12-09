@@ -1,10 +1,10 @@
 //! Direct evidence for the one inference session a branch owns.
 //!
 //! Layer: test harness.
-//! Owns: worker classes and waiting admission of model loads and runs, session retention across
-//! abandoned waits, the definition changes that make a branch load its model again, row refusal
-//! and state atomicity, batched grouping and arrival order, chunking by working set, and the
-//! projection of native diagnostics.
+//! Owns: the data-path permits and waiting admission of model loads and runs, session retention
+//! across abandoned waits, the definition changes that make a branch load its model again, row
+//! refusal and state atomicity, batched grouping and arrival order, chunking by working set, and
+//! the projection of native diagnostics.
 //! Depends on: the production session owner and the generated ONNX fixtures.
 //! Must not know: graph scheduling, routes or registry implementation.
 

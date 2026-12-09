@@ -67,7 +67,7 @@ async fn data_executions_increase(world: &mut ScenarioWorld, node: String) {
         }
     })
     .await
-    .assured("the transformed small batch completes on the data workers");
+    .assured("the transformed small batch completes behind the data-path semaphore");
 }
 
 #[when(expr = "the CLI REPL starts on node {string} with explicit connection capabilities")]

@@ -871,7 +871,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         }
     })
     .await
-    .expect("the claimed branch's window waits for a place on the full bulk class");
+    .expect("the claimed branch's window waits for room in the full bulk memory class");
     let inspected = processor
         .inspected_branches(Selection::All)
         .await
@@ -1086,7 +1086,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         }
     })
     .await
-    .expect("the new branch's build waits for a place on the full bulk class");
+    .expect("the new branch's build waits for room in the full bulk memory class");
     assert_eq!(
         processor
             .inspected_branches(Selection::All)
@@ -1395,9 +1395,9 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         .expect("the fixture's output relay owner stops");
 }
 
-/// A restore that finds the bulk CPU class full waits for a place there instead of being refused.
+/// A restore that finds the bulk memory class full waits for room there instead of being refused.
 /// While it waits, its processor still answers every command as one that has not restored its
-/// branches: it refuses to checkpoint them or to name them for an inspection. The first place that
+/// branches: it refuses to checkpoint them or to name them for an inspection. The first room that
 /// frees goes to the waiting restore, which installs every branch with the window it had open at
 /// once, without a later attempt.
 #[nervix_primitives::test]
@@ -1667,7 +1667,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     let error = previous
         .checkpoint()
         .await
-        .expect_err("the occupied worker holds the restore");
+        .expect_err("the held bulk memory holds the restore");
     assert!(matches!(
         error.current_context(),
         OwnershipHandoffError::BranchesUnrestored { .. }

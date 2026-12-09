@@ -155,7 +155,7 @@ struct PoolShared {
     dispatches: AtomicU64,
 }
 
-/// How many of a class's workers are taken, and the jobs waiting for one in the order they asked.
+/// How many of the lane's workers are taken, and the jobs waiting for one in the order they asked.
 #[derive(Debug, Default)]
 struct Workers {
     next_id: u64,

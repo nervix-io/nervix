@@ -264,11 +264,12 @@ struct BodyContract {
 impl RuntimeRecordBatch {
     /// Encode this batch into one shared Arrow IPC body.
     ///
-    /// The work runs on the executor's data workers, never on an async worker, and it writes into
-    /// a buffer that fails at the configured relay body limit rather than growing past it. The
-    /// returned handle carries the single charge that backs the allocation: cloning it for another
-    /// destination costs one refcount and no second copy of the bytes. A full class or queue holds
-    /// the encoding back until it has room; dropping this future ends the wait and the job.
+    /// The work runs inline while it is small and behind the data-path semaphore once it grows, and
+    /// it writes into a buffer that fails at the configured relay body limit rather than growing
+    /// past it. The returned handle carries the single charge that backs the allocation: cloning it
+    /// for another destination costs one refcount and no second copy of the bytes. A full memory
+    /// class or a held permit holds the encoding back until it has room; dropping this future ends
+    /// the wait and the job.
     pub async fn encode_arrow_ipc(
         &self,
         executor: &Executor,
@@ -806,7 +807,7 @@ impl std::io::Write for CountedBytes {
 impl CompiledSchema {
     /// Decode one relay body that must carry exactly one Arrow section of this schema. A body that
     /// declares another schema, no section, or more than one is refused before its columns reach a
-    /// relay. Accepted carriage waits for a Data worker place while retaining its body and charge.
+    /// relay. Accepted carriage waits for a data-path permit while retaining its body and charge.
     pub async fn decode_arrow_body(
         &self,
         executor: &Executor,
@@ -908,7 +909,7 @@ fn decode_scratch(encoded: u64, decoded_limit: u64) -> u64 {
     }
 }
 
-/// Decode `body` on the class's workers under `reservation`, which comes back with the batch.
+/// Decode `body` in its carriage's form under `reservation`, which comes back with the batch.
 async fn decode_body_within(
     executor: &Executor,
     body: ChargedBytes,
@@ -1581,8 +1582,8 @@ mod decoding_charge_tests {
     }
 
     /// Decoding a snapshot section holds at most what its decoding charge names: what the decoded
-    /// batch keeps beside what the decoding borrows. The decoding runs on a bulk worker, whose
-    /// thread measures the most it holds at once.
+    /// batch keeps beside what the decoding borrows. The decoding runs inline on the test's thread,
+    /// which measures the most it holds at once.
     #[nervix_primitives::test]
     async fn decoding_a_section_holds_at_most_its_charge() {
         let executor = Executor::default();

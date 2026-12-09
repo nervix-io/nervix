@@ -49,8 +49,8 @@ pub(super) struct PendingProcessorBranchRestore {
 }
 
 /// One attempt of a pending restore. It builds every branch the restore names, opening their
-/// retained state on executor work that waits for a place in a full worker class, or for room in
-/// a full memory class, and it tells its task whenever that work waits.
+/// retained state on executor work that waits for a CPU permit, or for room in a full memory
+/// class, and it tells its task whenever that work waits.
 pub(super) type ProcessorBranchRestoreAttempt = CapacityAttempt<RestoreBuilt>;
 
 /// What one attempt built: every branch its restore names with the lifecycle that names them,
@@ -246,7 +246,8 @@ impl PendingProcessorBranchRestore {
 
 impl RestorePlan {
     /// Build every branch the plan names under the lifetime it resumes, opening its retained state
-    /// on `executor` and waiting for a place in a full class rather than being refused.
+    /// on `executor` and waiting for a permit or for room in a full class rather than being
+    /// refused.
     async fn build(
         self,
         context: ProcessorRuntimeContext,

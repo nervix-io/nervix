@@ -202,8 +202,8 @@ impl Route {
     }
 
     /// Offers an error of `class` on one row to the arms of the route for a node a drop can
-    /// destroy, and requests that drop once an arm waits for a data worker of `executor`, whose
-    /// class the test holds full.
+    /// destroy, and requests that drop once an arm waits for a data-path permit of `executor`,
+    /// whose permits the test holds.
     async fn fail_until_dropped_while_waiting(
         &self,
         executor: &Executor,
@@ -259,8 +259,11 @@ impl Route {
             }
         })
         .await
-        .assured("the arm reaches its wait for a data worker within the observation window");
-        assert!(waited, "the arm waits for the data worker the filler holds");
+        .assured("the arm reaches its wait for a data-path permit within the observation window");
+        assert!(
+            waited,
+            "the arm waits for the data-path permit the filler holds"
+        );
         dropped.cancel();
         let outcome = timeout(OBSERVATION, handling)
             .await

@@ -4296,7 +4296,7 @@ scenario = "A restarted node retries refused installations of its committed runt
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
+coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "scenario.restore-client-inspection"
@@ -4306,7 +4306,7 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
+coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "stress.restore-client-inspection"
@@ -4409,7 +4409,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
+gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
   "scenario.password-credentials",

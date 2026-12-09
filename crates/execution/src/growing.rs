@@ -1,7 +1,7 @@
 //! Jobs whose charge grows while they run, and the rule that none of them waits for room while it
 //! holds any.
 //!
-//! A synchronous job cannot wait for memory: it runs on a worker, and a worker blocked on a charge
+//! A synchronous job cannot wait for memory: it runs on a thread, and a thread blocked on a charge
 //! held by work queued behind it would never be released. Waiting while holding part of a class is
 //! no better on the async side, because a queued charge takes every byte its class frees until it
 //! is satisfied, so it can stall behind the very bytes it holds. A job that outgrows its charge

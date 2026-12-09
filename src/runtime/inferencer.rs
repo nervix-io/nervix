@@ -184,12 +184,13 @@ pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, &'
     }
 }
 
-/// What the ONNX Runtime library this process loads reports about itself, read once at startup on
-/// the bulk workers, where a model load runs: its version, the execution providers it reports, and
-/// whether the CUDA execution provider registers in a session builder that is dropped afterwards,
-/// which loads the provider library and the CUDA runtime the way a session would. The probe loads
-/// the library `ort` would load through `ort`'s fallible loader first, so a node without it reports
-/// that instead of panicking, then uses the process's one environment and creates no other.
+/// What the ONNX Runtime library this process loads reports about itself, read once at startup as a
+/// plain blocking call, since the probe may never return: its version, the execution providers it
+/// reports, and whether the CUDA execution provider registers in a session builder that is dropped
+/// afterwards, which loads the provider library and the CUDA runtime the way a session would. The
+/// probe loads the library `ort` would load through `ort`'s fallible loader first, so a node
+/// without it reports that instead of panicking, then uses the process's one environment and
+/// creates no other.
 pub(crate) async fn probe_onnx_runtime(
     executor: &Executor,
 ) -> error_stack::Result<OnnxRuntimeDetection, OnnxRuntimeProbeError> {
@@ -743,7 +744,7 @@ mod tests {
         let executor = Executor::default();
         let detection = super::probe_onnx_runtime(&executor)
             .await
-            .expect("the bulk workers run the probe");
+            .expect("the blocking runtime runs the probe");
         let OnnxRuntimeDetection::Loaded(runtime) = &detection else {
             panic!("the test process loads ONNX Runtime from ORT_DYLIB_PATH: {detection:?}");
         };

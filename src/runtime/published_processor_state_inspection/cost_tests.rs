@@ -70,7 +70,7 @@ fn read_plan(plan: &WindowAccumulatorPlan, input: StdArc<ArrowSchema>) -> ReadPl
     }
 }
 
-/// One bounded page of the window published last, built on the bulk workers as an owner does.
+/// One bounded page of the window published last, built inline as an owner does.
 async fn page(
     state: &ReplicatedWindowProcessorState,
     plan: &WindowAccumulatorPlan,

@@ -211,8 +211,8 @@ impl EmitterConnectorContext {
     /// input.
     ///
     /// A codec whose transformations run a JAQ program can take any time per row, so its encoding
-    /// never runs on the emitter's own task, and runs beside other operator-supplied code rather
-    /// than on the data workers. The charge is bounded by what one relay body may encode into. An
+    /// never runs on the emitter's own task; it runs behind the data-path semaphore beside other
+    /// operator-supplied code. The charge is bounded by what one relay body may encode into. An
     /// encoding that finds every data-path permit held waits for one; only a node that admits no
     /// more work as it stops refuses it with a retryable failure, so the emitter keeps its rows and
     /// retries them. A panic is the batch's own defect and is not retried.

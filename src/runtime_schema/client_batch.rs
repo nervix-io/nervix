@@ -257,7 +257,7 @@ impl CompiledSchema {
     /// batch of this schema within `limits`; anything else is refused with the defect it has,
     /// checked before the columns it describes are allocated wherever the framing allows.
     ///
-    /// The decode runs on the executor's data workers under a relay charge. A full relay class
+    /// The decode runs behind the data-path semaphore under a relay charge. A full relay class
     /// holds the batch back until it has room: the producer's link takes nothing further meanwhile,
     /// which is the backpressure its client sees.
     pub async fn decode_client_batch(

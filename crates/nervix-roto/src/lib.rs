@@ -5,8 +5,8 @@
 //! - **Owns.** Compiling a planned UDF program within the compile budget its caller commits, the
 //!   watchdog setting and the check that bounds a call, and the `FunctionInjector` that returns
 //!   results to the VM as typed Arrow arrays.
-//! - **Depends on.** The VM, the vocabulary, and the node's bounded executor, whose bulk workers
-//!   compile its programs off the caller's task.
+//! - **Depends on.** The VM, the vocabulary, and the node's bounded executor, whose control
+//!   semaphore admits its compilations off the caller's task.
 //! - **Must not know.** Relays, branches or the graph a UDF is invoked from. It answers a call.
 //!
 #![cfg_attr(
@@ -1376,8 +1376,8 @@ pub struct UdfCompileLimits {
 }
 
 impl UdfExecutor {
-    /// Compile `models` on the node's bulk workers under `limits`, checking between two programs
-    /// whether the caller stopped waiting.
+    /// Compile `models` behind the node's control semaphore under `limits`, checking between two
+    /// programs whether the caller stopped waiting.
     pub async fn compile(
         executor: &Executor,
         models: Vec<UdfProgram>,
@@ -1385,7 +1385,7 @@ impl UdfExecutor {
     ) -> error_stack::Result<Self, UdfError> {
         // Roto's compiler allocates the code it generates itself and the executor keeps it for as
         // long as the domain does, which no transient budget can stand for, so the compilation
-        // takes only the admission token onto the bulk workers.
+        // takes only the admission token behind the control semaphore.
         let reservation = match executor.reserve_admission(MemoryClass::Bulk).await {
             Ok(reservation) => reservation,
             Err(error) => return Err(error.change_context(UdfError::CompileExecution)),
@@ -2795,7 +2795,7 @@ test counts_to_its_limit {
 
         let compiled = UdfExecutor::compile(&executor, vec![add_one_model()], default_limits())
             .await
-            .expect("the bulk workers compile the UDF");
+            .expect("the control semaphore admits the UDF's compilation");
 
         assert!(!compiled.is_empty());
         let snapshot = executor.snapshot();

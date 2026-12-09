@@ -174,7 +174,7 @@ struct WorkingSetAdmission {
     /// Shared with each turn a working set takes, because a log chunk keeps its turn beyond the
     /// read that took it.
     commands_turns: StdArc<Semaphore>,
-    /// Shared with each admitted Bulk worker, which may outlive its asynchronous caller.
+    /// Shared with each admitted Bulk storage job, which may outlive its asynchronous caller.
     bulk_turns: StdArc<Semaphore>,
 }
 

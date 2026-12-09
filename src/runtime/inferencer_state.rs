@@ -125,9 +125,9 @@ impl ReplicatedInferencerState {
         Ok(Some(snapshot))
     }
 
-    /// Captures `published` on the bulk workers. A capture feeds a peer's state sync for recovery
-    /// or replication, or the branch's own checkpoint, and answers no request a caller could send
-    /// again, so a full queue holds it back rather than failing it.
+    /// Captures `published` behind the data-path semaphore. A capture feeds a peer's state sync for
+    /// recovery or replication, or the branch's own checkpoint, and answers no request a caller
+    /// could send again, so held permits hold it back rather than failing it.
     async fn snapshot_of(
         published: nervix_primitives::sync::StdArc<Generation<Option<InferencerGeneration>>>,
         executor: &Executor,

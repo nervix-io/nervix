@@ -554,9 +554,8 @@ struct ScenarioWorld {
     /// the registry sees the work in flight rather than the last work that finished.
     active_scenario: Option<ActiveScenarioRegistration>,
     cluster: Option<Cluster>,
-    /// Bulk-worker holds that cleanup releases even when a step fails before explicit release.
-    /// The worker classes the scenario holds full, with each node's refusals once its class was
-    /// full.
+    /// The CPU semaphores the scenario holds full, which cleanup releases even when a step fails
+    /// before explicit release, with each node's refusals once its semaphore was full.
     worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
@@ -15134,7 +15133,7 @@ async fn when_accepted_input_first_poll(world: &mut ScenarioWorld, kind: String,
         ),
     )
     .await
-    .assured("the accepted input was polled while its worker class remained full");
+    .assured("the accepted input was polled while its semaphore remained full");
 }
 
 #[when(expr = "processor {string} {string} resumes its paused input")]

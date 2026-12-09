@@ -314,7 +314,8 @@ impl Runtime {
         };
         let executor = self.executor();
         // The parser's memory is bounded by the installed sources, which the resource store's
-        // limits bound, so the compilation takes only the admission token onto the bulk workers.
+        // limits bound, so the compilation takes only the admission token behind the control
+        // semaphore.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await

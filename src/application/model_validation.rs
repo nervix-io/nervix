@@ -1574,7 +1574,7 @@ mod tests {
         assert_eq!(session.outputs().len(), 1);
         assert_eq!(
             during, before,
-            "metadata inspection started CPU workers outside its admitted executor job"
+            "metadata inspection started threads outside its admitted executor job"
         );
     }
 
@@ -1778,11 +1778,11 @@ mod tests {
                             .send(())
                             .assured("the test retains its worker-entry receiver");
                         held.recv()
-                            .assured("the test releases its occupied worker after the assertion");
+                            .assured("the test releases its occupying job after the assertion");
                     },
                 )
                 .await
-                .assured("the only occupying job fits the single-worker class");
+                .assured("the only occupying job takes the single control permit");
         });
         entry
             .await
@@ -1794,7 +1794,10 @@ mod tests {
         let failure = service
             .validate_inferencer_model_metadata(&processor, &model)
             .await
-            .expect_err("the occupied worker cannot inspect a queued model within its bound");
+            .expect_err(
+                "the held control permit keeps a queued model from being inspected within its \
+                 bound",
+            );
 
         assert!(
             matches!(failure.current_context(), InferencerBindingValidationError::InspectionTimeout { node, .. } if node == &processor.name),
@@ -1806,7 +1809,7 @@ mod tests {
         assert_eq!(timed_out.bulk_memory.reserved_bytes, 0);
         release
             .send(())
-            .assured("the occupied worker retains its release receiver");
+            .assured("the occupying job retains its release receiver");
         occupying
             .await
             .assured("the released occupying job completes");

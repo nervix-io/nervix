@@ -294,7 +294,7 @@ enum QueuedReply {
 enum ReplyEncodingFailure {
     /// The reply does not fit the session limits.
     Encoding(Report<WireEncodeError>),
-    /// The bulk workers did not run the job: the node is stopping, or the job failed.
+    /// The executor did not run the job: the node is stopping, or the job failed.
     Workers(Report<ExecutionError>),
 }
 
@@ -485,8 +485,9 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded on the
-    /// bulk workers under the bulk memory class; every other reply is small and encoded in place.
+    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded behind the
+    /// control semaphore under the bulk memory class; every other reply is small and encoded in
+    /// place.
     async fn encode_reply(
         &self,
         reply: Reply,

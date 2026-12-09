@@ -1494,8 +1494,8 @@ impl Runtime {
     /// branch key) and forwards each batch to its branch entrypoint.
     ///
     /// This is the counterpart to `IngestGroupDispatch::collector`. Building the batch once per
-    /// group replaces N single-row batch constructions, N channel sends, and the hop onto the
-    /// node's data workers the route task would pay per message.
+    /// group replaces N single-row batch constructions, N channel sends, and the hop behind the
+    /// node's data-path semaphore the route task would pay per message.
     ///
     /// Every failure below is handled before it is returned: the affected acknowledgements go to
     /// the ingestor's general error policy, which is what decides whether the messages are logged

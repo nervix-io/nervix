@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Disjoint position and metric projections, branch-lifecycle joins and prepared cuts.
-//! - **Depends on.** Typed execution identities, native checkpoint owners and bounded bulk workers.
+//! - **Depends on.** Typed execution identities, native checkpoint owners and the data-path
+//!   semaphore.
 //! - **Must not know.** Models, connector drivers, placement policy or schedule publication.
 
 #![cfg_attr(

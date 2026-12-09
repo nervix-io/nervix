@@ -224,8 +224,8 @@ struct HostBounds {
 
 impl HostBounds {
     /// No pool, stream partition or memory budget exceeds its configured bound, no node serves more
-    /// requests than its inbound connections carry streams, and no worker class runs more jobs
-    /// than it has workers.
+    /// requests than its inbound connections carry streams, and no CPU semaphore runs more jobs
+    /// than it has permits.
     fn check(self, host: &str, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self

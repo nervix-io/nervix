@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The traffic classes a node separates its peer connections into, and the execution
-//!   class, CPU class, and byte limits each one operates under.
+//!   memory class and byte limits each one operates under.
 //! - **Depends on.** The execution budget the limits are read from.
 //! - **Must not know.** Connection lifetime, request dispatch, or what any message means.
 

@@ -1,8 +1,8 @@
 //! Owner evidence for admission-time inference through a branch's processor node.
 //!
 //! Layer: test harness.
-//! Owns: one model run per admitted message whatever the routes, the worker class it runs on, and
-//! the delivery of that one result to routes with different flush policies.
+//! Owns: one model run per admitted message whatever the routes, the CPU semaphore it runs behind,
+//! and the delivery of that one result to routes with different flush policies.
 //! Depends on: the shared inferencer branch fixture and the generated ONNX fixtures.
 //! Must not know: schedules, interconnect or control-plane placement.
 

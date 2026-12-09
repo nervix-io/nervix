@@ -7,7 +7,8 @@
 //!   summary and live snapshot of the domain the session selected. It also ends a console session
 //!   whose node does not lead.
 //! - **Depends on.** Consensus observation, the registry, resource catalog and runtime statistics
-//!   a snapshot reads, the bulk workers a snapshot is serialized on, and the client wire contract.
+//!   a snapshot reads, the control semaphore a large snapshot is serialized behind, and the client
+//!   wire contract.
 //! - **Must not know.** How a transport carries frames, or anything about requests.
 //!
 //! Every session receives leadership first, then the domain list, then both again whenever they
@@ -312,9 +313,10 @@ impl SessionServiceImpl {
         }
     }
 
-    /// The encoded snapshot of one domain: its live graph with runtime statistics, and the
-    /// entities it declares. The graph is serialized and encoded on the bulk workers. `None` when
-    /// the domain has gone, or the snapshot cannot be prepared or does not fit a frame.
+    /// The encoded snapshot of one domain: its live graph with runtime statistics, and the entities
+    /// it declares. The graph is serialized and encoded inline while it is small and behind the
+    /// control semaphore above that. `None` when the domain has gone, or the snapshot cannot be
+    /// prepared or does not fit a frame.
     async fn domain_snapshot(
         &self,
         domain: &DomainName,

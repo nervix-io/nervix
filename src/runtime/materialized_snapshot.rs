@@ -558,8 +558,8 @@ impl MaterializedGeneration {
     /// Seal this generation into one container: a header, then a bounded identity record and a
     /// bounded Arrow section for each group of records.
     ///
-    /// The encoding runs on the bulk workers and holds no mutation lock, so updates and deletions
-    /// continue against the live state while this immutable generation is written out.
+    /// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
+    /// deletions continue against the live state while this immutable generation is written out.
     pub(in crate::runtime) async fn seal(
         &self,
         executor: &Executor,
@@ -2510,10 +2510,10 @@ async fn encode_header_within(
         .change_context(MaterializedSnapshotError::Execution)?
 }
 
-/// Decode an archived value of `bytes` on the bulk workers, drawing `scratch` bytes of room for it
-/// from the bulk share its caller's operation holds, which come back with the value. A share
-/// without room reports the shortfall its operation gives everything back for and waits on, never a
-/// wait behind the input it holds.
+/// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
+/// drawing `scratch` bytes of room for it from the bulk share its caller's operation holds, which
+/// come back with the value. A share without room reports the shortfall its operation gives
+/// everything back for and waits on, never a wait behind the input it holds.
 pub(in crate::runtime) async fn decode_rkyv<T>(
     executor: &Executor,
     bytes: ChargedBytes,
@@ -2530,9 +2530,9 @@ where
     decode_rkyv_within(executor, bytes, scratch).await
 }
 
-/// Decode an archived value of `bytes` on the bulk workers under `scratch`, a bulk charge of the
-/// decoder's limit that its caller took together with the input, while it held nothing else of the
-/// class, and hand the charge back with the value.
+/// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size, under
+/// `scratch`, a bulk charge of the decoder's limit that its caller took together with the input,
+/// while it held nothing else of the class, and hand the charge back with the value.
 async fn decode_rkyv_within<T>(
     executor: &Executor,
     bytes: ChargedBytes,

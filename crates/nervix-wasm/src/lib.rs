@@ -692,7 +692,7 @@ impl WasmRuntime {
         engine_contract::configure(&mut wasmtime_config);
         wasmtime_config.consume_fuel(true);
         wasmtime_config.epoch_interruption(true);
-        // Modules already compile independently on the node's bulk workers. Letting each
+        // Modules already compile one at a time behind the node's control semaphore. Letting each
         // Cranelift invocation fan out across the global CPU pool can starve Raft and Tokio
         // executor threads when several nodes or branches initialize together.
         wasmtime_config.parallel_compilation(config.engine.parallel_compilation());
@@ -722,8 +722,9 @@ impl WasmRuntime {
         })
     }
 
-    /// Compile and link `wasm` on the node's bulk workers: Cranelift compiles the whole module in
-    /// one bounded unit that must not hold a data or control worker.
+    /// Compile and link `wasm` behind the node's control semaphore: Cranelift compiles the whole
+    /// module in one unit that cannot yield and must not hold an async worker or a data-path
+    /// permit.
     pub async fn compile_processor(
         &self,
         executor: &Executor,
@@ -733,7 +734,7 @@ impl WasmRuntime {
         let wasm = wasm.as_ref().to_vec();
         // Wasmtime allocates the code it generates itself and keeps it for as long as the
         // processor holds the module, which no transient budget can stand for, so the compilation
-        // takes only the admission token onto the bulk workers.
+        // takes only the admission token behind the control semaphore.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
@@ -6694,7 +6695,7 @@ mod tests {
         runtime()
             .compile_processor(&executor, TEST_WASM)
             .await
-            .expect("the bulk workers compile the module");
+            .expect("the control semaphore admits the module's compilation");
 
         let snapshot = executor.snapshot();
         assert_eq!(snapshot.control.admitted, 1);

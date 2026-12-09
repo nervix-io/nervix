@@ -1,5 +1,5 @@
-//! The executor each node registers with the fault harness, and the workers, permits and memory a
-//! scenario takes from it.
+//! The executor each node registers with the fault harness, and the permits and memory a scenario
+//! takes from it.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
@@ -50,7 +50,7 @@ impl FaultInjection {
         node.executor.clone()
     }
 
-    /// Record the executor whose workers a scenario may fill.
+    /// Record the executor whose permits and memory a scenario may hold.
     pub(crate) fn register_executor(&self, node_id: ClusterNodeName, executor: Executor) {
         self.inner.executions.insert(
             node_id,

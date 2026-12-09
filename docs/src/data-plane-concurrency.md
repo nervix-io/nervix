@@ -998,8 +998,8 @@ or a drop, and the end of the domain's clock, wait for every running step and ar
 have ended, while the loop keeps answering reads: a step's branch is never cut short by its unit's
 end.
 
-The loop runs three other heavy steps as attempts, each of which can wait for a place on the
-workers or for room in a memory class:
+The loop runs three other heavy steps as attempts, each of which can wait for a CPU permit or
+for room in a memory class:
 
 - restoring the unit's branches, which reopens the retained state of the lifetimes they resume;
 - building a claimed key's branch, which reopens the state the claim brought;

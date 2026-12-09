@@ -23,8 +23,8 @@ use nervix_models::StateInspectionBranchSelection as Selection;
 use super::*;
 use crate::runtime::processor_partition_moves::HolderKeyRequest;
 
-/// Waits until a job waits for a place on the executor's data class, as a branch whose batch found
-/// the class full does.
+/// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
+/// every permit held does.
 async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
     timeout(WAIT, async {
         while executor.snapshot().data_path.waiting == 0 {
@@ -32,7 +32,7 @@ async fn until_a_batch_waits_for_the_data_class(executor: &Executor) {
         }
     })
     .await
-    .expect("the branch's batch waits for a place on the full data class");
+    .expect("the branch's batch waits for a held data-path permit");
 }
 
 /// Waits until the processor's inspection names exactly `branches`, reading it again while it
@@ -69,7 +69,7 @@ async fn begin_branch(
     until_inspected(processor, expected).await;
 }
 
-/// A checkpoint visits a branch whose batch waits for a place on the full data class. The
+/// A checkpoint visits a branch whose batch waits for a held data-path permit. The
 /// checkpoint waits for that branch while its unit keeps answering reads, and is answered once the
 /// branch took its batch.
 #[nervix_primitives::test]
@@ -151,8 +151,8 @@ async fn a_checkpoint_waiting_for_a_busy_branch_leaves_its_unit_answering_reads(
     processor.stop().await;
 }
 
-/// A claimant asks a unit to release a key whose branch's batch waits for a place on the full
-/// data class. The release waits for that branch, while the unit keeps answering reads, which no
+/// A claimant asks a unit to release a key whose branch's batch waits for a held data-path
+/// permit. The release waits for that branch, while the unit keeps answering reads, which no
 /// longer name the key the release changes, and the claimant is answered once the branch has
 /// stopped.
 #[nervix_primitives::test]
@@ -265,7 +265,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
 }
 
 /// A unit over its branch limit evicts its least recently active branch, whose batch waits for a
-/// place on the full data class. The eviction waits for that branch while the unit keeps
+/// held data-path permit. The eviction waits for that branch while the unit keeps
 /// answering reads, which no longer name it, and the branch leaves once it has stopped.
 #[nervix_primitives::test]
 async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads() {
@@ -328,7 +328,7 @@ async fn an_eviction_waiting_for_its_busy_branch_leaves_its_unit_answering_reads
     processor.stop().await;
 }
 
-/// An expiry scan finds a branch idle whose batch waits for a place on the full data class. The
+/// An expiry scan finds a branch idle whose batch waits for a held data-path permit. The
 /// expiry waits for that branch while the unit keeps answering reads, which no longer name it,
 /// and the branch leaves once it has stopped.
 #[nervix_primitives::test]
