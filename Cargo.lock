@@ -10854,7 +10854,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10871,7 +10871,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
 dependencies = [
  "aws-lc-sys",
  "cmake",

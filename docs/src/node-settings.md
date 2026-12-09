@@ -481,14 +481,18 @@ again. The initial membership, scheduling, health and resource pass delays deriv
 round. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-backup retries and restore conversion admission have their own `--control-plane-*` capabilities.
-Their defaults are 100ms for transaction application and for gate release and engagement, 200ms
-for clock progress, 50ms for backups, and a 30s restore conversion wait retried every 50ms.
+clock authority reassignment, backup retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
+gate release and engagement, 200ms for clock progress and for clock authority reassignment
+(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
-cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
+that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
+stopping node's drain request, its cordon and the cordon's release.
 `--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
 default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
 minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And

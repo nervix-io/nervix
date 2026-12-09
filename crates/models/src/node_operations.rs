@@ -253,6 +253,7 @@ capability_group! {
         entity_gate_engagement_retry_interval: EntityGateEngagementRetryInterval => ("control-plane-entity-gate-engagement-retry-interval", Duration, Duration::from_millis(100)),
         transaction_application_retry_interval: TransactionApplicationRetryInterval => ("control-plane-transaction-application-retry-interval", Duration, Duration::from_millis(100)),
         domain_clock_progress_retry_interval: DomainClockProgressRetryInterval => ("control-plane-domain-clock-progress-retry-interval", Duration, Duration::from_millis(200)),
+        domain_clock_authority_retry_interval: DomainClockAuthorityRetryInterval => ("control-plane-domain-clock-authority-retry-interval", Duration, Duration::from_millis(200)),
         backup_retry_interval: BackupRetryInterval => ("control-plane-backup-retry-interval", Duration, Duration::from_millis(50)),
         restore_admission_wait: RestoreAdmissionWait => ("control-plane-restore-admission-wait", Duration, Duration::from_secs(30)),
         restore_admission_retry_interval: RestoreAdmissionRetryInterval => ("control-plane-restore-admission-retry-interval", Duration, Duration::from_millis(50)),

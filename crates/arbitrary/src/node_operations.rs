@@ -129,6 +129,7 @@ impl Entropy<'_> {
                 entity_gate_engagement_retry_interval: Some(self.operational_duration()),
                 transaction_application_retry_interval: Some(self.operational_duration()),
                 domain_clock_progress_retry_interval: Some(self.operational_duration()),
+                domain_clock_authority_retry_interval: Some(self.operational_duration()),
                 backup_retry_interval: Some(self.operational_duration()),
                 restore_admission_wait: Some(self.operational_duration()),
                 restore_admission_retry_interval: Some(self.operational_duration()),
