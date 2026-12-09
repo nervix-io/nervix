@@ -34,10 +34,9 @@ use nervix_execution::CapacityWaits;
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedBranch,
     ReleasedCheckpoint, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject,
-    StateCheckpointRead,
 };
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
     PartitionEpochNumber, Timestamp, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard};
@@ -59,7 +58,6 @@ use super::{
         ProcessorBranchTaskError, stop_processor_branch_task,
     },
     processor_unit_steps::{ChangingBranch, Forgotten, Released, StepDone, StepReach, UnitSteps},
-    state_replication::StateReplicationError,
 };
 
 /// The branches of one processor unit, each live or released to the unit claiming it.
@@ -1194,15 +1192,17 @@ async fn describe_released_checkpoints(
         // A branch that never published state has nothing to move.
         return Ok(Vec::new());
     };
-    let snapshot = runtime
+    // The holder's live state is stored first when it is newer than its store, so the claimant
+    // reads the released revision from the holder's store.
+    let source = runtime
         .answer_state_sync_request(admitted, None)
         .await
         .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
-    let Some(snapshot) = snapshot else {
+    let Some(source) = source else {
         return Ok(Vec::new());
     };
     let descriptor = runtime
-        .describe_state_checkpoint(&placement, snapshot)
+        .describe_checkpoint_source(&placement, &source)
         .await
         .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
     Ok(vec![ReleasedCheckpoint {
@@ -1275,12 +1275,6 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
                 .change_context(PartitionClaimError::ReleasedPlacement)?;
-            let snapshot = self
-                .fetch_released_checkpoint(&holder_owner, &holder_placement, &checkpoint.snapshot)
-                .await
-                .change_context_lazy(|| PartitionClaimError::Fetch {
-                    branch: BranchScope::from(&branch),
-                })?;
             let target = self
                 .state_placement_for_unit(
                     &subject.domain,
@@ -1293,7 +1287,18 @@ impl Runtime {
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
                 })?;
-            self.install_claimed_checkpoint(&target, snapshot)
+            let received = self
+                .receive_released_checkpoint_into(
+                    &holder_owner,
+                    &holder_placement,
+                    &target,
+                    &checkpoint.snapshot,
+                )
+                .await
+                .change_context_lazy(|| PartitionClaimError::Fetch {
+                    branch: BranchScope::from(&branch),
+                })?;
+            self.install_claimed_checkpoint(&target, received)
                 .await
                 .change_context_lazy(|| PartitionClaimError::Install {
                     branch: BranchScope::from(&branch),
@@ -1313,18 +1318,10 @@ impl Runtime {
     async fn install_claimed_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
-        snapshot: super::PersistedRuntimeStateEntry,
+        received: super::state_store::copies::ReceivedCopy,
     ) -> error_stack::Result<(), super::RuntimePersistenceError> {
         self.drop_retained_branch_state(placement);
-        let Some(store) = self.inner.state_store.clone() else {
-            // A node without a state store keeps no checkpoint; the branch opens the state the
-            // transfer installed for it.
-            self.inner
-                .passive_runtime_state_snapshots
-                .insert(placement.clone(), snapshot);
-            return Ok(());
-        };
-        store.install_moved_snapshot(placement, snapshot).await
+        received.install_replacing().await
     }
 
     /// Withdraws the in-memory state this node retains for `placement` and its replication route,
@@ -1368,28 +1365,5 @@ impl Runtime {
                 );
             }
         }
-    }
-
-    /// Reads one released checkpoint from the node owning its holder, locally when that is this
-    /// node.
-    async fn fetch_released_checkpoint(
-        &self,
-        owner: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-        descriptor: &nervix_interconnect::StateSnapshotEnvelope,
-    ) -> error_stack::Result<super::PersistedRuntimeStateEntry, StateReplicationError> {
-        let local = match self.inner.remote_dispatcher.load().as_deref() {
-            Some(dispatcher) => dispatcher.local_node_id() == owner,
-            None => true,
-        };
-        if local
-            && let Some(admitted) = self.resolve_state_replication_request(placement)
-            && let Some(snapshot) = self.answer_state_sync_request(admitted, None).await?
-            && snapshot.lsm == descriptor.lsm
-        {
-            return Ok(snapshot);
-        }
-        self.fetch_state_checkpoint(owner, placement, descriptor, StateCheckpointRead::Published)
-            .await
     }
 }

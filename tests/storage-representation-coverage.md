@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX ARMS BMAX` registry signature and `raft_73511bbd18844c5b_`
+The `NERVIX ARMS BMAX` registry signature and `raft_ba19cd4f9510eef7_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -104,7 +104,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_73511bbd18844c5b_` consensus namespace identifies the
+and the `raft_ba19cd4f9510eef7_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -112,7 +112,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_73511bbd18844c5b_` namespace and `ClusterState` encoding 80
+`raft_ba19cd4f9510eef7_` namespace and `ClusterState` encoding 82
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -123,6 +123,7 @@ statements store, each node's control-plane cadences with its domain clock autho
 trace export and web console pacing capabilities, measured database
 volume and both databases' open-file limits in its committed capability claim, node-local relay
 memory and replica check cadences and stop report threshold without a fixed ingestor error retry,
+a checkpoint transfer bound or a per-snapshot staging bound,
 interconnect
 capabilities that announce only the transport's handshake, queue, window and backoff policy, with
 no request or progress timeout, listener bounds that carry the gRPC listener's HTTP/2 windows, send

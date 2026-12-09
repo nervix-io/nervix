@@ -319,10 +319,9 @@ A materialized snapshot's open takes each section's bytes and its decoder's scra
 charge, which it waits for while it holds nothing else of the class. The decoded columns and row
 metadata the snapshot keeps are drawn from one state-read share, which the open waits for while it
 holds nothing of that class; an open that outgrows its share gives everything back and opens the
-container again within the share it needed. A container another node transferred, whole in memory,
-declares exactly that share, which its open takes first; it then takes the container and its
-decoders' scratch as one bulk charge, so it never holds bulk memory while it waits for state-read
-memory. A stored window's input and argument sections declare their shares the same way, and the
+container again within the share it needed. A container another node transferred is written to disk
+as it arrives and opened from there in the same way, and no open holds bulk memory while it waits
+for state-read memory. A stored window's input and argument sections declare their shares, and the
 window takes both as one charge before it opens either section. Memory pressure therefore delays a
 snapshot's read and never fails it or becomes absent or corrupt state. The admission failure left is
 a share larger than its whole class, `AdmissionError::ExceedsBudget` beneath

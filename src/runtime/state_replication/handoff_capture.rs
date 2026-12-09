@@ -124,13 +124,6 @@ impl Runtime {
                 .await?
         };
         let mut checkpoints = Vec::new();
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
         let mut described = Vec::new();
         // Branch states leave their maps before they are encoded, so an encode never holds a map
         // shard that a branch appearing or leaving elsewhere has to write.
@@ -258,7 +251,10 @@ impl Runtime {
             // Describe and release each committed guest save before reading the next branch.
             // A handoff with many large branches keeps its inventory, not all save allocations.
             let descriptor = self
-                .describe_state_checkpoint(&placement, state.latest_snapshot())
+                .describe_checkpoint_source(
+                    &placement,
+                    &CheckpointSource::saved(state.latest_save()),
+                )
                 .await
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
             described.push((placement, descriptor));
@@ -317,8 +313,12 @@ impl Runtime {
                 ));
             }
         }
+        let branch_lifecycle = checkpoints
+            .iter()
+            .find(|(placement, _)| placement.state.kind() == RuntimeStateKind::BranchLru)
+            .map(|(_, snapshot)| snapshot);
         let expected =
-            self.expected_ownership_handoff_placements(domain, &scheduled, unit, &checkpoints)?;
+            self.expected_ownership_handoff_placements(domain, &scheduled, unit, branch_lifecycle)?;
         checkpoints.retain(|(placement, _)| expected.contains(placement));
         described.retain(|(placement, _)| expected.contains(placement));
         #[cfg_attr(
@@ -377,12 +377,29 @@ impl Runtime {
                 self.announce_stored_checkpoint(placement, snapshot.lsm);
             }
         }
+        // Each checkpoint is now on this node's store, which describes it without holding its
+        // payload; the capture's own copy is released here.
         for (placement, snapshot) in checkpoints {
-            let descriptor = self
-                .describe_state_checkpoint(&placement, snapshot)
-                .await
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
-            described.push((placement, descriptor));
+            let lsm = snapshot.lsm;
+            drop(snapshot);
+            let store = self.inner.state_store.as_ref().ok_or_else(|| {
+                OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
+            })?;
+            let selected = store
+                .selected_copy(&placement)
+                .change_context(OwnershipHandoffError::Persistence)?;
+            let stored = match selected {
+                Some(copy) if copy.metadata.lsm == lsm => copy,
+                _ => {
+                    return Err(OwnershipHandoffError::checkpoint(format!(
+                        "{placement} no longer holds its captured revision {lsm}"
+                    )));
+                }
+            };
+            described.push((
+                placement,
+                crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata),
+            ));
         }
         described.sort_by(|(left, _), (right, _)| {
             u8::from(left.state.kind())
@@ -418,10 +435,19 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
     ) -> OwnershipHandoffResult<Option<PersistedRuntimeStateEntry>> {
         if placement.state.kind() == RuntimeStateKind::Inferencer {
-            return self
-                .capture_state_checkpoint(placement, None)
-                .await
-                .change_context(OwnershipHandoffError::Persistence);
+            let state = self
+                .inner
+                .state_replication_routing
+                .resolve(placement)
+                .and_then(|route| route.state());
+            if let Some(state) = state
+                && let ReplicatedState::Inferencer(state) = state.as_ref()
+            {
+                return state
+                    .snapshot_after(None, &self.inner.executor)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence);
+            }
         }
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);

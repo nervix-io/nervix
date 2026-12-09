@@ -550,13 +550,26 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
-                    let state = runtime
-                        .replicated_deduplicator_state(placement)
+                    // A copy a transfer left is read whole under one charge of its exact
+                    // length, which waits for room before the read starts and covers the copy
+                    // until it is decoded.
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
+                    let state = runtime
+                        .resumed_deduplicator_state(placement, resumed)
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    drop(charge);
                     RelayProcessorOperationNode::Deduplicator {
                         output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         deduplicate_on: deduplicate_on.clone(),
@@ -590,8 +603,17 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
                     let replicated_state = runtime
-                        .replicated_window_processor_state(placement)
+                        .resumed_window_processor_state(placement, resumed)
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
@@ -604,6 +626,7 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    drop(charge);
                     RelayProcessorOperationNode::WindowProcessor {
                         output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         width_messages: *width_messages,
@@ -754,13 +777,23 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
-                    let replicated_state = runtime
-                        .replicated_wasm_processor_state(placement)
+                    let resumed = runtime
+                        .read_transferred_copy(&placement)
+                        .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
+                    let (resumed, charge) = ResumedCopy::into_parts(resumed);
+                    let replicated_state = runtime
+                        .resumed_wasm_processor_state(placement, resumed)
+                        .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
+                            kind: self.kind,
+                            processor: self.processor.clone(),
+                            branch: BranchScope::from(key),
+                        })?;
+                    drop(charge);
                     RelayProcessorOperationNode::WasmProcessor {
                         output_routes: Self::instantiate_outputs(output_routes, &held_outputs),
                         resource: resource.clone(),
