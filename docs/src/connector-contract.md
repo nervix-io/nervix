@@ -1420,11 +1420,14 @@ and runtime receives entries and pinned mounts rather than a Model.
 
 ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. Its `bind` key
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
-refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
+refusal before either a PULL or PUSH socket opens; an omitted value selects connect. Its required
+`max_message_size` is read by the same reader that gives every socket of the client its limit, so
+a size above the most one allocation holds is refused before the client is stored.
 
 The shared ingestor and emitter hosts pass the resolved client settings in each ZeroMQ entity's
 plan. `open` prepares the PULL ingestor or PUSH emitter without binding or connecting. On
-`resume`, the connector creates its socket if it has none and binds or connects as configured.
+`resume`, the connector creates its socket if it has none, with the client's `max_message_size`
+on every frame its peers send, and binds or connects as configured.
 A failed bind or connect leaves the same connector instance available for the host to resume
 again.
 

@@ -7698,6 +7698,7 @@ name = "nervix-connector-zeromq"
 version = "0.1.0-dev"
 dependencies = [
  "async-trait",
+ "bolero",
  "error-stack",
  "meticulous",
  "nervix-connector",
@@ -7705,6 +7706,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "thiserror 2.0.21",
+ "tokio",
  "zeromq",
 ]
 
@@ -15434,8 +15436,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a4528179201f6eecf211961a7d3276faa61554c82651ecc66387f68fc3004bd"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=924bb1da86bcc6ed623524835527baa132706f14#924bb1da86bcc6ed623524835527baa132706f14"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

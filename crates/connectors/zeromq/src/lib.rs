@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** Network-free client configuration checks, PULL and PUSH socket setup and teardown,
-//!   first-frame payload extraction, and per-record publication.
+//!   the largest message every socket admits from a peer, first-frame payload extraction, and
+//!   per-record publication.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for execution primitives, and the ZeroMQ driver.
 //! - **Must not know.** Host retry policy, runtime batches, relays, branches, schedules, registry
@@ -25,9 +26,17 @@
     nervix::connector(implementation, reason = "owns a concrete connector and its driver")
 )]
 
+mod message_size;
 mod offline_config;
 pub mod pull;
 pub mod push;
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod scripted_peer;
+pub use message_size::ZeroMqMessageSizeError;
 pub use offline_config::validate_client_configuration;
 pub use pull::{
     ZeroMqPullIngestor, ZeroMqPullIngestorError, ZeroMqPullIngestorMessage, ZeroMqPullIngestorPlan,
