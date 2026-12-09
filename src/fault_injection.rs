@@ -73,6 +73,7 @@ mod explicit_commit;
 mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
+mod health_rounds;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;
@@ -417,6 +418,12 @@ struct FaultInjectionState {
     /// for a node to stop counting a stopped peer live instead of assuming when its application
     /// health gives that peer up.
     published_live_targets: watch::Sender<live_targets::PublishedLiveTargets>,
+    /// The peers each node's health rounds do not hear of from gossip, as at the start of a run
+    /// whose gossip has not introduced them yet.
+    withheld_gossip_peers: DashMap<health_rounds::WithheldGossipPeer, (), RandomState>,
+    /// The next health round each node holds before it begins, until a scenario releases it.
+    /// Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
+    health_round_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// Nodes whose relay memory a scenario fills, at once or just before their relay work reaches
     /// an armed point, and the memory each fill holds.
     relay_memory_fills: DashMap<ClusterNodeName, RelayMemoryFill, RandomState>,
@@ -702,6 +709,8 @@ impl Default for FaultInjection {
                 lost_remote_acknowledgements: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
+                withheld_gossip_peers: DashMap::default(),
+                health_round_holds: DashMap::default(),
                 relay_memory_fills: DashMap::default(),
                 relay_memory_owners: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),
