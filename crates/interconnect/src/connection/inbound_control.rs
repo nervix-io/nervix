@@ -118,12 +118,21 @@ impl TransportState {
             return Ok(());
         }
 
-        self.deliver_incoming(
-            peer.addr,
-            peer.node_id,
-            Envelope::Control(control),
-            Some(reservation),
-        )?;
+        // The envelope waits for room in the application's queue until its sender resets the
+        // stream.
+        let delivered = until_reset(
+            &mut respond,
+            self.deliver_incoming(
+                peer.addr,
+                peer.node_id,
+                Envelope::Control(control),
+                Some(reservation),
+            ),
+        )
+        .await?;
+        if delivered.is_none() {
+            return Ok(());
+        }
         send_response(respond, StatusCode::NO_CONTENT, None).await
     }
 }

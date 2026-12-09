@@ -456,6 +456,77 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  @drop_entity_reingestor_shared_message
+  Scenario Outline: DROP REINGESTOR counts a message buffered by two routes once on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And Kafka topic "drop_shared_{{test_id}}" exists with 1 partitions
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id STRING );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY first_buffered SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY second_buffered SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY forwarded SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR ingestor
+        FROM kafka_main TOPIC 'drop_shared_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'drop_shared_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING ingest_codec
+        TO incoming INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE REINGESTOR regroup FROM incoming
+        TO first_buffered INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB
+        TO second_buffered INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB
+        TO forwarded INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION forwarded_events TO forwarded;
+      START;
+      """
+    Then Kafka consumer group "drop_shared_group_{{test_id}}" eventually has 1 consumers
+    When Kafka message is published to topic "drop_shared_{{test_id}}"
+      """
+      [{"tenant":"acme","id":"1"}]
+      """
+    # The third route sends only after the first two routes have buffered their copies.
+    Then within "30s" the relay subscription receives a payload
+      """
+      {"id":"1","tenant":"acme"}
+      """
+    And within "2s" Kafka consumer group "drop_shared_group_{{test_id}}" next offset for topic "drop_shared_{{test_id}}" partition 0 is "below 1"
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    And within "15s" client "operator" executes these Plexus commands
+      """
+      DROP REINGESTOR regroup;
+      """
+    Then within "15s" Kafka consumer group "drop_shared_group_{{test_id}}" next offset for topic "drop_shared_{{test_id}}" partition 0 is "at least 1"
+    And the last command output contains
+      """
+      reingestor 'regroup' discarded unprocessed messages (1)
+      """
+    And the typed drop report is
+      """
+      reingestor regroup: unprocessed_messages 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   # The reingestor's route program runs on the data workers. Its batch is held at its first poll
   # until every node's data class is full, so the batch then waits for a worker that never frees
   # while the drop runs.

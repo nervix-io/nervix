@@ -370,6 +370,28 @@ pub(super) struct GeneratorRouteBranchTaskState {
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) pending: Vec<RelayMessage>,
     pending_bytes: u64,
+    /// What the pending messages carry, in the node's line for generators' output, until the
+    /// route flushes them or the state is dropped with them.
+    held: Option<nervix_execution::HeldBytes>,
+}
+
+/// How a generator's task reports its output to the node's held memory, resolved when the task
+/// starts.
+#[derive(Debug, Clone)]
+pub(super) struct GeneratorHeldOutput {
+    line: nervix_execution::HeldLine,
+    pool: crate::runtime_schema::HeldArrowPool,
+}
+
+impl GeneratorHeldOutput {
+    pub(super) fn of(executor: &nervix_execution::Executor) -> Self {
+        Self {
+            line: executor
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Generators),
+            pool: crate::runtime_schema::HeldArrowPool::of(executor),
+        }
+    }
 }
 
 impl GeneratorRouteBranchTaskState {
@@ -379,18 +401,31 @@ impl GeneratorRouteBranchTaskState {
         policy: RuntimeFlushPolicy,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
+        held: &GeneratorHeldOutput,
     ) -> BranchBufferTimingResult<bool> {
         self.flush_timer.arm_flush(policy, clock, snapshot)?;
         self.pending_bytes = self
             .pending_bytes
             .checked_add(message.record.batch().estimated_bytes())
             .assured("the count estimates generated rows this route already holds in memory");
+        // The program made this row: its buffers count in the node's total from now on, and its
+        // bytes in the line until the route lets the row go.
+        let batch = message.record.batch();
+        batch.claim(&held.pool);
+        let pending = self.held.get_or_insert_with(|| held.line.hold_shared(0));
+        pending.resize(
+            pending
+                .bytes()
+                .checked_add(batch.held_bytes())
+                .assured("the rows one route holds in memory fit in u64"),
+        );
         self.pending.push(message);
         Ok(policy.size_boundary_reached(self.pending_bytes))
     }
 
     fn take_pending(&mut self) -> Vec<RelayMessage> {
         self.pending_bytes = 0;
+        self.held = None;
         self.flush_timer.clear();
         std::mem::take(&mut self.pending)
     }
@@ -480,8 +515,10 @@ pub(super) async fn flush_generator_groups(
         output_services,
         task_events,
     } = context;
+    // Resolved once for the whole flush, never per batch.
+    let held = GeneratorHeldOutput::of(runtime.executor());
     for (_key, messages) in std::mem::take(pending_groups) {
-        let batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
+        let mut batch = match RelayRecordBatch::from_messages(output_schema.clone(), messages) {
             Ok(batch) => batch,
             Err(error) => {
                 task_events.report_error(format!(
@@ -493,6 +530,9 @@ pub(super) async fn flush_generator_groups(
                 continue;
             }
         };
+        // The flushed batch stays the generator's output until a relay takes it.
+        batch.claim_once(&held.pool);
+        let _output = held.line.hold_shared(batch.held_bytes());
         if let Err(error) = runtime
             .ingest_stream_boundary_message(domain, output_relay, output_services, &batch)
             .await
@@ -662,6 +702,7 @@ impl Runtime {
                 return;
             };
             let mut routing = DomainRoutingCache::new(shared_routing);
+            let held_output = GeneratorHeldOutput::of(runtime.executor());
             let mut source_generation = MaterializedGenerationReadCache::default();
             let mut activity = DomainActivityGuard::new(generator_activity);
             let mut quiesce_activity = Some(NodeQuiesceWorkGuard::begin(quiesce_counters.clone()));
@@ -973,6 +1014,7 @@ impl Runtime {
                                                 *flush_policy,
                                                 &domain_clock,
                                                 &flush_snapshot,
+                                                &held_output,
                                             ) {
                                                 Ok(should_flush) => should_flush,
                                                 Err(error) => {
@@ -1290,11 +1332,15 @@ mod tests {
             .snapshot()
             .assured("the fixture installs a running unpaced clock");
         let mut state = GeneratorRouteBranchTaskState::default();
+        let executor = nervix_execution::Executor::default();
+        let held = GeneratorHeldOutput::of(&executor);
+        let record = test_runtime_row([("value".to_string(), RuntimeValue::I64(7))]);
+        let carried = record.batch().held_bytes();
         let should_flush = state
             .enqueue(
                 RelayMessage {
                     key: None,
-                    record: test_runtime_row([("value".to_string(), RuntimeValue::I64(7))]),
+                    record,
                     acks: AckSet::empty(),
                 },
                 RuntimeFlushPolicy::Each {
@@ -1303,11 +1349,33 @@ mod tests {
                 },
                 &clock,
                 &snapshot,
+                &held,
             )
             .assured("the fixture clock and logical deadline belong to the same generation");
 
         assert!(should_flush);
-        assert_eq!(state.take_pending().len(), 1);
+        let report = executor.held_memory().report();
+        assert_eq!(
+            report.bytes_of(nervix_models::HeldMemoryHolder::Generators),
+            Some(carried),
+            "the pending row shows in the generators' line"
+        );
+        assert!(
+            report.total_bytes >= carried,
+            "the row's buffers count in the total"
+        );
+        let taken = state.take_pending();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(
+            executor
+                .held_memory()
+                .report()
+                .bytes_of(nervix_models::HeldMemoryHolder::Generators),
+            Some(0),
+            "the line lets the row go with the flush"
+        );
+        drop(taken);
+        assert_eq!(executor.held_memory().report().total_bytes, 0);
         assert!(state.pending.is_empty());
         assert!(state.flush_timer.deadline().is_none());
     }

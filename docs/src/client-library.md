@@ -692,8 +692,10 @@ C and C++ endpoint accessors, credit and ownership are described in the
 
 Read `CommandOutcome::node_inspection` after `SHOW NODES` to get the typed result in either
 presentation format. Each row includes a `ClusterNodeName`, the four membership flags, an optional
-`NodeLoss` and an optional committed record. A `NodeLoss` says that the node's recorded run is lost:
-its incarnation, when the leader recorded that and the leader's term. The record preserves exact tags and the typed detections, including
+`NodeLoss`, an optional `NodeHeldMemory` and an optional committed record. A `NodeLoss` says that the
+node's recorded run is lost: its incarnation, when the leader recorded that and the leader's term. A
+live node's `NodeHeldMemory` is what its graphs held when the answering node asked it, its total and
+a line per kind of holder, or why it gave no figures. The record preserves exact tags and the typed detections, including
 reasons when a value is undetected. A selector that matches no nodes returns an empty report. A
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).

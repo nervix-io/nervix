@@ -22,7 +22,7 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, ratio string );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE VHOST edge store-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
@@ -86,7 +86,7 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, ratio string );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY refusals SCHEMA refusal PARAMETRIZED BY by_tenant;
       CREATE VHOST edge store-{{test_id}}.example.com;
@@ -161,7 +161,7 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, at string );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY refusals SCHEMA refusal PARAMETRIZED BY by_tenant;
       CREATE VHOST edge store-{{test_id}}.example.com;

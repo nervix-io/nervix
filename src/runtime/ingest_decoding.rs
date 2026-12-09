@@ -399,6 +399,8 @@ pub(in crate::runtime) struct ArrivingDecoding {
     decoding: Option<PayloadDecoding>,
     /// The bytes that arrived and were not read yet, from where the next job starts reading.
     held: BytesMut,
+    /// What `held` counts in the node's held memory: payload bytes held before decoding.
+    counted: nervix_execution::HeldBytes,
     /// The rows at which the open group is executed while the payload arrives.
     row_bound: usize,
     events: VecDeque<ArrivingEvent>,
@@ -409,16 +411,19 @@ pub(in crate::runtime) struct ArrivingDecoding {
 impl ArrivingDecoding {
     /// Starts decoding a payload that arrives as it is read through `codec`, which reads it value
     /// by value, with each value bounded by `limit`, into groups that close at `row_bound` rows.
+    /// The bytes it holds unread count in `line`, the node's line for ingest.
     pub(in crate::runtime) fn new(
         codec: &Arc<CompiledCodec>,
         limit: ValueLimit,
         row_bound: usize,
+        line: &nervix_execution::HeldLine,
     ) -> Result<Self, Report<CodecError>> {
         let decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?;
         Ok(Self {
             codec: codec.clone(),
             decoding: Some(decoding),
             held: BytesMut::new(),
+            counted: line.hold(0),
             row_bound: row_bound.max(1),
             events: VecDeque::new(),
             arrived: 0,
@@ -428,6 +433,7 @@ impl ArrivingDecoding {
     /// Hands over `bytes`, which the transport delivered after the bytes before them.
     pub(in crate::runtime) fn received(&mut self, bytes: &[u8]) {
         self.held.extend_from_slice(bytes);
+        self.count_held();
         self.arrived = self
             .arrived
             .checked_add(bytes.len())
@@ -556,6 +562,12 @@ impl ArrivingDecoding {
         };
         let read = decoding.discard_read();
         self.held.advance(read);
+        self.count_held();
+    }
+
+    /// Counts the bytes that arrived and were not read yet as what this payload holds now.
+    fn count_held(&mut self) {
+        self.counted.resize(self.held.len().arch_into());
     }
 }
 

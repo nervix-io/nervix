@@ -93,6 +93,12 @@ and the entity's generated capability reference before interpreting delivery.
 For connector calls waiting on a node, read
 [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
+`DESCRIBE CLUSTER` and `SHOW NODES` show each live node's `held memory`: the total its graphs hold
+and a line per kind of holder, read from that node when the command asks it; the lines overlap where
+holders share a batch and need not add up to the total. Read
+[Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
+and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
+full a node is from them.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),
@@ -859,7 +865,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   the HTTPS certificate name. An endpoint that does not resolve or answer is a publish failure
   retried on the emitter's declared retry policy, never an initialization error.
 - For a ZeroMQ PULL/PUSH pair, use `MODE NO ACK` on both sides and the typed `ZEROMQ CLIENT`
-  `addr` and `bind` keys. A PULL ingestor reads frame 0 only and skips messages with no frames;
+  `addr`, `bind` and required `max_message_size` keys. A PULL ingestor reads frame 0 only and skips messages with no frames;
   PUSH sends one payload frame without a receiver receipt. TCP hostnames use the ZeroMQ driver's
   system resolver. Read [Ingestors](../../../docs/src/ingestors.md#zeromq) and
   [Emitters](../../../docs/src/emitters.md#zeromq) before setting bind direction and deadlines.

@@ -13,6 +13,7 @@ module RubySuite
       assert_equal ['node-1'], nodes.names
       assert_includes nodes.json, '"architecture":'
       assert_includes nodes.json, '"lost":null'
+      assert_includes nodes.json, '"held_memory":{"Reported":{"total_bytes":'
       # ANCHOR_END: node_inspection
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end

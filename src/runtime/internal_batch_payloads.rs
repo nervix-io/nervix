@@ -168,6 +168,11 @@ impl<Content: PreparedContent> PreparedPayload<Content> {
         );
     }
 
+    /// The bytes the payload holds of its own, as its content prepared them.
+    fn held_bytes(&self) -> u64 {
+        self.content.prepared_bytes().arch_into()
+    }
+
     fn observe_released(&self, work: &mut impl PayloadObservation) {
         work.released(
             self.members.len().arch_into(),
@@ -206,6 +211,9 @@ pub(super) struct RetainedPayloads<Content, Work> {
     retained: BTreeMap<MemberPosition, PreparedPayload<Content>>,
     /// Production stores retain their task's metric handle; pure harness stores need no observer.
     observations: Option<Work>,
+    /// What the retained payloads hold of their own, in the node's line for the role that
+    /// prepared them, for a store its owner reports to the node's held memory.
+    held: Option<nervix_execution::HeldBytes>,
 }
 
 impl<Content, Work> Default for RetainedPayloads<Content, Work> {
@@ -213,6 +221,7 @@ impl<Content, Work> Default for RetainedPayloads<Content, Work> {
         Self {
             retained: BTreeMap::new(),
             observations: None,
+            held: None,
         }
     }
 }
@@ -235,6 +244,44 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         Self {
             retained: BTreeMap::new(),
             observations: Some(work),
+            held: None,
+        }
+    }
+
+    /// Report what this store's payloads hold of their own to `line` of the node's held memory,
+    /// from now until each payload leaves the store.
+    pub(super) fn held_in(mut self, line: &nervix_execution::HeldLine) -> Self {
+        let bytes = self
+            .retained
+            .values()
+            .map(PreparedPayload::held_bytes)
+            .fold(0_u64, |sum, bytes| {
+                sum.checked_add(bytes)
+                    .assured("payloads this store holds in memory fit in u64")
+            });
+        self.held = Some(line.hold(bytes));
+        self
+    }
+
+    /// `payload` entered the store.
+    fn held_retained(&mut self, payload: &PreparedPayload<Content>) {
+        if let Some(held) = &mut self.held {
+            held.resize(
+                held.bytes()
+                    .checked_add(payload.held_bytes())
+                    .assured("payloads this store holds in memory fit in u64"),
+            );
+        }
+    }
+
+    /// `payload` left the store.
+    fn held_released(&mut self, payload: &PreparedPayload<Content>) {
+        if let Some(held) = &mut self.held {
+            held.resize(
+                held.bytes()
+                    .checked_sub(payload.held_bytes())
+                    .verified("the payload's unchanged bytes were added when it entered the store"),
+            );
         }
     }
 
@@ -246,6 +293,9 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         self.retained.clear();
         if let Some(work) = &mut self.observations {
             work.clear();
+        }
+        if let Some(held) = &mut self.held {
+            held.resize(0);
         }
     }
 
@@ -290,6 +340,11 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         if let Some(work) = &moving_work {
             self.observations = Some(work.scope());
         }
+        // Every payload leaves the store's count with the move, and a survivor enters it again as
+        // it is inserted, so a cancelled move counts only what the store holds again.
+        if let Some(held) = &mut self.held {
+            held.resize(0);
+        }
         for mut payload in std::mem::take(&mut self.retained).into_values() {
             nervix_primitives::task::consume_budget().await;
             let keep = positions
@@ -317,6 +372,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
                 if let Some(work) = &mut self.observations {
                     payload.observe_retained(work);
                 }
+                self.held_retained(&payload);
                 self.retained.insert(payload.first_member(), payload);
             }
         }
@@ -338,6 +394,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         if let Some(work) = &mut self.observations {
             payload.observe_retained(work);
         }
+        self.held_retained(&payload);
         self.retained.insert(payload.first_member(), payload);
         Ok(())
     }
@@ -450,6 +507,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         if let Some(work) = &mut self.observations {
             payload.observe_released(work);
         }
+        self.held_released(&payload);
         let PreparedPayload {
             members,
             occurred_at,
@@ -469,6 +527,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
             if let Some(work) = &mut self.observations {
                 part.observe_retained(work);
             }
+            self.held_retained(&part);
             self.retained.insert(part.first_member(), part);
         }
     }
@@ -489,6 +548,7 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
         if let Some(work) = &mut self.observations {
             payload.observe_released(work);
         }
+        self.held_released(&payload);
         payload
     }
 }
@@ -496,6 +556,15 @@ impl<Content: PreparedContent, Work: PayloadObservation> RetainedPayloads<Conten
 impl<Work> WrittenPayloads<Work> {
     pub(super) fn record_count(&self) -> usize {
         self.first_members.len()
+    }
+
+    /// A prefix checked and settled while the caller still needs to identify the request that
+    /// ended the write. The original write continues to own its in-flight observation.
+    pub(super) fn prefix(&self, record: usize) -> Self {
+        Self {
+            first_members: self.first_members[..record].to_vec(),
+            _in_flight: None,
+        }
     }
 
     /// The records of this write before `record`, which are all a write that ended by dividing
