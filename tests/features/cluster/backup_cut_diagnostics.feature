@@ -74,7 +74,7 @@ Feature: Attributing a quiesced backup cut's timeout
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH concat('/events/', input.event_id)
+        TO api_client METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE;
       START;

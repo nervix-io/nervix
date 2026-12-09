@@ -35,7 +35,7 @@ Feature: The web console ends a waiting operation
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO held_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;

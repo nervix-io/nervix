@@ -39,9 +39,8 @@ use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, HttpApplicationHeaders,
-    HttpMethod, HttpTarget, MessageErrorClass, MessageErrorOperation, PropertyType,
-    RaisedMessageError, RejectedErrorClass, Timestamp,
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass,
+    MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
@@ -401,21 +400,20 @@ impl EmitterRecord {
     }
 }
 
-/// One prepared HTTP request ready for a connector to send.
+/// The body of one HTTP request ready for a connector to send.
 ///
-/// The host evaluated and validated every request field once, when it admitted the record, and
-/// keeps them with the body until the connector answers for the request, so every attempt sends the
-/// request the first attempt sent. A request carries no runtime acknowledgement: the host retains
-/// the acknowledgement of the one source record the request carries.
+/// Every request of an emitter has the same head, its method, target and headers, which the
+/// connector's plan fixes when it opens; a request carries only what the emitter publishes. The
+/// host encodes the body once and keeps it until the connector answers for the request, so every
+/// attempt sends the bytes the first attempt sent. A request carries no runtime acknowledgement:
+/// the host retains the acknowledgements of the source records the request carries.
 #[derive(Debug)]
 pub struct EmitterHttpRequest {
     pub id: EmitterRecordId,
-    pub method: HttpMethod,
-    pub target: HttpTarget,
-    pub headers: HttpApplicationHeaders,
-    /// Exactly the bytes the codec produced, or nothing for an emitter declared `WITHOUT BODY`.
+    /// The values the codec encoded for the request's records, in order, or nothing for an emitter
+    /// declared `WITHOUT BODY`.
     pub body: Option<Vec<u8>>,
-    /// When the host admitted the record, which a rejection of the request is reported with.
+    /// When the host admitted the records, which a rejection of the request is reported with.
     pub occurred_at: Timestamp,
 }
 
@@ -1332,7 +1330,8 @@ pub trait RecordEmitter: EmitterLifecycle {
     async fn publish(&mut self, records: Vec<EmitterRecord>) -> PerRecordOutcome<EmitterRecordId>;
 }
 
-/// A connector that sends one prepared HTTP request for each record.
+/// A connector that sends one HTTP request for each request body the host prepares, with the head
+/// its plan fixes.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,

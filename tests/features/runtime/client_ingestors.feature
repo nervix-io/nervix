@@ -55,7 +55,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders_deduped
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body_codec
         INHERIT order_id, amount_cents
@@ -99,25 +99,25 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
 
       {"order_id":"o-1","amount_cents":1200,"card":"4111-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-1
+      POST /orders
 
       {"order_id":"o-1","amount_cents":700,"card":"4111-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-2
+      POST /orders
 
       {"order_id":"o-2","amount_cents":500,"card":"4111-3"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-3
+      POST /orders
 
       {"order_id":"o-3","amount_cents":900,"card":"4111-4"}
       """
@@ -156,7 +156,12 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA order_error (order_id STRING, code STRING);
+      CREATE JAQ JSON CODEC order_error_codec TO SCHEMA order_error
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE RELAY order_errors SCHEMA order_error UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
@@ -198,15 +203,17 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
         FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER diverted FROM order_errors
         TO sink_api
-          METHOD 'POST' PATH concat('/errors/', input.order_id, '/', input.code)
+          METHOD 'POST' PATH '/errors'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING order_error_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -229,7 +236,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" eventually receives at least 1 request
     And HTTP receiver "emitter" request 1 is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     # IGNORE acknowledges the failed row instead, so the same batch completes once the emitter
     # acknowledges its other row.
@@ -242,7 +251,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 2 requests
     And HTTP receiver "emitter" request 2 is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
     # SEND TO acknowledges the failed row once its error record is published to the error relay,
     # whose own emitter delivers it like any other record.
@@ -255,11 +266,15 @@ Feature: Client ingestors
     And HTTP receiver "emitter" eventually receives at least 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-5
+      POST /orders
+
+      {"region": "eu", "order_id": "o-5"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /errors/o-6/evaluation
+      POST /errors
+
+      {"order_id": "o-6", "code": "evaluation"}
       """
 
     Examples:
@@ -301,7 +316,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -364,7 +379,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -428,7 +443,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -510,6 +525,9 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA region_key (region STRING);
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
@@ -532,9 +550,10 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
         FLUSH IMMEDIATE;
       START;
       """
@@ -609,15 +628,21 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 7 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-2
+      POST /orders
+
+      {"region": "us", "order_id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
 
     Examples:
@@ -643,6 +668,9 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA region_key (region STRING);
       CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_region;
@@ -665,9 +693,10 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
         FLUSH IMMEDIATE;
       START;
       """
@@ -737,15 +766,21 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 5 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/us/o-2
+      POST /orders
+
+      {"region": "us", "order_id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/eu/o-3
+      POST /orders
+
+      {"region": "eu", "order_id": "o-3"}
       """
 
     Examples:
@@ -784,7 +819,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -857,7 +892,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -909,7 +944,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -964,7 +999,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1037,7 +1072,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1088,7 +1123,7 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1199,6 +1234,9 @@ Feature: Client ingestors
       CREATE SCHEMA order_in (
         region STRING, order_id STRING, amount I64, card STRING SENSITIVE
       );
+      CREATE SCHEMA order_ref (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_ref_codec TO SCHEMA order_ref
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA order_in
@@ -1211,9 +1249,10 @@ Feature: Client ingestors
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
-          METHOD 'POST' PATH concat('/orders/', input.region, '/', input.order_id)
+          METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING order_ref_codec
+        INHERIT region, order_id
         FLUSH IMMEDIATE;
       START;
       """
@@ -1224,7 +1263,9 @@ Feature: Client ingestors
       | eu     | o-1      | 1      | 4111-1 |
     Then HTTP receiver "emitter" eventually captures one request that is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
     When producer "orders" submits batch "beyond" with rows
       | region | order_id | amount | card   |
@@ -1236,7 +1277,9 @@ Feature: Client ingestors
     And HTTP receiver "emitter" has captured exactly 1 request
     And HTTP receiver "emitter" request 1 is
       """
-      POST /orders/eu/o-1
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
       """
 
     Examples:

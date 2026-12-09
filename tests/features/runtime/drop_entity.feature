@@ -39,7 +39,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       CREATE JUNCTION copy FROM outgoing PARAMETRIZED BY by_tenant
@@ -727,7 +727,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE;
       START;

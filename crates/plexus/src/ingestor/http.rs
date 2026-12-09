@@ -16,8 +16,8 @@
 
 use chumsky::prelude::*;
 use nervix_models::{
-    HttpEndpointIngestor, HttpEndpointIngestorChange, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestIngestMode, HttpRequestIngestor, HttpRequestIngestorChange, IngestDeliveryKind,
+    HttpEndpointIngestor, HttpEndpointIngestorChange, HttpRequestIngestMode, HttpRequestIngestor,
+    HttpRequestIngestorChange, IngestDeliveryKind,
 };
 
 use super::{
@@ -27,38 +27,10 @@ use super::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        ParseError, client_ref, domain_clock_period_lit, kw, kw_phrase2, kw_phrase3,
-        max_body_size_clause, string_lit, tok,
+        ParseError, client_ref, domain_clock_period_lit, kw, kw_phrase3, max_body_size_clause,
+        request_headers, string_lit,
     },
 };
-
-/// `'<value>'`, or `CLIENT SECRET '<key>'` for a value the statement must not state.
-fn request_header_value<'src>()
--> impl Parser<'src, &'src [Token], HttpRequestHeaderValue, extra::Err<ParseError<'src>>> + Clone {
-    let literal = string_lit()
-        .labelled("string_literal")
-        .map(HttpRequestHeaderValue::Literal);
-    let secret = kw_phrase2(Identifier::Client, Identifier::Secret)
-        .ignore_then(string_lit().labelled("client_secret_key"))
-        .map(HttpRequestHeaderValue::ClientSecret);
-    choice((literal, secret))
-}
-
-fn request_headers<'src>()
--> impl Parser<'src, &'src [Token], Vec<HttpRequestHeader>, extra::Err<ParseError<'src>>> + Clone {
-    let header = string_lit()
-        .labelled("request_header_name")
-        .then_ignore(tok(Token::Eq))
-        .then(request_header_value())
-        .map(|(name, value)| HttpRequestHeader { name, value });
-    kw(Identifier::Headers).ignore_then(
-        header
-            .separated_by(tok(Token::Comma))
-            .allow_trailing()
-            .collect::<Vec<_>>()
-            .delimited_by(tok(Token::LBrace), tok(Token::RBrace)),
-    )
-}
 
 /// `FROM <client> METHOD '<method>' [HEADERS {…}] [MAX BODY SIZE <bytes>] EVERY <period>
 /// MODE NO ACK ON QUIESCE SUSPEND|BUFFER …`.

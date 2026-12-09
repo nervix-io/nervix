@@ -3,7 +3,8 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The node's identity, the tags its operator provisioned it with, its listen and
-//!   advertised addresses, its TLS files, its name resolution files and its storage paths, resolved
+//!   advertised addresses, its TLS files, its name resolution files, its storage paths and its
+//!   storage key document, resolved
 //!   from the command line. None of them is a setting: they are what a node is provisioned with,
 //!   not policy a class governs.
 //! - **Depends on.** The vocabulary's node names and endpoints, and the resolver configuration.
@@ -91,4 +92,7 @@ pub struct NodeIdentity {
     pub db_path: PathBuf,
     #[builder(default = PathBuf::from(crate::runtime::DEFAULT_TEMP_DIR))]
     pub temp_dir: PathBuf,
+    /// Where the node's storage key document comes from; a node without one runs without keys.
+    #[builder(default)]
+    pub storage_keys: super::storage_keys::StorageKeySource,
 }

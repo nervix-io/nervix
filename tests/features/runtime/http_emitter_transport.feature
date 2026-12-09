@@ -40,9 +40,8 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'tls_key_file' = '{{receiver_tls}}/client-key.pem'
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH '/events'
+        TO api METHOD 'POST' PATH '/events' HEADERS { 'accept' = 'application/json' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        INVOKE write_header('Accept', 'application/json')
         FLUSH IMMEDIATE;
       START;
       """
@@ -198,7 +197,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -210,8 +209,9 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 300
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -222,13 +222,17 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "<minimum_gap>" after request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 
@@ -257,7 +261,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY source_a SCHEMA outbound_event UNPARAMETRIZED;
       CREATE RELAY source_b SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
@@ -273,8 +277,9 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM source_a, source_b
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -290,11 +295,15 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/a
+      POST /events
+
+      {"event_id": "a"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/b
+      POST /events
+
+      {"event_id": "b"}
       """
     And HTTP receiver "api" request 2 arrived at least "1s" after request 1
     And HTTP receiver "api" never had more than 1 request awaiting a response
@@ -308,7 +317,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
   @http_emitter_transport
   Scenario Outline: A request whose attempts time out stays pending and reported, releases each timed-out connection, and is delivered once the endpoint answers
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/events/1" with "hold response"
+    And HTTP receiver "api" answers requests whose body contains '"event_id": "1"' with "hold response"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -320,7 +329,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -332,8 +341,9 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 300
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -351,11 +361,13 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       transient error: HTTP request timed out before complete final response headers
       """
-    And HTTP receiver "api" captured no request with request line "POST /events/2"
-    When HTTP receiver "api" answers requests for "/events/1" with "respond 204"
+    And HTTP receiver "api" captured no request whose body contains '"event_id": "2"'
+    When HTTP receiver "api" answers requests whose body contains '"event_id": "1"' with "respond 204"
     Then HTTP receiver "api" eventually captures one request that is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """
@@ -370,7 +382,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
   @http_emitter_transport
   Scenario Outline: A request whose response is lost stays pending and reported until the endpoint answers it
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/events/1" with "lose response"
+    And HTTP receiver "api" answers requests whose body contains '"event_id": "1"' with "lose response"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -382,7 +394,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -394,8 +406,9 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -411,11 +424,13 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       transient error: HTTP response header exchange failed: connection closed before message completed
       """
-    And HTTP receiver "api" captured no request with request line "POST /events/2"
-    When HTTP receiver "api" answers requests for "/events/1" with "respond 204"
+    And HTTP receiver "api" captured no request whose body contains '"event_id": "2"'
+    When HTTP receiver "api" answers requests whose body contains '"event_id": "1"' with "respond 204"
     Then HTTP receiver "api" eventually captures one request that is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """
@@ -442,7 +457,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -454,8 +469,9 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = 'http://api.nervix.test:{{http_receiver_port.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -480,13 +496,17 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
       Host: api.nervix.test:{{http_receiver_port.api}}
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
       Host: api.nervix.test:{{http_receiver_port.api}}
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
@@ -528,7 +548,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
         'endpoint' = 'http://api.nervix.test:{{http_receiver_port.api}}', 'timeout_ms' = 20000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
+        TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -543,7 +563,7 @@ Feature: HTTP REQUEST emitter transport failures and TLS identity
     Then HTTP receiver "api" eventually receives at least 1 request
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
       Host: api.nervix.test:{{http_receiver_port.api}}
       Content-Length: 0
       """

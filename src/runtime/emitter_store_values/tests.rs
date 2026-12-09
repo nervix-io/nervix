@@ -1,6 +1,6 @@
 use arrow_array::{
     ArrayRef, Float64Array, Int64Array, RecordBatch, TimestampNanosecondArray, UInt64Array,
-    builder::{FixedSizeListBuilder, Float32Builder, ListBuilder, TimestampNanosecondBuilder},
+    builder::{FixedSizeListBuilder, ListBuilder, TimestampNanosecondBuilder},
 };
 use arrow_schema::{Field, Schema};
 use nervix_models::{MONGODB_STORE_ENCODINGS, MYSQL_STORE_ENCODINGS, POSTGRES_STORE_ENCODINGS};
@@ -92,15 +92,18 @@ fn a_non_finite_float_is_refused_where_the_store_holds_none_naming_its_field_not
 
 #[test]
 fn a_value_nested_at_any_depth_refuses_the_row_that_carries_it() {
-    let mut floats = ListBuilder::new(FixedSizeListBuilder::new(Float32Builder::new(), 2));
-    // Row 0 holds only finite elements, row 1 an infinity two levels down, row 2 a null list.
-    for pair in [[1.0_f32, 2.0], [3.0, f32::INFINITY]] {
-        floats.values().values().append_slice(&pair);
-        floats.values().append(true);
-        floats.append(true);
+    let mut times = ListBuilder::new(FixedSizeListBuilder::new(
+        TimestampNanosecondBuilder::new(),
+        2,
+    ));
+    // Row 0 holds whole microseconds, row 1 loses precision two levels down, row 2 is null.
+    for pair in [[-1_000_i64, 2_000], [3_000, 4_001]] {
+        times.values().values().append_slice(&pair);
+        times.values().append(true);
+        times.append(true);
     }
-    floats.append(false);
-    let mapped = batch(vec![("pairs", StdArc::new(floats.finish()))]);
+    times.append(false);
+    let mapped = batch(vec![("pairs", StdArc::new(times.finish()))]);
     let checks = StoreValueChecks::decide(
         "POSTGRES",
         "postgres",

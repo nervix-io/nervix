@@ -9,7 +9,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
 
   Scenario Outline: An HTTP emitter that cannot reach its destination for longer than GIVE UP AFTER fails exactly the rows it did not deliver
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/events/delivered-{{test_id}}" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains "delivered-{{test_id}}" with "respond 200"
     And HTTP receiver "api" answers unscripted requests with "respond 503"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -41,8 +41,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
-        TO api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 3s ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id,
@@ -59,7 +60,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       """
     Then HTTP receiver "api" eventually captures one request that is
       """
-      POST /events/delivered-{{test_id}}
+      POST /events
+
+      {"id":"delivered-{{test_id}}"}
       """
     When http payload is posted to host "give-up-{{test_id}}.example.com" path "/events"
       """
@@ -72,7 +75,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
     And the relay subscription does not receive a payload within "5s"
     And HTTP receiver "api" eventually captures requests that are
       """
-      POST /events/stranded-{{test_id}}
+      POST /events
+
+      {"id":"stranded-{{test_id}}"}
       """
     And within "30s" DESCRIBE EMITTER "published" on the leader node contains
       """
@@ -130,8 +135,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
-        TO api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 5m WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 5m ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class;
@@ -189,8 +195,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM events
-        TO api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 0s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 0s ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, error_code = error.class, operation = error.operation;
@@ -211,7 +218,9 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
       """
     Then HTTP receiver "api" eventually captures one request that is
       """
-      POST /events/after-{{test_id}}
+      POST /events
+
+      {"id":"after-{{test_id}}"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
     And the relay subscription does not receive a payload within "3s"

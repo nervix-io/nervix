@@ -88,7 +88,7 @@ use nervix_server::{
     application::{
         Application, CommandExecutionPolicy, GrpcTransport, InternalTransportMode, NodeDetection,
         NodeIdentity, NodeSettings, SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, TransactionBounds, TransactionLimits,
+        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},
@@ -1165,6 +1165,8 @@ pub(crate) struct TestClusterConfig {
     /// second cluster names its nodes apart from the first one's.
     pub node_name_prefix: String,
     pub default_user_password: DefaultUserPasswordSeed,
+    /// The key document every node reads its storage keys from, if the scenario wrote one.
+    pub storage_keys_file: Option<PathBuf>,
 }
 
 impl Default for TestClusterConfig {
@@ -1196,6 +1198,7 @@ impl Default for TestClusterConfig {
             node_setting_overrides: BTreeMap::new(),
             node_tags: BTreeMap::new(),
             node_reports: BTreeMap::new(),
+            storage_keys_file: None,
             dependencies: DependencyEndpoints::default(),
             peer_addressing: PeerAddressing::default(),
             node_name_prefix: "node".to_string(),
@@ -3088,6 +3091,11 @@ impl Cluster {
         Err(io::Error::other(format!(
             "node '{node_id}' exposed no sample of '{metric_name}' with labels {label_fragments:?}"
         )))
+    }
+
+    /// The complete text a node's observability endpoint serves.
+    pub(crate) async fn observability_metrics_text(&self, node_id: &str) -> io::Result<String> {
+        self.observability_metric_text(node_id).await
     }
 
     async fn observability_metric_text(&self, node_id: &str) -> io::Result<String> {
@@ -5271,6 +5279,10 @@ impl NodeHandle {
                     .unwrap_or_else(DnsConfiguration::system),
             )
             .db_path(db_path)
+            .storage_keys(match &self.config.storage_keys_file {
+                Some(path) => StorageKeySource::File(path.clone()),
+                None => StorageKeySource::None,
+            })
             .temp_dir(
                 self.config
                     .temp_dir

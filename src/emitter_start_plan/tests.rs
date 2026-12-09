@@ -162,6 +162,11 @@ impl EmitterCase {
         if let EmitterBatchLegality::Required { .. } = self.connector.batch_legality() {
             emitter.batch = Some(batch_policy());
         }
+        // An HTTP request either encodes a body or sends none, and the plan decides its method
+        // for that body.
+        if let EmitterEntity::Http(_) = self.connector {
+            emitter.body = nervix_models::EmitterBody::WithoutBody;
+        }
         emitter
     }
 
@@ -240,8 +245,22 @@ impl EmitterKind {
                         },
                     },
                     client: client(),
-                    method: expression("input.method"),
-                    path: expression("concat('/orders/', input.id)"),
+                    method: "POST".to_string(),
+                    path: "/orders/../orders/7?notify=true".to_string(),
+                    headers: vec![
+                        nervix_models::HttpRequestHeader {
+                            name: "Accept".to_string(),
+                            value: nervix_models::HttpRequestHeaderValue::Literal(
+                                "application/json".to_string(),
+                            ),
+                        },
+                        nervix_models::HttpRequestHeader {
+                            name: "authorization".to_string(),
+                            value: nervix_models::HttpRequestHeaderValue::ClientSecret(
+                                "secret.api_token".to_string(),
+                            ),
+                        },
+                    ],
                 })),
                 client: Model::ClientHttp(CreateClientHttp {
                     labels: Default::default(),
@@ -915,7 +934,7 @@ fn sentry_plan_resolves_the_platform_before_runtime_composition() {
 }
 
 #[test]
-fn plans_an_http_emitter_with_its_client_origin() {
+fn plans_an_http_emitter_with_its_fixed_request_head_on_its_client_origin() {
     let case = EmitterKind::Http.case();
     let emitter = case.emitter();
 
@@ -932,12 +951,67 @@ fn plans_an_http_emitter_with_its_client_origin() {
     let EmitterConnectorPlan::Http(HttpEmitterPlan::Request(connector)) = plan.connector else {
         panic!("an HTTP emitter must be planned as HTTP");
     };
+    assert_eq!(connector.method.as_str(), "POST");
+    // The target is the declared path normalized on the client's origin.
     assert_eq!(
-        connector.origin,
-        HttpOrigin::parse("https://orders.example.com:8443")
-            .expect("the fixture endpoint is an origin")
+        connector.target.url().as_str(),
+        "https://orders.example.com:8443/orders/7?notify=true"
     );
+    let EmitterEntity::Http(HttpEmitter::Request(declared)) = emitter.connector.as_ref() else {
+        panic!("the fixture declares an HTTP emitter");
+    };
+    assert_eq!(connector.headers, declared.headers);
     assert_eq!(connector.client.name, named::<ClientName>("upstream"));
+}
+
+#[test]
+fn a_method_its_body_cannot_carry_is_not_planned() {
+    let case = EmitterKind::Http.case();
+    let mut emitter = case.emitter();
+    emitter.body = nervix_models::EmitterBody::Codec {
+        codec: named("orders_codec"),
+    };
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_mut() else {
+        panic!("the fixture declares an HTTP emitter");
+    };
+    request.method = "GET".to_string();
+
+    let error = EmitterStartPlan::decide(
+        &emitter,
+        EmitterClientModels {
+            client: Some(&case.client),
+            catalog_client: None,
+        },
+    )
+    .expect_err("GET requires WITHOUT BODY");
+
+    assert_eq!(
+        *error.current_context(),
+        EmitterStartPlanError::InvalidHttpRequestHead {
+            client: named("upstream"),
+        }
+    );
+    assert_eq!(
+        error.downcast_ref::<nervix_models::HttpRequestFieldError>(),
+        Some(&nervix_models::HttpRequestFieldError::MethodRequiresNoBody)
+    );
+
+    // A body an HTTP request cannot carry has no method to decide either.
+    emitter.body = nervix_models::EmitterBody::Values;
+    let error = EmitterStartPlan::decide(
+        &emitter,
+        EmitterClientModels {
+            client: Some(&case.client),
+            catalog_client: None,
+        },
+    )
+    .expect_err("an HTTP request encodes a body or sends none");
+    assert_eq!(
+        *error.current_context(),
+        EmitterStartPlanError::InvalidHttpRequestHead {
+            client: named("upstream"),
+        }
+    );
 }
 
 #[test]

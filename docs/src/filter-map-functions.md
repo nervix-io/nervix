@@ -72,7 +72,7 @@ in:
 | Window route `WHERE` | No | No | Yes | Yes |
 | Generator routes, correlator routes, and `CORRELATE WHERE` | No | No | No | Yes |
 | `DEDUPLICATE ON`, reorderer `BY`, and inferencer `INPUTS` | No | No | No | Yes |
-| Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, HTTP `METHOD` and `PATH`, and SQS `FIFO GROUP` | No | No | Yes | Yes |
+| Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, and SQS `FIFO GROUP` | No | No | Yes | Yes |
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
 | `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
 | Materialized-state `DEFAULT` | No | No | No | No |
@@ -1075,10 +1075,11 @@ travel in, and whether names are recorded in lowercase, as HTTP field names are.
 `HTTP ENDPOINT`, `WEBSOCKETS ENDPOINT`, `WEBSOCKETS CONNECTION`, `HTTP REQUEST`, `KAFKA TOPIC`, `MQTT TOPIC`,
 `NATS SUBJECT`, `NATS STREAM`, `PULSAR TOPIC`, `RABBITMQ QUEUE`, and `SQS QUEUE` ingestors, in their `FILTER WHERE` and route
 construction, and in an error route's construction for a failure on such an ingestor. Header writes
-are available on HTTP, Kafka, NATS, Pulsar, RabbitMQ, and SQS emitters. Anywhere else a statement
-is rejected when it is validated, with a message such as `function 'read_header' is only available
-to ingestors whose connector supports headers`, `REDIS PUBSUB ingestors do not support read_header or
-read_headers`, or `MQTT emitters do not support write_header`.
+are available on Kafka, MQTT, NATS, Pulsar, RabbitMQ, and SQS emitters; an HTTP emitter's
+statement declares the headers of every request instead. Anywhere else a statement is rejected when
+it is validated, with a message such as `function 'read_header' is only available to ingestors
+whose connector supports headers`, `REDIS PUBSUB ingestors do not support read_header or
+read_headers`, or `HTTP REQUEST emitters do not support write_header`.
 
 `write_header` arguments must be statically non-null. The name is a `STRING`, and the value has an
 exact type its emitter's [header model](connector-contract.md#header-models) declares: `STRING` on

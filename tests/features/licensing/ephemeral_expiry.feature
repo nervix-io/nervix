@@ -407,7 +407,7 @@ Feature: Ephemeral activation expiry and the licensing stop gate
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;

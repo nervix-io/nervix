@@ -21,7 +21,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA rejected_request (
         event_id STRING, code STRING, operation STRING, message STRING,
         external_code STRING OPTIONAL
@@ -40,9 +40,10 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -64,11 +65,15 @@ Feature: HTTP REQUEST emitter response classification
     And HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
 
@@ -110,7 +115,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -124,10 +129,10 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
-        INVOKE write_header('X-Event', input.event_id)
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -158,16 +163,18 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
-      X-Event: 1
+      POST /events
       Accept: */*
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "<retry_gap>" after request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
-      X-Event: 2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" request 1 has no header "Accept-Encoding"
     And HTTP receiver "api" request 1 has no header "Content-Type"
@@ -216,7 +223,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -230,9 +237,10 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -243,11 +251,15 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
 
@@ -284,7 +296,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -298,9 +310,10 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -314,11 +327,15 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" eventually sees the client abandon at least 1 unfinished response
     And HTTP receiver "api" has captured exactly 2 requests
@@ -349,7 +366,7 @@ Feature: HTTP REQUEST emitter response classification
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -363,9 +380,10 @@ Feature: HTTP REQUEST emitter response classification
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -383,12 +401,16 @@ Feature: HTTP REQUEST emitter response classification
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 

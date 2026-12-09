@@ -126,7 +126,7 @@ Feature: Domain entity labels
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
+        TO publication_api METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -315,6 +315,8 @@ Feature: Domain entity labels
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY distinct_orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA incoming
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, id: .id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -330,8 +332,9 @@ Feature: Domain entity labels
       };
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO publication_api METHOD 'POST' PATH '/orders'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING order_body
+        INHERIT ALL
         FLUSH IMMEDIATE;
       START;
       """
@@ -370,19 +373,27 @@ Feature: Domain entity labels
     And HTTP receiver "emitter" has captured exactly 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-1
+      POST /orders
+
+      {"tenant": "acme", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-1
+      POST /orders
+
+      {"tenant": "globex", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-2
+      POST /orders
+
+      {"tenant": "acme", "id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-2
+      POST /orders
+
+      {"tenant": "globex", "id": "o-2"}
       """
     And producer "orders" holds no batches
 
@@ -1254,7 +1265,7 @@ Feature: Domain entity labels
         LABELS { 'kind' = 'client' };
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.region)
+        TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'emitter' };

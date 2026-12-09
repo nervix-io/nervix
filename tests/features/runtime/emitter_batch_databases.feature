@@ -47,7 +47,7 @@ Feature: Database emitter batches
     # across them, three to a write.
     And http payload is posted to host "databases-{{test_id}}.example.com" path "/events"
       """
-      [{"seq":1,"note":"one","tags":[[1]],"raw":"01"},{"seq":2,"note":"two","tags":[[2],[20,21]],"raw":"00ff"}]
+      [{"seq":1,"note":"one","tags":[[1]],"raw":"01"},{"seq":2,"note":"two","tags":<second_tags>,"raw":"00ff"}]
       """
     And http payload is posted to host "databases-{{test_id}}.example.com" path "/events"
       """
@@ -55,7 +55,7 @@ Feature: Database emitter batches
       """
     And http payload is posted to host "databases-{{test_id}}.example.com" path "/events"
       """
-      [{"seq":4,"note":"four","tags":[[4,40]],"raw":"7f"},{"seq":5,"note":"five","tags":[[5],[]],"raw":"80"},{"seq":6,"note":"six","tags":[[6]],"raw":"0a0d22"}]
+      [{"seq":4,"note":"four","tags":[[4,40]],"raw":"7f"},{"seq":5,"note":"five","tags":<fifth_tags>,"raw":"80"},{"seq":6,"note":"six","tags":[[6]],"raw":"0a0d22"}]
       """
     And http payload is posted to host "databases-{{test_id}}.example.com" path "/events"
       """
@@ -65,24 +65,24 @@ Feature: Database emitter batches
     And the "<connector_body>" batch table "batched_{{test_id}}" eventually holds exactly these rows
       """
       {"seq":1,"note":"one","tags":[[1]],"pair":[1,10],"raw":"01"}
-      {"seq":2,"note":"two","tags":[[2],[20,21]],"pair":[2,20],"raw":"00ff"}
+      {"seq":2,"note":"two","tags":<second_tags>,"pair":[2,20],"raw":"00ff"}
       {"seq":3,"note":"three","tags":[],"pair":[3,30],"raw":""}
       {"seq":4,"note":"four","tags":[[4,40]],"pair":[4,40],"raw":"7f"}
-      {"seq":5,"note":"five","tags":[[5],[]],"pair":[5,50],"raw":"80"}
+      {"seq":5,"note":"five","tags":<fifth_tags>,"pair":[5,50],"raw":"80"}
       {"seq":6,"note":"six","tags":[[6]],"pair":[6,60],"raw":"0a0d22"}
       {"seq":7,"note":"seven","tags":[[7]],"pair":[7,70],"raw":"5c"}
       """
 
     Examples:
-      | cluster_size | connector_body | tags_type     | client                                                                                                                                   | target        | emitter_kind       | lost_in_flight           |
-      | 1            | ClickHouse     | VEC<VEC<I64>> | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | VEC<VEC<I64>> | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | VEC<VEC<I64>> | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 3            | Postgres       | VEC<VEC<I64>> | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
-      | 1            | MySQL          | VEC<VEC<I64>> | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 3            | MySQL          | VEC<VEC<I64>> | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
-      | 1            | MongoDB        | VEC<VEC<I64>> | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
-      | 3            | MongoDB        | VEC<VEC<I64>> | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
+      | cluster_size | connector_body | tags_type     | second_tags      | fifth_tags | client                                                                                                                                   | target        | emitter_kind       | lost_in_flight           |
+      | 1            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
+      | 3            | Postgres       | VEC<VEC<I64>> | [[2,22],[20,21]] | [[5],[50]] | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     |                          |
+      | 1            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
+      | 3            | MySQL          | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        |                          |
+      | 1            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
+      | 3            | MongoDB        | VEC<VEC<I64>> | [[2],[20,21]]    | [[5],[]]   | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION |                          |
 
   @emitter_batch_databases @database_batch_size @emitter_payload_observations
   Scenario Outline: MAX SIZE bounds the exact bytes of every <connector_body> write
@@ -175,8 +175,8 @@ Feature: Database emitter batches
       | cluster_size | connector_body | three_rows | one_byte_less | client                                                                                                                                   | target        | emitter_kind       | container            | lost_in_flight           |
       | 1            | ClickHouse     | 69B        | 68B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | JSONEachRow insert   | ON LOST IN FLIGHT RESEND |
       | 3            | ClickHouse     | 69B        | 68B           | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | JSONEachRow insert   | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | 762B       | 761B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |                          |
-      | 3            | Postgres       | 762B       | 761B          | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |                          |
+      | 1            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |                          |
+      | 3            | Postgres       | 1036B      | 1035B         | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | binary-array insert  |                          |
       | 1            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert |                          |
       | 3            | MySQL          | 137B       | 136B          | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | parameterized insert |                          |
       | 1            | MongoDB        | 147B       | 146B          | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | BSON bulk write      |                          |

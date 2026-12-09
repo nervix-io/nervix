@@ -20,40 +20,41 @@ use base64::Engine as _;
 use error_stack::{AttachmentKind, FrameKind};
 use meticulous::ResultExt as _;
 use nervix_connector::{BackoffHint, BackoffHintSource};
-use nervix_models::{
-    HttpApplicationHeaders, HttpBodyMode, HttpHeaderName, HttpHeaderValue, HttpMethod, HttpOrigin,
-    Timestamp,
-};
+use nervix_models::{HttpBodyMode, HttpOrigin, HttpRequestHeaderValue, Timestamp};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::{response::ResponseHeadError, *};
 
-fn prepared(method: &str, body: Option<Vec<u8>>) -> EmitterHttpRequest {
+/// The head of a `method` request to `/v1/a/../events?q=a+b` on `https://api.example.com:8443`
+/// declaring `fields` as literal headers, as the emitter opens it.
+fn head_declaring(method: &str, body: HttpBodyMode, fields: &[(&str, &str)]) -> SentHead {
     let origin = HttpOrigin::parse("https://api.example.com:8443")
         .assured("the test origin has a valid HTTPS scheme, host and port");
-    let target = origin
-        .target("/v1/a/../events?q=a+b")
-        .assured("the test target is origin-relative");
-    let mut headers = HttpApplicationHeaders::default();
-    headers
-        .insert(
-            HttpHeaderName::parse("X-Tenant")
-                .assured("X-Tenant is a valid application header name"),
-            HttpHeaderValue::parse("north").assured("north is a valid application header value"),
-        )
-        .assured("one short header fits the application envelope");
-    let mode = match body {
-        Some(_) => HttpBodyMode::Codec,
-        None => HttpBodyMode::WithoutBody,
-    };
-    EmitterHttpRequest {
-        id: EmitterRecordId::new(3),
-        method: HttpMethod::parse(method, mode).assured("the test method is a valid HTTP token"),
-        target,
-        headers,
-        body,
-        occurred_at: Timestamp::from_unix_nanos(1),
+    let mut headers = Vec::with_capacity(fields.len());
+    for (name, value) in fields {
+        headers.push(HttpRequestHeader {
+            name: (*name).to_string(),
+            value: HttpRequestHeaderValue::Literal((*value).to_string()),
+        });
     }
+    SentHead::open(
+        HttpRequestHead {
+            method: HttpMethod::parse(method, body)
+                .assured("the test method is a valid HTTP token"),
+            target: origin
+                .target("/v1/a/../events?q=a+b")
+                .assured("the test target is origin-relative"),
+            headers,
+        },
+        &[],
+        HttpHeaderLimits::default(),
+    )
+    .assured("the test head declares valid fields")
+}
+
+/// The head of a `method` request declaring `X-Tenant: north`.
+fn head(method: &str, body: HttpBodyMode) -> SentHead {
+    head_declaring(method, body, &[("X-Tenant", "north")])
 }
 
 /// Every field of `request`, by name and value, in order.
@@ -75,11 +76,15 @@ fn field(name: &str, value: &str) -> (String, String) {
 
 #[test]
 fn an_http1_request_names_its_target_in_origin_form_with_the_transport_fields() {
-    let request = prepared("PATCH", Some(br#"{"id":1}"#.to_vec()));
-    let url = request.target.url();
-    let sent =
-        HttpRequestEmitter::http_request(&request, url, HttpVersion::Http1, RequestForm::Direct)
-            .assured("valid prepared fields convert");
+    let head = head("PATCH", HttpBodyMode::Codec);
+    let sent = HttpRequestEmitter::http_request(
+        &head,
+        Some(br#"{"id":1}"#),
+        head.target.url(),
+        HttpVersion::Http1,
+        RequestForm::Direct,
+    )
+    .assured("a valid head converts");
     assert_eq!(sent.method().as_str(), "PATCH");
     assert_eq!(sent.uri().to_string(), "/v1/events?q=a+b");
     assert_eq!(
@@ -95,11 +100,15 @@ fn an_http1_request_names_its_target_in_origin_form_with_the_transport_fields() 
 
 #[test]
 fn an_http2_request_names_its_absolute_target_and_leaves_connection_fields_to_the_protocol() {
-    let request = prepared("purge", None);
-    let url = request.target.url();
-    let sent =
-        HttpRequestEmitter::http_request(&request, url, HttpVersion::Http2, RequestForm::Direct)
-            .assured("valid prepared fields convert");
+    let head = head("purge", HttpBodyMode::WithoutBody);
+    let sent = HttpRequestEmitter::http_request(
+        &head,
+        None,
+        head.target.url(),
+        HttpVersion::Http2,
+        RequestForm::Direct,
+    )
+    .assured("a valid head converts");
     assert_eq!(sent.method().as_str(), "purge");
     assert_eq!(
         sent.uri().to_string(),
@@ -113,17 +122,17 @@ fn an_http2_request_names_its_absolute_target_and_leaves_connection_fields_to_th
 
 #[test]
 fn a_forwarded_request_names_its_absolute_target_and_carries_the_proxy_credentials() {
-    let request = prepared("POST", Some(b"{}".to_vec()));
-    let url = request.target.url();
+    let head = head("POST", HttpBodyMode::Codec);
     let sent = HttpRequestEmitter::http_request(
-        &request,
-        url,
+        &head,
+        Some(b"{}"),
+        head.target.url(),
         HttpVersion::Http1,
         RequestForm::Forwarded {
             authorization: Some("Basic c2NlbmFyaW86c2VjcmV0"),
         },
     )
-    .assured("valid prepared fields convert");
+    .assured("a valid head converts");
     assert_eq!(
         sent.uri().to_string(),
         "https://api.example.com:8443/v1/events?q=a+b"
@@ -148,14 +157,15 @@ fn a_forwarded_request_names_its_absolute_target_and_carries_the_proxy_credentia
 #[test]
 fn a_bodyless_request_declares_an_empty_length_only_when_its_method_defines_content() {
     for method in ["POST", "PUT", "PATCH", "post", "Patch"] {
-        let request = prepared(method, None);
+        let head = head(method, HttpBodyMode::WithoutBody);
         let sent = HttpRequestEmitter::http_request(
-            &request,
-            request.target.url(),
+            &head,
+            None,
+            head.target.url(),
             HttpVersion::Http1,
             RequestForm::Direct,
         )
-        .assured("valid prepared fields convert");
+        .assured("a valid head converts");
         assert_eq!(
             sent.headers()
                 .get(CONTENT_LENGTH)
@@ -165,14 +175,15 @@ fn a_bodyless_request_declares_an_empty_length_only_when_its_method_defines_cont
         );
     }
     for method in ["DELETE", "OPTIONS", "GET", "purge"] {
-        let request = prepared(method, None);
+        let head = head(method, HttpBodyMode::WithoutBody);
         let sent = HttpRequestEmitter::http_request(
-            &request,
-            request.target.url(),
+            &head,
+            None,
+            head.target.url(),
             HttpVersion::Http1,
             RequestForm::Direct,
         )
-        .assured("valid prepared fields convert");
+        .assured("a valid head converts");
         assert!(
             sent.headers().get(CONTENT_LENGTH).is_none(),
             "{method} defines no request content, so no length is declared"
@@ -181,23 +192,20 @@ fn a_bodyless_request_declares_an_empty_length_only_when_its_method_defines_cont
 }
 
 #[test]
-fn prepared_accept_replaces_the_default() {
-    let mut request = prepared("GET", None);
-    request
-        .headers
-        .insert(
-            HttpHeaderName::parse("Accept").assured("Accept is a valid application header name"),
-            HttpHeaderValue::parse("application/json")
-                .assured("application/json is a valid header value"),
-        )
-        .assured("two short headers fit the application envelope");
+fn a_declared_accept_replaces_the_default() {
+    let head = head_declaring(
+        "GET",
+        HttpBodyMode::WithoutBody,
+        &[("X-Tenant", "north"), ("Accept", "application/json")],
+    );
     let sent = HttpRequestEmitter::http_request(
-        &request,
-        request.target.url(),
+        &head,
+        None,
+        head.target.url(),
         HttpVersion::Http1,
         RequestForm::Direct,
     )
-    .assured("valid prepared fields convert");
+    .assured("a valid head converts");
     let accepts: Vec<&[u8]> = sent
         .headers()
         .get_all(ACCEPT)
@@ -351,10 +359,11 @@ fn host_resolving_through(dns: DnsResolver) -> EmitterHost {
         .host()
 }
 
-/// An emitter whose client follows `redirects` and sends through `proxy`, trusting `ca` beside the
-/// platform's roots, resolving through the host's own resolver; the tests below dial only literal
-/// loopback addresses.
+/// An emitter sending `head` whose client follows `redirects` and sends through `proxy`, trusting
+/// `ca` beside the platform's roots, resolving through the host's own resolver; the tests below
+/// dial only literal loopback addresses.
 async fn emitter_with(
+    head: HttpRequestHead,
     redirects: Redirects,
     proxy: Option<&str>,
     ca: Option<&std::path::Path>,
@@ -388,7 +397,11 @@ async fn emitter_with(
         });
     }
     HttpRequestEmitter::prepare(
-        HttpRequestEmitterConfig { config: declared },
+        HttpRequestEmitterConfig {
+            config: declared,
+            head,
+            header_limits: HttpHeaderLimits::default(),
+        },
         host_resolving_through(dns),
     )
     .assured("the tests declare only valid clients")
@@ -399,7 +412,11 @@ async fn emitter_with(
 #[nervix_primitives::test]
 async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_resolver() {
     let opened = <HttpRequestEmitter as nervix_connector::EmitterConnector>::open(
-        HttpRequestEmitterConfig { config: Vec::new() },
+        HttpRequestEmitterConfig {
+            config: Vec::new(),
+            head: post_to("https://api.example.com", "/events"),
+            header_limits: HttpHeaderLimits::default(),
+        },
         nervix_connector_fake::FakeEmitterHost::default().host(),
     )
     .await;
@@ -421,17 +438,23 @@ async fn an_emitter_on_a_node_without_its_resolver_fails_to_open_and_names_the_r
     );
 }
 
-/// A `POST` of `body` to `target` on `origin`.
-fn post(origin: &str, target: &str, body: &[u8]) -> EmitterHttpRequest {
+/// The head of a `POST` with a body to `target` on `origin`, declaring no header.
+fn post_to(origin: &str, target: &str) -> HttpRequestHead {
     let origin = HttpOrigin::parse(origin).assured("the test origin is an HTTP origin");
-    EmitterHttpRequest {
-        id: EmitterRecordId::new(4),
+    HttpRequestHead {
         method: HttpMethod::parse("POST", HttpBodyMode::Codec)
             .assured("POST is a valid HTTP token"),
         target: origin
             .target(target)
             .assured("the test target is origin-relative"),
-        headers: HttpApplicationHeaders::default(),
+        headers: Vec::new(),
+    }
+}
+
+/// A request carrying `body`.
+fn carrying(body: &[u8]) -> EmitterHttpRequest {
+    EmitterHttpRequest {
+        id: EmitterRecordId::new(4),
         body: Some(body.to_vec()),
         occurred_at: Timestamp::from_unix_nanos(1),
     }
@@ -501,14 +524,16 @@ async fn hyper_sends_the_prepared_request_byte_for_byte_and_the_head_delivers_it
         listener,
         vec![b"HTTP/1.1 202 Accepted\r\nContent-Length: 1048576\r\n\r\npartial"],
     ));
-    let mut connector = emitter_with(Redirects::Refused, None, None).await;
+    let mut connector = emitter_with(
+        post_to(&format!("http://{address}"), "/events?tenant=north"),
+        Redirects::Refused,
+        None,
+        None,
+    )
+    .await;
 
     let outcome = connector
-        .publish(vec![post(
-            &format!("http://{address}"),
-            "/events?tenant=north",
-            b"{\"id\":1}",
-        )])
+        .publish(vec![carrying(b"{\"id\":1}")])
         .await
         .into_parts();
 
@@ -534,14 +559,16 @@ async fn a_followed_redirect_repeats_the_prepared_request_at_its_location() {
             b"HTTP/1.1 204 No Content\r\n\r\n",
         ],
     ));
-    let mut connector = emitter_with(Redirects::Followed { limit: 10 }, None, None).await;
+    let mut connector = emitter_with(
+        post_to(&format!("http://{address}"), "/events"),
+        Redirects::Followed { limit: 10 },
+        None,
+        None,
+    )
+    .await;
 
     let outcome = connector
-        .publish(vec![post(
-            &format!("http://{address}"),
-            "/events",
-            b"{\"id\":1}",
-        )])
+        .publish(vec![carrying(b"{\"id\":1}")])
         .await
         .into_parts();
 
@@ -567,6 +594,7 @@ async fn a_declared_proxy_forwards_a_plain_request_in_absolute_form_with_its_cre
         vec![b"HTTP/1.1 204 No Content\r\n\r\n"],
     ));
     let mut connector = emitter_with(
+        post_to("http://origin.invalid:8080", "/events"),
         Redirects::Refused,
         Some(&format!("http://scenario:p%40ss@{proxy}")),
         None,
@@ -574,10 +602,7 @@ async fn a_declared_proxy_forwards_a_plain_request_in_absolute_form_with_its_cre
     .await;
 
     // Only the proxy could resolve this host, so its answer proves the request went through it.
-    let outcome = connector
-        .publish(vec![post("http://origin.invalid:8080", "/events", b"{}")])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
 
     assert_eq!(outcome.delivered, vec![EmitterRecordId::new(4)]);
     let carried = served.await.assured("the proxy served the request");
@@ -603,20 +628,14 @@ async fn a_tunnel_the_proxy_refuses_keeps_the_request_pending_without_its_creden
         vec![b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"],
     ));
     let mut connector = emitter_with(
+        post_to("https://origin.invalid:8443", "/events/secret-7"),
         Redirects::Refused,
         Some(&format!("http://scenario:hidden-secret@{proxy}")),
         None,
     )
     .await;
 
-    let outcome = connector
-        .publish(vec![post(
-            "https://origin.invalid:8443",
-            "/events/secret-7",
-            b"{}",
-        )])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
 
     assert!(outcome.delivered.is_empty() && outcome.rejected.is_empty());
     let failure = outcome
@@ -647,20 +666,14 @@ async fn a_proxy_that_cannot_be_reached_is_described_beneath_its_own_failure() {
     let (unused, proxy) = loopback_listener().await;
     drop(unused);
     let mut connector = emitter_with(
+        post_to("http://origin.invalid:8080", "/events/secret-7"),
         Redirects::Refused,
         Some(&format!("http://scenario:hidden-secret@{proxy}")),
         None,
     )
     .await;
 
-    let outcome = connector
-        .publish(vec![post(
-            "http://origin.invalid:8080",
-            "/events/secret-7",
-            b"{}",
-        )])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
 
     let failure = outcome
         .infrastructure_error
@@ -680,12 +693,15 @@ async fn a_response_head_hyper_refuses_fails_the_attempt_with_hyper_s_cause() {
         listener,
         vec![b"HTTP/1.1 200 OK\r\nContent-Length: nonsense\r\n\r\n"],
     ));
-    let mut connector = emitter_with(Redirects::Refused, None, None).await;
+    let mut connector = emitter_with(
+        post_to(&format!("http://{address}"), "/events"),
+        Redirects::Refused,
+        None,
+        None,
+    )
+    .await;
 
-    let outcome = connector
-        .publish(vec![post(&format!("http://{address}"), "/events", b"{}")])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
 
     assert!(outcome.delivered.is_empty() && outcome.rejected.is_empty());
     let failure = outcome
@@ -782,16 +798,15 @@ async fn an_endpoint_whose_tls_offers_http2_receives_the_request_over_http2() {
     let tls = TestTls::issue();
     let (listener, address) = loopback_listener().await;
     let served = nervix_primitives::task::spawn(serve_http2(listener, tls.server.clone()));
-    let mut connector = emitter_with(Redirects::Refused, None, Some(&tls.ca)).await;
+    let mut connector = emitter_with(
+        post_to(&format!("https://{address}"), "/events?tenant=north"),
+        Redirects::Refused,
+        None,
+        Some(&tls.ca),
+    )
+    .await;
 
-    let outcome = connector
-        .publish(vec![post(
-            &format!("https://{address}"),
-            "/events?tenant=north",
-            b"{}",
-        )])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![carrying(b"{}")]).await.into_parts();
 
     assert_eq!(
         outcome.delivered,
@@ -846,10 +861,21 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
     // the endpoint reads.
     let (client, mut endpoint) = tokio::io::duplex(1024);
     let url = Url::parse("https://endpoint.example/events").assured("the test URL is valid");
-    let request = post("https://endpoint.example", "/events", &vec![b'x'; 1 << 20]);
-    let prepared =
-        HttpRequestEmitter::http_request(&request, &url, HttpVersion::Http2, RequestForm::Direct)
-            .assured("the test request is valid");
+    let head = SentHead::open(
+        post_to("https://endpoint.example", "/events"),
+        &[],
+        HttpHeaderLimits::default(),
+    )
+    .assured("the test head is valid");
+    let body = vec![b'x'; 1 << 20];
+    let prepared = HttpRequestEmitter::http_request(
+        &head,
+        Some(&body),
+        &url,
+        HttpVersion::Http2,
+        RequestForm::Direct,
+    )
+    .assured("the test request is valid");
     let established = Established {
         stream: Box::new(client),
         version: HttpVersion::Http2,
@@ -887,27 +913,23 @@ async fn a_refused_connection_keeps_its_cause_and_the_emitter_keeps_its_client()
     drop(unused);
     let origin = HttpOrigin::parse(&format!("http://{address}"))
         .assured("a loopback address and port form an HTTP origin");
-    let mut headers = HttpApplicationHeaders::default();
-    headers
-        .insert(
-            HttpHeaderName::parse("Authorization")
-                .assured("Authorization is a valid application header name"),
-            HttpHeaderValue::parse("Bearer s3cr3t")
-                .assured("a bearer token is a valid header value"),
-        )
-        .assured("one short header fits the application envelope");
-    let request = EmitterHttpRequest {
-        id: EmitterRecordId::new(0),
+    let head = HttpRequestHead {
         method: HttpMethod::parse("POST", HttpBodyMode::WithoutBody)
             .assured("POST is a valid HTTP token"),
         target: origin
             .target("/events/secret-7")
             .assured("the test target is origin-relative"),
-        headers,
+        headers: vec![HttpRequestHeader {
+            name: "Authorization".to_string(),
+            value: HttpRequestHeaderValue::Literal("Bearer s3cr3t".to_string()),
+        }],
+    };
+    let request = EmitterHttpRequest {
+        id: EmitterRecordId::new(0),
         body: None,
         occurred_at: Timestamp::from_unix_nanos(1),
     };
-    let mut connector = emitter_with(Redirects::Refused, None, None).await;
+    let mut connector = emitter_with(head, Redirects::Refused, None, None).await;
 
     let outcome = connector.publish(vec![request]).await.into_parts();
 
@@ -923,28 +945,37 @@ async fn a_refused_connection_keeps_its_cause_and_the_emitter_keeps_its_client()
     );
 }
 
-/// A bodyless `POST` to `origin`, the request every budget test below sends.
-fn bodyless_post(origin: &str) -> EmitterHttpRequest {
+/// The head of a bodyless `POST` to `/events` on `origin`, the request every budget test below
+/// sends.
+fn bodyless_post_to(origin: &str) -> HttpRequestHead {
     let origin = HttpOrigin::parse(origin).assured("the test origin is an HTTP origin");
-    EmitterHttpRequest {
-        id: EmitterRecordId::new(0),
+    HttpRequestHead {
         method: HttpMethod::parse("POST", HttpBodyMode::WithoutBody)
             .assured("POST is a valid HTTP token"),
         target: origin
             .target("/events")
             .assured("the test target is origin-relative"),
-        headers: HttpApplicationHeaders::default(),
+        headers: Vec::new(),
+    }
+}
+
+/// A request without a body.
+fn bodyless() -> EmitterHttpRequest {
+    EmitterHttpRequest {
+        id: EmitterRecordId::new(0),
         body: None,
         occurred_at: Timestamp::from_unix_nanos(1),
     }
 }
 
-/// An emitter whose requests resolve through a resolver that reads `hosts` and asks only `server`.
+/// An emitter sending `head` whose requests resolve through a resolver that reads `hosts` and asks
+/// only `server`.
 ///
 /// Each try of the resolver outlasts every budget below, so a lookup against a server that never
 /// answers ends exactly when the emitter's budget for it does. The returned directory holds the
 /// resolver's files for as long as the emitter lives.
 async fn emitter_resolving_through(
+    head: HttpRequestHead,
     server: SocketAddr,
     hosts: &str,
     timeout: Duration,
@@ -975,6 +1006,8 @@ async fn emitter_resolving_through(
                 key: "timeout_ms".to_string(),
                 value: timeout_ms,
             }],
+            head,
+            header_limits: HttpHeaderLimits::default(),
         },
         host_resolving_through(dns),
     )
@@ -994,16 +1027,19 @@ async fn a_silent_name_server_holds_the_lookup_for_its_share_of_the_timeout() {
         .local_addr()
         .assured("a bound socket has a local address");
     let timeout = Duration::from_secs(8);
-    let (mut connector, _files) = emitter_resolving_through(server, "", timeout).await;
+    let (mut connector, _files) = emitter_resolving_through(
+        bodyless_post_to("http://silent.nervix.test:8080"),
+        server,
+        "",
+        timeout,
+    )
+    .await;
     let share = timeout
         .checked_div(2)
         .assured("dividing by a nonzero constant cannot fail");
 
     let started = Instant::now();
-    let outcome = connector
-        .publish(vec![bodyless_post("http://silent.nervix.test:8080")])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![bodyless()]).await.into_parts();
     let elapsed = started.elapsed();
 
     assert!(
@@ -1076,6 +1112,7 @@ async fn an_answer_that_never_connects_ends_its_attempt_with_its_share() {
         .assured("the test host has a free loopback UDP port");
     let timeout = Duration::from_secs(6);
     let (mut connector, _files) = emitter_resolving_through(
+        bodyless_post_to("http://one.nervix.test:8080"),
         silent
             .local_addr()
             .assured("a bound socket has a local address"),
@@ -1085,10 +1122,7 @@ async fn an_answer_that_never_connects_ends_its_attempt_with_its_share() {
     .await;
 
     let started = Instant::now();
-    let outcome = connector
-        .publish(vec![bodyless_post("http://one.nervix.test:8080")])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![bodyless()]).await.into_parts();
     let elapsed = started.elapsed();
 
     assert!(
@@ -1127,6 +1161,7 @@ async fn an_answer_that_never_connects_leaves_the_next_answer_its_share() {
         .assured("the test host has a free loopback UDP port");
     let hosts = format!("{} two.nervix.test\n127.0.0.1 two.nervix.test\n", held.ip());
     let (mut connector, _files) = emitter_resolving_through(
+        bodyless_post_to(&format!("http://two.nervix.test:{port}")),
         silent
             .local_addr()
             .assured("a bound socket has a local address"),
@@ -1135,12 +1170,7 @@ async fn an_answer_that_never_connects_leaves_the_next_answer_its_share() {
     )
     .await;
 
-    let outcome = connector
-        .publish(vec![bodyless_post(&format!(
-            "http://two.nervix.test:{port}"
-        ))])
-        .await
-        .into_parts();
+    let outcome = connector.publish(vec![bodyless()]).await.into_parts();
 
     assert!(
         outcome.infrastructure_error.is_none(),

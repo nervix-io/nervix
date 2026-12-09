@@ -86,7 +86,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO api
           METHOD 'POST'
-          PATH concat('/invoices/', input.order_id)
+          PATH '/invoices'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms
           ENCODE USING invoice_codec
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100
