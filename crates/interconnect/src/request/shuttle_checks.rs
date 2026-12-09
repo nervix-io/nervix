@@ -48,7 +48,6 @@ const CONTESTED_REGISTRATIONS: usize = 2;
 
 fn request_state() -> Arc<RequestState> {
     Arc::new(RequestState::new(
-        &crate::TransportOptions::default(),
         Arc::new(TransportObservations::default()),
     ))
 }
