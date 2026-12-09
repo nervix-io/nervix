@@ -22,7 +22,7 @@ name = "ordinary"
 sharded = ["checks", "scenarios"]
 
 [[method]]
-checks = ["build-debian-amd64", "build-debian-arm64"]
+checks = ["build-al2023-amd64", "build-al2023-arm64"]
 description = "The release image of the revision for each architecture"
 name = "release-images"
 

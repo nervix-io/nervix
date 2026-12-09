@@ -5706,7 +5706,7 @@ package-chaos-client-image tag="nervix:chaos-client":
     if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
         revision="${revision}-dirty"
     fi
-    docker buildx build -f Dockerfile.debian --target chaos-client-local --load \
+    docker buildx build -f Dockerfile.al2023 --target chaos-client-local --load \
         --build-context chaos-wheels={{ quote(cargo_target_dir + "/client-conformance/wheels") }} \
         --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
         --label "org.opencontainers.image.revision=${revision}" --tag {{ quote(tag) }} .
@@ -5851,7 +5851,7 @@ build-chaos-local-image tag="nervix:backup-local" base="nervix:chaos-current":
 # with this checkout's CLI and the evidence report tool, on an already available packaged image, for
 # a local Chaos run of a diagnostic image. Its labels name the selection and this checkout's revision,
 # as `docker-build-diagnostic` does for the image CI runs.
-build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:debian-latest" selection="deloxide-order": build-web-console
+build-chaos-diagnostic-image tag="nervix:diagnostic-local" base="ghcr.io/nervix-io/nervix:al2023-latest" selection="deloxide-order": build-web-console
     #!/usr/bin/env bash
     set -euo pipefail
     case {{ quote(selection) }} in
@@ -6022,24 +6022,25 @@ test-onnxruntime-docker:
     mkdir -p target
     fixture_context="$(mktemp -d "${PWD}/target/onnxruntime-docker.XXXXXX")"
     trap 'rm -rf "${fixture_context}"' EXIT
-    mkdir -p "${fixture_context}/artifacts/nervix-server.bundle"
+    # The release targets copy the builder's /artifacts/release.
+    mkdir -p "${fixture_context}/artifacts/release/nervix-server.bundle"
     for binary in nervix-server nervix-cli nervix-plexus-format; do
-        cat > "${fixture_context}/artifacts/${binary}" <<'SH'
+        cat > "${fixture_context}/artifacts/release/${binary}" <<'SH'
     #!/bin/sh
     basename "$0"
     SH
-        chmod +x "${fixture_context}/artifacts/${binary}"
+        chmod +x "${fixture_context}/artifacts/release/${binary}"
     done
-    printf 'Sonic bundle fixture\n' > "${fixture_context}/artifacts/nervix-server.bundle/manifest"
+    printf 'Sonic bundle fixture\n' > "${fixture_context}/artifacts/release/nervix-server.bundle/manifest"
     for variant in cpu cuda; do
-        base=debian-base
+        base=al2023-base
         if [[ "${variant}" == cuda ]]; then
             base=cuda-base
         fi
-        docker buildx build -f Dockerfile.debian --target "${base}" --platform linux/amd64 \
+        docker buildx build -f Dockerfile.al2023 --target "${base}" --platform linux/amd64 \
             --load --tag "nervix:onnxruntime-${variant}-base-check" .
         image="nervix:onnxruntime-${variant}-check"
-        docker buildx build -f Dockerfile.debian --target "${variant}" --platform linux/amd64 \
+        docker buildx build -f Dockerfile.al2023 --target "${variant}" --platform linux/amd64 \
             --build-context "builder=${fixture_context}" --load --tag "${image}" .
         test "$(docker run --rm "${image}")" = nervix-server
         docker run --rm --entrypoint /bin/sh "${image}" -c '
@@ -6047,7 +6048,7 @@ test-onnxruntime-docker:
             if test -f /usr/local/lib/libonnxruntime_providers_cuda.so; then
                 ldconfig -p | grep -F libcudnn.so.9
             fi
-            for library in /usr/local/lib/libonnxruntime*.so /usr/lib/x86_64-linux-gnu/libcudnn*.so.9; do
+            for library in /usr/local/lib/libonnxruntime*.so /usr/lib64/libcudnn*.so.9; do
                 test -f "${library}" || continue
                 dependencies="$(ldd "${library}")"
                 printf "%s\n%s\n" "${library}" "${dependencies}"
@@ -6072,38 +6073,42 @@ test-onnxruntime-docker:
         rows = [json.loads(line) for line in result.splitlines()]
         return [row["CreatedBy"] for row in reversed(rows) if int(row["Size"]) > 0]
 
-    debian = layers("nervix:onnxruntime-cpu-base-check")
+    al2023 = layers("nervix:onnxruntime-cpu-base-check")
     cuda = layers("nervix:onnxruntime-cuda-base-check")
-    if cuda[:len(debian)] != debian or len(cuda) != len(debian) + 1:
-        raise SystemExit("CUDA must add exactly one filesystem layer directly above Debian")
-    for variant, base in (("cpu", debian), ("cuda", cuda)):
+    if cuda[:len(al2023)] != al2023 or len(cuda) != len(al2023) + 1:
+        raise SystemExit("CUDA must add exactly one filesystem layer directly above Amazon Linux 2023")
+    for variant, base in (("cpu", al2023), ("cuda", cuda)):
         image = f"nervix:onnxruntime-{variant}-check"
         runtime = layers(image)
         if runtime[:len(base)] != base or len(runtime) <= len(base):
             raise SystemExit(f"{variant}: Nervix runtime layers must follow the selected base")
         first_runtime_layer = " ".join(filesystem_history(image)[len(base)].split())
         command = first_runtime_layer.partition(" /bin/sh -c ")[2]
-        if not command.startswith("apt-get update && apt-get upgrade -y"):
-            raise SystemExit(f"{variant}: Debian updates must immediately follow the selected base")
+        if not command.startswith("microdnf --releasever=latest upgrade -y"):
+            raise SystemExit(f"{variant}: Amazon Linux updates must immediately follow the selected base")
 
     if layers("nervix:onnxruntime-cpu-check")[-4:] != layers("nervix:onnxruntime-cuda-check")[-4:]:
         raise SystemExit("CPU and CUDA targets must share the Nervix binary and bundle layers")
 
     cuda_base = "nervix:onnxruntime-cuda-base-check"
-    held = subprocess.check_output([
-        "docker", "run", "--rm", "--entrypoint", "apt-mark", cuda_base, "showhold",
+    repository = subprocess.check_output([
+        "docker", "run", "--rm", "--entrypoint", "cat", cuda_base, "/etc/yum.repos.d/cuda-amzn2023.repo",
     ], text=True).splitlines()
-    if not held:
-        raise SystemExit("CUDA packages must be held at their pinned versions")
+    if "enabled=0" not in repository:
+        raise SystemExit("NVIDIA's repository must be disabled once the pinned CUDA packages are installed")
 
     def cuda_versions(image):
-        return subprocess.check_output([
-            "docker", "run", "--rm", "--entrypoint", "dpkg-query", image,
-            "-W", "-f=${Package}=${Version}\\n", *held,
-        ], text=True)
-    if cuda_versions(cuda_base) != cuda_versions("nervix:onnxruntime-cuda-check"):
-        raise SystemExit("Debian upgrades must preserve the pinned CUDA package versions")
-    print("Verified CPU/CUDA final targets, shared Nervix layers, Debian updates, and CUDA pins")
+        rows = subprocess.check_output([
+            "docker", "run", "--rm", "--entrypoint", "rpm", image,
+            "-qa", "--queryformat", "%{VENDOR}\\t%{NAME}=%{VERSION}-%{RELEASE}\\n",
+        ], text=True).splitlines()
+        return sorted(row.partition("\t")[2] for row in rows if row.startswith("NVIDIA"))
+    pinned = cuda_versions(cuda_base)
+    if not pinned:
+        raise SystemExit("The CUDA base must install its pinned packages from NVIDIA's repository")
+    if pinned != cuda_versions("nervix:onnxruntime-cuda-check"):
+        raise SystemExit("Amazon Linux updates must preserve the pinned CUDA package versions")
+    print("Verified CPU/CUDA final targets, shared Nervix layers, Amazon Linux updates, and CUDA pins")
     PY
 
 reset-local-dashboard-state:
@@ -6173,7 +6178,7 @@ docker-prepare-qemu platform="linux/amd64":
     fi
 
 # Build the CPU image for amd64 or arm64.
-docker-build-debian llvm_version="23" tag="nervix:debian" platform="linux/amd64" push="false" cache_from="" cache_to="":
+docker-build-al2023 llvm_version="23" tag="nervix:al2023" platform="linux/amd64" push="false" cache_from="" cache_to="":
     just docker-build-linux cpu {{ quote(llvm_version) }} \
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} ""
 
@@ -6182,7 +6187,7 @@ docker-build-chaos-client llvm_version="23" tag="nervix:chaos-client" push="fals
     just docker-build-linux chaos-client {{ quote(llvm_version) }} \
         {{ quote(tag) }} linux/amd64 {{ quote(push) }} "" "" ""
 
-# Build Debian trixie -> CUDA 13/cuDNN 9 -> Nervix, reusing CUDA across application builds.
+# Build Amazon Linux 2023 -> CUDA 13/cuDNN 9 -> Nervix, reusing CUDA across application builds.
 docker-build-cuda llvm_version="23" tag="nervix:cuda" platform="linux/amd64" push="false" cache_from="" cache_to="":
     just docker-build-linux cuda {{ quote(llvm_version) }} \
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} ""
@@ -6236,7 +6241,7 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     # The remote compiler cache is optional: without its settings the builder keeps its cache in its
     # local store alone.
     docker buildx build \
-        -f Dockerfile.debian \
+        -f Dockerfile.al2023 \
         --target {{ quote(image_target) }} \
         --progress=plain \
         --platform "${normalized_platform}" \
