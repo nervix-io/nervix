@@ -4255,7 +4255,12 @@ scheduled, so a capped hint reads shorter there.
   fork also names an error code as librdkafka's `rd_kafka_err2name` does and tells a broker's codes
   from librdkafka's own, which the Kafka emitter's `error.external_code` reads. It flushes a
   producer on its polling thread while a `BackgroundFlush` lives, which the Kafka emitter's finish
-  asks for; the released crate's `flush` parks its caller. Its
+  asks for; the released crate's `flush` parks its caller. It gives every failed HTTP request of
+  librdkafka's OAUTHBEARER OIDC token refresh an error message: libcurl's name for its result when
+  libcurl described nothing, or the absence of a reason when a refusal's body has no text. librdkafka
+  records a failed token request, reports it as an authentication failure and asks again ten seconds
+  later only when the failure has a message, so without one a client would stay without a token,
+  reporting nothing. Its
   `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl that
   `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
   TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the
