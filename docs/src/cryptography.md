@@ -730,7 +730,7 @@ A host running another operating system gets no claim until a written confirmati
 ### The Path To A Claim
 
 At the recheck of 2026-12-08 no Nervix image may claim the validated module, and
-`just fips-module-release` names four reasons for each of the CPU images for linux/amd64 and
+`just fips-module-release` names three reasons for each of the CPU images for linux/amd64 and
 linux/arm64 and the CUDA image for linux/amd64:
 
 - No certificate lists a source free of CVE-2026-134056. Certificate #5596 lists AWS-LC FIPS 4.0.0
@@ -739,7 +739,6 @@ linux/arm64 and the CUDA image for linux/amd64:
   manifest pins exactly that source: AWS revalidating a fixed 4.x version, or certifying an AWS-LC 5
   source that carries the fix (the AWS-LC 5 module in NIST's review comes from a snapshot older
   than the fix).
-- The images run Debian 13, which #5596 does not list; they move to Amazon Linux 2023.
 - No build enables the FIPS module.
 - No image evidence exists.
 
