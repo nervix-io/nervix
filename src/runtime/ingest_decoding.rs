@@ -5,7 +5,8 @@
 //! - **Owns.** The order in which a batch's payloads are decoded, the room each job of a payload's
 //!   decoding has in the open ingest group, what the batch's payloads read so far, from which their
 //!   pieces are sized, and the events its caller turns into acceptance, group execution and decode
-//!   rejections; the testing hold before a payload's value.
+//!   rejections; the testing hold before a payload's value; and the bytes of a payload decoded as
+//!   it arrives that arrived and were not read yet.
 //! - **Depends on.** The codec layer's payload decoding, the ingest group's record builder and the
 //!   bounded executor.
 //! - **Must not know.** Transports, acknowledgement trees or quiesce decisions, which its callers
@@ -18,14 +19,14 @@
 
 use std::collections::VecDeque;
 
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes, BytesMut};
 use error_stack::Report;
 use nervix_execution::{ExecutionError, Executor};
 
 use super::*;
 use crate::runtime_schema::{
     ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd, SetLimit,
-    SourcedStop,
+    SourcedStop, ValueLimit,
 };
 
 /// The bytes of one payload of a batch, which stay in place for as long as the payload is decoded.
@@ -105,6 +106,9 @@ pub(in crate::runtime) struct BatchDecoding<'p> {
     row_bound: usize,
     /// What the batch's payloads read so far, from which each piece is sized.
     history: PieceHistory,
+    /// The most bytes one value of a payload read value by value may take, when the statement
+    /// that reads the payloads bounds it.
+    value_limit: Option<ValueLimit>,
 }
 
 impl<'p> BatchDecoding<'p> {
@@ -135,7 +139,15 @@ impl<'p> BatchDecoding<'p> {
                 usize::MAX
             },
             history: PieceHistory::default(),
+            value_limit: None,
         }
+    }
+
+    /// Bounds every value of each payload a codec reads value by value by `limit`: a larger value
+    /// fails its payload at that value.
+    pub(in crate::runtime) fn with_value_limit(mut self, limit: Option<ValueLimit>) -> Self {
+        self.value_limit = limit;
+        self
     }
 
     /// Whether the batch is work in motion once `event` happened, so its caller accepts what it
@@ -222,7 +234,7 @@ impl<'p> BatchDecoding<'p> {
                 self.current = Some(PayloadInProgress {
                     payload,
                     bytes,
-                    decoding: Some(decoding),
+                    decoding: Some(decoding.with_value_limit(self.value_limit)),
                     ran: false,
                 });
             }
@@ -350,6 +362,200 @@ impl<'p> BatchDecoding<'p> {
             messages: room,
             before_position: Some(position),
         }
+    }
+}
+
+/// What decoding a payload as it arrives did next.
+#[derive(Debug)]
+pub(in crate::runtime) enum ArrivingEvent {
+    /// `messages` messages of the payload were appended to the open group's builder. The caller
+    /// accepts them with the payload's metadata row.
+    Run { messages: usize },
+    /// The open group reached its row bound. The caller accepts what it decoded and executes the
+    /// group before it asks for the next event.
+    GroupFull,
+    /// The next job needs bytes that have not arrived. The caller hands over the bytes its
+    /// transport delivers next, or tells that the payload ended, before it asks for the next event.
+    NeedsInput,
+    /// The payload was read to its end.
+    Ended,
+    /// The payload failed after the messages accepted before the failure, if any. The caller
+    /// consumes it as a decode rejection.
+    Failed { report: Report<CodecError> },
+}
+
+/// One payload decoded value by value as it arrives, into ingest groups.
+///
+/// It holds the bytes that arrived and were not read yet, and asks for more only once its next
+/// job needs them: a value that has not ended and the bytes that arrived with its last part, which
+/// the value limit bounds, and never space that only separates values. Each job reads the piece
+/// its room in the open group needs, and every message it produced is appended, and its charge
+/// given back, before the next event, so its caller may wait for its transport meanwhile. A group
+/// that reaches its row bound is executed before decoding goes on.
+pub(in crate::runtime) struct ArrivingDecoding {
+    codec: Arc<CompiledCodec>,
+    /// The payload's decoding, in place between its jobs; gone once the payload ended or failed,
+    /// or a job that panicked took it.
+    decoding: Option<PayloadDecoding>,
+    /// The bytes that arrived and were not read yet, from where the next job starts reading.
+    held: BytesMut,
+    /// The rows at which the open group is executed while the payload arrives.
+    row_bound: usize,
+    events: VecDeque<ArrivingEvent>,
+    /// The bytes of the payload that arrived, in all.
+    arrived: usize,
+}
+
+impl ArrivingDecoding {
+    /// Starts decoding a payload that arrives as it is read through `codec`, which reads it value
+    /// by value, with each value bounded by `limit`, into groups that close at `row_bound` rows.
+    pub(in crate::runtime) fn new(
+        codec: &Arc<CompiledCodec>,
+        limit: ValueLimit,
+        row_bound: usize,
+    ) -> Result<Self, Report<CodecError>> {
+        let decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)?;
+        Ok(Self {
+            codec: codec.clone(),
+            decoding: Some(decoding),
+            held: BytesMut::new(),
+            row_bound: row_bound.max(1),
+            events: VecDeque::new(),
+            arrived: 0,
+        })
+    }
+
+    /// Hands over `bytes`, which the transport delivered after the bytes before them.
+    pub(in crate::runtime) fn received(&mut self, bytes: &[u8]) {
+        self.held.extend_from_slice(bytes);
+        self.arrived = self
+            .arrived
+            .checked_add(bytes.len())
+            .assured("a payload's arrived bytes are counted as they are held, within memory");
+        if let Some(decoding) = self.decoding.as_mut() {
+            decoding.received(bytes.len());
+        }
+    }
+
+    /// Tells that the payload ended: no byte follows the ones handed over.
+    pub(in crate::runtime) fn input_ended(&mut self) {
+        if let Some(decoding) = self.decoding.as_mut() {
+            decoding.input_ended();
+        }
+    }
+
+    /// Tells that the transport has delivered nothing further for now, and answers whether the
+    /// next job can read what arrived instead of waiting for further bytes.
+    pub(in crate::runtime) fn sender_paused(&mut self) -> bool {
+        match self.decoding.as_mut() {
+            Some(decoding) => decoding.sender_paused(),
+            None => false,
+        }
+    }
+
+    /// The bytes of the payload that arrived, in all.
+    pub(in crate::runtime) fn arrived(&self) -> usize {
+        self.arrived
+    }
+
+    /// The next event of the payload.
+    ///
+    /// Every job waits behind the node's data-path semaphore, holding nothing while it waits for
+    /// memory. The wait ends with a refusal only once the node's bounded execution admits no more
+    /// work, which judged nothing of the payload.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "the ingestor host decodes an arriving answer into its ingest group"
+        )
+    )]
+    pub(in crate::runtime) async fn next(
+        &mut self,
+        runtime: &Runtime,
+        collector: &mut IngestRouteCollector,
+    ) -> Result<ArrivingEvent, Report<UnfoldingNotAdmitted>> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(event) = self.events.pop_front() {
+                return Ok(event);
+            }
+            let decoding = self
+                .decoding
+                .as_ref()
+                .verified("a caller asks for events only until the payload ended or failed");
+            let held_rows = collector.decoded_rows();
+            if held_rows >= self.row_bound {
+                return Ok(ArrivingEvent::GroupFull);
+            }
+            if decoding.awaits_input() {
+                return Ok(ArrivingEvent::NeedsInput);
+            }
+            let room = self
+                .row_bound
+                .checked_sub(held_rows)
+                .verified("the open group holds fewer rows than its bound, as checked above");
+            let limit = SetLimit {
+                messages: room,
+                before_position: None,
+            };
+            let next = PayloadDecoding::next_set(
+                runtime.executor(),
+                &mut self.decoding,
+                &self.held,
+                limit,
+            )
+            .await;
+            let ChargedSet { mut set, charge } = match next {
+                Ok(charged) => charged,
+                Err(stopped) => {
+                    let report = stopped_decoding(&self.codec, stopped)?;
+                    self.decoding = None;
+                    self.events.push_back(ArrivingEvent::Failed { report });
+                    continue;
+                }
+            };
+            let (messages, failed) = if set.is_whole() {
+                match collector.append_whole_set(&self.codec, &mut set) {
+                    Ok(messages) => (messages, None),
+                    Err(report) => (0, Some(report)),
+                }
+            } else {
+                let appended = collector.append_set(&self.codec, &mut set);
+                (appended.messages, appended.failed)
+            };
+            // Every message of the job is appended, so the charge that held them goes back.
+            drop(charge);
+            if messages > 0 {
+                self.events.push_back(ArrivingEvent::Run { messages });
+            }
+            let failure = match failed {
+                Some(report) => Some(report),
+                None => match set.into_end() {
+                    SetEnd::More => {
+                        self.forget_read();
+                        continue;
+                    }
+                    SetEnd::Ended => None,
+                    SetEnd::Failed(report) => Some(report),
+                },
+            };
+            self.decoding = None;
+            let event = match failure {
+                Some(report) => ArrivingEvent::Failed { report },
+                None => ArrivingEvent::Ended,
+            };
+            self.events.push_back(event);
+        }
+    }
+
+    /// Drops the bytes the decoding read, which no later job reads again.
+    fn forget_read(&mut self) {
+        let Some(decoding) = self.decoding.as_mut() else {
+            return;
+        };
+        let read = decoding.discard_read();
+        self.held.advance(read);
     }
 }
 

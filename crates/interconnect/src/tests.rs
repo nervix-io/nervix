@@ -433,6 +433,126 @@ async fn send_waits_for_a_target_registered_after_the_operation_starts() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
+/// A control that finds the peer's application queue full waits for room instead of being
+/// refused: it is delivered, and its send succeeds, once the application takes the one before it.
+#[nervix_primitives::test]
+async fn a_control_waits_for_room_in_the_peers_full_application_queue() {
+    let options = TransportOptions {
+        incoming_queue_capacity: 1,
+        ..TransportOptions::default()
+    };
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        mut incoming_b,
+        ..
+    } = connected_transports_with_options(options).await;
+    transport_a
+        .send(&node_b, Envelope::Control(ControlEnvelope::Terminate))
+        .await
+        .expect("the first control fills the peer's application queue");
+    let mut second =
+        Box::pin(transport_a.send(&node_b, Envelope::Control(ControlEnvelope::Terminate)));
+    assert!(
+        timeout(Duration::from_millis(500), second.as_mut())
+            .await
+            .is_err(),
+        "a control must wait while the peer's application queue is full, not be refused"
+    );
+
+    for _ in 0..2 {
+        let received = timeout(Duration::from_secs(2), incoming_b.recv())
+            .await
+            .expect("each control should reach the application")
+            .expect("the peer's incoming queue should remain open");
+        assert!(matches!(
+            received.envelope,
+            Envelope::Control(ControlEnvelope::Terminate)
+        ));
+    }
+    timeout(Duration::from_secs(2), second)
+        .await
+        .expect("the waiting control should finish once the application took the first")
+        .expect("the waiting control should be delivered");
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// A control waiting for room in the peer's full application queue stops waiting once its sender
+/// gives up and resets the stream: it holds no place, and the next control takes the room the
+/// application frees.
+#[nervix_primitives::test]
+async fn a_control_whose_sender_resets_its_stream_stops_waiting_for_the_full_queue() {
+    let options = TransportOptions {
+        incoming_queue_capacity: 1,
+        ..TransportOptions::default()
+    };
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        mut incoming_b,
+        ..
+    } = connected_transports_with_options(options).await;
+    transport_a
+        .send(&node_b, Envelope::Control(ControlEnvelope::Terminate))
+        .await
+        .expect("the first control fills the peer's application queue");
+    let abandoned = timeout(
+        Duration::from_millis(500),
+        transport_a.send(&node_b, Envelope::Control(ControlEnvelope::Terminate)),
+    )
+    .await;
+    assert!(
+        abandoned.is_err(),
+        "the second control must still be waiting when its sender gives up"
+    );
+    // Dropping the send resets its stream, and the reset reaches the peer asynchronously. Room
+    // freed before it arrives goes to the waiting control, as it would to any waiter, so the
+    // application frees room only after the reset had time to arrive over loopback.
+    nervix_primitives::time::sleep(Duration::from_millis(500)).await;
+
+    let first = timeout(Duration::from_secs(2), incoming_b.recv())
+        .await
+        .expect("the first control should reach the application")
+        .expect("the peer's incoming queue should remain open");
+    assert!(matches!(
+        first.envelope,
+        Envelope::Control(ControlEnvelope::Terminate)
+    ));
+    assert!(
+        timeout(Duration::from_millis(500), incoming_b.recv())
+            .await
+            .is_err(),
+        "a control whose sender reset its stream must not be delivered"
+    );
+
+    let next = Envelope::Control(ControlEnvelope::Terminate);
+    timeout(Duration::from_secs(2), transport_a.send(&node_b, next))
+        .await
+        .expect("the next control should find the room the application freed")
+        .expect("the next control should be delivered");
+    let received = timeout(Duration::from_secs(2), incoming_b.recv())
+        .await
+        .expect("the next control should reach the application")
+        .expect("the peer's incoming queue should remain open");
+    assert!(matches!(
+        received.envelope,
+        Envelope::Control(ControlEnvelope::Terminate)
+    ));
+    assert!(
+        timeout(Duration::from_millis(500), incoming_b.recv())
+            .await
+            .is_err(),
+        "only the next control is delivered, never the abandoned one"
+    );
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
 #[test]
 fn invalid_transport_options_report_the_failed_contract() {
     let cases = [
@@ -1197,6 +1317,86 @@ async fn cancellations_beyond_a_connections_streams_wait_for_one_instead_of_bein
             CancellationResponse
         );
     }
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// Requests without a reserved kind are admitted however many are in flight: with the incoming
+/// queue declared at a single place and a request to the peer still unresolved, the next ones to
+/// that peer wait for its connection's streams and succeed, instead of being refused as busy.
+#[nervix_primitives::test]
+async fn requests_without_a_reserved_kind_wait_for_their_peers_streams_instead_of_being_refused() {
+    let options = TransportOptions {
+        incoming_queue_capacity: 1,
+        ..TransportOptions::default()
+    };
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        ..
+    } = connected_transports_with_options(options).await;
+    let started = StdArc::new(AtomicUsize::new(0));
+    let (release, release_rx) = watch::channel(false);
+    transport_b
+        .register_handler::<BlockingManagementRequest, _, _>({
+            let started = StdArc::clone(&started);
+            move |_context, _request| {
+                let started = StdArc::clone(&started);
+                let mut release_rx = release_rx.clone();
+                async move {
+                    started.fetch_add(1, Ordering::AcqRel);
+                    release_rx
+                        .wait_for(|released| *released)
+                        .await
+                        .expect("test release sender should remain open");
+                    BlockingManagementResponse
+                }
+            }
+        })
+        .expect("blocking management handler should register");
+    transport_b
+        .register_handler::<ManagementRequest, _, _>(|_context, _request| async move {
+            ManagementResponse
+        })
+        .expect("management handler should register");
+
+    let blocked = {
+        let requester = transport_a.clone();
+        let target = node_b.clone();
+        nervix_primitives::task::spawn(async move {
+            requester.request(&target, BlockingManagementRequest).await
+        })
+    };
+    timeout(Duration::from_secs(2), async {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if started.load(Ordering::Acquire) == 1 {
+                break;
+            }
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the first request should reach its handler");
+
+    let next = timeout(
+        Duration::from_secs(2),
+        transport_a.request(&node_b, ManagementRequest),
+    )
+    .await
+    .expect("a request beyond the declared queue must not wait for the unresolved one")
+    .expect("a request beyond the declared queue must be admitted, not refused as busy");
+    assert_eq!(next, ManagementResponse);
+
+    release.send_replace(true);
+    assert_eq!(
+        blocked
+            .await
+            .expect("blocked request task should join")
+            .expect("the blocked request should succeed once released"),
+        BlockingManagementResponse
+    );
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }

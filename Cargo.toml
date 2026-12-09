@@ -567,6 +567,8 @@ hickory-proto = { version = "0.26.3", default-features = false, features = [
 hickory-resolver = { version = "0.26.3", default-features = false, features = [
   "tokio",
 ] }
+# The lexer jaq's JSON reader reads with, which tells where the space before a value ends.
+hifijson = { version = "0.5.0", default-features = false, features = ["alloc"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -763,7 +765,9 @@ rcgen = { version = "0.13", default-features = false, features = [
 # It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
 # reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
 # producer on its own polling thread, which lets the Kafka emitter's finish park no thread.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
+# And it gives every failed OAUTHBEARER OIDC token request a message, which librdkafka needs to
+# report the failure and ask again; without one a client stayed without a token, silently.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
   "bb8",

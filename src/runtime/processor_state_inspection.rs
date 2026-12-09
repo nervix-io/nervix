@@ -667,16 +667,17 @@ impl PageReply {
         }
     }
 
-    /// The reader holds the encoded bodies beside their decoding charge. The decoder's charge
-    /// per byte is highest for bodies below its section ceiling, where its full rate applies.
+    /// The reader holds the encoded bodies beside what their decoded batches keep, one byte for
+    /// each encoded byte by the decoder's own charge, so the bodies it prefers take at most half
+    /// the bulk room it has free. Each section's decoded schema and arrays come on top, which the
+    /// reader admits with the bodies once their schemas are known.
     pub(crate) fn preferred_body_bytes(executor: &Executor) -> u32 {
         let available = executor.memory(MemoryClass::Bulk).available_bytes();
-        let scratch =
-            crate::runtime_schema::RuntimeRecordBatch::snapshot_section_scratch(executor, 1);
-        let per_byte = scratch
+        let per_byte = crate::runtime_schema::SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE
             .checked_add(1)
             .assured("one encoded byte has a bounded read charge");
-        u32::try_from(available / per_byte).assured("the bulk class bound fits u32")
+        // A preference past what the request carries prefers every body length it can name.
+        u32::try_from(available / per_byte).unwrap_or(u32::MAX)
     }
 
     pub(super) fn optional_bodies_fit(self, bytes: u64) -> bool {

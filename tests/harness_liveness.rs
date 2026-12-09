@@ -6552,6 +6552,44 @@ mod http_receiver_tests {
         assert!(body.is_err(), "a stalled body never completes");
     }
 
+    /// A body written in parts declares every part's bytes in its head, delivers the parts before a
+    /// `hold body` step while it holds, and the rest once the scenario lets held bodies continue.
+    #[nervix_primitives::test]
+    async fn a_body_written_in_parts_holds_after_its_first_parts_until_bodies_continue() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script(
+            "respond 200; part first\\n; pause 50ms; part second\\n; hold body; part third\\n",
+        ));
+        let mut response = reqwest::Client::new()
+            .get(format!("{}/parts", receiver.origin()))
+            .send()
+            .await
+            .assured("the head arrives before any part");
+        assert_eq!(response.status(), 200);
+        // The head declares the bytes of every part: "first\n", "second\n" and "third\n".
+        assert_eq!(response.content_length(), Some(19));
+        let mut received = Vec::new();
+        while received.len() < b"first\nsecond\n".len() {
+            let chunk = nervix_primitives::time::timeout(WITHIN, response.chunk())
+                .await
+                .assured("the parts before the hold arrive while it holds")
+                .assured("reading the body succeeds")
+                .assured("the body goes on past the parts received so far");
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"first\nsecond\n");
+        let held = nervix_primitives::time::timeout(Duration::from_millis(300), response.chunk());
+        assert!(held.await.is_err(), "the part after the hold waits for it");
+
+        receiver.continue_held_bodies();
+        let rest = nervix_primitives::time::timeout(WITHIN, response.bytes())
+            .await
+            .assured("the rest arrives once bodies continue")
+            .assured("the body ends with its declared length");
+        assert_eq!(&rest[..], b"third\n");
+        assert!(!receiver.stop().await.was_forced());
+    }
+
     #[nervix_primitives::test]
     async fn requests_awaiting_a_response_are_counted_until_their_final_head_begins() {
         let concurrent = start(ReceiverTransport::Plain).await;
@@ -6941,6 +6979,7 @@ mod http_receiver_tests {
             "respond 200",
             "respond 204; header X-A: b; body text; interim 100; after 250ms; extra headers 129",
             "respond 200; stall body",
+            "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
             "respond 200; body bytes 67108864",
             "respond 429; retry after date in 3s",
             "lose response",
@@ -6962,6 +7001,10 @@ mod http_receiver_tests {
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
             ("respond 200; teapot", "UnknownClause"),
+            ("respond 200; body whole; part more", "MixedBody"),
+            ("respond 200; body bytes 3; hold body", "MixedBody"),
+            ("respond 200; pause soon", "Duration"),
+            ("respond 200; part bad\\q", "Escape"),
             ("raw trailing\\", "Escape"),
         ];
         for (line, variant) in refused {

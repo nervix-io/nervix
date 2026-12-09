@@ -1293,6 +1293,46 @@ Feature: Graceful shutdown
       {"event_id":2}
       """
 
+  # The leader plans its own unit's move onto a peer it still sees staying, and holds that peer in
+  # the move's gate. Both peers then stop and leave before the leader asks whether the gate has
+  # drained. A node that left the cluster holds nothing the move must wait for, so once the
+  # cluster's liveness finds the peers gone, the leader stops waiting for an answer that cannot
+  # come instead of waiting out its shutdown timeout: the move ends, no other node can take the
+  # unit, and the leader saves it in place, which is no disruption.
+  @shutdown_gate_participant_left
+  Scenario: A stopping leader whose gated peers stop and leave ends its moves without waiting out its shutdown timeout
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA gated_event ( id I64 );
+      CREATE RELAY gated_input SCHEMA gated_event UNPARAMETRIZED;
+      CREATE RELAY gated_output SCHEMA gated_event UNPARAMETRIZED;
+      CREATE JUNCTION gated_route FROM gated_input UNPARAMETRIZED
+        TO gated_output INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=gated_route owner=node-1"
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When node "node-1" begins stopping
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When node "node-2" begins stopping
+    And node "node-3" begins stopping
+    And node "node-2" is gracefully stopped
+    And node "node-3" is gracefully stopped
+    And the entity gate pause for domain "{{domain}}" is released
+    And node "node-1" is gracefully stopped
+    Then the last shutdown of node "node-1" reports its moves "NowhereToMove"
+    And every node reports that its last shutdown did not disrupt the cluster
+
   @shutdown_unactivated_handoff @deloxide_stress
   Scenario: A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops
     Given Kafka is running

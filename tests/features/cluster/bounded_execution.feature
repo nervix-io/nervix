@@ -361,7 +361,8 @@ Feature: Bounded execution and transient memory
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
       };
       CREATE HTTP REQUEST INGESTOR polled_ingestor
         FROM polled_http METHOD 'GET' EVERY 1s
