@@ -1674,8 +1674,12 @@ redelivery request the consumer could not send is `RedeliveryRequestUnsent`; bot
 `PulsarUnresolvedRequest` naming whether the client's operation timeout passed, the connection
 closed or the consumer stopped first, because the broker may or may not have applied the request. A
 client failure the ingestor does not classify keeps the driver's error as the typed cause beneath
-`Acknowledge` or `NegativelyAcknowledge`. The innermost context is the reason `DESCRIBE INGESTOR`
-shows.
+`Acknowledge` or `NegativelyAcknowledge`, and an ingestor that holds no consumer, as between a
+suspension and the next resume, reports `ConsumerClosed`. The innermost context is the reason
+`DESCRIBE INGESTOR` shows. Suspending or closing the ingestor closes its consumer: a close the client
+could not complete is `Close` above the driver's `pulsar::Error`, which keeps a refused close's
+server error and reason, beneath `IngestorError::Suspend` or `IngestorError::Close`, and the host
+reports that whole chain in a runtime error event.
 
 Both Pulsar directions connect through one builder, whose `PulsarClientError` says why a client did
 not connect. `Configuration` keeps the client configuration or TLS cause beneath it. `Refused`

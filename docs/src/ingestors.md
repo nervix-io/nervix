@@ -2240,12 +2240,12 @@ list the broker answers the ingestor takes as its setup's.
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
 timeout. An acknowledgement the broker refuses shows its server error and reason as the transient
-error, as in `the Pulsar broker refused an acknowledgement with NotAllowedError: ...`, and one it
-does not answer in time, or whose connection closes first, shows `the Pulsar broker did not confirm
+error, as in `the PULSAR broker refused an acknowledgement with NotAllowedError: ...`, and one it
+does not answer in time, or whose connection closes first, shows `the PULSAR broker did not confirm
 an acknowledgement`. Either way the messages are rejected and delivered again. A rejection asks the
 broker to redeliver the messages and returns once the consumer sent that request, because the
 broker does not answer it; a request the consumer cannot send, such as while it reconnects to a
-broker it cannot reach, shows `the Pulsar consumer did not confirm sending a redelivery request`,
+broker it cannot reach, shows `the PULSAR consumer did not confirm sending a redelivery request`,
 and the broker redelivers the messages once the consumer reconnects. `MODE NO ACK` acknowledges
 each message without waiting for the broker's answer.
 
