@@ -1528,10 +1528,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec: both claim steps, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints, catalog keys with their fields, and a refusal."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec: both claim steps, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, and a refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"

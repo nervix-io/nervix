@@ -606,6 +606,32 @@ mod shuttle_checks {
     use nervix_model_harness::shuttle::check_random_and_pct;
 
     use super::*;
+    use crate::runtime::materialized_snapshot::{ContainerOpening, RestoredRows};
+
+    impl PartitionedRelay {
+        /// What opening one of `units`' containers at `revision`, transferred whole in memory,
+        /// admits of the state-read class before it decodes anything: the largest such share. The
+        /// opening reserves this share up front, which can be more than it keeps once open.
+        async fn admitted_by_one_transferred_unit(&self, units: &[Unit], revision: u64) -> u64 {
+            let executor = Executor::default();
+            let mut largest = 0;
+            for unit in units {
+                let container = self.container(*unit, revision).await;
+                let opening = ContainerOpening::of_container(
+                    &executor,
+                    &self.rows,
+                    &container,
+                    RestoredRows::Relay,
+                )
+                .assured("a container the fixture seals opens");
+                let admitted = opening
+                    .kept()
+                    .assured("a fixture container's share is a few kibibytes");
+                largest = largest.max(admitted);
+            }
+            largest
+        }
+    }
 
     /// Two relays of two units each are prepared beside each other in a class that holds one unit.
     /// Each unit is prepared, whichever relay takes room first, and the class is free again before
@@ -613,12 +639,18 @@ mod shuttle_checks {
     fn relays_prepared_beside_each_other() {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
-            let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+            let revision = 7;
+            let relay_units = [Unit::partition(0), Unit::partition(1)];
+            let executor = executor_with_state_read(
+                relay
+                    .admitted_by_one_transferred_unit(&relay_units, revision)
+                    .await,
+            );
             let runtime = Runtime::with_executor(executor.clone());
             let mut placements = Vec::new();
             for domain in ["first", "second"] {
                 let mut units = Vec::new();
-                for unit in [Unit::partition(0), Unit::partition(1)] {
+                for unit in relay_units {
                     let placement = RuntimeStatePlacement {
                         domain: crate::runtime::domain(domain),
                         ..relay.placement(unit)
@@ -627,7 +659,7 @@ mod shuttle_checks {
                         placement.clone(),
                         PersistedRuntimeStateEntry {
                             lsm: 7,
-                            payload: relay.container(unit, 7).await,
+                            payload: relay.container(unit, revision).await,
                         },
                     );
                     units.push(placement);

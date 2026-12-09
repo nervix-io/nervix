@@ -17021,6 +17021,92 @@ async fn then_node_omits_peer_from_live_interconnect_targets(
     });
 }
 
+#[then(expr = "node {string} lists node {string} among its live interconnect targets")]
+async fn then_node_lists_peer_among_live_interconnect_targets(
+    world: &mut ScenarioWorld,
+    observer: String,
+    peer: String,
+) {
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    let listed = world.fault_injection.last_published_live_targets_list(
+        &crate::common::cluster::node_name(&observer),
+        &crate::common::cluster::node_name(&peer),
+    );
+    match listed {
+        Some(true) => {}
+        Some(false) => panic!(
+            "node '{observer}' left '{peer}' out of the live interconnect targets it last \
+             published"
+        ),
+        None => panic!("node '{observer}' has published no live interconnect targets"),
+    }
+}
+
+/// A restarted node's first health round can run before its gossip has heard from every member.
+/// This holds a node's rounds to that view of `peer` for as long as the scenario runs.
+#[given(expr = "the health rounds of node {string} do not hear of node {string} from gossip")]
+async fn given_health_rounds_do_not_hear_of_peer_from_gossip(
+    world: &mut ScenarioWorld,
+    observer: String,
+    peer: String,
+) {
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    world.fault_injection.withhold_gossip_peer(
+        crate::common::cluster::node_name(&observer),
+        crate::common::cluster::node_name(&peer),
+    );
+}
+
+/// Arm it while the node is stopped, so the first round of its next run is the one held.
+#[given(expr = "the next health round of node {string} is held")]
+async fn given_next_health_round_is_held(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .fault_injection
+        .hold_health_round(crate::common::cluster::node_name(&node));
+}
+
+#[then(expr = "the held health round of node {string} is reached")]
+async fn then_held_health_round_is_reached(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_held_health_round(&crate::common::cluster::node_name(&node)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("node '{node}' did not begin its held health round within 30s"));
+}
+
+#[when(expr = "the held health round of node {string} is released")]
+async fn when_held_health_round_is_released(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .fault_injection
+        .release_health_round(&crate::common::cluster::node_name(&node));
+}
+
+#[then(expr = "the released health round of node {string} publishes its live interconnect targets")]
+async fn then_released_health_round_publishes_live_targets(
+    world: &mut ScenarioWorld,
+    node: String,
+) {
+    let node = expand_placeholders(world, &node);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_released_health_round_publication(&crate::common::cluster::node_name(&node)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' published no live interconnect targets within 30s of its release")
+    });
+}
+
 #[then(expr = "within {string} the ownership handoff release on node {string} shows {string}")]
 async fn then_ownership_handoff_release_is_observed(
     world: &mut ScenarioWorld,

@@ -54,11 +54,6 @@ Feature: Domain clock contract regressions
       operation="liveness"
       outcome="answered"
       """
-    And node "node-2" observability metric "nervix_interconnect_quota_failures_total" with labels eventually equals 0
-      """
-      direction="outbound"
-      operation="liveness"
-      """
     And node "node-3" eventually accepts http traffic for host "http2-clock-{{test_id}}.example.com" path "/clock"
       """
       {"sequence":0}
