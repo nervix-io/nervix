@@ -15,10 +15,9 @@
 
 use super::*;
 
-/// A request of a reserved kind leases its stream before it encodes its payload, and keeps the
-/// stream until its answer is decoded. The payload's copy goes uncharged while the envelope's
-/// encoding waits for room, and a reserved kind holds no place of the incoming queue, so only the
-/// streams a peer's connection has bound those copies: no count of a kind's requests does any more.
+/// A request leases its stream before it encodes its payload, and keeps the stream until its answer
+/// is decoded. The payload's copy goes uncharged while the envelope's encoding waits for room, so
+/// the streams a peer's connection has bound those copies: no count of a kind's requests does.
 /// Here a cancellation's payload cannot be encoded until room returns, and the request already
 /// holds its management stream meanwhile.
 #[nervix_primitives::test]
