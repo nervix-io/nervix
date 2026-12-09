@@ -749,8 +749,10 @@ pyo3-build-config = "0.30"
 # the broker's optional redelivery count; a complete rustls client configuration taken from the
 # caller, a connection failure returned as it happened, and no credential in a trace; a producer
 # that sends only under a registration its broker took, registers again when its caller asks and
-# ends with its broker's close, and a connection attempt that outlives the caller that started it.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-rustls-client-config", default-features = false, features = [
+# ends with its broker's close, and a connection attempt that outlives the caller that started it;
+# a registration lost on a connection the driver stopped using ends that connection instead of
+# waiting for the producer's close there.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }

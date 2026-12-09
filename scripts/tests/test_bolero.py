@@ -573,6 +573,7 @@ class InventoryTests(unittest.TestCase):
             "kafka-record-headers",
             "kafka-record-metadata",
             "pulsar-message-metadata",
+            "pulsar-broker-answers",
             "ingestor-describe-envelope",
             "inferencer-describe-envelope",
             "dns-operation-budget",

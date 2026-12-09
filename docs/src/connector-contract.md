@@ -2814,7 +2814,12 @@ Nervix can finish applying the graph while the ingestor waits for the broker. A 
 or join appears in the ingestor's transient status, and the host retries the resume at its configured
 cadence. The shared builder gives the driver one attempt per connection or operation. A broker that
 refuses a join, including with `ConsumerBusy` or `ServiceNotReady`, leaves its server error and
-reason in `PulsarTopicIngestorError::SubscriptionRefused`.
+reason in `PulsarTopicIngestorError::SubscriptionRefused`. The ingestor's declared outcomes make a
+refused credential (`AuthenticationError`), a role the broker does not authorize
+(`AuthorizationError`), and a topic or a subscription the broker does not have and creates none of
+(`TopicNotFound`, `SubscriptionNotFound`) the ingestor's setup: its resume then fails as a
+misconfiguration, which names a missing topic or subscription with the broker's answer beneath it.
+A `PROVISIONED` subscription that the ingestor's check finds missing is the same misconfiguration.
 
 ### Pulsar subscription ownership
 
@@ -3717,7 +3722,9 @@ the NATS client and the Pulsar client check `message.max.bytes`, `max_payload` a
 `maxMessageSize` of the connection's `CommandConnected` with the key, headers or message metadata
 they write. A limit the connector cannot learn stays with the destination, and the destination's own
 answer decides the outcome. A Pulsar broker answers a message above a topic's own `maxMessageSize`
-policy with `NotAllowedError`, a definitive rejection of that message. RabbitMQ never tells a client
+policy, or one due beyond its namespace's or topic's maximum delivery delay, with `NotAllowedError`,
+a definitive rejection of that message. A `NotAllowedError` with a reason the Pulsar emitter's
+outcomes do not name is transient. RabbitMQ never tells a client
 its `max_message_size`, but its refusal of a larger body closes the channel with the limit named,
 so the RabbitMQ emitter rejects the first message of the write the broker had not answered whose body
 exceeds that limit, with the same kind of reason, and writes the messages the broker discarded
@@ -5318,13 +5325,14 @@ driver's or server's decision under its own configuration, and no connector swit
 setting it forces. A connector lookup sends no explicit create request, but the external system
 may still create an entity in response under its own policy, as a Kafka broker can when a producer
 asks for topic metadata. A lookup never refuses an entity the external system would create as part
-of its semantics. An entity the external system does not create is provisioned by test setup,
-deployment policy or operator action, and the lookups this section describes check it.
+of its semantics, unless the statement itself declares the entity provisioned, as a Pulsar
+`SUBSCRIPTION … PROVISIONED` does: its connector then checks the entity without creating it, and a
+missing one is a misconfiguration. An entity the external system does not create is provisioned by
+test setup, deployment policy or operator action, and the lookups this section describes check it.
 
 [MongoDB Rules 05](https://app.clickup.com/t/86bd91ebq) removes MongoDB's refusal at open of a
 collection MongoDB would create on the first insert. Until it lands, this chapter's MongoDB
 passages, including the connector's row in the table below, describe the code as it stands.
-[Pulsar Rules 01](https://app.clickup.com/t/86bcj3640) applies the rule to the Pulsar connector.
 
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
@@ -5363,7 +5371,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | Entity | Lookup | Permission for the lookup |
 | --- | --- | --- |
 | `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. A broker that allows implicit creation may create a missing topic during either lookup when the client's `allow.auto.create.topics` setting permits it. Nervix sends no CreateTopics request. | `Describe` on an existing topic; broker policy and `Create` permission may also matter for implicit creation. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
-| `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
+| `PULSAR TOPIC` | The emitter registers its producer and the ingestor joins its subscription, each after the driver looks the topic up, and the ingestor looks up partitions when it has an explicit assignment. A broker whose namespace creates topics and subscriptions creates a missing one then; one whose namespace creates none answers `TopicNotFound` or `SubscriptionNotFound`, which names the missing topic or subscription. The ingestor checks a `PROVISIONED` subscription before it joins with a non-durable probe that creates nothing. | Produce access for the emitter and consume access for the ingestor's subscription; a role without them is refused with `AuthorizationError`. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
 | `NATS STREAM` | The ingestor's resume reads its durable pull consumer, including its stream and pull configuration, and performs no separate lookup. The emitter reads its destination stream after each connection, and again after an answer that no stream of its takes its subject. A lookup the server refuses is refused access. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |

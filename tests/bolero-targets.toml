@@ -4527,6 +4527,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__outcome_tests__bolero_broker_answers_keep_the_outcome_their_entity_declares/corpus"
+domain_version = 1
+features = []
+id = "pulsar-broker-answers"
+invariant = "Every server error of the Pulsar protocol, with a reason that refuses one message, a shadow topic's refusal, generated text, an empty reason or none, keeps its name as its external code and has exactly the outcome the Pulsar entities declare for it, read independently from the declaration: a refused credential or role and a topic the broker does not have are the emitter's and the ingestor's setup, a missing subscription the ingestor's, only a topic's answers name the topic, and a message is rejected for good only for a NotAllowedError whose reason is a topic's maxMessageSize or its maximum delivery delay."
+manifest = "Cargo.toml"
+max_input_bytes = 40
+package = "nervix-connector-pulsar"
+random_iterations = 256
+source = "crates/connectors/pulsar/src/topic/outcome_tests.rs"
+test = "topic::outcome_tests::bolero_broker_answers_keep_the_outcome_their_entity_declares"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__receipt_tests__bolero_receipts_keep_exact_unanswered_counts_and_the_first_failure/corpus"
 domain_version = 1
 features = []

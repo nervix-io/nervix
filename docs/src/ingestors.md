@@ -2009,6 +2009,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
+| External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
 | Buffers | messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
 | Driver limits | Inbound frames have no size limit. |
@@ -2028,8 +2029,12 @@ Both ingestion and emission write a quoted, case-preserving `TOPIC` name. A loca
 A topic name is 1 to 1,024 UTF-8 bytes, without whitespace or control characters. A local name has
 no slash; a qualified name has exactly three nonempty levels after `persistent://` or
 `non-persistent://`: tenant, namespace and topic. `CREATE` and `ALTER` refuse other shapes.
-Provision the topic before starting the ingestor or emitter, and choose its subscription ownership
-separately as described below.
+Nervix creates no topic. A broker whose namespace creates topics creates one when a producer or a
+consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
+ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
+topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
+policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
+ownership separately as described below.
 
 #### Received message metadata
 
@@ -2077,13 +2082,18 @@ it as:
   retained backlog; `LATEST` starts after the messages present when the subscription is created.
   If a new `LATEST` subscription must see the first messages you send, wait for its consumer to
   join on Pulsar before publishing them. Dropping the ingestor or its domain removes its owned
-  subscription.
+  subscription. The broker creates the subscription when the ingestor first joins it, where its
+  namespace lets it, which is Pulsar's default. A broker whose namespace creates no subscriptions
+  answers that join with `SubscriptionNotFound`, which the ingestor names as its setup, as in
+  `misconfigured: PULSAR subscription 'readers' of topic 'persistent://public/default/orders' does
+  not exist`, until an operator creates the subscription.
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
-  Before an instance joins it, the instance checks that it exists. A missing subscription is the
-  ingestor's transient error, as in `PULSAR subscription 'readers' of topic
-  'persistent://public/default/orders' does not exist`, and the instance checks again on its
-  [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
-  keep the ingestor or its domain from starting.
+  The statement says the subscription must already exist, so before an instance joins it, the
+  instance checks that it does, without creating it. A missing subscription is the ingestor's
+  setup: `DESCRIBE INGESTOR` shows `misconfigured: PULSAR subscription 'readers' of topic
+  'persistent://public/default/orders' does not exist`, and the instance checks again at its retry
+  policy's maximum delay until the operator provisions it. A missing subscription does not keep
+  the ingestor or its domain from starting.
 
 `START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
 subscription. `START AT` is required for an owned subscription and is unavailable for a provisioned
@@ -2121,6 +2131,10 @@ transient error, as in `the PULSAR broker refused a consumer of subscription 're
 and the instance joins again on its [retry cadence](#retry-cadence) until the broker admits it. A
 refusal for a subscription another consumer holds,
 or for a topic the broker has not yet loaded, does not keep the ingestor or its domain from starting.
+A role the broker does not authorize for the topic is the ingestor's setup instead: its join or the
+lookup before it shows `misconfigured: the PULSAR broker refused a consumer of subscription 'readers'
+of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
+again at its retry policy's maximum delay until an operator grants the role.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the
@@ -2135,7 +2149,8 @@ not have creates the topic when the broker allows automatic topic creation, whic
 default. While a check holds its cursor, the broker refuses to create a subscription of that name
 as a conflict, so an operator's request that arrives in that moment fails with HTTP 409 and
 succeeds when repeated. A subscription that disappears between the check and the join is created
-by the join.
+by the join. A broker that refuses the check for the ingestor's setup, for a topic it does not have
+and creates none of or for a role it does not authorize, says so as it would to a join.
 
 Each instance's consumer registers under `<domain>~<ingestor>-<instance>`, with zero-based instance
 indices, so ingestors of the same name in different domains are told apart in the broker's
@@ -2215,9 +2230,12 @@ partitions it did not lose keep flowing.
 Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
 The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
 connection or subscription failure as the ingestor's transient error, and Nervix retries on its
-[retry cadence](#retry-cadence). A broker that rejects a credential can report `the PULSAR broker
-refused the connection with AuthenticationError: …`. A failed connection or TLS handshake reports
-the driver's cause. When Pulsar accepts the connection and subscription, the ingestor begins reading.
+[retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
+instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
+…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
+failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
+and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
+list the broker answers the ingestor takes as its setup's.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation

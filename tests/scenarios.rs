@@ -291,6 +291,7 @@ mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
 mod pulsar_metadata;
+mod pulsar_outcomes;
 mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;

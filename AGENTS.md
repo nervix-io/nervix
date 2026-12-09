@@ -1079,7 +1079,9 @@ apply throughout the transition.
 - A driver's or server's implicit creation of an entity as part of its own semantics is that
   system's decision, as when a Kafka or Pulsar broker creates a topic a producer opens or MongoDB
   creates a collection on the first insert into it. Nervix never overrides it with a forced setting
-  or with a check that refuses the entity.
+  or with a check that refuses the entity, unless the statement itself declares that the entity
+  must already exist, as a Pulsar `SUBSCRIPTION … PROVISIONED` does: its connector then checks the
+  entity without creating it, and a missing one is a misconfiguration.
 - An entity the external system does not create is provisioned by test setup, deployment policy or
   operator action. A connector looks it up where a read-only lookup exists, and a missing one
   surfaces by kind and name as an initialization or publish error in the misconfiguration class.
