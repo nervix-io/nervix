@@ -1274,7 +1274,7 @@ destination schema changes.
 | Emitter | One write | `MAX SIZE` measures |
 | --- | --- | --- |
 | ClickHouse | One `INSERT INTO <table> FORMAT JSONEachRow` request | The request body, one JSON line and newline per row, before the driver compresses it with LZ4 |
-| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement binding one text array per mapped column, after the table, its mapped columns and their types, which the statement checks | The statement text, the table's name, and the mapped columns' names, their types and every bound array as the extended-query protocol encodes each array: a 20-byte array header, then a four-byte length and the element's text for each element |
+| Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement with native typed arrays and the table's column-type check | The statement text and the encoded parameters. These include the table name, mapped column names and types, values, and the slice bounds and strides used to reconstruct list values. Each parameter array includes its 20-byte header and a four-byte length per element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
 | MongoDB | One unordered `insert_many`, or one unordered bulk write of upserts under `ON CONFLICT` | Each inserted document as the driver writes it, with the `_id` it adds to a document that has none, or each upsert's filter and update documents |
 
@@ -1543,7 +1543,7 @@ the row does not retry. A null is stored as the null it is.
 
 | Store | Values it refuses |
 | --- | --- |
-| `POSTGRES TABLE` | A NaN or infinite element of an `ARRAY` or `VEC`, which JSON cannot carry |
+| `POSTGRES TABLE` | A `U64` above `i64::MAX`, a `DATETIME` finer than whole microseconds, or a list that the destination cannot hold as a PostgreSQL array |
 | `MYSQL TABLE` | A NaN or infinite float, at the top level or as a list element |
 | `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
 | `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
@@ -4111,32 +4111,32 @@ table's lookup name that same relation. A one-part name resolves through the con
 column and is sent as one quoted identifier with its case kept: the key `createdAt` writes the
 column `"createdAt"`, and a dot in a key belongs to the column's name.
 
-Each mapped value is bound as text, in the one text array its column binds, and the statement casts
-it to the column's declared type:
+An insert binds scalar values and list elements with their native types.
 
-| Plexus type | Bound text |
+| Plexus type | PostgreSQL parameter type |
 | --- | --- |
-| `BOOL` | `true` or `false` |
-| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Decimal integer text, through the full `U64` range |
-| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; NaN, `+Inf` and `-Inf` bind as `NaN`, `Infinity` and `-Infinity` |
-| `STRING` | The UTF-8 text |
-| `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
-| `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
-| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64; a NaN or infinite element, which JSON cannot carry, refuses its row |
+| `BOOL` | `boolean` |
+| `I8`, `U8`, `I16` | `smallint` |
+| `U16`, `I32` | `integer` |
+| `U32`, `I64`, `U64` | `bigint`. A `U64` above the signed 64-bit maximum rejects its row |
+| `F32`, `F64` | `real` and `double precision` respectively, including NaN and infinities |
+| `STRING` | `text` |
+| `BYTES` | `bytea` |
+| `DATETIME` | `timestamptz`. An instant finer than a whole microsecond rejects its row |
+| `DURATION` | Refused at `CREATE` or `ALTER`, including as a list element |
 
-A typed null binds as a `NULL` element. A `real` or `double precision` column stores NaN and the
-infinities as they are; a column of another type reads the words as its own type would. A mapping without a supported concrete column type is refused at `CREATE` and
-`ALTER`; an untyped `NULL` cannot infer one.
+Give every `ARRAY` or `VEC` mapping a PostgreSQL array column. For example, a `VEC<BYTES>` maps
+to `bytea[]` and each element preserves its original octets. A nested list can have up to six
+dimensions. Its sublists must have equal lengths at each level. A null list, an empty outer list
+and a null scalar element each keep their own meaning. Null or empty *inner* lists cannot be
+represented, so they reject their rows. A list mapped to a JSON or text column also rejects its
+row and names that column. The same integer and timestamp limits apply to values at every depth.
 
-The cast names the column's type without its modifiers, and storing the cast value applies them as
-any insert does: a `varchar(n)` column refuses longer text, and a `numeric(p, s)` column rounds to
-its scale. A timestamp column keeps at most microseconds, so a `DATETIME`'s nanoseconds are rounded
-to the nearest microsecond; a `timestamp with time zone` column stores the instant, and a
-`timestamp` column stores its UTC wall-clock time. An `ARRAY` or `VEC` value is JSON text, which a
-`json`, `jsonb` or `text` column reads; a native Postgres array column, such as `integer[]`, refuses
-it as a malformed array literal. A value the column cannot read from its text, such as `U64` above a
-`bigint`'s range or `true` for an `integer` column, is a row Postgres rejects.
+The insert casts its bound values using the column types reported by PostgreSQL. The database then
+applies the column's constraints and modifiers. For example, `varchar(n)` can reject longer text
+and `numeric(p, s)` sets the stored scale. A scalar `timestamp without time zone` column receives
+a `DATETIME` as its UTC wall-clock time. A mapping needs a concrete supported Plexus type at
+`CREATE` and `ALTER`. An untyped `NULL` cannot infer one.
 
 Postgres emitters may include an insert conflict policy after `VALUES`:
 
@@ -4178,8 +4178,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
-| VALUES held at the top level | `BOOL`: text true or false; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: decimal integer text, through the full U64 range; every value<br>`F32`: the shortest decimal text that reads back as the same value, widened to F64 first; NaN, Infinity or -Infinity for a non-finite value; every value<br>`F64`: the shortest decimal text that reads back as the same value; NaN, Infinity or -Infinity for a non-finite value; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea hex text: \x, then two hex digits per octet; every value<br>`DATETIME`: RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
-| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
+| VALUES held in a list (native PostgreSQL array) | `BOOL`: boolean; every value<br>`U8`, `I8`: smallint; every value<br>`U16`: integer; every value<br>`I16`: smallint; every value<br>`U32`: bigint; every value<br>`I32`: integer; every value<br>`U64`: bigint; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: bigint; every value<br>`F32`: real, including NaN and infinities; every value<br>`F64`: double precision, including NaN and infinities; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
 
 See the [POSTGRES TABLE capability and mirror reference](connector-capabilities.md#postgres-table-emit).
 <!-- connector-matrix:emit-postgres-table:end -->

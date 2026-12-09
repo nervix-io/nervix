@@ -135,23 +135,24 @@ fn each_store_declares_the_values_its_representation_cannot_hold() {
     let unsigned = nested(StoreScalar::U64, &[]);
     let unsigned_list = nested(StoreScalar::U64, &[false]);
 
-    // Postgres binds a float's own words, while list JSON holds no NaN or infinity.
-    assert_eq!(
-        refused(&POSTGRES_STORE_ENCODINGS, &float),
-        Ok(StorePrecision::Exact)
-    );
-    assert_eq!(
-        refused(&POSTGRES_STORE_ENCODINGS, &floats),
-        Ok(StorePrecision::Finite)
-    );
-    assert_eq!(
-        refused(&POSTGRES_STORE_ENCODINGS, &instant),
-        Ok(StorePrecision::Exact)
-    );
-    assert_eq!(
-        refused(&POSTGRES_STORE_ENCODINGS, &unsigned),
-        Ok(StorePrecision::Exact)
-    );
+    for ty in [&float, &floats] {
+        assert_eq!(
+            refused(&POSTGRES_STORE_ENCODINGS, ty),
+            Ok(StorePrecision::Exact)
+        );
+    }
+    for ty in [&instant, &instants] {
+        assert_eq!(
+            refused(&POSTGRES_STORE_ENCODINGS, ty),
+            Ok(StorePrecision::WholeMicroseconds)
+        );
+    }
+    for ty in [&unsigned, &unsigned_list] {
+        assert_eq!(
+            refused(&POSTGRES_STORE_ENCODINGS, ty),
+            Ok(StorePrecision::SignedSixtyFourBit)
+        );
+    }
 
     // MySQL holds no non-finite double at either level.
     assert_eq!(
