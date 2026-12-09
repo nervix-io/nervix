@@ -449,6 +449,9 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let (branch_sender, _) = mpsc::channel(1);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: named("tenant_partition"),
@@ -706,8 +709,11 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             .now(),
         remote_ack_timing: &remote_ack_timing,
     };
-    let mut output_buffers =
-        ReingestorOutputBuffers::new(input.routes.len(), output_counters.clone());
+    let mut output_buffers = ReingestorOutputBuffers::new(
+        input.routes.len(),
+        output_counters.clone(),
+        super::held_batches::HeldBatchLine::detached(nervix_models::HeldMemoryHolder::Buffers),
+    );
     let materialized_values = HashMap::default();
     let mut reingestor_drop = ReingestorDrop::never_requested();
     let input_batch = |tenant: &str, user_id, acks| {

@@ -48,9 +48,11 @@ impl RelayBoundaryServices {
         let first_message = if let Some(hold) = &batch.relay_hold {
             hold.first()
         } else {
-            let Some(hold) =
-                RelayHeldMessages::admit_local(self.fanout.held_messages(), batch.message_count())
-            else {
+            let Some(hold) = RelayHeldMessages::admit_local(
+                self.fanout.held_messages(),
+                batch.message_count(),
+                batch.held_bytes(),
+            ) else {
                 return Ok(());
             };
             direct_hold = hold;
@@ -161,7 +163,7 @@ impl RelayBoundaryServices {
                 None => match batch.batch.encode_arrow_ipc(dispatcher.executor()).await {
                     Ok(bytes) => {
                         let bytes = (
-                            bytes,
+                            bytes.held_as(&dispatcher.held_deliveries),
                             crate::runtime_schema::batch_payload_bytes(batch.batch.batch()),
                         );
                         encoded_body = Some(bytes.clone());

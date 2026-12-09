@@ -1932,6 +1932,19 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
     if (lost !== null) {
       lines.push(`NODE_LOSS incarnation=${member(lost.incarnation())} since=${member(lost.since())} term=${member(lost.term())}`);
     }
+    if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryReport) {
+      const report = member(row.heldMemory(new wire.NodeHeldMemoryReport()) as wire.NodeHeldMemoryReport | null);
+      lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
+      for (let position = 0; position < report.linesLength(); position += 1) {
+        const line = member(report.lines(position));
+        lines.push(`NODE_HELD_LINE holder=${member(line.holder())} bytes=${member(line.bytes())}`);
+      }
+    } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
+      const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);
+      lines.push(`NODE_HELD_MEMORY unavailable=${text(bytesOf((encoding) => unavailable.reason(encoding)))}`);
+    } else if (row.heldMemoryType() !== wire.NodeHeldMemory.NONE) {
+      throw new Error(`undeclared held memory ${row.heldMemoryType()}`);
+    }
     const record = row.record();
     if (record === null) {
       lines.push('NODE_RECORD none');

@@ -108,9 +108,9 @@ anyhow = { workspace = true }
 apache-avro = { workspace = true }
 arch-into = { workspace = true }
 arrow-arith = { workspace = true }
-arrow-array = { workspace = true }
-arrow-buffer = { workspace = true }
-arrow-data = { workspace = true }
+arrow-array = { workspace = true, features = ["pool"] }
+arrow-buffer = { workspace = true, features = ["pool"] }
+arrow-data = { workspace = true, features = ["pool"] }
 arrow-ipc = { workspace = true }
 arrow-ord = { workspace = true }
 arrow-schema = { workspace = true }

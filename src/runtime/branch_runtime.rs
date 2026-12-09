@@ -227,6 +227,9 @@ pub(super) struct PendingIngestorRouteBatch {
     pub(super) batches: Vec<RelayRecordBatch>,
     pub(super) estimated_bytes: u64,
     pub(super) flush_timer: BranchBufferTimer,
+    /// What `batches` carry, in the node's line for route and collect buffers, until the route
+    /// flushes them or drops them.
+    pub(super) held: super::held_batches::HeldBatches,
 }
 
 pub(super) struct IngestorRouteTask {
@@ -249,6 +252,8 @@ pub(super) struct IngestorRouteTask {
     /// The node's installed remote acknowledgement timing, kept from the route task's start. Input
     /// the route prepares for its branches reads its committed alive interval here once it waits.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's line for route and collect buffers, resolved when the route task started.
+    pub(super) held: super::held_batches::HeldBatchLine,
 }
 
 #[derive(Clone, Copy)]
@@ -281,6 +286,9 @@ struct BranchAdmission(u64);
 struct AdmittedBranchDispatch {
     admission: BranchAdmission,
     batch: EntrypointInput,
+    /// While the hand-over queues behind its branch's dispatch in hand, which waits for the relay
+    /// to take its batch: what it carries, in the node's line for what waits for room.
+    waiting: Option<nervix_execution::HeldBytes>,
 }
 
 /// A checkpoint request the supervisor holds until the hand-overs admitted before it have left.
@@ -292,7 +300,6 @@ struct HeldBranchCheckpoint {
     outstanding: usize,
 }
 
-#[derive(Default)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -323,6 +330,20 @@ struct BranchDispatchLanes {
     admission: BranchAdmission,
     /// The one checkpoint request held for the hand-overs admitted before it.
     held_checkpoint: Option<HeldBranchCheckpoint>,
+    /// The node's line for batches that wait for room in a relay, resolved when the lanes were
+    /// opened.
+    waiting: nervix_execution::HeldLine,
+}
+
+/// Lanes whose queued hand-overs count in a line no node shows, for a test that opens them alone.
+#[cfg(test)]
+impl Default for BranchDispatchLanes {
+    fn default() -> Self {
+        Self::new(
+            nervix_execution::HeldMemory::new()
+                .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+        )
+    }
 }
 
 /// What the supervisor does with a checkpoint request it takes.
@@ -338,11 +359,24 @@ impl BranchDispatchLanes {
         self.pending.is_empty()
     }
 
+    /// Lanes whose queued hand-overs count in `waiting`, the node's line for what waits for room.
+    fn new(waiting: nervix_execution::HeldLine) -> Self {
+        Self {
+            active: HashSet::default(),
+            queued: HashMap::default(),
+            pending: FuturesUnordered::new(),
+            admission: BranchAdmission::default(),
+            held_checkpoint: None,
+            waiting,
+        }
+    }
+
     /// Gives an accepted hand-over its place in the order of admissions.
     fn admit(&self, batch: EntrypointInput) -> AdmittedBranchDispatch {
         AdmittedBranchDispatch {
             admission: self.admission,
             batch,
+            waiting: None,
         }
     }
 
@@ -422,7 +456,8 @@ impl BranchDispatchLanes {
         Some(held.reply)
     }
 
-    fn queue(&mut self, key: Option<BranchKey>, dispatch: AdmittedBranchDispatch) {
+    fn queue(&mut self, key: Option<BranchKey>, mut dispatch: AdmittedBranchDispatch) {
+        dispatch.waiting = Some(self.waiting.hold_shared(dispatch.batch.held_bytes()));
         self.queued.entry(key).or_default().push_back(dispatch);
     }
 
@@ -1151,7 +1186,7 @@ impl IngestorRouteTask {
     }
 
     pub(super) async fn accept(&mut self, input: EntrypointInput, domain_clock: &DomainClock) {
-        for batch in self.prepare_input(input).await {
+        for mut batch in self.prepare_input(input).await {
             nervix_primitives::task::consume_budget().await;
             let key = batch.key.clone();
             let estimated_bytes = batch.estimated_bytes();
@@ -1193,6 +1228,7 @@ impl IngestorRouteTask {
                         batches: Vec::new(),
                         estimated_bytes: 0,
                         flush_timer,
+                        held: self.held.buffer(),
                     },
                 );
             }
@@ -1204,6 +1240,7 @@ impl IngestorRouteTask {
                 .estimated_bytes
                 .checked_add(estimated_bytes)
                 .assured("both counts estimate bytes of batches this node already holds");
+            pending.held.take(&mut batch);
             pending.batches.push(batch);
             let buffered_bytes = pending.estimated_bytes;
             self.quiesce.add_batch();
@@ -1488,6 +1525,10 @@ impl IngestorRouteRuntime {
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
+                held: super::held_batches::HeldBatchLine::of(
+                    runtime_handle.executor(),
+                    nervix_models::HeldMemoryHolder::Buffers,
+                ),
                 runtime_handle,
                 domain,
                 ingestor,
@@ -1863,7 +1904,12 @@ impl BranchExecutionRuntime {
             template,
             domain_clock,
         } = context;
-        let mut lanes = BranchDispatchLanes::default();
+        let mut lanes = BranchDispatchLanes::new(
+            runtime_handle
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+        );
         let admitted = inputs.into_iter().map(|batch| lanes.admit(batch)).collect();
         Self::enqueue_prepared_inputs(
             BranchExecutionDispatchContext {
@@ -2018,7 +2064,12 @@ impl BranchExecutionRuntime {
                 ModelName::from(&template.owner.node.identifier),
             );
             let mut checkpoint_requests_open = true;
-            let mut lanes = BranchDispatchLanes::default();
+            let mut lanes = BranchDispatchLanes::new(
+                runtime_handle
+                    .executor()
+                    .held_memory()
+                    .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+            );
 
             let ownership_freeze = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,

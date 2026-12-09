@@ -3,9 +3,10 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** Rendering the public identity, prerequisites, leader/timing drift, committed
-//!   live/departed node records (capacity claims, detected properties and tags) and effective
-//!   receive bounds as printable lines.
-//! - **Depends on.** The cluster gossip view and coherent public consensus observations.
+//!   live/departed node records (capacity claims, detected properties and tags), each live node's
+//!   held memory and effective receive bounds as printable lines.
+//! - **Depends on.** The cluster gossip view, coherent public consensus observations and the held
+//!   memory each live node reports when asked.
 //! - **Must not know.** Private keys, record publication or how two records are judged.
 
 #![cfg_attr(
@@ -22,7 +23,7 @@ use nervix_consensus::{ClusterIdentity, GossipNode, Observer};
 use nervix_execution::CpuSemaphore;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CudaProviderRegistration, Detected, GpuInventory,
-    NodeCapabilityRecord, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
+    NodeCapabilityRecord, NodeHeldMemory, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
     OnnxRuntimeDetection, PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _,
     timing_text,
 };
@@ -47,6 +48,13 @@ pub(in crate::application) async fn describe_cluster(
         None => None,
     };
     let committed = consensus.committed_node_observations();
+    let held = super::held_memory::held_memory_of(
+        nodes.keys().cloned(),
+        consensus.local_node_id(),
+        interconnect,
+        runtime,
+    )
+    .await;
     let description = ClusterDescription {
         identity: consensus.cluster_identity(),
         leader,
@@ -54,6 +62,7 @@ pub(in crate::application) async fn describe_cluster(
         nodes,
         losses: committed.losses,
         records: committed.records,
+        held,
     };
     let mut lines = description.lines();
     for (peer, record) in interconnect.peer_capability_records() {
@@ -129,6 +138,8 @@ struct ClusterDescription {
     nodes: BTreeMap<ClusterNodeName, GossipNode>,
     losses: BTreeMap<ClusterNodeName, NodeLoss>,
     records: BTreeMap<ClusterNodeName, CommittedNodeRecord>,
+    /// What each live node's graphs held when this description asked it.
+    held: BTreeMap<ClusterNodeName, NodeHeldMemory>,
 }
 
 impl ClusterDescription {
@@ -218,6 +229,11 @@ impl ClusterDescription {
         }
         lines.push(format!("  incarnation: {}", node.incarnation));
         lines.extend(self.losses.get(node_id).map(loss_line));
+        lines.extend(
+            self.held
+                .get(node_id)
+                .map(super::held_memory::held_memory_line),
+        );
         let committed = self.records.get(node_id);
         match committed {
             Some(committed) if committed.record.identity().incarnation() == node.incarnation => {
@@ -696,6 +712,7 @@ mod tests {
                 (name("node-2"), node("node-2", 8, Some(record(400)))),
                 (name("node-3"), node("node-3", 9, None)),
             ]),
+            held: BTreeMap::new(),
         };
         let lines = description.lines();
         assert_eq!(lines[0], "leader: node-1");
@@ -719,6 +736,7 @@ mod tests {
             leader: None,
             leader_record: None,
             nodes: BTreeMap::from([(name("node-1"), node("node-1", 1, Some(record(250))))]),
+            held: BTreeMap::new(),
         };
         let lines = description.lines();
         assert_eq!(lines[0], "leader: none");
@@ -741,6 +759,7 @@ mod tests {
                 (name("node-1"), node("node-1", 1, Some(record(250)))),
                 (name("node-2"), node("node-2", 2, Some(record(250)))),
             ]),
+            held: BTreeMap::new(),
         };
         assert_eq!(description.lines()[1], "timing drift: none");
     }
@@ -797,6 +816,7 @@ mod tests {
                 record("node-2", 2),
                 record("node-3", 3),
             ]),
+            held: BTreeMap::new(),
         };
         let lines = description.lines();
         let line_after = |header: &str| {
@@ -925,6 +945,7 @@ mod tests {
                 .into_iter()
                 .map(|claim| (claim.identity.node_id().clone(), committed(claim, 7, "")))
                 .collect(),
+            held: BTreeMap::new(),
         };
         let lines = description.lines();
         assert!(lines.contains(&capability_line(&first)));
@@ -1078,6 +1099,7 @@ mod tests {
                 (name("node-1"), committed(claim("node-1", 1), 3, "")),
                 (name("node-2"), gpu_node),
             ]),
+            held: BTreeMap::new(),
         };
         let lines = description.lines();
         let block = |node: &str| -> Vec<String> {

@@ -64,6 +64,14 @@ pub(crate) fn example() -> NodeInspection {
                     tags: NodeTags::from_assignments(["owner=Data Δ=Ops", "zone=eu"])
                         .assured("the fixture tags are distinct and printable"),
                 }),
+                held_memory: Some(NodeHeldMemory::Reported(HeldMemoryReport {
+                    total_bytes: u64::MAX,
+                    lines: HeldMemoryHolder::ALL
+                        .into_iter()
+                        .zip([0, 1, u64::MAX, 3, 4, 5, 6])
+                        .map(|(holder, bytes)| HeldMemoryLine { holder, bytes })
+                        .collect(),
+                })),
             },
             NodeInspectionRow {
                 name: name("node-2"),
@@ -73,6 +81,9 @@ pub(crate) fn example() -> NodeInspection {
                 terminating: true,
                 lost: None,
                 record: None,
+                held_memory: Some(NodeHeldMemory::Unavailable {
+                    reason: "the node left before it answered".to_string(),
+                }),
             },
             NodeInspectionRow {
                 name: name("node-3"),
@@ -86,6 +97,7 @@ pub(crate) fn example() -> NodeInspection {
                     term: 5,
                 }),
                 record: None,
+                held_memory: None,
             },
         ],
     }
@@ -120,6 +132,18 @@ fn node_inspection_formats_and_detection_states_keep_the_typed_result() {
         record.properties.onnx = OnnxRuntimeDetection::Undetected(reason);
         round_trip(example.clone(), "undetected".to_string());
     }
+    for &holder in NODE_HELD_MEMORY_HOLDERS {
+        example.nodes[0].held_memory = Some(NodeHeldMemory::Reported(HeldMemoryReport {
+            total_bytes: 0,
+            lines: vec![HeldMemoryLine { holder, bytes: 0 }],
+        }));
+        round_trip(example.clone(), "one kind of holder".to_string());
+    }
+    example.nodes[0].held_memory = Some(NodeHeldMemory::Reported(HeldMemoryReport {
+        total_bytes: 7,
+        lines: Vec::new(),
+    }));
+    round_trip(example.clone(), "a report without lines".to_string());
     for &cuda in NODE_CUDA_REGISTRATIONS {
         let record = example.nodes[0]
             .record
@@ -201,6 +225,11 @@ fn bolero_node_inspection_preserves_every_committed_and_observed_fact() {
             } else {
                 Some(arbitrary.node_loss())
             };
+            let held_memory = if flags & 64 == 0 {
+                None
+            } else {
+                Some(arbitrary.node_held_memory())
+            };
             nodes.push(NodeInspectionRow {
                 name: name(&format!("node-{index}")),
                 live: flags & 1 != 0,
@@ -209,6 +238,7 @@ fn bolero_node_inspection_preserves_every_committed_and_observed_fact() {
                 terminating: flags & 8 != 0,
                 lost,
                 record,
+                held_memory,
             });
         }
         round_trip(NodeInspection { nodes }, "node inspection".to_string());

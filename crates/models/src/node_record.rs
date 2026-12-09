@@ -913,6 +913,9 @@ pub struct NodeInspectionRow {
     /// The recorded verdict that the node's recorded run is lost, absent while it is not.
     pub lost: Option<crate::NodeLoss>,
     pub record: Option<NodeInspectionRecord>,
+    /// What the node's graphs held when the node that answered asked it, or why it has no figures.
+    /// Absent for a node that was not live, which nobody asks.
+    pub held_memory: Option<crate::NodeHeldMemory>,
 }
 
 /// The typed result of a node selector preview, in canonical node-name order.
