@@ -603,6 +603,8 @@ sessions and the node's control-plane cadences, the domain clock's authority ret
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
+It also covers the held memory observation: the `describe_held_memory` request and the report
+that answers it, a node's total and its line for each kind of holder.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -652,8 +654,9 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 `node` expression scope and the `SHOW NODES` statement in the archived vocabulary, an emitter
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
-failure is a misconfiguration and how long remains before it gives up its oldest retried unit.
-Peers must match it exactly.
+failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
+and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -783,13 +786,16 @@ replication slots. The bulk pool reserves two slots for resources, one for snaps
 other bulk work, which backup section fetches use. Commands and relay bodies use the shared capacity
 of their dedicated pools.
 
-A typed request of a reserved subquota has no node-wide count of its own: it waits for a stream
-slot of its subquota on its peer's connection, within its own deadline, and its bytes are charged to
-its class's memory budget as their size becomes known. Every peer brings its own connections, so a
-node's capacity for each subquota follows the peers it has. Requests of the shared subquota are also
-admitted against `--interconnect-incoming-queue-capacity`, 1,024 by default, separately for incoming
-and outgoing work across all peers; one that finds every place held is refused with a typed capacity
-outcome. Every admitted request is counted in flight by direction and subquota until it resolves.
+A typed request has no node-wide count that could refuse it, whatever its subquota. It waits for a
+stream slot of its class and subquota on its peer's connection, within its own deadline. A request
+of the shared subquota takes one of its class's shared slots. Its bytes are charged to its class's
+memory budget as their size becomes known. A request leases its stream before it encodes its payload
+and keeps it until its answer is decoded, so the slots bound the copies a request holds uncharged
+while an encoding or a decoding waits for room. Every peer brings its own connections, so a node's
+capacity for each subquota follows the peers it has, and a slow peer holds back only the requests
+sent to it. Nothing bounds how many callers wait for slots: each waiter holds only its own message,
+as a job waiting for a worker of the executor does. Every admitted request is counted in flight by
+direction and subquota until it resolves.
 
 These reserved slots mean that ordinary management traffic cannot consume the capacity required to
 resolve already-started relay work or determine whether a peer is healthy.
@@ -874,10 +880,8 @@ that must fit for independent operations to keep making progress.
 No stage of a request waits for room while it holds a charge of the same class. A typed request's
 caller gives the payload's charge back before the envelope's encoding copies the payload, and the
 answer envelope's charge back before the typed answer's decoding copies its payload. A request
-without a reserved kind holds a place of the incoming queue meanwhile, which bounds those copies.
-A request of a reserved kind holds no place, so it leases its stream before it encodes its payload
-and keeps the stream until its answer is decoded, and a peer connection's stream slots bound its
-copies. An encoding whose output outgrows its charge gives back what it holds and waits for the
+leases its stream before it encodes its payload and keeps the stream until its answer is decoded,
+so a peer connection's stream slots bound its copies. An encoding whose output outgrows its charge gives back what it holds and waits for the
 larger charge, holding nothing.
 
 Every request and answer body declares its length (`content-length`), and its receiver waits for
@@ -894,7 +898,7 @@ stream opens, and a budget or pool closed because the node stops answers 503; ne
 the input was malformed. A full class answers nothing, because every opening waits for its room.
 
 Stream slots are isolated per connection, and therefore per peer. Memory budgets and CPU wait
-queues are isolated per class, and they and the shared admission queue serve every peer of the node. A slow or stalled
+queues are isolated per class, and they serve every peer of the node. A slow or stalled
 peer therefore holds at most the stream slots of its own connections. Once it holds the 32 shared
 management streams of a connection, a further shared operation to that peer waits for a slot for
 as long as the peer lives, or until the deadline its caller named, while liveness, cancellation,
@@ -989,8 +993,11 @@ event (`RuntimeErrorEvent`) and a termination notice (`Terminate`). Each carries
 already established and nobody sends again, so a full class holds the frame back rather than losing
 it. The receiving node reads and decodes the frame under one charge, its body and the room its
 decoding takes, while it holds nothing else of the class, and the charge stays with the frame until
-the application takes it. The sender's reset ends the wait for room and the wait for a place alike
-and gives the charge back, so a frame waits no longer than the exchange that carries it.
+the application takes it. A frame that finds the application's incoming queue full waits for a
+place in it, and its stream holds the sender back meanwhile; the application drains that queue
+without waiting on the transport. Only a queue the application has closed refuses the frame. The
+sender's reset ends the wait for room and the wait for a place alike and gives the charge back, so
+a frame waits no longer than the exchange that carries it.
 
 The [stalled-peer simulation](./interconnect-simulation.md#stalled-peer-isolation) checks these
 bounds with exact values: a stalled peer and a healthy peer share one hub, and every observation of
@@ -1304,10 +1311,12 @@ alone repeats across restarts of a node, and the run is what keeps the registrat
 runs apart.
 
 The receiver returns every progress event and terminal outcome to the node the registration names,
-carrying the whole registration back with it. The sending node resolves an entry only when the
-registration names its current run. A receiver can still be resolving what an earlier run
-registered after that run ended: a record acknowledgement whose downstream work completes after the
-sending node restarted is the common case. Such an outcome is rejected and logged at `debug`. It
+carrying the whole registration back with it. At the sending node, a progress event and a terminal
+outcome each wait for a place in the application's incoming queue rather than being refused; a
+progress event's sender ends the wait by resetting its stream. The sending node resolves an entry
+only when the registration names its current run. A receiver can still be resolving what an earlier
+run registered after that run ended: a record acknowledgement whose downstream work completes after
+the sending node restarted is the common case. Such an outcome is rejected and logged at `debug`. It
 never resolves the admission or record acknowledgement the current run holds under the same number,
 so a success reported for an earlier run can never acknowledge a record, and so commit it at its
 ingestor, before its own delivery completed. The earlier run's entries ended with its process, and
@@ -1670,7 +1679,10 @@ Arrow batch reaches the receiver, reconnect to the same process or restart it, a
 reconciliation within this retention contract and an indeterminate result against a new process
 epoch. The three-node `relay_consumer_restart` Cucumber scenario restarts the node that runs a
 relay's consumer while the relay's owner holds a batch for it, and requires that batch and the
-batches of every other branch to arrive exactly once.
+batches of every other branch to arrive exactly once. A second scenario holds the restarted
+consumer's first health round, with the relay owner's node unknown to its gossip, until the
+consumer holds the owner's batch for admission, and requires that round to keep the owner's node
+live and the batch to arrive.
 
 Each attempt carries the channel and admission identities it was granted under. Once the receiver
 has delivered an attempt's terminal outcome, it retires that same attempt: it advances the channel
@@ -2306,8 +2318,10 @@ A replica catches the branch-keyed entities it replicates up in rounds, one repl
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
 A state synchronization request names one placement and the revision the replica holds of it. The
 owner answers through the actual state handle published when that placement was installed: with
-the newer checkpoint's revision, length and BLAKE3 digest, or with nothing when it is current.
-The owner reads storage only when it holds no live state for the placement.
+the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
+nothing when the replica is current. An owner stores a revision before it announces or offers it,
+so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
+carries its length and digest in its header, and one stored whole is at most one chunk.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
@@ -2316,13 +2330,23 @@ The replica opens a Snapshot-subquota bulk stream for the described revision; th
 holds. Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
 receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
-round trips rather than 640. Each side admits the whole captured or received allocation against
-`restore_metadata`, up to a 256 MiB checkpoint transfer bound. The replica checks the stream's
-declared length, received length and digest before the checkpoint can reach its assignment-fenced
-installation and stable-storage acknowledgement.
+round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
+the transfer. The owner reads the described revision from its state store one chunk at a time, or
+slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
+flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
+waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
+only once the last one has arrived and the stream's declared length, received length and digest
+all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
+or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
+Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
+reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
+nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
+than a checkpoint it would have to decode refuses to prepare the move, naming itself and both
+sizes, before anything commits.
 An ingestor layout handoff captures each preceding unit once. Later projection requests carry
 that frozen cut's descriptors; the source verifies their scope, revision, length and digest before
-describing the target slice. Receivers fetch the slice through the same bounded bulk path.
+describing the target slice. It stores each projected slice once, before describing it, and serves
+every fetch of that slice from its store. Receivers fetch the slice through the same bulk path.
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
@@ -2332,8 +2356,9 @@ connection before admitting any read, proposal or acknowledgement; runtime admis
 checks its live membership incarnation. The current local run is checked against its installed
 incarnation directly, including before membership is first published; remote runs use the
 membership publication. Candidate revisions belong to the offered body. Candidate
-and pending-seed bytes travel through the Snapshot bulk subquota under the existing transfer
-limit and memory admission. Instance zero selects and persists one canonical start before
+and pending-seed bytes travel through the Snapshot bulk subquota like any checkpoint: the proposer
+stores its candidate and the coordinator its pending seed before describing them, and each side
+holds one chunk at a time. Instance zero selects and persists one canonical start before
 answering another unit. A recipient persists and replicates its slice before acknowledging it.
 Pending seed descriptions carry the coordinator's conservative native revision and explicit-start
 generation. An unchanged slice remains readable across newer commits to the coordinator's own
@@ -2790,9 +2815,15 @@ run or a later one, and otherwise at the endpoint the membership records for it.
 committed record names is **present** to this node from its first answer until its probes have
 failed for the whole node-unavailability interval, or a later run of the node answered. A member
 whose recorded run is present is live to this node whatever gossip says of it: it keeps an outbound
-target and its connections like a discovered peer. Any other member discovery gives no target has
-one for the probe alone, so a member that answers again is found whether or not discovery finds it
-first. That target stays as it is, with its connections, through every health round, so a probe
+target and its connections like a discovered peer. A member whose recorded run this node has not
+probed yet is live to it too, until the first probe of that run ends. A node that has just started,
+or whose member has just recorded another run, has no evidence that the run is gone, and its first
+health round can come before gossip introduces every member. Leaving such a member out would end
+every exchange it has open with this node as if it had left the cluster: a relay batch this node
+already took from it would be cancelled, and its sender, told nothing, would wait for the batch's
+outcome until its admission bound. Any other member discovery gives no target, a member not probed
+yet included, has one for the probe alone, so a member that answers again is found whether or not
+discovery finds it first. That target stays as it is, with its connections, through every health round, so a probe
 never waits for a connection that is being replaced under it. While it is not connected it is
 dialled on the reconnect ladder, and at once when the node's own gossip reaches this one or when it
 becomes live again. A probe is the one exchange besides discovery's own that does not require its
@@ -3217,6 +3248,22 @@ key. Revision zero is a known baseline; absence means no progress was observed. 
 revision at each stage is the highest observed branch-local revision, not a common checkpoint.
 This request uses the ordinary bounded control-request transport and deadline. It neither requests
 publication nor changes replication progress or gossip.
+
+## Held Memory Observation
+
+`DESCRIBE CLUSTER` and `SHOW NODES` show every live node's held memory, the bytes its graphs hold
+with every shared buffer counted once and a line for each kind of holder. The node that answers the
+command reads its own figures from its executor and sends every other live node a
+`describe_held_memory` request at once, in the Commands class. The answer is the node's report as it
+read it on arrival: a total and its lines. Gossip never carries these figures. Like every typed
+request, it has no timer of its own: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
+`held-memory-wire` Bolero target checks the request and every answer through the production
+typed-request codec.
+
+The request and its report are part of the [wire contract](#wire-contract-and-payloads). A node of
+another wire contract is refused at join, so a cluster moves to this observation through a
+coordinated stop and start with every node on the same version, never a rolling restart.
 
 ## Cluster Parameter Observations
 

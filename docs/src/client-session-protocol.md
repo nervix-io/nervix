@@ -2337,7 +2337,7 @@ hold it, or a `RestoreUploadFailed` that refuses the stream itself and leaves no
 | `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | `SizeMismatch` | The chunks add up to more or fewer bytes than the start declared. |
 | `DigestMismatch` | The archive's bytes do not have the digest the start declared. |
-| `QuotaExceeded` | The archive is larger than one staged artifact may be, or the leader's staging area cannot hold it now. |
+| `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
 | `StagingFailed` | The leader could not write the archive to its staging area. |
 
 A command outcome that names another execution reference is a protocol violation, even when the
@@ -2826,6 +2826,16 @@ Counts, byte sizes, revisions, incarnations and terms use unsigned 64-bit intege
 
 The JSON projection names the verdict `lost`: `null`, or an object with `incarnation`, `since` as RFC
 3339 text in UTC with the fractional digits the instant needs, and `term`.
+
+A row of a live node carries its `held_memory`, which the answering node asked that node for when
+the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
+each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
+`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
+text only, when the node gave no figures. The total counts a buffer that batches share once; a line
+counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
+need not add up to the total. A row of a node that is not live carries none. The JSON projection
+names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
+`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and

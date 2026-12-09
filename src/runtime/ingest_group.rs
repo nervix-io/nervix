@@ -419,6 +419,42 @@ pub(super) struct PendingIngestGroup {
     pub(super) acks: Vec<AckSet>,
     /// One ingestion instant per accepted message.
     pub(super) ingested_at: Vec<Timestamp>,
+    /// What the group's record builder holds, in the node's line for ingest, for a group whose
+    /// collector reports to the node's held memory. The builder is the group's own, so its bytes
+    /// count in the total too, until `into_rows` turns them into a claimed batch.
+    held: Option<nervix_execution::HeldBytes>,
+}
+
+/// How an ingestor's collector reports its groups to the node's held memory, resolved when the
+/// collector opened.
+#[derive(Debug, Clone)]
+pub(super) struct IngestHeld {
+    line: nervix_execution::HeldLine,
+    pool: crate::runtime_schema::HeldArrowPool,
+}
+
+impl IngestHeld {
+    fn of(executor: &nervix_execution::Executor) -> Self {
+        Self {
+            line: executor
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Ingest),
+            pool: crate::runtime_schema::HeldArrowPool::of(executor),
+        }
+    }
+
+    /// Count a finished group's rows until the returned guard is dropped: their buffers in the
+    /// total through their claim, and what they carry in the line.
+    fn hold_rows(&self, rows: &IngestGroupRows) -> nervix_execution::HeldBytes {
+        rows.batch.claim(&self.pool);
+        rows.record_metadata.claim(&self.pool);
+        self.line.hold_shared(
+            rows.batch
+                .held_bytes()
+                .checked_add(rows.record_metadata.payload_bytes())
+                .assured("one group's rows in memory fit in u64"),
+        )
+    }
 }
 
 impl PendingIngestGroup {
@@ -431,7 +467,27 @@ impl PendingIngestGroup {
             metadata: None,
             acks: Vec::new(),
             ingested_at: Vec::new(),
+            held: None,
         }
+    }
+
+    /// The same group reporting its builder to `held`'s line.
+    fn held_in(mut self, held: Option<&IngestHeld>) -> Self {
+        self.held = held.map(|held| held.line.hold(0));
+        self.observe_held();
+        self
+    }
+
+    /// Report what the record builder holds now.
+    fn observe_held(&mut self) {
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        let bytes = match &mut self.records {
+            Some(records) => records.held_bytes(),
+            None => 0,
+        };
+        held.resize(bytes);
     }
 
     /// The group's record builder, opened for `codec`'s schema with the group's first message.
@@ -465,6 +521,7 @@ impl PendingIngestGroup {
         if decoded.is_err() {
             self.drop_empty_records();
         }
+        self.observe_held();
         decoded
     }
 
@@ -476,6 +533,7 @@ impl PendingIngestGroup {
         if appended.failed.is_some() {
             self.drop_empty_records();
         }
+        self.observe_held();
         appended
     }
 
@@ -490,6 +548,7 @@ impl PendingIngestGroup {
         if appended.is_err() {
             self.drop_empty_records();
         }
+        self.observe_held();
         appended
     }
 
@@ -516,6 +575,7 @@ impl PendingIngestGroup {
             records.abandon_rows_after(accepted);
         }
         self.drop_empty_records();
+        self.observe_held();
     }
 
     /// Accepts the rows decoded since the last acceptance, run by run in the order they were
@@ -762,6 +822,8 @@ pub(super) struct IngestRouteCollector {
     /// Whether local input construction was refused during this collector's lifetime. This stays
     /// distinct from downstream ACK failure, which can arrive concurrently with dispatch.
     input_refused: bool,
+    /// How this collector reports its groups to the node's held memory, when it does.
+    held: Option<IngestHeld>,
 }
 
 impl IngestRouteCollector {
@@ -787,7 +849,21 @@ impl IngestRouteCollector {
             routed: IndexMap::with_hasher(RandomState::default()),
             flush_at: None,
             input_refused: false,
+            held: None,
         }
+    }
+
+    /// The same collector, reporting its open group and the finished rows it routes to the
+    /// node's line for ingest on `executor`'s node.
+    pub(super) fn held_in(mut self, executor: &nervix_execution::Executor) -> Self {
+        let held = IngestHeld::of(executor);
+        let pending = std::mem::replace(
+            &mut self.pending,
+            PendingIngestGroup::new(self.projection.clone(), self.row_bound),
+        );
+        self.pending = pending.held_in(Some(&held));
+        self.held = Some(held);
+        self
     }
 
     pub(super) fn input_refused(&self) -> bool {
@@ -904,7 +980,8 @@ impl IngestRouteCollector {
         );
         let pending = std::mem::replace(
             &mut self.pending,
-            PendingIngestGroup::new(self.projection.clone(), self.row_bound),
+            PendingIngestGroup::new(self.projection.clone(), self.row_bound)
+                .held_in(self.held.as_ref()),
         );
         Ok(Some((context, pending.into_rows()?)))
     }
@@ -1607,6 +1684,8 @@ impl Runtime {
         mut rows: IngestGroupRows,
         collector: &mut IngestRouteCollector,
     ) -> error_stack::Result<(), IngestGroupError> {
+        // The finished rows are the ingest group's until they are routed.
+        let _rows_held = collector.held.as_ref().map(|held| held.hold_rows(&rows));
         let domain = &context.domain;
         let ingestor = &context.ingestor;
         let timestamp_source = context.timestamp_source.as_ref();
@@ -2282,7 +2361,8 @@ impl Runtime {
             row_count,
             metrics.clone(),
             self.inner.data_plane.ingest_group_idle_flush(),
-        );
+        )
+        .held_in(self.executor());
         let routing =
             collector
                 .routing_snapshot(self, domain)

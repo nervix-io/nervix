@@ -996,7 +996,7 @@ fn parses_describe_relay_statement() {
 }
 
 #[test]
-fn parses_describe_branch_statement() {
+fn parses_describe_parametrizer_statement() {
     let parsed = parse_statement("DESCRIBE PARAMETRIZER by_tenant;").expect("parse should succeed");
     assert_eq!(
         parsed,
@@ -1007,7 +1007,7 @@ fn parses_describe_branch_statement() {
 }
 
 #[test]
-fn describe_branch_suggests_only_a_branch_reference_after_its_keyword() {
+fn describe_parametrizer_suggests_only_a_parametrizer_reference_after_its_keyword() {
     let input = "DESCRIBE PARAMETRIZER ";
     let suggestions = suggest_statement(input, input.len());
     assert_eq!(suggestions, vec!["ref:parametrizer".to_string()]);

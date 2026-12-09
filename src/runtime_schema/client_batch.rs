@@ -347,7 +347,7 @@ impl RuntimeRecordBatch {
                 limit: decoded_limit,
             }));
         }
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 }
 

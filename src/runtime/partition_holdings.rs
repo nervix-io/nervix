@@ -20,8 +20,9 @@
     nervix::context(
         lifecycle,
         reason = "a unit publishes its holdings when it starts and whenever a key it holds \
-                  outside its partition is released, forgotten, expires or is claimed; no record \
-                  path reaches this registry"
+                  outside its partition is released, forgotten, expires or is claimed, and when a \
+                  key's first input parks or its parked input is released; no record path reaches \
+                  this registry"
     )
 )]
 
@@ -30,7 +31,7 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionRequest,
-    RemoteOperationFailure, RemoteOperationSubject, UnitPartitionHoldings,
+    RemoteOperationFailure, RemoteOperationSubject, UnitPartitionCounts, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
@@ -83,16 +84,28 @@ pub(super) struct UnitHoldings {
     pub(super) claimed: u64,
     /// The keys whose claim the unit has in flight: each still has its state in another unit.
     pub(super) claiming: u64,
+    /// The keys whose input the unit parks while it finds or claims them.
+    pub(super) waiting: u64,
 }
 
 impl UnitHoldings {
     /// The keys this unit's part of the transition still has to move: those it holds outside
     /// their partition and those it is claiming.
     fn pending(&self) -> u64 {
-        let held = u64::try_from(self.misplaced.len())
-            .assured("a unit holds fewer keys than its address space has bytes");
-        held.checked_add(self.claiming)
+        self.counts()
+            .pending()
             .assured("a unit holds and claims fewer than 2^64 keys at once")
+    }
+
+    /// How far the unit has come with its part of the transition.
+    fn counts(&self) -> UnitPartitionCounts {
+        UnitPartitionCounts {
+            held: u64::try_from(self.misplaced.len())
+                .assured("a unit holds fewer keys than its address space has bytes"),
+            claiming: self.claiming,
+            waiting: self.waiting,
+            claimed: self.claimed,
+        }
     }
 }
 
@@ -149,8 +162,7 @@ impl PartitionHoldingsRegistry {
             answered.push(UnitPartitionHoldings {
                 entity: unit.entity.node.clone(),
                 unit: unit.unit,
-                pending: holdings.pending(),
-                claimed: holdings.claimed,
+                counts: holdings.counts(),
             });
         }
         answered
@@ -350,6 +362,7 @@ impl HoldingsTracker {
                 misplaced: misplaced.clone(),
                 claimed: 0,
                 claiming: 0,
+                waiting: 0,
             },
         );
         Self {
@@ -409,16 +422,20 @@ impl HoldingsTracker {
         !gone.is_empty()
     }
 
-    /// Publishes the unit's holdings with `claiming` claims in flight.
-    pub(super) fn publish(&self, claiming: usize) {
+    /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
+    /// it parks.
+    pub(super) fn publish(&self, claiming: usize, waiting: usize) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
+        let waiting =
+            u64::try_from(waiting).assured("a unit parks fewer keys at once than it can address");
         self.publication.publish(UnitHoldings {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
             misplaced: self.misplaced.clone(),
             claimed: self.claimed,
             claiming,
+            waiting,
         });
     }
 }

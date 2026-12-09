@@ -1238,9 +1238,6 @@ impl RestoredMaterializedSnapshot {
             RelayContainerSource::Sealed(source) => {
                 Self::open_sealed_relay(executor, schema, source).await?
             }
-            RelayContainerSource::Transferred(container) => {
-                Self::open_transferred_relay(executor, schema, container).await?
-            }
             RelayContainerSource::Received {
                 sealed,
                 layout,
@@ -1296,46 +1293,6 @@ impl RestoredMaterializedSnapshot {
             .change_context(MaterializedSnapshotError::Admission)?;
         let container = AdmittedContainer {
             sealed,
-            scratch,
-            share,
-            sections: opening.sections,
-        };
-        Self::open_admitted_relay(executor, schema, container).await
-    }
-
-    /// Opens a relay container another node transferred here, whole in memory and charged to no
-    /// class yet.
-    ///
-    /// The container declares in place exactly what its opened rows keep. The opening takes that
-    /// as one state-read share while it holds nothing, and then the container with its decoders'
-    /// scratch as one bulk charge, so it holds nothing of the bulk class while it waits for
-    /// state-read room, and no decoder waits for bulk room behind the container it reads. Both waits
-    /// end once their room frees. A container whose frames are not a sealed snapshot's is refused
-    /// before it charges anything.
-    async fn open_transferred_relay(
-        executor: &Executor,
-        schema: &StdArc<ArrowSchema>,
-        container: Vec<u8>,
-    ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let opening =
-            ContainerOpening::of_container(executor, schema, &container, RestoredRows::Relay)?;
-        let length: u64 = container.len().arch_into();
-        let working = length
-            .checked_add(opening.scratch)
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-        let share = executor
-            .reserve(MemoryClass::StateRead, opening.kept()?)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let working = executor
-            .reserve(MemoryClass::Bulk, working)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let (charge, scratch) = working
-            .split(length)
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let container = AdmittedContainer {
-            sealed: ChargedBytes::from_owned(container, charge),
             scratch,
             share,
             sections: opening.sections,
@@ -1597,8 +1554,8 @@ impl RestoredMaterializedSnapshot {
         }))
     }
 
-    /// The share a first attempt takes: exactly what a container in memory declares its sections
-    /// keep, or what the size of a container read from storage suggests, within the class.
+    /// The share a first attempt takes, within the class. For a container in memory its section
+    /// lengths give a bound. For a container read from storage its size gives a first estimate.
     fn first_share(
         executor: &Executor,
         cursor: &SealedSource<'_>,
@@ -1608,9 +1565,9 @@ impl RestoredMaterializedSnapshot {
     ) -> Result<u64, Report<MaterializedSnapshotError>> {
         let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
         let share = match cursor.scanned_retained_bytes(header.groups, schema)? {
-            // A container in memory declares exactly what its sections keep at most, so its open
-            // takes exactly that share and never runs again. A total past `u64` is past the class
-            // too, so it takes the whole class.
+            // A container in memory gives a bound from its sections' lengths, so its open can
+            // take that share at once. A total past `u64` is past the class too, so it takes the
+            // whole class.
             Some(sections) => match metadata_bytes.checked_add(sections) {
                 Some(total) => total.min(capacity),
                 None => capacity,
@@ -1726,8 +1683,8 @@ enum ShareSource {
     Provided(ProvidedShare),
 }
 
-/// A state-read share admitted for a container whose sections keep exactly `sections` bytes once
-/// decoded.
+/// A state-read share admitted for a container whose section lengths give a bound of `sections`
+/// bytes for the keys and columns it keeps once decoded.
 struct ProvidedShare {
     share: Reservation,
     sections: u64,
@@ -1761,8 +1718,8 @@ impl ShareSource {
                 RetainedShare::reserve(executor, share.max(metadata_bytes)).await
             }
             Self::Provided(ProvidedShare { share, sections }) => {
-                // A container opened within memory admitted for its declared layout has exactly
-                // that layout: what its sections keep is what the admission counted for them.
+                // The charge from the actual section lengths must match the charge admitted for
+                // those sections.
                 if cursor.scanned_retained_bytes(header.groups, schema)? != Some(sections) {
                     return Err(MaterializedSnapshotError::decoding(
                         "the container differs from its declared layout",
@@ -1924,8 +1881,8 @@ struct AdmittedContainer {
     sealed: ChargedBytes,
     /// The bulk memory its decoders draw from, one section at a time.
     scratch: Reservation,
-    /// What the opened rows draw the charges they keep from, admitted for sections that keep
-    /// exactly `sections` bytes once decoded.
+    /// What the opened rows draw their charges from, admitted with `sections` as the bound on the
+    /// decoded keys and columns.
     share: Reservation,
     sections: u64,
 }
@@ -1934,9 +1891,6 @@ struct AdmittedContainer {
 pub(in crate::runtime) enum RelayContainerSource<'a> {
     /// A sealed container this node holds, opened under a state-read share the opening waits for.
     Sealed(SealedSource<'a>),
-    /// A container another node transferred, whole in memory and charged to no class yet: the
-    /// opening charges it.
-    Transferred(Vec<u8>),
     /// A container another node sent, opened within `memory`, which its reader admitted by the
     /// container's declared `layout` before receiving it.
     Received {
@@ -2047,7 +2001,7 @@ impl<'a> SealedSource<'a> {
     /// Open an already resident snapshot one bounded section at a time, charging each copied
     /// section only while its decoder reads it. A persisted window container can exceed the bulk
     /// budget without holding the whole container under that budget during restore.
-    fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
+    pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,
             offset: 0,

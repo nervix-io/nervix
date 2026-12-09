@@ -44,6 +44,7 @@ fn holdings(claimed: u64) -> UnitHoldings {
         misplaced: MisplacedKeys::new(),
         claimed,
         claiming: 0,
+        waiting: 0,
     }
 }
 

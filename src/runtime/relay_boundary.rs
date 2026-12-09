@@ -744,8 +744,16 @@ pub(super) struct RelayRuntimeFanIn {
     pub(super) receiver: RelayRuntimeConsumerReceiver,
 }
 
+/// Held memory that no node shows, for a relay a test builds on its own.
+#[cfg(test)]
+pub(super) fn test_held_memory() -> nervix_execution::HeldMemory {
+    nervix_execution::HeldMemory::new()
+}
+
 impl RelayConsumerFanout {
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+    /// A relay's fan-out of `capacity` owner places, whose content counts in `held`, the node's
+    /// held memory.
+    pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         let dispatch_capacity = NonZeroUsize::MIN;
         Self {
             dispatch_gate: Arc::new(RelayDispatchGate::new()),
@@ -756,7 +764,7 @@ impl RelayConsumerFanout {
             owner_buffers: ArcSwap::from_pointee(RelayOwnerBuffers::default()),
             owner_capacity: AtomicUsize::new(capacity.get()),
             transit: Arc::new(RelayTransit::default()),
-            held_messages: Arc::new(RelayHeldMessages::new()),
+            held_messages: Arc::new(RelayHeldMessages::new(held)),
             subscriptions: RelaySubscriptions::new(),
             attached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
             detached_runtime_consumers: RelayBroadcast::with_capacity(dispatch_capacity),
@@ -1067,9 +1075,9 @@ impl RelayConsumerFanout {
 }
 
 impl BranchCollapseNode {
-    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+    pub(super) fn new(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
         Self {
-            fanout: RelayConsumerFanout::with_capacity(capacity),
+            fanout: RelayConsumerFanout::new(capacity, held),
         }
     }
 
@@ -1158,12 +1166,19 @@ impl RelayBoundaryFanout {
         }
         Some(self.consumers().unit_audiences(unit).dispatch_gate.clone())
     }
-    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::Direct(Arc::new(RelayConsumerFanout::with_capacity(capacity)))
+    /// A relay's fan-out that delivers each batch as its producer sent it, its content counting in
+    /// `held`, the node's held memory.
+    pub(super) fn direct(capacity: NonZeroUsize, held: &nervix_execution::HeldMemory) -> Self {
+        Self::Direct(Arc::new(RelayConsumerFanout::new(capacity, held)))
     }
 
-    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
-        Self::BranchCollapse(Arc::new(BranchCollapseNode::with_capacity(capacity)))
+    /// A relay's fan-out that collapses its branches, its content counting in `held`, the node's
+    /// held memory.
+    pub(super) fn branch_collapse(
+        capacity: NonZeroUsize,
+        held: &nervix_execution::HeldMemory,
+    ) -> Self {
+        Self::BranchCollapse(Arc::new(BranchCollapseNode::new(capacity, held)))
     }
 
     pub(super) fn uses_branch_collapse(&self) -> bool {
@@ -1765,12 +1780,16 @@ impl RelayBoundaryServices {
         batch: &RelayRecordBatch,
         unit: Unit,
     ) -> RelayDispatchResult {
+        // Counted from the first time the batch finds no room until the relay takes it or the
+        // attempt ends.
+        let mut waiting = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             let full = match self.admit_owner_batch_without_waiting(batch, unit).await {
                 OwnerBatchAdmission::Done(result) => return result,
                 OwnerBatchAdmission::Full(buffer) => buffer,
             };
+            waiting.get_or_insert_with(|| self.fanout.held_messages().wait_for_room(batch));
             // The gates are left: the room this batch waits for is freed by an owner that may be
             // waiting for a swap holding those gates.
             full.batches.publication().wait_for_room().await;
@@ -1805,10 +1824,15 @@ impl RelayBoundaryServices {
         let admission = RelayOwnerAdmission::new(self.transit_for_unit(unit).clone());
         // The batch's acknowledgement share is built only once the buffer has room for it, so a
         // batch that finds the buffer full leaves no share behind.
+        // Claimed and measured before the buffer is entered, so the entry is built without either.
+        let held_messages = self.fanout.held_messages();
+        held_messages.claim_borrowed(batch);
+        let held_bytes = batch.held_bytes();
         match buffer.batches.publication().try_broadcast_with(|| {
             let mut held = batch.attached();
+            held.claimed = true;
             held.relay_hold =
-                RelayHeldMessages::admit_local(self.fanout.held_messages(), batch.message_count());
+                RelayHeldMessages::admit_local(held_messages, held.message_count(), held_bytes);
             held
         }) {
             Ok(_departures) => {}

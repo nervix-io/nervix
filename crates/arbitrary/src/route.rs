@@ -252,7 +252,7 @@ impl Arbitrary<'_> {
     }
 
     /// A node-wide parametrization: a named parametrizer, or none.
-    pub fn branch_selection(&mut self) -> NodeParametrization {
+    pub fn node_parametrization(&mut self) -> NodeParametrization {
         if self.entropy.flag() {
             NodeParametrization::parametrized_by(self.name())
         } else {

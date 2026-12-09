@@ -4,12 +4,14 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** The interconnect handler for partition-transition requests, the gathering of a
-//!   parametrizer's holdings from every node owning a unit of its keyed entities, `DESCRIBE PARAMETRIZER`, and
-//!   the leader's retirement of a transition whose holdings are all empty.
+//! - **Owns.** The interconnect handler for partition-transition requests, the gathering of each
+//!   unit's move counts from every node owning a unit of a parametrizer's keyed entities,
+//!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition whose
+//!   holdings are all empty.
 //! - **Depends on.** The committed schedule and its partition epochs, the interconnect, the
 //!   runtime's published holdings and claim answers, and consensus's automatic schedule commit.
-//! - **Must not know.** How a unit parks input, moves state or decides which keys it holds.
+//! - **Must not know.** How a unit parks input, moves state or decides which keys it holds, and
+//!   the keys themselves: the control plane reports a transition's progress by counts only.
 
 #![cfg_attr(
     nervix_lint,
@@ -19,17 +21,19 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::TransactionState;
 use nervix_interconnect::{
     PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse,
+    UnitPartitionCounts, UnitPartitionHoldings,
 };
 use nervix_models::{
     ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName, NodeRef, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, ScheduledDomain, Unit,
+    ParametrizerName, PartitionEpochNumber, ScheduledDomain, StateInspectionRejection, Unit,
 };
 use tracing::{debug, info, warn};
 
@@ -65,6 +69,203 @@ pub(in crate::application) struct TransitionHoldings {
     pub(in crate::application) claimed: u64,
 }
 
+/// What one unit of a parametrizer's keyed entities answered about its part of the transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::application) struct UnitTransitionMoves {
+    pub(in crate::application) unit: NodeUnitRef,
+    /// The node the committed schedule runs the unit on, absent while no node runs it.
+    pub(in crate::application) owner: Option<ClusterNodeName>,
+    /// The unit's counts, or why they could not be read.
+    pub(in crate::application) counts: Result<UnitPartitionCounts, StateInspectionRejection>,
+}
+
+/// What every unit of a parametrizer's keyed entities answered, in entity and unit order, and the
+/// first failure behind a unit whose counts could not be read.
+#[derive(Debug)]
+pub(in crate::application) struct TransitionMoves {
+    pub(in crate::application) units: Vec<UnitTransitionMoves>,
+    failure: Option<Report<TransitionHoldingsError>>,
+}
+
+impl TransitionMoves {
+    /// The holdings of every unit summed, or the refusal of the first unit that did not answer.
+    fn totals(&self) -> Result<TransitionHoldings, StateInspectionRejection> {
+        let mut sum = TransitionHoldings::default();
+        for unit in &self.units {
+            let counts = unit.counts?;
+            let pending = counts
+                .pending()
+                .assured("a unit holds and claims fewer than 2^64 keys at once");
+            sum.pending = sum
+                .pending
+                .checked_add(pending)
+                .assured("a parametrizer's units hold fewer than 2^64 keys in all");
+            sum.claimed = sum
+                .claimed
+                .checked_add(counts.claimed)
+                .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
+        }
+        Ok(sum)
+    }
+
+    /// The holdings of every unit summed, which only counts once every unit answered.
+    fn complete(self) -> error_stack::Result<TransitionHoldings, TransitionHoldingsError> {
+        if let Some(failure) = self.failure {
+            return Err(failure);
+        }
+        let totals = self
+            .totals()
+            .verified("without a failure every unit answered its counts");
+        Ok(totals)
+    }
+
+    /// The lines `DESCRIBE PARAMETRIZER` reports how far the transition has come with: the totals,
+    /// then one line for each unit with its owner and its counts. Counts only, never a key.
+    fn describe_lines(&self) -> Vec<String> {
+        let totals = match self.totals() {
+            Ok(totals) => [
+                format!("keys pending: {}", totals.pending),
+                format!("keys claimed: {}", totals.claimed),
+            ],
+            Err(reason) => [
+                format!("keys pending: unavailable ({})", reason.as_ref()),
+                format!("keys claimed: unavailable ({})", reason.as_ref()),
+            ],
+        };
+        let mut lines = Vec::from(totals);
+        lines.reserve(self.units.len());
+        for unit in &self.units {
+            let owner = super::describe_output::placement_owner(unit.owner.as_ref());
+            let label = format!(
+                "{} {}{}: owner={owner}",
+                unit.unit.node.kind.as_ref(),
+                unit.unit.node.identifier.as_str(),
+                unit.unit.unit.label_suffix(),
+            );
+            let line = match unit.counts {
+                Ok(counts) => format!(
+                    "{label} held={} claiming={} waiting={} claimed={}",
+                    counts.held, counts.claiming, counts.waiting, counts.claimed
+                ),
+                Err(reason) => format!("{label} unavailable ({})", reason.as_ref()),
+            };
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+/// What one owner node answered for the units it runs.
+struct OwnerAnswer {
+    owner: ClusterNodeName,
+    answered: error_stack::Result<Vec<UnitPartitionHoldings>, TransitionHoldingsError>,
+}
+
+/// One unit while its owner's answer is gathered.
+struct GatheredUnit {
+    owner: Option<ClusterNodeName>,
+    counts: Option<Result<UnitPartitionCounts, StateInspectionRejection>>,
+}
+
+/// The counts of a transition's units while their owners answer: which owners to ask, and how
+/// each answer, or its failure, becomes every unit's counts or typed refusal.
+struct MovesGathering {
+    units: BTreeMap<NodeUnitRef, GatheredUnit>,
+    failure: Option<Report<TransitionHoldingsError>>,
+}
+
+impl MovesGathering {
+    /// Starts from every unit with the node that owns it, if any. A unit no node owns is refused
+    /// as `owner_unavailable` at once.
+    fn new(placed: impl IntoIterator<Item = (NodeUnitRef, Option<ClusterNodeName>)>) -> Self {
+        let mut gathering = Self {
+            units: BTreeMap::new(),
+            failure: None,
+        };
+        for (unit, owner) in placed {
+            let counts = match &owner {
+                Some(_) => None,
+                None => {
+                    gathering.failure.get_or_insert_with(|| {
+                        Report::new(TransitionHoldingsError::Unowned {
+                            entity: unit.node.clone(),
+                            unit: unit.unit,
+                        })
+                    });
+                    Some(Err(StateInspectionRejection::OwnerUnavailable))
+                }
+            };
+            gathering.units.insert(unit, GatheredUnit { owner, counts });
+        }
+        gathering
+    }
+
+    /// The nodes to ask, each once.
+    fn owners(&self) -> BTreeSet<ClusterNodeName> {
+        let mut owners = BTreeSet::new();
+        for gathered in self.units.values() {
+            if let Some(owner) = &gathered.owner {
+                owners.insert(owner.clone());
+            }
+        }
+        owners
+    }
+
+    /// Takes `owner`'s answer. Counts of a unit it does not own are ignored; a failed answer
+    /// refuses every unit it owns as `owner_unavailable`.
+    fn answer(&mut self, answer: OwnerAnswer) {
+        let OwnerAnswer { owner, answered } = answer;
+        match answered {
+            Ok(holdings) => {
+                for holdings in holdings {
+                    let unit = NodeUnitRef::new(holdings.entity, holdings.unit);
+                    if let Some(gathered) = self.units.get_mut(&unit)
+                        && gathered.owner.as_ref() == Some(&owner)
+                    {
+                        gathered.counts = Some(Ok(holdings.counts));
+                    }
+                }
+            }
+            Err(error) => {
+                for gathered in self.units.values_mut() {
+                    if gathered.owner.as_ref() == Some(&owner) {
+                        gathered.counts = Some(Err(StateInspectionRejection::OwnerUnavailable));
+                    }
+                }
+                self.failure.get_or_insert(error);
+            }
+        }
+    }
+
+    /// Every unit with its counts or refusal. A unit its owner answered without is refused as
+    /// `not_ready`: it has published nothing for `epoch` yet.
+    fn finish(self, epoch: PartitionEpochNumber) -> TransitionMoves {
+        let mut failure = self.failure;
+        let mut units = Vec::with_capacity(self.units.len());
+        for (unit, gathered) in self.units {
+            let counts = match gathered.counts {
+                Some(counts) => counts,
+                None => {
+                    failure.get_or_insert_with(|| {
+                        Report::new(TransitionHoldingsError::Unpublished {
+                            entity: unit.node.clone(),
+                            unit: unit.unit,
+                            epoch,
+                        })
+                    });
+                    Err(StateInspectionRejection::NotReady)
+                }
+            };
+            units.push(UnitTransitionMoves {
+                unit,
+                owner: gathered.owner,
+                counts,
+            });
+        }
+        TransitionMoves { units, failure }
+    }
+}
+
 impl SessionServiceImpl {
     /// Every unit of the entities of `scheduled` that keep state per key for `parametrizer`.
     fn keyed_units(
@@ -85,99 +286,103 @@ impl SessionServiceImpl {
         units
     }
 
-    /// Reads the holdings of every unit of `parametrizer`'s keyed entities in `scheduled`, from the
-    /// node owning each, and sums them. Every unit must answer for the sum to count.
+    /// The holdings of every unit of `parametrizer`'s keyed entities in `scheduled`, from the node
+    /// owning each, and summed. Every unit must answer for the sum to count.
     pub(in crate::application) async fn transition_holdings(
         &self,
         scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<TransitionHoldings, TransitionHoldingsError> {
-        let mut expected = Self::keyed_units(scheduled, parametrizer);
-        let mut owners = BTreeSet::new();
-        for unit in &expected {
+        self.transition_moves(scheduled, parametrizer, epoch)
+            .await
+            .complete()
+    }
+
+    /// Asks the node owning each unit of `parametrizer`'s keyed entities in `scheduled` for the
+    /// unit's counts in `epoch`, every node at once. A node that does not answer, or a unit no node runs or that has
+    /// published nothing yet, leaves its units without counts and the others still answer.
+    pub(in crate::application) async fn transition_moves(
+        &self,
+        scheduled: &ScheduledDomain,
+        parametrizer: &ParametrizerName,
+        epoch: PartitionEpochNumber,
+    ) -> TransitionMoves {
+        let mut placed = Vec::new();
+        for unit in Self::keyed_units(scheduled, parametrizer) {
             let owner = scheduled
                 .placement
-                .unit(unit)
+                .unit(&unit)
                 .and_then(|placed| placed.primary_node.clone());
-            let Some(owner) = owner else {
-                return Err(Report::new(TransitionHoldingsError::Unowned {
-                    entity: unit.node.clone(),
-                    unit: unit.unit,
-                }));
-            };
-            owners.insert(owner);
+            placed.push((unit, owner));
         }
+        let mut gathering = MovesGathering::new(placed);
         let local = self.inner.consensus.local_node_id().clone();
-        let mut answered = Vec::new();
-        for owner in owners {
-            nervix_primitives::task::consume_budget().await;
-            if owner == local {
-                answered.extend(self.inner.runtime.partition_transition_holdings(
-                    scheduled.domain(),
-                    parametrizer,
-                    epoch,
-                ));
-                continue;
-            }
-            let response = self
-                .inner
-                .interconnect
-                .request(
-                    &owner,
-                    PartitionTransitionRequest::Holdings {
-                        domain: scheduled.domain().clone(),
-                        parametrizer: parametrizer.clone(),
+        // Every owner is asked at once and none has a time limit: an owner that stays alive is
+        // waited for, and one failure detection judges gone answers as unavailable.
+        let mut asked = FuturesUnordered::new();
+        for owner in gathering.owners() {
+            let local = &local;
+            asked.push(async move {
+                let answered = if &owner == local {
+                    Ok(self.inner.runtime.partition_transition_holdings(
+                        scheduled.domain(),
+                        parametrizer,
                         epoch,
-                    },
-                )
-                .await
-                .change_context_lazy(|| TransitionHoldingsError::Unanswered {
-                    node: owner.clone(),
+                    ))
+                } else {
+                    self.owner_transition_holdings(&owner, scheduled.domain(), parametrizer, epoch)
+                        .await
+                };
+                OwnerAnswer { owner, answered }
+            });
+        }
+        while let Some(answer) = asked.next().await {
+            nervix_primitives::task::consume_budget().await;
+            gathering.answer(answer);
+        }
+        gathering.finish(epoch)
+    }
+
+    /// The holdings every unit of `parametrizer`'s keyed entities that `owner` runs publishes in
+    /// `epoch`, as `owner` answers them.
+    async fn owner_transition_holdings(
+        &self,
+        owner: &ClusterNodeName,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        epoch: PartitionEpochNumber,
+    ) -> error_stack::Result<Vec<UnitPartitionHoldings>, TransitionHoldingsError> {
+        let unanswered = || TransitionHoldingsError::Unanswered {
+            node: owner.clone(),
+            parametrizer: parametrizer.clone(),
+        };
+        let response = self
+            .inner
+            .interconnect
+            .request(
+                owner,
+                PartitionTransitionRequest::Holdings {
+                    domain: domain.clone(),
                     parametrizer: parametrizer.clone(),
-                })?;
-            match response.result {
-                Ok(PartitionTransitionAnswer::Holdings(holdings)) => answered.extend(holdings),
-                Ok(_) | Err(_) => {
-                    return Err(Report::new(TransitionHoldingsError::Unanswered {
-                        node: owner,
-                        parametrizer: parametrizer.clone(),
-                    }));
-                }
-            }
+                    epoch,
+                },
+            )
+            .await
+            .change_context_lazy(unanswered)?;
+        match response.result {
+            Ok(PartitionTransitionAnswer::Holdings(holdings)) => Ok(holdings),
+            Ok(_) | Err(_) => Err(Report::new(unanswered())),
         }
-        let mut sum = TransitionHoldings::default();
-        for holdings in answered {
-            let unit = NodeUnitRef::new(holdings.entity.clone(), holdings.unit);
-            if !expected.remove(&unit) {
-                continue;
-            }
-            sum.pending = sum
-                .pending
-                .checked_add(holdings.pending)
-                .assured("a parametrizer's units hold fewer than 2^64 keys in all");
-            sum.claimed = sum
-                .claimed
-                .checked_add(holdings.claimed)
-                .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
-        }
-        if let Some(unit) = expected.into_iter().next() {
-            return Err(Report::new(TransitionHoldingsError::Unpublished {
-                entity: unit.node,
-                unit: unit.unit,
-                epoch,
-            }));
-        }
-        Ok(sum)
     }
 }
 
 impl SessionServiceImpl {
-    /// `DESCRIBE PARAMETRIZER`: the parametrizer's declaration, the partition epoch it executes in and, while
-    /// keys placed under its previous count may lie outside their partition, that count and how
-    /// far moving them has come. Its last line holds the parametrizer's labels, as every Model
-    /// description shows its entity's.
-    pub(in crate::application) async fn describe_branch(
+    /// `DESCRIBE PARAMETRIZER`: the parametrizer's declaration, the partition epoch it executes in
+    /// and, while keys placed under its previous count may lie outside their partition, that count
+    /// and how far moving them has come. Its last line holds the parametrizer's labels, as every
+    /// Model description shows its entity's.
+    pub(in crate::application) async fn describe_parametrizer(
         &self,
         domain: &DomainName,
         describe: DescribeParametrizer,
@@ -253,18 +458,18 @@ impl SessionServiceImpl {
                         "previous partitions: {}",
                         transition.previous.count()
                     ));
-                    match self
-                        .transition_holdings(scheduled, &describe.parametrizer, epoch)
-                        .await
-                    {
-                        Ok(holdings) => {
-                            lines.push(format!("keys pending: {}", holdings.pending));
-                            lines.push(format!("keys claimed: {}", holdings.claimed));
-                        }
-                        Err(error) => {
-                            lines.push(format!("keys pending: unavailable ({error:#})"));
-                        }
+                    let moves = self
+                        .transition_moves(scheduled, &describe.parametrizer, epoch)
+                        .await;
+                    if let Some(failure) = &moves.failure {
+                        debug!(
+                            domain = domain.as_str(),
+                            parametrizer = describe.parametrizer.as_str(),
+                            error = %format_args!("{failure:#}"),
+                            "a partition transition's progress is not known for every unit"
+                        );
                     }
+                    lines.extend(moves.describe_lines());
                 }
             }
         }
@@ -401,5 +606,279 @@ impl SessionServiceImpl {
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use nervix_models::{ModelKind, ModelName};
+
+    use super::*;
+
+    fn moves(
+        kind: ModelKind,
+        name: &str,
+        partition: u32,
+        owner: Option<&str>,
+        counts: Result<UnitPartitionCounts, StateInspectionRejection>,
+    ) -> UnitTransitionMoves {
+        let identifier = ModelName::parse(name).assured("the fixture name is valid");
+        let owner = owner
+            .map(|owner| ClusterNodeName::parse(owner).assured("the fixture node name is valid"));
+        UnitTransitionMoves {
+            unit: NodeUnitRef::new(NodeRef::new(kind, identifier), Unit::partition(partition)),
+            owner,
+            counts,
+        }
+    }
+
+    fn counts(held: u64, claiming: u64, waiting: u64, claimed: u64) -> UnitPartitionCounts {
+        UnitPartitionCounts {
+            held,
+            claiming,
+            waiting,
+            claimed,
+        }
+    }
+
+    #[test]
+    fn a_transition_reports_its_totals_and_every_units_counts_with_its_owner() {
+        let report = TransitionMoves {
+            units: vec![
+                moves(
+                    ModelKind::Deduplicator,
+                    "seen",
+                    1,
+                    Some("node-2"),
+                    Ok(counts(2, 0, 0, 1)),
+                ),
+                moves(
+                    ModelKind::Deduplicator,
+                    "seen",
+                    5,
+                    Some("node-3"),
+                    Ok(counts(0, 1, 1, 4)),
+                ),
+                moves(
+                    ModelKind::Relay,
+                    "profiles",
+                    2,
+                    Some("node-1"),
+                    Ok(counts(0, 0, 0, 5)),
+                ),
+            ],
+            failure: None,
+        };
+        assert_eq!(
+            report.describe_lines(),
+            vec![
+                "keys pending: 3",
+                "keys claimed: 10",
+                "deduplicator seen partition 1: owner=node-2 held=2 claiming=0 waiting=0 claimed=1",
+                "deduplicator seen partition 5: owner=node-3 held=0 claiming=1 waiting=1 claimed=4",
+                "relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5",
+            ]
+        );
+        assert_eq!(
+            report.complete().assured("every unit answered"),
+            TransitionHoldings {
+                pending: 3,
+                claimed: 10
+            }
+        );
+    }
+
+    #[test]
+    fn a_unit_that_cannot_answer_reports_its_refusal_and_the_totals_are_unavailable() {
+        let report = TransitionMoves {
+            units: vec![
+                moves(
+                    ModelKind::WindowProcessor,
+                    "recent",
+                    0,
+                    Some("node-1"),
+                    Ok(counts(1, 0, 0, 0)),
+                ),
+                moves(
+                    ModelKind::WindowProcessor,
+                    "recent",
+                    1,
+                    None,
+                    Err(StateInspectionRejection::OwnerUnavailable),
+                ),
+                moves(
+                    ModelKind::WindowProcessor,
+                    "recent",
+                    2,
+                    Some("node-2"),
+                    Err(StateInspectionRejection::NotReady),
+                ),
+            ],
+            failure: Some(Report::new(TransitionHoldingsError::Unowned {
+                entity: NodeRef::new(
+                    ModelKind::WindowProcessor,
+                    ModelName::parse("recent").assured("the fixture name is valid"),
+                ),
+                unit: Unit::partition(1),
+            })),
+        };
+        assert_eq!(
+            report.describe_lines(),
+            vec![
+                "keys pending: unavailable (owner_unavailable)",
+                "keys claimed: unavailable (owner_unavailable)",
+                "window_processor recent partition 0: owner=node-1 held=1 claiming=0 waiting=0 \
+                 claimed=0",
+                "window_processor recent partition 1: owner=- unavailable (owner_unavailable)",
+                "window_processor recent partition 2: owner=node-2 unavailable (not_ready)",
+            ]
+        );
+        assert!(
+            report.complete().is_err(),
+            "a sum without every unit does not count"
+        );
+    }
+
+    fn node(name: &str) -> ClusterNodeName {
+        ClusterNodeName::parse(name).assured("the fixture node name is valid")
+    }
+
+    fn unit(name: &str, partition: u32) -> NodeUnitRef {
+        let identifier = ModelName::parse(name).assured("the fixture name is valid");
+        NodeUnitRef::new(
+            NodeRef::new(ModelKind::Deduplicator, identifier),
+            Unit::partition(partition),
+        )
+    }
+
+    fn holdings(unit: &NodeUnitRef, counts: UnitPartitionCounts) -> UnitPartitionHoldings {
+        UnitPartitionHoldings {
+            entity: unit.node.clone(),
+            unit: unit.unit,
+            counts,
+        }
+    }
+
+    #[test]
+    fn every_owner_is_asked_once_and_each_unit_takes_only_its_own_owners_counts() {
+        let first = unit("seen", 0);
+        let second = unit("seen", 1);
+        let third = unit("seen", 2);
+        let mut gathering = MovesGathering::new([
+            (first.clone(), Some(node("node-1"))),
+            (second.clone(), Some(node("node-2"))),
+            (third.clone(), Some(node("node-1"))),
+        ]);
+        assert_eq!(
+            gathering.owners(),
+            BTreeSet::from([node("node-1"), node("node-2")])
+        );
+
+        // node-1 also reports a unit node-2 owns; the schedule's owner decides whose counts count.
+        gathering.answer(OwnerAnswer {
+            owner: node("node-1"),
+            answered: Ok(vec![
+                holdings(&first, counts(1, 0, 0, 0)),
+                holdings(&second, counts(9, 9, 9, 9)),
+                holdings(&third, counts(0, 1, 1, 0)),
+            ]),
+        });
+        gathering.answer(OwnerAnswer {
+            owner: node("node-2"),
+            answered: Ok(vec![holdings(&second, counts(0, 0, 0, 2))]),
+        });
+        let moves = gathering.finish(PartitionEpochNumber::FIRST);
+
+        assert!(moves.failure.is_none(), "every unit answered");
+        let expected = vec![
+            UnitTransitionMoves {
+                unit: first,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(1, 0, 0, 0)),
+            },
+            UnitTransitionMoves {
+                unit: second,
+                owner: Some(node("node-2")),
+                counts: Ok(counts(0, 0, 0, 2)),
+            },
+            UnitTransitionMoves {
+                unit: third,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(0, 1, 1, 0)),
+            },
+        ];
+        assert_eq!(moves.units, expected);
+    }
+
+    #[test]
+    fn an_unowned_unit_a_failed_owner_and_an_unpublished_unit_each_report_their_refusal() {
+        let unowned = unit("seen", 0);
+        let failed = unit("seen", 1);
+        let unpublished = unit("seen", 2);
+        let answered = unit("seen", 3);
+        let mut gathering = MovesGathering::new([
+            (unowned.clone(), None),
+            (failed.clone(), Some(node("node-2"))),
+            (unpublished.clone(), Some(node("node-1"))),
+            (answered.clone(), Some(node("node-1"))),
+        ]);
+        assert_eq!(
+            gathering.owners(),
+            BTreeSet::from([node("node-1"), node("node-2")]),
+            "a unit without an owner asks no node"
+        );
+        gathering.answer(OwnerAnswer {
+            owner: node("node-2"),
+            answered: Err(Report::new(TransitionHoldingsError::Unanswered {
+                node: node("node-2"),
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the fixture name is valid"),
+            })),
+        });
+        gathering.answer(OwnerAnswer {
+            owner: node("node-1"),
+            answered: Ok(vec![holdings(&answered, counts(0, 0, 0, 3))]),
+        });
+        let moves = gathering.finish(PartitionEpochNumber::FIRST);
+
+        let expected = vec![
+            UnitTransitionMoves {
+                unit: unowned,
+                owner: None,
+                counts: Err(StateInspectionRejection::OwnerUnavailable),
+            },
+            UnitTransitionMoves {
+                unit: failed,
+                owner: Some(node("node-2")),
+                counts: Err(StateInspectionRejection::OwnerUnavailable),
+            },
+            UnitTransitionMoves {
+                unit: unpublished,
+                owner: Some(node("node-1")),
+                counts: Err(StateInspectionRejection::NotReady),
+            },
+            UnitTransitionMoves {
+                unit: answered,
+                owner: Some(node("node-1")),
+                counts: Ok(counts(0, 0, 0, 3)),
+            },
+        ];
+        assert_eq!(moves.units, expected);
+        let failure = moves.failure.as_ref().assured("a refused unit records why");
+        assert!(
+            matches!(
+                failure.current_context(),
+                TransitionHoldingsError::Unowned { .. }
+            ),
+            "the first failure met is kept: the unit without an owner"
+        );
+        assert!(
+            moves.complete().is_err(),
+            "retirement never counts a refused unit"
+        );
     }
 }

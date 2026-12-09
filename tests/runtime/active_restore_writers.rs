@@ -22,14 +22,19 @@ pub(in super::super) fn replica_and_ownership_replacement_release_their_restored
         let checkpoint = placement("orders");
         let payload = vec![7; RESTORE_STATE_CHUNK_BYTES + 3];
         publish(&store, &checkpoint, &payload);
+        let kept = replacement.stored_chunks();
         replacement.apply(&store, &checkpoint);
-        let swept = store
-            .reclaim_restore_staging(|_, _| false, || Ok(()))
-            .assured("replacement maintenance completes");
-        assert!(swept.reclaimed_bytes > u64::try_from(payload.len()).verified("test payload fits"));
         assert_eq!(
             store.checkpoint_chunks.len().assured("chunk count reads"),
-            0
+            kept,
+            "the replacement removes the restored chunks it replaced"
+        );
+        store
+            .reclaim_restore_staging(|_, _| false, || Ok(()))
+            .assured("replacement maintenance completes");
+        assert_eq!(
+            store.checkpoint_chunks.len().assured("chunk count reads"),
+            kept
         );
         assert_eq!(
             store
@@ -51,6 +56,15 @@ enum Replacement {
 }
 
 impl Replacement {
+    /// The chunks the replacement itself is stored in: a replica's copy fits one value beside its
+    /// header, and a prepared copy is selected where its preparation stored it, as one chunk.
+    fn stored_chunks(&self) -> usize {
+        match self {
+            Self::Replica => 0,
+            Self::Handoff | Self::Recovery => 1,
+        }
+    }
+
     fn apply(self, store: &RuntimeStateStore, placement: &RuntimeStatePlacement) {
         let snapshot = PersistedRuntimeStateEntry {
             lsm: 4,
@@ -87,7 +101,12 @@ impl Replacement {
                     base_schedule_fingerprint: [4; 32],
                     target_schedule_fingerprint: [5; 32],
                 };
-                let checkpoints = [(placement.clone(), snapshot)];
+                let checkpoints = [(
+                    placement.clone(),
+                    store
+                        .held_copy_of(placement, &snapshot)
+                        .assured("the prepared copy is written"),
+                )];
                 store
                     .persist_handoff_preparation(&transition, &checkpoints)
                     .assured("handoff preparation persists");
@@ -108,7 +127,12 @@ impl Replacement {
                 store
                     .persist_forced_recovery_preparation(
                         &transition,
-                        &[(placement.clone(), snapshot)],
+                        &[(
+                            placement.clone(),
+                            store
+                                .held_copy_of(placement, &snapshot)
+                                .assured("the prepared copy is written"),
+                        )],
                     )
                     .assured("forced recovery preparation persists");
                 assert!(

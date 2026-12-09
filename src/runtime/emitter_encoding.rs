@@ -828,7 +828,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -858,7 +858,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -961,7 +961,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -986,7 +986,7 @@ mod tests {
                         payloads: &mut prepared,
                         client_payloads: &mut PreparedPayloads::default(),
                         requests: &mut PreparedPayloads::default(),
-                        row_requests: &mut PreparedPayloads::default(),
+                        row_requests: &mut RowRequestStore::default(),
                     },
                 )
                 .await
@@ -1028,7 +1028,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1051,7 +1051,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1100,7 +1100,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1116,7 +1116,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1274,7 +1274,7 @@ mod tests {
                     payloads: &mut prepared,
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await

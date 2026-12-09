@@ -2173,6 +2173,22 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
                     loss.term
                 ));
             }
+            match &row.held_memory {
+                Some(nervix_models::NodeHeldMemory::Reported(report)) => {
+                    lines.push(format!("NODE_HELD_MEMORY total={}", report.total_bytes));
+                    for line in &report.lines {
+                        lines.push(format!(
+                            "NODE_HELD_LINE holder={} bytes={}",
+                            crate::wire::NodeHeldMemoryHolder::from(line.holder).0,
+                            line.bytes
+                        ));
+                    }
+                }
+                Some(nervix_models::NodeHeldMemory::Unavailable { reason }) => {
+                    lines.push(format!("NODE_HELD_MEMORY unavailable={}", text(reason)));
+                }
+                None => {}
+            }
             let Some(record) = &row.record else {
                 lines.push("NODE_RECORD none".to_string());
                 continue;

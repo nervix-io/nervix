@@ -177,7 +177,7 @@ mod tests {
         WasmStateResetScope,
     };
 
-    fn tenant_branch() -> ResolvedParametrization {
+    fn tenant_parametrization() -> ResolvedParametrization {
         ResolvedParametrization::parametrized(
             ParametrizerName::parse("by_tenant")
                 .assured("the test name satisfies the parametrizer name grammar"),
@@ -205,7 +205,7 @@ mod tests {
             value: Literal::String("alpha".to_string()),
         }]);
         let resolved = selection
-            .resolve(&tenant_branch())
+            .resolve(&tenant_parametrization())
             .assured("the supplied string matches the sole declared branch key field");
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/branch-key");
@@ -229,7 +229,7 @@ mod tests {
             FieldName::parse("tenant").assured("the test name satisfies the field name grammar");
         assert!(
             StateBranchSelection::Unparametrized
-                .resolve(&tenant_branch())
+                .resolve(&tenant_parametrization())
                 .is_err()
         );
         assert!(
@@ -242,7 +242,7 @@ mod tests {
                 name: tenant.clone(),
                 value: Literal::I64(7),
             }])
-            .resolve(&tenant_branch())
+            .resolve(&tenant_parametrization())
             .is_err()
         );
         assert!(
@@ -256,7 +256,7 @@ mod tests {
                     value: Literal::String("beta".to_string()),
                 },
             ])
-            .resolve(&tenant_branch())
+            .resolve(&tenant_parametrization())
             .is_err()
         );
     }
@@ -286,7 +286,7 @@ mod tests {
             ),
         ];
         for (literal, ty, expected) in cases {
-            let mut parametrization = tenant_branch();
+            let mut parametrization = tenant_parametrization();
             let ResolvedParametrization::Parametrized { schema, .. } = &mut parametrization else {
                 panic!("the fixture declares a branch schema");
             };
@@ -310,7 +310,7 @@ mod tests {
         let tenant =
             FieldName::parse("tenant").assured("the test name satisfies the field name grammar");
         let ninety_seconds = Literal::Duration(DurationValue::from_nanoseconds(90_000_000_000));
-        let mut durations = tenant_branch();
+        let mut durations = tenant_parametrization();
         let ResolvedParametrization::Parametrized { schema, .. } = &mut durations else {
             panic!("the fixture declares a branch schema");
         };
@@ -348,7 +348,7 @@ mod tests {
                 "{refusal:?}"
             );
         }
-        let mut integers = tenant_branch();
+        let mut integers = tenant_parametrization();
         let ResolvedParametrization::Parametrized { schema, .. } = &mut integers else {
             panic!("the fixture declares a branch schema");
         };
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn non_finite_floating_branch_values_are_invalid() {
-        let mut parametrization = tenant_branch();
+        let mut parametrization = tenant_parametrization();
         let ResolvedParametrization::Parametrized { schema, .. } = &mut parametrization else {
             panic!("the fixture declares a branch schema");
         };

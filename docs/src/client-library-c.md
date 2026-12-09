@@ -123,7 +123,7 @@ captured with the same read. C++ uses the same handle with its usual RAII owner.
 
 `nx_outcome_node_inspection` retains the typed result of `SHOW NODES` for either presentation
 format. The count and indexed name accessors read the ordered matches. The JSON accessor exposes
-the membership flags, the verdict about a lost node and the committed records. The accessors borrow UTF-8 bytes for the lifetime
+the membership flags, the verdict about a lost node, each live node's held memory and the committed records. The accessors borrow UTF-8 bytes for the lifetime
 of the node inspection handle. Release it with `nx_node_inspection_free`. C++ can own the same
 handle with a typed deleter.
 

@@ -454,6 +454,38 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// What a node's graphs hold: any total, and a line of any byte count for every kind of holder
+    /// in report order or for some of them in any order, as a peer of another revision may list.
+    pub fn held_memory_report(&mut self) -> nervix_models::HeldMemoryReport {
+        let mut lines = Vec::new();
+        for holder in nervix_models::HeldMemoryHolder::ALL {
+            if self.entropy.flag() {
+                lines.push(nervix_models::HeldMemoryLine {
+                    holder,
+                    bytes: self.entropy.any_u64(),
+                });
+            }
+        }
+        if self.entropy.flag() {
+            lines.reverse();
+        }
+        nervix_models::HeldMemoryReport {
+            total_bytes: self.entropy.any_u64(),
+            lines,
+        }
+    }
+
+    /// What an inspection shows of a live node's held memory: its report, or why it has none.
+    pub fn node_held_memory(&mut self) -> nervix_models::NodeHeldMemory {
+        if self.entropy.flag() {
+            nervix_models::NodeHeldMemory::Reported(self.held_memory_report())
+        } else {
+            nervix_models::NodeHeldMemory::Unavailable {
+                reason: self.string(),
+            }
+        }
+    }
+
     /// Operator tags: none, a few, or as many as a node holds, with keys and values drawn up to
     /// their byte bounds.
     pub fn node_tags(&mut self) -> nervix_models::NodeTags {

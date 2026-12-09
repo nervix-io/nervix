@@ -20,6 +20,7 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     row, = json.loads(nodes.json)["nodes"]
     assert row["name"] == "node-1" and row["record"]["properties"]["architecture"]
     assert row["lost"] is None
+    assert row["held_memory"]["Reported"]["total_bytes"] >= 0
     # ANCHOR_END: node_inspection
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
 

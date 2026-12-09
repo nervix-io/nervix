@@ -605,10 +605,12 @@ impl PacedIngestorConnector for FakeIngestor {
             IngestorInput::Queued(messages) => messages
                 .pop_front()
                 .assured("the fixture scripts every paced poll"),
+            // A poll can start after a check asks the loop to stop and before the loop sees it, so a
+            // check keeps the sender until the loop has ended, not only until it asks.
             IngestorInput::Channel(messages) => messages
                 .recv()
                 .await
-                .assured("the check keeps its payload sender until shutdown"),
+                .assured("the check keeps its payload sender until its loop ends"),
         };
         let headers = RetainedIngestHeaders::capture(&message);
         let metadata = RetainedIngestMetadata::capture(&message);

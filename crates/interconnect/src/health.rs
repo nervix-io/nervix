@@ -390,6 +390,22 @@ impl RunProbes {
         present
     }
 
+    /// The recorded runs this node has not probed yet: no probe of the run a member's record names
+    /// has ended since this node began to follow it. A node that has just started, or whose member
+    /// has just recorded another run, has no evidence yet whether that run answers.
+    pub fn unprobed_runs(&self) -> BTreeSet<ClusterNodeIdentity> {
+        let mut unprobed = BTreeSet::new();
+        for (node, member) in &self.members {
+            let Some(recorded) = member.recorded else {
+                continue;
+            };
+            if member.history.latest().is_none() {
+                unprobed.insert(ClusterNodeIdentity::new(node.clone(), recorded));
+            }
+        }
+        unprobed
+    }
+
     /// What this node's probes say at `now` about the run of `node` that `recorded` names.
     pub fn standing(
         &self,
@@ -733,6 +749,66 @@ mod tests {
         probes.follow(&BTreeMap::new());
         assert!(
             probes.present_runs(after(start, 4), INTERVAL).is_empty(),
+            "a node that left the membership is not followed"
+        );
+    }
+
+    #[test]
+    fn a_recorded_run_is_unprobed_until_the_first_probe_of_it_ends() {
+        let (mut probes, start) = following();
+        assert_eq!(
+            probes.unprobed_runs(),
+            BTreeSet::from([run(7)]),
+            "no probe of the run has ended yet"
+        );
+        assert!(probes.present_runs(start, INTERVAL).is_empty());
+        assert!(probes.take(&HealthProbeAnswer::Failed, start));
+        assert!(
+            probes.unprobed_runs().is_empty(),
+            "a probe that failed has ended"
+        );
+
+        let successor = Some(ClusterNodeIncarnation::new(8));
+        assert!(probes.follow(&BTreeMap::from([(node(), successor)])));
+        assert_eq!(
+            probes.unprobed_runs(),
+            BTreeSet::from([run(8)]),
+            "a newly recorded run starts unprobed"
+        );
+        assert!(
+            !probes.take(&HealthProbeAnswer::Failed, after(start, 1)),
+            "a probe sent while the earlier run was recorded says nothing about its successor"
+        );
+        assert_eq!(probes.unprobed_runs(), BTreeSet::from([run(8)]));
+        assert!(probes.record(&node(), successor, &answered(8), after(start, 2), INTERVAL));
+        assert!(probes.unprobed_runs().is_empty());
+        assert_eq!(
+            probes.present_runs(after(start, 2), INTERVAL),
+            BTreeSet::from([run(8)])
+        );
+
+        let successor = Some(ClusterNodeIncarnation::new(9));
+        assert!(probes.follow(&BTreeMap::from([(node(), successor)])));
+        assert!(probes.record(
+            &node(),
+            successor,
+            &HealthProbeAnswer::NotSent,
+            after(start, 3),
+            INTERVAL
+        ));
+        assert!(
+            probes.unprobed_runs().is_empty(),
+            "a probe this node had no capacity to send has ended too"
+        );
+
+        assert!(probes.follow(&BTreeMap::from([(node(), None)])));
+        assert!(
+            probes.unprobed_runs().is_empty(),
+            "a member without a record names no run"
+        );
+        assert!(probes.follow(&BTreeMap::new()));
+        assert!(
+            probes.unprobed_runs().is_empty(),
             "a node that left the membership is not followed"
         );
     }

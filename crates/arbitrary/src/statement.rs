@@ -1387,7 +1387,7 @@ impl Arbitrary<'_> {
                 alteration: self.error_arms_alteration(),
             },
             _ => AlterProcessorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+                parametrization: self.node_parametrization(),
             },
         }
     }
@@ -1770,7 +1770,7 @@ impl Arbitrary<'_> {
                 each: self.clock_period(),
             },
             2 => AlterGeneratorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+                parametrization: self.node_parametrization(),
             },
             3 => AlterGeneratorOperation::AddRoute {
                 route: self.single_route(

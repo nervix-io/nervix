@@ -359,6 +359,164 @@ async fn a_poll_waits_for_a_data_path_permit_when_the_node_cannot_unfold_it() {
     fixture.finish().await;
 }
 
+/// A poll's payloads count in the node's line for ingest, as the node's own bytes, while they wait
+/// undecoded for a data-path permit, and leave it once the poll is taken in and its rows delivered.
+#[nervix_primitives::test]
+async fn a_polls_payloads_count_in_the_ingest_line_until_they_are_taken_in() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.executor.held_memory().clone();
+    let ingest = move || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+            .assured("a report lists every kind of holder")
+    };
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    assert_eq!(ingest(), 0);
+
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
+    let polled = nervix_primitives::task::spawn(async move {
+        let intake = host.intake_poll(poll_of(7), NonZeroUsize::MIN).await;
+        (host, intake)
+    });
+    fixture.reach_unfolding().await;
+    assert_eq!(
+        ingest(),
+        13,
+        "the poll's 13 undecoded bytes count while they wait for a permit"
+    );
+
+    filled.release().await;
+    let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
+        .await
+        .expect("the poll is unfolded once a data-path permit frees")
+        .expect("the polling task does not panic");
+    assert!(
+        matches!(intake, Ok(PollIntake { entered: true, .. })),
+        "the poll's messages enter the ingest group: {intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the poll flushes");
+    assert_eq!(
+        fixture.delivered_user_ids(1).await,
+        vec![Some(RuntimeValue::I64(7))]
+    );
+    assert_eq!(
+        ingest(),
+        0,
+        "the poll's payloads, and the rows decoded from them, leave the line once delivered"
+    );
+    fixture.finish().await;
+}
+
+/// A poll's line gives back each intake batch's payloads once that batch is taken in, so while a
+/// later batch waits, the line counts only the batches not taken in yet.
+#[nervix_primitives::test]
+async fn a_polls_line_counts_only_the_batches_not_taken_in_yet() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.executor.held_memory().clone();
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = fixture.quiesce();
+    let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
+    let mut messages = Vec::new();
+    for user_id in [7, 8] {
+        messages.push(IngestorPollMessage {
+            payload: format!(r#"{{"user_id":{user_id}}}"#).into_bytes(),
+            headers: RetainedIngestHeaders::none(),
+            metadata: nervix_connector::RetainedIngestMetadata::none(0),
+        });
+    }
+    let poll = IngestorPoll {
+        answer: nervix_connector::IngestorPollAnswer::Messages(messages),
+        undecodable: Vec::new(),
+        dropped_header_values: 0,
+        observed_at: Timestamp::from_unix_nanos(1),
+    };
+
+    let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
+    let polled = nervix_primitives::task::spawn(async move {
+        let intake = host.intake_poll(poll, NonZeroUsize::MIN).await;
+        (host, intake)
+    });
+    fixture.reach_unfolding().await;
+    eventually("the first batch waits for the data-path permit", || {
+        fixture
+            .executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting
+            == 2
+    })
+    .await;
+    assert_eq!(
+        ingest_bytes(&memory),
+        26,
+        "both batches' 13 undecoded bytes count while the first waits for a permit"
+    );
+
+    // A job queued behind the first batch takes the permit once that batch is decoded, so the
+    // second batch waits behind it.
+    let (release_second, second_held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
+    let executor = fixture.executor.clone();
+    let holder = nervix_primitives::task::spawn(async move {
+        let reservation = executor
+            .try_reserve(nervix_execution::MemoryClass::Relay, 0)
+            .expect("an empty charge fits");
+        executor
+            .run_behind(
+                CpuSemaphore::DataPath,
+                reservation,
+                move |_charge, _cancellation| match second_held.recv() {
+                    Ok(()) | Err(nervix_primitives::sync::blocking::mpsc::RecvError) => {}
+                },
+            )
+            .await
+            .expect("the holding job runs once the first batch is decoded");
+    });
+    eventually("the holding job queues behind the first batch", || {
+        fixture
+            .executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .waiting
+            == 3
+    })
+    .await;
+    filled.release().await;
+    eventually(
+        "the poll's line counts only the second batch's 13 bytes once the first is taken in",
+        || ingest_bytes(&memory) == 13,
+    )
+    .await;
+
+    drop(release_second);
+    holder.await.expect("the holding job's task does not panic");
+    let (mut host, intake) = nervix_primitives::time::timeout(Duration::from_secs(10), polled)
+        .await
+        .expect("the second batch is unfolded once the permit frees")
+        .expect("the polling task does not panic");
+    assert!(
+        matches!(intake, Ok(PollIntake { entered: true, .. })),
+        "the poll's messages enter their groups: {intake:?}"
+    );
+    host.flush()
+        .await
+        .expect("the group holding the second batch flushes");
+    assert_eq!(
+        fixture.delivered_user_ids(2).await,
+        vec![Some(RuntimeValue::I64(7)), Some(RuntimeValue::I64(8))]
+    );
+    eventually(
+        "the line gives back everything once both batches are delivered",
+        || ingest_bytes(&memory) == 0,
+    )
+    .await;
+    fixture.finish().await;
+}
+
 /// An ingestor hands the host an unacknowledged batch it cannot present again, so when every
 /// data-path permit is held, the batch's unfolding waits for one instead of the batch being refused
 /// and lost, and the batch counts meanwhile as work its unit admitted.
@@ -510,14 +668,58 @@ pub(super) fn quiesce_control(
     mode: IngestQuiesceMode,
 ) -> Arc<IngestorQuiesceControl> {
     let metrics = RuntimeMetrics::default();
-    let labels = metrics.register_ingestor_quiesce(
+    let labels = quiesce_labels(fixture, &metrics);
+    Arc::new(IngestorQuiesceControl::new(mode, metrics, labels))
+}
+
+/// A quiesce control like [`quiesce_control`] whose pause buffer counts what it retains in the
+/// fixture node's line for ingest, as a running ingestor's does.
+pub(super) fn held_quiesce_control(
+    fixture: &UnfoldingDomain,
+    mode: IngestQuiesceMode,
+) -> Arc<IngestorQuiesceControl> {
+    let metrics = RuntimeMetrics::default();
+    let labels = quiesce_labels(fixture, &metrics);
+    let line = fixture
+        .executor
+        .held_memory()
+        .line(nervix_models::HeldMemoryHolder::Ingest);
+    Arc::new(IngestorQuiesceControl::held(
+        mode,
+        metrics,
+        labels,
+        Some(&line),
+    ))
+}
+
+/// The metric labels of the fixture ingestor's quiesce control.
+fn quiesce_labels(fixture: &UnfoldingDomain, metrics: &RuntimeMetrics) -> IngestorQuiesceMetrics {
+    metrics.register_ingestor_quiesce(
         &fixture.domain,
         &fixture.ingestor,
         Unit::SINGLE,
         None,
         nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint),
-    );
-    Arc::new(IngestorQuiesceControl::new(mode, metrics, labels))
+    )
+}
+
+/// The bytes the fixture node's line for ingest counts now.
+pub(super) fn ingest_bytes(memory: &nervix_execution::HeldMemory) -> u64 {
+    memory
+        .report()
+        .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+        .assured("a report lists every kind of holder")
+}
+
+/// Waits, for at most ten seconds, until `reached` holds; `what` says what was awaited.
+pub(super) async fn eventually(what: &str, reached: impl Fn() -> bool) {
+    let waited = nervix_primitives::time::timeout(Duration::from_secs(10), async {
+        while !reached() {
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "{what} within ten seconds");
 }
 
 /// The ingestor stopping ends a batch's wait for a data-path permit at once, and the intake ends as

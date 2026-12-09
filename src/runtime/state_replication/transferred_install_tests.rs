@@ -1,11 +1,13 @@
-//! Installing a materialized relay snapshot another node transferred, under full memory classes.
+//! Installing a copy another node transferred, under full memory classes.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** The order in which the install of a transferred snapshot takes its memory classes,
-//!   beside work that holds one of them and needs another, and the charges it ends with.
-//! - **Depends on.** The runtime's install entry, its executor's memory classes and the sealed
-//!   container's encoder.
+//! - **Owns.** The order in which the install of a transferred materialized relay snapshot takes
+//!   its memory classes, beside work that holds one of them and needs another, and the charges it
+//!   ends with; and that a unit starting from a transferred copy reads exactly the copy its charge
+//!   covers.
+//! - **Depends on.** The runtime's install entry and takeover read, its state store, its
+//!   executor's memory classes and the sealed container's encoder.
 //! - **Must not know.** How the snapshot travelled, placement decisions or connectors.
 
 #![cfg_attr(
@@ -16,6 +18,7 @@
 use std::time::Duration;
 
 use arrow_schema::Schema as ArrowSchema;
+use fjall::Database;
 use nervix_execution::{CapacityWaits, Executor, MemoryClass};
 use nervix_models::ModelKind;
 use nervix_primitives::{sync::StdArc, time::timeout};
@@ -23,8 +26,8 @@ use nervix_primitives::{sync::StdArc, time::timeout};
 use super::{tests::unchanged_schema_fingerprint, *};
 use crate::{
     runtime::{
-        MaterializedGeneration, MaterializedGenerationRecord, RuntimeState, named,
-        string_branch_key,
+        MaterializedGeneration, MaterializedGenerationRecord, RuntimeEnvironment, RuntimeSettings,
+        RuntimeState, named, string_branch_key,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -52,7 +55,22 @@ async fn transferred_container(executor: &Executor) -> (StdArc<ArrowSchema>, Vec
     (schema, container.bytes.to_vec())
 }
 
-/// Keeps `payload` as the snapshot `runtime` received for the placement it returns.
+/// A runtime on `executor` whose state store lives in `directory`.
+fn stored_runtime(executor: Executor, directory: &tempfile::TempDir) -> Runtime {
+    let database = Database::builder(directory.path())
+        .open()
+        .assured("the state database opens");
+    let environment = RuntimeEnvironment {
+        db: Some(database),
+        ..RuntimeEnvironment::transient(executor)
+    };
+    let settings = RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+        .assured("the runtime settings declare no validation");
+    Runtime::with_environment(environment, settings).assured("the runtime opens its state store")
+}
+
+/// Keeps `payload` as the snapshot `runtime` received for the placement it returns: a transfer
+/// leaves the copy as the placement's stored checkpoint and records its revision.
 fn received(runtime: &Runtime, payload: Vec<u8>) -> RuntimeStatePlacement {
     let placement = RuntimeStatePlacement {
         domain: crate::runtime::domain("default"),
@@ -64,9 +82,20 @@ fn received(runtime: &Runtime, payload: Vec<u8>) -> RuntimeStatePlacement {
         unit: nervix_models::Unit::SINGLE,
         branch_key: None,
     };
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the runtime has a state store")
+        .persist_latest_snapshot(&placement, 7, &payload)
+        .assured("the transferred copy is stored");
     runtime.inner.passive_runtime_state_snapshots.insert(
         placement.clone(),
-        PersistedRuntimeStateEntry { lsm: 7, payload },
+        CheckpointMetadata {
+            lsm: 7,
+            length: u64::try_from(payload.len()).assured("a test payload length fits u64"),
+            digest: *blake3::hash(&payload).as_bytes(),
+        },
     );
     placement
 }
@@ -79,7 +108,8 @@ fn received(runtime: &Runtime, payload: Vec<u8>) -> RuntimeStatePlacement {
 async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_both_end() {
     let executor = Executor::default();
     let waits = CapacityWaits::new();
-    let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
+    let directory = tempfile::tempdir().assured("the test can create a state directory");
+    let runtime = stored_runtime(executor.reporting_waits_to(&waits), &directory);
     let (schema, payload) = transferred_container(&executor).await;
     let placement = received(&runtime, payload);
     let state_read = executor.memory(MemoryClass::StateRead).capacity_bytes;
@@ -138,4 +168,58 @@ async fn an_install_and_an_operation_that_holds_state_read_room_and_needs_bulk_b
             "the install gave back its whole {class:?} charge"
         );
     }
+}
+
+/// A unit starting from a copy a transfer left reads exactly the copy its charge covers. When a
+/// newer copy replaces the one it described while its charge waits for room, it gives the charge
+/// back and takes one of the newer copy's exact length before it reads that copy.
+#[nervix_primitives::test]
+async fn a_takeover_charges_the_exact_length_of_the_copy_it_reads() {
+    let executor = Executor::default();
+    let waits = CapacityWaits::new();
+    let directory = tempfile::tempdir().assured("the test can create a state directory");
+    let runtime = stored_runtime(executor.reporting_waits_to(&waits), &directory);
+    // Both copies are larger than one chunk, so the store keeps them in pieces.
+    let first = vec![1_u8; 70 * 1024];
+    let newer = vec![2_u8; 150 * 1024];
+    let placement = received(&runtime, first);
+    let class = MemoryClass::RestoreMetadata;
+    let held = executor
+        .try_reserve(class, executor.memory(class).capacity_bytes)
+        .assured("the test holds the whole restore metadata class");
+    let takeover = nervix_primitives::task::spawn({
+        let runtime = runtime.clone();
+        let placement = placement.clone();
+        async move { runtime.read_transferred_copy(&placement).await }
+    });
+    timeout(PROGRESS, waits.began())
+        .await
+        .assured("the takeover waits for restore metadata room");
+
+    // A newer copy replaces the described one while the charge waits.
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the runtime has a state store")
+        .persist_latest_snapshot(&placement, 8, &newer)
+        .assured("the newer copy is stored");
+    drop(held);
+    let resumed = timeout(PROGRESS, takeover)
+        .await
+        .assured("the takeover ends once room frees")
+        .assured("the takeover joins")
+        .assured("the takeover reads its copy")
+        .assured("a transfer left a copy");
+
+    assert_eq!(resumed.entry.lsm, 8, "the takeover reads the newer copy");
+    assert!(
+        resumed.entry.payload == newer,
+        "the takeover reads the newer copy's bytes"
+    );
+    assert_eq!(
+        executor.memory(class).reserved_bytes,
+        u64::try_from(newer.len()).assured("a test payload length fits u64"),
+        "the charge covers exactly the copy the takeover read"
+    );
 }

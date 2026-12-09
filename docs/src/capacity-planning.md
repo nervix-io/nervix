@@ -325,6 +325,12 @@ defaults.
 
 ## What To Watch
 
+- `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
+  number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
+  by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
+  The lines overlap where holders share a batch and need not add up to the total.
+  `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
+  command asks that node.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

@@ -1233,8 +1233,11 @@ framing, so such a message is written and refused afterwards. In `MODE ACK` the 
 every member the same way, as `destination_limit` with the broker's reason and its server error
 `NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
 Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
-tells it from the broker's other `NotAllowedError` refusals, such as a delivery delay beyond what
-its namespace allows, which stay `refused`, by the reason Pulsar's broker gives it. In `MODE NO ACK`
+tells it from the broker's other `NotAllowedError` refusals by the reason Pulsar's broker gives it.
+A delivery delay beyond what the namespace or topic allows rejects its record as `refused`. A
+`NotAllowedError` with a reason the emitter's outcomes do not name, such as a shadow topic's refusal
+of every message sent to it, says nothing about the record: the emitter keeps it, shows the refusal
+as its transient error and sends it again on its `RETRY POLICY`. In `MODE NO ACK`
 the message was already delivered when the producer accepted it, so the refusal is reported at
 finish through the emitter's typed failure, after that earlier completion.
 
@@ -2042,6 +2045,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`NotAllowedError with text containing Exceed maximum message size`: record rejection<br>`NotAllowedError with text containing Exceeds max allowed delivery delay`: record rejection<br>`maxMessageSize exceeded`: record rejection |
 | Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its connection: driver default, 100 messages; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
 | Driver limits | Messages above the broker's announced maximum are rejected. |
@@ -2052,8 +2056,12 @@ See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md
 
 The emitter uses the same [Pulsar topic names](ingestors.md#pulsar-topic-names) as the ingestor:
 short names use the client's namespace and fully qualified persistent or non-persistent names are
-sent as written. Provision the output topic before starting the emitter. `SUBSCRIPTION` and
-`TYPE` configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
+sent as written. Nervix creates no topic: a broker whose namespace creates topics creates the output
+topic when the emitter's producer first registers on it, which is Pulsar's default. On a broker
+whose namespace creates none, the emitter shows `misconfigured: topic
+'persistent://public/orders/events' does not exist`, keeps its records, and registers again at its
+`RETRY POLICY`'s maximum delay until an operator creates the topic. `SUBSCRIPTION` and `TYPE`
+configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
 clause follows its input list, as every emitter's does; see [emitter instances](#emitter-instances).
 
 `ACK` waits for each broker receipt, for up to `ACK TIMEOUT` after that record's hand-over. The
@@ -2142,9 +2150,14 @@ as and what each TLS key relaxes, and `CREATE PULSAR CLIENT` refuses the five TL
 `pulsar://...` address and a `namespace` that is not exactly a tenant and a namespace.
 
 The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry
-on the emitter's `RETRY POLICY`. An emitter whose client cannot connect shows why as its transient
-error, as in `the PULSAR broker refused the connection with AuthenticationError: ...`, and opens
-again on that policy.
+on the emitter's `RETRY POLICY`. A credential the broker refuses, and a role it does not authorize
+for the topic, are the emitter's setup: it shows them as `misconfigured:` with the broker's answer,
+as in `the PULSAR broker refused the connection with AuthenticationError: ...` or `access to topic
+'persistent://public/default/orders' was refused: the PULSAR broker answered AuthorizationError:
+...`, and opens again at that policy's maximum delay until an operator repairs them. An emitter
+whose client cannot connect for another reason shows why as its transient error and opens again on
+that policy. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-emit) list every broker
+answer the emitter takes as its setup's or as a record's rejection.
 
 An emitter instance opens one producer and keeps it. After a broker restart, a lost connection, or a
 broker that closed the producer to unload or move its topic, the emitter registers the same producer
@@ -2154,6 +2167,13 @@ topic at its `maxProducers`, the emitter keeps its records in either mode, shows
 transient error and tries again on its `RETRY POLICY`. A record on its way when the connection or the
 producer ended has an unknown outcome: `ACK` sends it again, and `NO ACK` acknowledged it when the
 producer took it.
+
+A connection can also stall without ending, so that a record's receipt misses its `ACK TIMEOUT`,
+or its operation timeout under `NO ACK`. The driver then stops using that connection and ends it
+when the producer next registers, instead of asking it to close the producer and waiting there for
+an answer that does not come. The broker lets go of a producer once it sees its connection end.
+Until then it refuses the producer on a new connection, which the emitter shows as its transient
+error and tries again on its `RETRY POLICY`.
 
 ### RabbitMQ
 
@@ -3004,9 +3024,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | bytes queued for a peer: unbounded |
+| Buffers | bytes queued for a peer: unbounded<br>the READY command a peer sends in its handshake, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one READY command from each peer connecting to a bound socket, across unlimited connections: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>Within `connect_timeout_ms` the driver retries a refused connection by itself, with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER connect_timeout_ms` |
 
 See the [ZEROMQ PUSH capability and mirror reference](connector-capabilities.md#zeromq-push-emit).
@@ -3038,6 +3058,18 @@ configured resolver; see [Name Resolution](name-resolution.md#residual-resolutio
 Each publish sends one payload frame, including when `BATCH` packs several records into one
 encoded message. The PUSH socket offers no transport headers, multipart envelope or delivery
 receipt from a PULL peer.
+
+A PUSH socket reads nothing from its peers but their ZMTP handshake. Every `ZEROMQ` client sets
+`max_message_size`, which has no default, and the emitter holds each handshake frame a peer sends,
+its `READY` command included, to that many bytes, counting 32 bytes for the frame's handle as
+[Ingestors](ingestors.md#zeromq) describes. A frame begins with its length, and the socket checks
+that length before it reserves any room for the frame. A peer whose handshake announces more loses
+its connection: a bound socket keeps serving its other peers, and in connect mode the connect fails
+with the driver's refusal, which `DESCRIBE EMITTER` shows as the transient error `failed to connect
+the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> bytes exceeds the
+maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
+`READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
+same client needs also admits every ordinary peer.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
 refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
@@ -3520,9 +3552,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | LOGS `time`: DATETIME; required; not before the Unix epoch<br>LOGS `severity_text`: STRING; optional; no additional value constraint<br>LOGS `severity_number`: I32; optional; 0..=24<br>LOGS `body`: STRING; required; no additional value constraint<br>LOGS `trace_id`: STRING; optional; 32 hexadecimal characters; not all zero<br>LOGS `span_id`: STRING; optional; 16 hexadecimal characters; not all zero |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3570,9 +3602,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | TRACES `trace_id`: STRING; required; 32 hexadecimal characters; not all zero<br>TRACES `span_id`: STRING; required; 16 hexadecimal characters; not all zero<br>TRACES `parent_span_id`: STRING; optional; 16 hexadecimal characters; not all zero<br>TRACES `name`: STRING; required; no additional value constraint<br>TRACES `kind`: STRING; optional; SERVER, CLIENT, INTERNAL, PRODUCER or CONSUMER; case-sensitive<br>TRACES `start_time`: DATETIME; required; not before the Unix epoch<br>TRACES `end_time`: DATETIME; required; not before the Unix epoch<br>TRACES `status_code`: STRING; optional; OK, ERROR or UNSET; case-sensitive<br>TRACES `status_message`: STRING; optional; no additional value constraint |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3621,9 +3653,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | the export request of a publish without BATCH: unbounded |
+| Buffers | the export request of a publish without BATCH: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
-| Driver limits | gRPC responses above 4 MiB are refused. |
+| Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 | VALUES fields, exact types and constraints | GAUGE / SUM `time`: DATETIME; required; not before the Unix epoch<br>GAUGE / SUM `start_time`: DATETIME; required for DELTA; optional otherwise; not before the Unix epoch<br>GAUGE / SUM `value`: an integer-family, F32, or F64 value; required; integer values must fit I64; floating-point values use OTLP as_double<br>HISTOGRAM `time`: DATETIME; required; not before the Unix epoch<br>HISTOGRAM `start_time`: DATETIME; required for DELTA; optional otherwise; not before the Unix epoch<br>HISTOGRAM `count`: U64; required; the complete U64 range<br>HISTOGRAM `sum`: F32 or F64; optional; no additional value constraint<br>HISTOGRAM `bucket_counts`: a U64 ARRAY or VEC; required; no NULL elements; length equals explicit_bounds length plus one<br>HISTOGRAM `explicit_bounds`: an F32 or F64 ARRAY or VEC; required; no NULL elements<br>HISTOGRAM `min`: F32 or F64; optional; no additional value constraint<br>HISTOGRAM `max`: F32 or F64; optional; no additional value constraint |
 | ATTRIBUTES values | a string, boolean, number, datetime or an ARRAY or VEC of those; DATETIME becomes RFC 3339 text; ARRAY and VEC may nest; NULL attributes are omitted; BYTES and maps are refused |
@@ -3772,9 +3804,9 @@ the Arrow batch.
 
 Nervix prepares each Export request once. It stamps log `observed_time_unix_nano` from the node's
 actual UTC clock when it prepares the request, and keeps the request's exact protobuf bytes, and
-the records they carry, until the receiver answers for it. A request whose outcome Nervix did not
-learn — the connection closed before the answer, the request timed out, or the receiver asked for a
-retry — is sent again with the same bytes: the same records in the same order, the same resource,
+the records they carry, until the receiver answers for it or Nervix cannot read its response. A
+request whose outcome Nervix did not learn because its connection closed, it timed out, or the
+receiver asked for a retry is sent again with the same bytes: the same records in the same order, the same resource,
 scope and observed timestamps, compressed the same way. The retry follows the requests the receiver
 already answered, never sends them again, and never regroups the kept records with records that
 arrived later. A receiver therefore sees a duplicate only as a repeat of a request it may already
@@ -3788,6 +3820,7 @@ many records the request contains.
 | Receiver answer or connection result | What happens to the records |
 | --- | --- |
 | Connection failure, timeout, lost response, HTTP `429` or `5xx`, or gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS` | Nervix retries the request with backpressure. HTTP `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. |
+| The collector accepted a gRPC Export request but its response exceeds Nervix's 4 MiB receive limit, including after decompression | Nervix cannot tell whether the collector saved the records. It reports each record as `unavailable` from `publish`, without a collector status code, and does not send that request again. Later requests can still be sent. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, one record | The record follows the error arms as a `refused` error of the `publish` operation. `error.external_code` holds the status. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, several records | Nervix sends each record again on its own, immediately and ahead of later requests. Each request keeps the original resource, scope and observed timestamp. The receiver's answer to each separate request determines what happens to that record. |
 | HTTP `413 Payload Too Large`, one record | Nervix rejects the record as `destination_limit` with `error.external_code` set to `413`. |
@@ -3797,7 +3830,8 @@ many records the request contains.
 For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Each retry
 waits the retry policy's `MAX` until the receiver accepts the request or `GIVE UP AFTER` passes.
 An oversized request reported by gRPC as `RESOURCE_EXHAUSTED` follows the retry rule in the first
-row.
+row. A collector's `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status remains a collector answer; the
+local response-size failure is never treated as either status.
 
 An OTLP `partial_success` response can include records the receiver already accepted. Nervix
 acknowledges the whole request and logs a warning. Records the receiver rejected in that response

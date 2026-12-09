@@ -222,6 +222,22 @@ impl Clone for HoldingCounts {
     }
 }
 
+/// What a buffered batch carries, in the node's line for emitters, for as long as the buffer that
+/// was given the batch holds it.
+#[derive(Debug, Default)]
+struct BufferHeld {
+    /// Gives the batch's bytes back when the batch leaves the buffer.
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl Clone for BufferHeld {
+    /// As with [`HoldingCounts`], a buffer holds the batch it was given and no copy of it, so a
+    /// copy counts nowhere.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 impl HoldingCounts {
     /// One row of the batch is delivered or rejected.
     fn resolve_row(&self) {
@@ -261,6 +277,8 @@ pub(super) struct EmitterPublishBatch {
     rows: Vec<BufferedRow>,
     /// The counts of the buffer this batch is in, which its rows leave as they resolve.
     holding: HoldingCounts,
+    /// What the batch carries, in the node's line for emitters, while the buffer holds it.
+    held: BufferHeld,
     /// When the emitter's `GIVE UP AFTER` stops retrying this batch.
     give_up: GiveUpClock,
 }
@@ -465,6 +483,7 @@ impl EmitterPublishBatch {
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
+            held: BufferHeld::default(),
             give_up: GiveUpClock::NotStarted,
         }
     }
@@ -495,6 +514,7 @@ impl EmitterPublishBatch {
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
+            held: BufferHeld::default(),
             give_up: GiveUpClock::NotStarted,
         })
     }
@@ -1125,7 +1145,6 @@ impl PublishReport {
 ///
 /// The emitter keeps cadence, ACK accounting and its four payload shapes beside the shared
 /// host that retains pending work across attempts.
-#[derive(Default)]
 pub(super) struct EmitterBatchBuffer {
     flush_policy: Option<RuntimeFlushPolicy>,
     host: InternalBatchHost<EmitterBatchRole>,
@@ -1137,6 +1156,28 @@ pub(super) struct EmitterBatchBuffer {
     cadence: BranchBufferTimer,
     buffered_messages: Arc<EmitterBufferedMessages>,
     observations: Option<EmitterWork>,
+    /// The node's line for emitters, resolved when the buffer was opened.
+    held: super::held_batches::HeldBatchLine,
+}
+
+/// A buffer that reports to no node's held memory, for a test that builds one on its own.
+#[cfg(test)]
+impl Default for EmitterBatchBuffer {
+    fn default() -> Self {
+        Self {
+            flush_policy: None,
+            host: InternalBatchHost::default(),
+            pending_messages: 0,
+            pending_bytes: 0,
+            retained_bytes: 0,
+            cadence: BranchBufferTimer::default(),
+            buffered_messages: Arc::default(),
+            observations: None,
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
+        }
+    }
 }
 
 /// The emitter supplies ACK-bearing carriers and its existing four payload shapes.
@@ -1154,16 +1195,21 @@ pub(super) struct EmitterPreparedPayloads {
     records: PreparedPayloads<EncodedPayload>,
     client: PreparedPayloads<ClientPayload>,
     http: PreparedPayloads<PreparedHttpRequest>,
-    row_requests: PreparedPayloads<RowRequestBody>,
+    row_requests: RowRequestStore,
 }
 
 impl EmitterPreparedPayloads {
     fn observed(context: &EmitterConnectorContext) -> Self {
+        let held = context
+            .runtime
+            .executor()
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::Emitters);
         Self {
-            records: PreparedPayloads::observed(&context.interactions),
-            client: PreparedPayloads::observed(&context.interactions),
-            http: PreparedPayloads::observed(&context.interactions),
-            row_requests: PreparedPayloads::observed(&context.interactions),
+            records: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            client: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            http: PreparedPayloads::observed(&context.interactions).held_in(&held),
+            row_requests: RowRequestStore::observed(context).held_in(&held),
         }
     }
 
@@ -1199,7 +1245,7 @@ pub(super) struct EmitterPublication<'a> {
     pub(super) payloads: &'a mut PreparedPayloads<EncodedPayload>,
     pub(super) client_payloads: &'a mut PreparedPayloads<ClientPayload>,
     pub(super) requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
-    pub(super) row_requests: &'a mut PreparedPayloads<RowRequestBody>,
+    pub(super) row_requests: &'a mut RowRequestStore,
 }
 
 impl EmitterBatchBuffer {
@@ -1217,6 +1263,10 @@ impl EmitterBatchBuffer {
             cadence: BranchBufferTimer::default(),
             buffered_messages,
             observations: Some(context.interactions.work()),
+            held: super::held_batches::HeldBatchLine::of(
+                context.runtime.executor(),
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
         }
     }
 
@@ -1320,6 +1370,9 @@ impl EmitterBatchBuffer {
             cadence: BranchBufferTimer::default(),
             buffered_messages,
             observations: None,
+            held: super::held_batches::HeldBatchLine::detached(
+                nervix_models::HeldMemoryHolder::Emitters,
+            ),
         }
     }
 
@@ -1365,6 +1418,11 @@ impl EmitterBatchBuffer {
         self.buffered_messages
             .add_unresolved(batch.unresolved_messages().arch_into());
         batch.holding = HoldingCounts(Some(self.buffered_messages.clone()));
+        // A route's output is new here; the buffer claims it, and counts what the batch carries
+        // until the batch leaves the buffer, whatever way it leaves.
+        batch.held = BufferHeld {
+            _held: Some(self.held.hold(&mut batch.batch)),
+        };
         self.pending_messages = self
             .pending_messages
             .checked_add(batch.message_count())
@@ -1485,6 +1543,7 @@ impl EmitterBatchBuffer {
             cadence,
             buffered_messages,
             observations,
+            held: _,
         } = self;
         let InternalBatchHost { pending, payloads } = host;
         let mut positions = (0..first).map(Some).collect::<Vec<_>>();

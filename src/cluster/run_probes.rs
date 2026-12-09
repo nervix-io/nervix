@@ -217,6 +217,12 @@ impl ClusterHandle {
             .present_runs(Instant::now(), self.node_unavailability_timeout())
     }
 
+    /// The recorded runs no probe of this node has ended for yet, since this node began to follow
+    /// them: it has no evidence whether they answer.
+    pub(crate) fn unprobed_runs(&self) -> BTreeSet<ClusterNodeIdentity> {
+        self.run_probes.borrow().unprobed_runs()
+    }
+
     pub(super) fn subscribe_present_runs(&self) -> PresentRunsWatcher<'_> {
         PresentRunsWatcher::new(
             self.run_probes.subscribe(),
