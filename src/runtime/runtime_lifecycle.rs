@@ -153,12 +153,9 @@ impl Runtime {
         if let Some(store) = state_store.as_ref() {
             let persisted_handoffs = store.handoff_preparations()?;
             for persisted in persisted_handoffs {
-                let mut checkpoints = Vec::with_capacity(persisted.checkpoints.len());
-                for (placement, snapshot) in persisted.checkpoints {
-                    let placement = RuntimeStatePlacement::from_remote(placement)
-                        .change_context(RuntimePersistenceError::DecodeState)?;
-                    checkpoints.push((placement, snapshot));
-                }
+                // The preparation keeps references to copies its store holds; this run holds them
+                // too while it keeps the preparation.
+                let checkpoints = store.hold_prepared_copies(&persisted)?;
                 prepared_runtime_state_handoffs.insert(
                     DomainNodeUnitRef::new(
                         DomainNodeRef::node_in(persisted.domain, persisted.kind, persisted.identifier),
@@ -275,6 +272,7 @@ impl Runtime {
                 prepared_forced_runtime_state_recoveries: DashMap::default(),
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
+                projected_ingestor_unit_copies: DashMap::default(),
                 relay_branch_presences: DashMap::default(),
                 partition_holdings: Default::default(),
                 replicated_deduplicator_states: DashMap::default(),
@@ -307,7 +305,6 @@ impl Runtime {
                     executor.clone(),
                     SnapshotStagingLimits {
                         staging_bytes: settings.data_plane.snapshot_staging_bytes(),
-                        snapshot_bytes: settings.data_plane.snapshot_bytes(),
                     },
                 ),
                 construction_parameters: nervix_primitives::sync::blocking::OnceLock::new(),

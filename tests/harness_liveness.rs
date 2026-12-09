@@ -7234,6 +7234,43 @@ mod grpc_receiver_tests {
     }
 
     #[nervix_primitives::test]
+    async fn an_oversized_grpc_reply_exceeds_the_clients_receive_limit() {
+        let receiver = start().await;
+        receiver.script([GrpcAnswer::OversizedLogExportResponse]);
+        let mut connection = connect(&receiver).await;
+        let response = answer_head(&mut connection, message(0, b"export"))
+            .await
+            .assured("the receiver answers the scripted call");
+        let mut body = response.into_body();
+        let mut bytes = 0_usize;
+        while let Some(chunk) = nervix_primitives::time::timeout(WITHIN, body.data())
+            .await
+            .assured("the receiver makes progress while its client reads")
+        {
+            let chunk = chunk.assured("the scripted response body completes");
+            bytes = bytes
+                .checked_add(chunk.len())
+                .assured("the fixture's body fits in the test process");
+            body.flow_control()
+                .release_capacity(chunk.len())
+                .assured("the client releases exactly the bytes it read");
+        }
+        let trailers = body
+            .trailers()
+            .await
+            .assured("the scripted response ends with trailers")
+            .assured("the scripted response includes gRPC status trailers");
+        assert_eq!(
+            trailers.get("grpc-status"),
+            Some(&http::HeaderValue::from_static("0"))
+        );
+        assert!(bytes > 4 * 1024 * 1024 + 5, "{bytes} response bytes");
+        let stop = receiver.stop().await;
+        assert!(!stop.was_forced(), "{stop}");
+        assert_eq!((stop.captured, stop.faults), (1, 0));
+    }
+
+    #[nervix_primitives::test]
     async fn a_grpc_status_with_retry_info_carries_the_wait_it_was_scripted_with() {
         let receiver = start().await;
         let wait = Duration::from_secs(3_600);

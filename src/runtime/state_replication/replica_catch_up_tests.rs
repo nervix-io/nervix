@@ -43,6 +43,8 @@ enum OwnerRequest {
 /// An owner runtime a replica reaches in the same process, recording every request it answers.
 struct InProcessOwner {
     runtime: Runtime,
+    /// The replica whose store the owner's checkpoints are received into.
+    replica: Runtime,
     node: ClusterNodeName,
     requests: Mutex<Vec<OwnerRequest>>,
     /// Whether every catalog read fails, as one does when the owner does not answer in time.
@@ -64,19 +66,47 @@ impl StateOwner for InProcessOwner {
         &self,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
-        let request = if placement.state.kind() == RuntimeStateKind::BranchLru {
-            OwnerRequest::Lifecycle { after_lsm }
-        } else {
-            OwnerRequest::Checkpoint {
-                branch: placement.branch_key.clone(),
-                after_lsm,
-            }
-        };
-        self.record(request);
-        self.runtime
+    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
+        self.record(OwnerRequest::Checkpoint {
+            branch: placement.branch_key.clone(),
+            after_lsm,
+        });
+        let Some(source) = self
+            .runtime
             .capture_state_checkpoint(placement, after_lsm)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.replica
+            .receive_in_process(&self.runtime, placement, source)
             .await
+            .map(Some)
+    }
+
+    async fn lifecycle_after(
+        &self,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
+    ) -> error_stack::Result<
+        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
+        StateReplicationError,
+    > {
+        self.record(OwnerRequest::Lifecycle { after_lsm });
+        let Some(source) = self
+            .runtime
+            .capture_state_checkpoint(placement, after_lsm)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.runtime
+            .read_in_process(source)
+            .await
+            .change_context(StateReplicationError::Capture {
+                placement: placement.clone(),
+            })
+            .map(Some)
     }
 
     async fn checkpoint_listing(
@@ -132,14 +162,25 @@ struct CaughtUpReplica {
     checkpoints: ReplicaBranchCheckpoints,
     branches: Vec<Option<BranchKey>>,
     states: Vec<Arc<ReplicatedDeduplicatorState>>,
+    /// The owner's and the replica's state directories, kept for as long as their stores.
+    _directories: [tempfile::TempDir; 2],
 }
 
 impl CaughtUpReplica {
     fn new(branch_count: usize) -> Self {
         let domain = domain("default");
         let deduplicator = named::<ModelName>(DEDUPLICATOR);
-        let owner = Runtime::default();
-        let replica = Runtime::default();
+        let directories = [
+            tempfile::tempdir().expect("the owner state directory opens"),
+            tempfile::tempdir().expect("the replica state directory opens"),
+        ];
+        let [owner, replica] = directories.each_ref().map(|directory| {
+            let db = fjall::Database::builder(directory.path())
+                .open()
+                .expect("the state database opens");
+            Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+                .expect("the runtime opens its state store")
+        });
         for runtime in [&owner, &replica] {
             publish_state_identity(
                 runtime,
@@ -177,7 +218,7 @@ impl CaughtUpReplica {
             let checkpoint = state
                 .latest_snapshot()
                 .expect("an empty deduplicator state encodes");
-            lifecycle.hold_passive_checkpoint(&placement, checkpoint);
+            lifecycle.hold_passive_checkpoint(&placement, checkpoint.lsm);
             branches.push(branch);
             states.push(state);
         }
@@ -190,6 +231,7 @@ impl CaughtUpReplica {
             .expect("the branch lifecycle installs");
         Self {
             owner: InProcessOwner {
+                replica: replica.clone(),
                 runtime: owner,
                 node: ClusterNodeName::parse("node-1").expect("valid node name"),
                 requests: Mutex::new(Vec::new()),
@@ -201,6 +243,7 @@ impl CaughtUpReplica {
             checkpoints: ReplicaBranchCheckpoints::default(),
             branches,
             states,
+            _directories: directories,
         }
     }
 

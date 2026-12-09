@@ -65,12 +65,10 @@ pub(super) struct ReplicatedBranchLifecycle {
     announcements: Mutex<AnnouncedCheckpoints>,
 }
 
-type PassiveCheckpoints = GenericHashMap<
-    RuntimeStatePlacement,
-    StdArc<PersistedRuntimeStateEntry>,
-    ahash::RandomState,
-    DefaultSharedPtr,
->;
+/// The revision of every branch checkpoint this replica installed in its store and has not yet
+/// taken over. The checkpoints themselves stay in the store; nothing holds them in memory.
+type PassiveCheckpoints =
+    GenericHashMap<RuntimeStatePlacement, u64, ahash::RandomState, DefaultSharedPtr>;
 
 impl Default for ReplicatedBranchLifecycle {
     fn default() -> Self {
@@ -115,29 +113,23 @@ impl ReplicatedBranchLifecycle {
         assignment.names(placement) && assignment.replicates_from(local, owner)
     }
 
-    pub(super) fn passive_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> Option<StdArc<PersistedRuntimeStateEntry>> {
-        self.passive.load().get(placement).cloned()
+    /// The revision of the copy of `placement` this replica installed and holds passively.
+    pub(super) fn passive_checkpoint(&self, placement: &RuntimeStatePlacement) -> Option<u64> {
+        self.passive.load().get(placement).copied()
     }
 
-    /// Move a fetched payload into the entity's publication only when its revision advances.
-    pub(super) fn hold_passive_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-        snapshot: PersistedRuntimeStateEntry,
-    ) {
-        let snapshot = StdArc::new(snapshot);
+    /// Record that this replica's store holds revision `lsm` of `placement`, only when the
+    /// revision advances.
+    pub(super) fn hold_passive_checkpoint(&self, placement: &RuntimeStatePlacement, lsm: u64) {
         self.passive.rcu(|current| {
             if let Some(held) = current.get(placement)
-                && held.lsm >= snapshot.lsm
+                && *held >= lsm
             {
                 return current.clone();
             }
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
-            next.insert(placement.clone(), snapshot.clone());
+            next.insert(placement.clone(), lsm);
             StdArc::new(next)
         });
     }
@@ -181,22 +173,14 @@ impl ReplicatedBranchLifecycle {
             reason = "ownership activation consumes the entity's passive checkpoint once"
         )
     )]
-    pub(super) fn take_passive_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> Option<PersistedRuntimeStateEntry> {
+    pub(super) fn take_passive_checkpoint(&self, placement: &RuntimeStatePlacement) -> Option<u64> {
         let previous = self.passive.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
             let mut next = current.as_ref().clone();
             next.remove(placement);
             next
         });
-        let held = previous.get(placement)?.clone();
-        drop(previous);
-        match StdArc::try_unwrap(held) {
-            Ok(snapshot) => Some(snapshot),
-            Err(shared) => Some(shared.as_ref().clone()),
-        }
+        previous.get(placement).copied()
     }
 }
 
