@@ -12,7 +12,8 @@
 )]
 
 use indexmap::IndexMap;
-use nervix_models::DiscardedWorkKind;
+use nervix_execution::{HeldBytes, HeldLine};
+use nervix_models::{DiscardedWorkKind, HeldMemoryHolder};
 
 use super::{
     filter_map::{FilterMapSettlement, execute_filter_map_plan, settle_filter_map_plan},
@@ -149,10 +150,78 @@ enum ReingestorRouteEvaluation {
 /// The shares of one batch split among the route outputs and route errors that carry its rows.
 struct ReingestorSplitBatch {
     /// The outputs of every route, in route order, each row holding its share.
-    batches_by_output: Vec<Vec<RelayRecordBatch>>,
+    batches_by_output: Vec<Vec<ReingestorRouteBatch>>,
     /// For every row of the batch, the shares its route errors resolve, in the order of `errors`.
     error_shares: Vec<VecDeque<AckSet>>,
     errors: Vec<ReingestorRouteError>,
+}
+
+/// The positions in a task's input that this batch can share among its routes.
+#[derive(Clone, Copy)]
+struct ReingestorInputPositions<'a> {
+    /// The first row's position, when the task needs to distinguish copies from several routes.
+    first: Option<usize>,
+    memory: &'a HeldLine,
+}
+
+impl ReingestorInputPositions<'_> {
+    /// Reuses the row indices the route selected to carry their positions past the split.
+    fn for_route(self, mut rows: Vec<usize>) -> Option<ReingestorMessagePositions> {
+        let first = self.first?;
+        for row in &mut rows {
+            *row += first;
+        }
+        Some(ReingestorMessagePositions::new(rows, self.memory))
+    }
+}
+
+/// The input positions of copies one or more routes still hold. The buffer line and node total
+/// count the allocated row storage until the positions go with a hand-over or a drop.
+struct ReingestorMessagePositions {
+    rows: Vec<usize>,
+    held: HeldBytes,
+}
+
+impl ReingestorMessagePositions {
+    fn new(rows: Vec<usize>, memory: &HeldLine) -> Self {
+        let held = memory.hold(Self::storage_bytes(rows.capacity()));
+        Self { rows, held }
+    }
+
+    fn storage_bytes(capacity: usize) -> u64 {
+        (capacity * std::mem::size_of::<usize>()).arch_into()
+    }
+
+    /// Moves the first set's allocation over whole. Further sets use the same growing allocation.
+    fn append_to(mut self, combined: &mut Option<Self>) {
+        let Some(existing) = combined else {
+            *combined = Some(self);
+            return;
+        };
+        existing.rows.append(&mut self.rows);
+        existing
+            .held
+            .resize(Self::storage_bytes(existing.rows.capacity()));
+    }
+
+    fn count_distinct(mut self) -> u64 {
+        self.rows.sort_unstable();
+        self.rows.dedup();
+        self.rows.len().arch_into()
+    }
+}
+
+/// One route's output and the input positions its rows carry until it is handed on.
+struct ReingestorRouteBatch {
+    batch: RelayRecordBatch,
+    positions: Option<ReingestorMessagePositions>,
+}
+
+/// Batches awaiting one hand-over, with the positions of every message they carry.
+#[derive(Default)]
+struct ReingestorPendingOutput {
+    batches: Vec<RelayRecordBatch>,
+    positions: Option<ReingestorMessagePositions>,
 }
 
 /// What one of a reingestor's input predicates left of a batch.
@@ -177,6 +246,8 @@ pub(super) struct ReingestorDrop {
     requested: CancellationToken,
     signal: watch::Receiver<Option<ReingestorDiscardAnswer>>,
     released: entity_drop::DiscardedWorkCounts,
+    /// All discarded route copies this task needs to count by input message.
+    released_positions: Option<ReingestorMessagePositions>,
     /// Cancels `requested` once the signal carries a drop, and ends with the task.
     _forwarder: AbortOnDropHandle<()>,
 }
@@ -199,6 +270,7 @@ impl ReingestorDrop {
             requested,
             signal,
             released: entity_drop::DiscardedWorkCounts::default(),
+            released_positions: None,
             _forwarder: AbortOnDropHandle::new(forwarder),
         }
     }
@@ -250,6 +322,50 @@ impl ReingestorDrop {
             .add(DiscardedWorkKind::UnprocessedMessages, messages);
     }
 
+    /// Releases every output share. When several routes can carry a message, the positions from
+    /// all of them contribute to the same count in the answer.
+    fn release_outputs(
+        &mut self,
+        batches: impl IntoIterator<Item = RelayRecordBatch>,
+        positions: Option<ReingestorMessagePositions>,
+    ) {
+        if let Some(positions) = positions {
+            for batch in batches {
+                batch.ack_success();
+            }
+            positions.append_to(&mut self.released_positions);
+        } else {
+            for batch in batches {
+                self.release_batch(batch);
+            }
+        }
+    }
+
+    /// Records the error share the drop just released and releases the remaining route errors.
+    fn release_route_errors(
+        &mut self,
+        input: ReingestorInputPositions<'_>,
+        released_row: usize,
+        remaining: &[VecDeque<AckSet>],
+    ) {
+        let Some(first) = input.first else {
+            self.count_released(1);
+            self.release_shares(remaining.iter().flatten());
+            return;
+        };
+        let mut positions = vec![first + released_row];
+        for (row, shares) in remaining.iter().enumerate() {
+            for share in shares {
+                share.ack_success();
+            }
+            if !shares.is_empty() && row != released_row {
+                positions.push(first + row);
+            }
+        }
+        ReingestorMessagePositions::new(positions, input.memory)
+            .append_to(&mut self.released_positions);
+    }
+
     /// Releases as done the rows of `errors`, rejected rows whose errors no arm was offered yet.
     fn release_planned_errors(&mut self, errors: impl IntoIterator<Item = PlannedMessageError>) {
         for error in errors {
@@ -267,14 +383,16 @@ impl ReingestorDrop {
         interaction
             .release_held_input_as_done(DiscardedWorkKind::UnprocessedMessages, &mut self.released);
         for key in output_buffers.keys() {
-            for batch in output_buffers.take(&key) {
-                self.release_batch(batch);
-            }
+            let pending = output_buffers.take(&key);
+            self.release_outputs(pending.batches, pending.positions);
         }
     }
 
     /// Answers the drop with everything the task released as done.
-    async fn answer(self) {
+    async fn answer(mut self) {
+        if let Some(positions) = self.released_positions.take() {
+            self.count_released(positions.count_distinct());
+        }
         // The forwarder cancels the token only once the signal carries the drop's answer channel.
         let answer = self
             .signal
@@ -344,7 +462,7 @@ pub(super) enum ReingestorOutputFlush {
 }
 
 struct ReingestorBranchOutputBuffer {
-    pending: Vec<RelayRecordBatch>,
+    pending: ReingestorPendingOutput,
     estimated_bytes: u64,
     flush_timer: BranchBufferTimer,
     /// What `pending` carries, in the node's line for route and collect buffers, until the buffer
@@ -355,7 +473,7 @@ struct ReingestorBranchOutputBuffer {
 impl ReingestorBranchOutputBuffer {
     fn new(held: &super::held_batches::HeldBatchLine) -> Self {
         Self {
-            pending: Vec::new(),
+            pending: ReingestorPendingOutput::default(),
             estimated_bytes: 0,
             flush_timer: BranchBufferTimer::default(),
             held: held.buffer(),
@@ -364,19 +482,26 @@ impl ReingestorBranchOutputBuffer {
 
     fn enqueue(
         &mut self,
-        mut batch: RelayRecordBatch,
+        output: ReingestorRouteBatch,
         policy: RuntimeFlushPolicy,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<bool> {
         self.flush_timer.arm_flush(policy, clock, snapshot)?;
         let deadline_reached = self.flush_timer.is_due(clock, snapshot)?;
+        let ReingestorRouteBatch {
+            mut batch,
+            positions,
+        } = output;
         let estimated_bytes = self
             .estimated_bytes
             .checked_add(batch.estimated_bytes())
             .assured("both counts estimate batches this reingestor already holds in memory");
         self.held.take(&mut batch);
-        self.pending.push(batch);
+        self.pending.batches.push(batch);
+        if let Some(positions) = positions {
+            positions.append_to(&mut self.pending.positions);
+        }
         self.estimated_bytes = estimated_bytes;
         Ok(deadline_reached || policy.size_boundary_reached(self.estimated_bytes))
     }
@@ -400,41 +525,61 @@ struct ReingestorOutputBuffers {
     quiesce: OutputBufferQuiesceGauge,
     /// The node's line for route and collect buffers, resolved when the reingestor started.
     held: super::held_batches::HeldBatchLine,
+    /// The same buffer line for the row positions the route holds beside its Arrow buffers.
+    held_positions: HeldLine,
+    /// The next input position, present only when several routes can copy each other's rows.
+    next_position: Option<usize>,
 }
 
 impl ReingestorOutputBuffers {
     fn new(
         route_count: usize,
         quiesce_counters: Arc<NodeQuiesceCounters>,
-        held: super::held_batches::HeldBatchLine,
+        executor: &Executor,
     ) -> Self {
         Self {
             routes: std::iter::repeat_with(IndexMap::new)
                 .take(route_count)
                 .collect(),
             quiesce: OutputBufferQuiesceGauge::new(quiesce_counters),
-            held,
+            held: super::held_batches::HeldBatchLine::of(executor, HeldMemoryHolder::Buffers),
+            held_positions: executor.held_memory().line(HeldMemoryHolder::Buffers),
+            next_position: (route_count > 1).then_some(0),
+        }
+    }
+
+    fn positions_for_input(&mut self, row_count: usize) -> ReingestorInputPositions<'_> {
+        let first = self.next_position;
+        if let Some(first) = first {
+            self.next_position =
+                Some(first.checked_add(row_count).assured(
+                    "a reingestor task admits fewer than usize::MAX rows in its lifetime",
+                ));
+        }
+        ReingestorInputPositions {
+            first,
+            memory: &self.held_positions,
         }
     }
 
     fn enqueue(
         &mut self,
         output_index: usize,
-        batch: RelayRecordBatch,
+        output: ReingestorRouteBatch,
         policy: RuntimeFlushPolicy,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<(ReingestorOutputBufferKey, bool)> {
-        let branch = batch.key.clone();
+        let branch = output.batch.key.clone();
         let route = self
             .routes
             .get_mut(output_index)
             .verified("the output index came from this reingestor's route list");
         let should_flush = if let Some(buffer) = route.get_mut(&branch) {
-            buffer.enqueue(batch, policy, clock, snapshot)?
+            buffer.enqueue(output, policy, clock, snapshot)?
         } else {
             let mut buffer = ReingestorBranchOutputBuffer::new(&self.held);
-            let should_flush = buffer.enqueue(batch, policy, clock, snapshot)?;
+            let should_flush = buffer.enqueue(output, policy, clock, snapshot)?;
             route.insert(branch.clone(), buffer);
             should_flush
         };
@@ -472,7 +617,7 @@ impl ReingestorOutputBuffers {
             .verified("buffer keys are collected from the same route map immediately before use")
     }
 
-    fn take(&mut self, key: &ReingestorOutputBufferKey) -> Vec<RelayRecordBatch> {
+    fn take(&mut self, key: &ReingestorOutputBufferKey) -> ReingestorPendingOutput {
         let pending = self
             .routes
             .get_mut(key.output_index)
@@ -480,7 +625,7 @@ impl ReingestorOutputBuffers {
             .shift_remove(&key.branch)
             .verified("buffer keys are collected from the same route map immediately before use")
             .pending;
-        self.quiesce.remove_batches(pending.len());
+        self.quiesce.remove_batches(pending.batches.len());
         pending
     }
 
@@ -851,12 +996,14 @@ impl Runtime {
             pending_errors,
             execution_now,
         } = routed;
+        let input_positions = output_buffers.positions_for_input(batch.acks.len());
         let split = self.split_reingestor_shares(
             context,
             batch,
             output_relays.len(),
             pending_batches,
             pending_errors,
+            input_positions,
         );
         let Some(split) = split else {
             return ReingestorWorkEnd::Finished;
@@ -872,14 +1019,15 @@ impl Runtime {
                 errors,
                 &mut error_shares,
                 execution_now,
+                input_positions,
                 reingestor_drop,
             )
             .await;
         if errors_end == ReingestorWorkEnd::Dropped {
-            // The outputs the routes built were not buffered yet: each is one route's share of its
-            // messages, released as done.
-            for batch in batches_by_output.into_iter().flatten() {
-                reingestor_drop.release_batch(batch);
+            // The outputs the routes built were not buffered yet. Their releases share the same
+            // input positions as the releases of the failed rows.
+            for output in batches_by_output.into_iter().flatten() {
+                reingestor_drop.release_outputs([output.batch], output.positions);
             }
             return ReingestorWorkEnd::Dropped;
         }
@@ -998,6 +1146,7 @@ impl Runtime {
         route_count: usize,
         pending_batches: Vec<PendingProcessorOutputBatch>,
         pending_errors: Vec<ReingestorRouteError>,
+        input_positions: ReingestorInputPositions<'_>,
     ) -> Option<ReingestorSplitBatch> {
         let ReingestorDispatchContext {
             domain, reingestor, ..
@@ -1029,8 +1178,9 @@ impl Runtime {
             ack_queues.push(queue);
         }
 
-        let mut batches_by_output = vec![Vec::new(); route_count];
-        for pending_batch in pending_batches {
+        let mut batches_by_output: Vec<Vec<ReingestorRouteBatch>> =
+            std::iter::repeat_with(Vec::new).take(route_count).collect();
+        for mut pending_batch in pending_batches {
             let mut batch_acks = Vec::with_capacity(pending_batch.input_rows.len());
             for row in &pending_batch.input_rows {
                 let Some(acks) = ack_queues[*row].pop_front() else {
@@ -1049,9 +1199,13 @@ impl Runtime {
                 return None;
             }
             let output_index = pending_batch.output_index;
+            let rows = std::mem::take(&mut pending_batch.input_rows);
             let error_acks = batch_acks.clone();
             match pending_batch.into_relay_batch(batch_acks) {
-                Ok(batch) => batches_by_output[output_index].push(batch),
+                Ok(batch) => batches_by_output[output_index].push(ReingestorRouteBatch {
+                    batch,
+                    positions: input_positions.for_route(rows),
+                }),
                 Err(error) => {
                     self.handle_internal_processor_error_for_acks(
                         domain,
@@ -1074,14 +1228,15 @@ impl Runtime {
 
     /// Offers the error of every row a route rejected to that route's arms, each with the share of
     /// the row `error_shares` keeps for it. A drop that ends an arm's wait ends here too: the
-    /// shares of the errors not offered yet are released as done, each one route's share of its
-    /// message.
+    /// shares of the errors not offered yet are released as done. Their input positions join the
+    /// count with the outputs the other routes built from the same input.
     async fn handle_reingestor_route_errors(
         &self,
         context: ReingestorDispatchContext<'_>,
         errors: Vec<ReingestorRouteError>,
         error_shares: &mut [VecDeque<AckSet>],
         execution_now: Timestamp,
+        input_positions: ReingestorInputPositions<'_>,
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorDispatchContext {
@@ -1096,12 +1251,13 @@ impl Runtime {
             error,
         } in errors
         {
-            let Some(acks) = error_shares[error.row].pop_front() else {
+            let row = error.row;
+            let Some(acks) = error_shares[row].pop_front() else {
                 continue;
             };
             if reingestor_drop.is_requested() {
-                reingestor_drop.release_shares([&acks]);
-                reingestor_drop.release_shares(error_shares.iter().flatten());
+                acks.ack_success();
+                reingestor_drop.release_route_errors(input_positions, row, error_shares);
                 return ReingestorWorkEnd::Dropped;
             }
             let outcome = self
@@ -1128,8 +1284,7 @@ impl Runtime {
                 .await;
             if outcome == MessageErrorOutcome::Dropped {
                 // The arm released its row's shares itself.
-                reingestor_drop.count_released(1);
-                reingestor_drop.release_shares(error_shares.iter().flatten());
+                reingestor_drop.release_route_errors(input_positions, row, error_shares);
                 return ReingestorWorkEnd::Dropped;
             }
         }
@@ -1146,7 +1301,7 @@ impl Runtime {
         input: &BoundReingestorInput,
         output_relays: &[RelayName],
         output_buffers: &mut ReingestorOutputBuffers,
-        batches_by_output: Vec<Vec<RelayRecordBatch>>,
+        batches_by_output: Vec<Vec<ReingestorRouteBatch>>,
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorDispatchContext {
@@ -1168,7 +1323,7 @@ impl Runtime {
                     batches_by_output
                         .iter()
                         .flatten()
-                        .flat_map(|batch| batch.acks.iter()),
+                        .flat_map(|output| output.batch.acks.iter()),
                     &error.change_context(RouteOutputError::BufferClock),
                 );
                 return ReingestorWorkEnd::Finished;
@@ -1179,12 +1334,12 @@ impl Runtime {
             nervix_primitives::task::consume_budget().await;
             let relay = &output_relays[output_index];
             if !parametrized_senders.contains_key(relay) {
-                for batch in batches {
+                for output in batches {
                     self.handle_internal_processor_error_for_acks(
                         domain,
                         ModelKind::Reingestor,
                         reingestor,
-                        batch.acks.iter(),
+                        output.batch.acks.iter(),
                         &Report::new(RouteOutputError::MissingEntrypoint {
                             relay: relay.clone(),
                         }),
@@ -1194,11 +1349,11 @@ impl Runtime {
             }
             let policy = input.routes[output_index].flush_policy;
             let mut batches = batches.into_iter();
-            while let Some(batch) = batches.next() {
-                let batch_acks = batch.acks.clone();
+            while let Some(output) = batches.next() {
+                let batch_acks = output.batch.acks.clone();
                 let (key, should_flush) = match output_buffers.enqueue(
                     output_index,
-                    batch,
+                    output,
                     policy,
                     domain_clock,
                     &flush_snapshot,
@@ -1230,8 +1385,8 @@ impl Runtime {
                     )
                     .await;
                 if flushed == ReingestorWorkEnd::Dropped {
-                    for batch in batches.chain(outputs.flat_map(|(_, later)| later)) {
-                        reingestor_drop.release_batch(batch);
+                    for output in batches.chain(outputs.flat_map(|(_, later)| later)) {
+                        reingestor_drop.release_outputs([output.batch], output.positions);
                     }
                     return ReingestorWorkEnd::Dropped;
                 }
@@ -1249,7 +1404,7 @@ impl Runtime {
         &self,
         context: ReingestorOutputFlushContext<'_>,
         output_relay: &RelayName,
-        pending: Vec<RelayRecordBatch>,
+        pending: ReingestorPendingOutput,
         reingestor_drop: &mut ReingestorDrop,
     ) -> ReingestorWorkEnd {
         let ReingestorOutputFlushContext {
@@ -1259,22 +1414,19 @@ impl Runtime {
             parametrized_senders,
             ..
         } = context;
-        if pending.is_empty() {
+        let ReingestorPendingOutput { batches, positions } = pending;
+        if batches.is_empty() {
             return ReingestorWorkEnd::Finished;
         }
-        let pending_acks = pending
-            .iter()
-            .flat_map(|batch| batch.acks.iter().cloned())
-            .collect::<Vec<_>>();
-        let forwarded = match RelayRecordBatch::concat(pending) {
+        let forwarded = match RelayRecordBatch::concat_preserving(batches) {
             Ok(batch) => batch,
-            Err(error) => {
+            Err(failure) => {
                 self.handle_internal_processor_error_for_acks(
                     domain,
                     ModelKind::Reingestor,
                     reingestor,
-                    pending_acks.iter(),
-                    &error.change_context(RouteOutputError::Concatenate {
+                    failure.preserved.iter().flat_map(|batch| batch.acks.iter()),
+                    &failure.error.change_context(RouteOutputError::Concatenate {
                         relay: output_relay.clone(),
                     }),
                 );
@@ -1300,7 +1452,7 @@ impl Runtime {
             reingestor_drop.cut(reservation).await
         };
         let Some(reserved) = reserved else {
-            reingestor_drop.release_batch(forwarded);
+            reingestor_drop.release_outputs([forwarded], positions);
             return ReingestorWorkEnd::Dropped;
         };
         match reserved {
@@ -1344,7 +1496,7 @@ impl Runtime {
                     for key in output_buffers.keys() {
                         nervix_primitives::task::consume_budget().await;
                         let pending = output_buffers.take(&key);
-                        acks.extend(pending.iter().flat_map(|batch| batch.acks.iter().cloned()));
+                        acks.extend(pending.batches.into_iter().flat_map(|batch| batch.acks));
                     }
                     self.handle_internal_processor_error_for_acks(
                         context.domain,
@@ -1375,15 +1527,12 @@ impl Runtime {
                     Ok(due) => due,
                     Err(error) => {
                         let pending = output_buffers.take(&key);
-                        let acks = pending
-                            .iter()
-                            .flat_map(|batch| batch.acks.iter().cloned())
-                            .collect::<Vec<_>>();
+                        let acks = pending.batches.iter().flat_map(|batch| batch.acks.iter());
                         self.handle_internal_processor_error_for_acks(
                             context.domain,
                             ModelKind::Reingestor,
                             context.reingestor,
-                            acks.iter(),
+                            acks,
                             &error.change_context(RouteOutputError::InspectFlushDeadline {
                                 relay: relay.clone(),
                             }),
@@ -1627,10 +1776,7 @@ impl Runtime {
             let mut task_output_buffers = ReingestorOutputBuffers::new(
                 input.routes.len(),
                 quiesce_counters.clone(),
-                super::held_batches::HeldBatchLine::of(
-                    runtime.executor(),
-                    nervix_models::HeldMemoryHolder::Buffers,
-                ),
+                runtime.executor(),
             );
             let output_flush_context = ReingestorOutputFlushContext {
                 domain: &task_domain,

@@ -132,7 +132,8 @@ Feature: Header models
         INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT pushes CONFIG {
-        'addr' = 'tcp://127.0.0.1:63001', 'bind' = 'false'
+        'addr' = 'tcp://127.0.0.1:63001', 'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER broadcasts FROM outgoing
         TO pushes

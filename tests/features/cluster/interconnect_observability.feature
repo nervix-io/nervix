@@ -81,7 +81,8 @@ Feature: Interconnection observability
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge observability-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';

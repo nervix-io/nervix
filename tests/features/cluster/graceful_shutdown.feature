@@ -493,7 +493,8 @@ Feature: Graceful shutdown
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -566,7 +567,8 @@ Feature: Graceful shutdown
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER held_output FROM held_routed
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -744,7 +746,8 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT shutdown_order_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_order_output FROM shutdown_unique_orders
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -999,7 +1002,8 @@ Feature: Graceful shutdown
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1072,7 +1076,8 @@ Feature: Graceful shutdown
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1151,7 +1156,8 @@ Feature: Graceful shutdown
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER everyone_output FROM everyone_routed
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1454,7 +1460,8 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT generated_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER generated_output FROM generated_totals
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1532,7 +1539,8 @@ Feature: Graceful shutdown
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT wait_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER wait_output FROM waiting_output
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1599,7 +1607,8 @@ Feature: Graceful shutdown
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_output FROM stalled_events
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s

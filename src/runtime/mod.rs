@@ -501,7 +501,7 @@ use emitter_publishing::{
 };
 use emitter_record_writes::{
     CheckedPreparation, EncodedPayload, PreparedHttpRequest, PreparedPayloads, RowAnswers,
-    RowPreparationViolation, RowRequestAnswers, RowRequestBody, RowRequestDivisionViolation,
+    RowPreparationViolation, RowRequestAnswers, RowRequestDivisionViolation, RowRequestStore,
 };
 use emitter_retry::{
     EmitterAcknowledgements, EmitterRetryDeferral, EmitterRetrySchedule, EmitterRetryWait,

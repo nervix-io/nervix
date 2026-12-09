@@ -356,7 +356,7 @@ Feature: Pulsar subscriptions belong to their declared owner
     And Pulsar ingestor "events" reads subscription "missing_{{test_id}}" of topic "missing_{{test_id}}" declared "PROVISIONED TYPE SHARED"
     Then within "30s" DESCRIBE INGESTOR "events" on the leader node contains
       """
-      transient error: PULSAR subscription 'missing_{{test_id}}' of topic 'persistent://public/default/missing_{{test_id}}' does not exist
+      misconfigured: PULSAR subscription 'missing_{{test_id}}' of topic 'persistent://public/default/missing_{{test_id}}' does not exist
       """
     And Pulsar topic "missing_{{test_id}}" has no durable subscription "missing_{{test_id}}"
     When Pulsar subscription "missing_{{test_id}}" of topic "missing_{{test_id}}" is provisioned
@@ -370,7 +370,7 @@ Feature: Pulsar subscriptions belong to their declared owner
       """
     And within "30s" DESCRIBE INGESTOR "events" on the leader node contains
       """
-      transient error: -
+      misconfigured: -
       """
 
     Examples:

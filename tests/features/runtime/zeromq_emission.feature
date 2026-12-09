@@ -38,7 +38,8 @@ Feature: ZeroMQ emission
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -123,7 +124,8 @@ Feature: ZeroMQ emission
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications
         FROM notifications
@@ -182,7 +184,8 @@ Feature: ZeroMQ emission
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
-        'connect_timeout_ms' = '1000'
+        'connect_timeout_ms' = '1000',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -232,7 +235,8 @@ Feature: ZeroMQ emission
         FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 1s MAX 2s
@@ -273,7 +277,8 @@ Feature: ZeroMQ emission
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'ipc:///nonexistent-{{test_id}}/push.sock',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
@@ -284,6 +289,63 @@ Feature: ZeroMQ emission
     Then within "20s" DESCRIBE EMITTER "zeromq_out" on the leader node contains
       """
       transient error: failed to bind the ZEROMQ PUSH socket to 'ipc:///nonexistent-{{test_id}}/push.sock': Network Error: No such file or directory (os error 2)
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A peer the emitter connects to sends its handshake through the same decoder that reads a PULL
+  # socket's messages. A READY that announces more than the client's max_message_size fails the
+  # connect before anything is reserved for it, where reserving the terabyte announced here would
+  # abort the node. The emitter shows the refusal as its transient error, and delivers once a
+  # well-behaved peer listens at the address.
+  Scenario Outline: A ZeroMQ emitter refuses a peer whose handshake announces more than max_message_size and delivers once a well-behaved peer listens
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And a scripted ZeroMQ peer on the emission endpoint answers each connection with a READY command announcing 1099511627776 bytes
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-handshake-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'false',
+        'max_message_size' = '1024'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to host "zeromq-handshake-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then the emitter closes a connection the scripted ZeroMQ peer on the emission endpoint answered within "30s"
+    And within "30s" DESCRIBE EMITTER "zeromq_out" on the leader node contains
+      """
+      transient error: failed to connect the ZEROMQ PUSH socket to '{{zeromq_emit_addr}}': Codec Error: a message of at least 1099511627808 bytes exceeds the maximum message size of 1024 bytes
+      """
+    When the scripted ZeroMQ peer on the emission endpoint stops listening
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    Then the observed broker receives a payload
+      """
+      {"user_id":42}
       """
 
     Examples:

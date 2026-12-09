@@ -34,7 +34,8 @@ Feature: Emitter batch lifecycle
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -87,7 +88,8 @@ Feature: Emitter batch lifecycle
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -178,7 +180,8 @@ Feature: Emitter batch lifecycle
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -264,7 +267,8 @@ Feature: Emitter batch lifecycle
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -359,7 +363,8 @@ Feature: Emitter batch lifecycle
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched
         FROM plain_events, first_events, second_events
@@ -442,7 +447,8 @@ Feature: Emitter batch lifecycle
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -527,7 +533,8 @@ Feature: Emitter batch lifecycle
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -602,7 +609,8 @@ Feature: Emitter batch lifecycle
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -725,7 +733,8 @@ Feature: Emitter batch lifecycle
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED

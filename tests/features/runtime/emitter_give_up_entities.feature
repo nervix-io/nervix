@@ -45,7 +45,8 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         'addr' = 'redis://127.0.0.1:1', 'connect_timeout_ms' = '1000'
       };
       CREATE ZEROMQ CLIENT zeromq_down CONFIG {
-        'addr' = 'tcp://127.0.0.1:1', 'bind' = 'false', 'timeout_ms' = '1000'
+        'addr' = 'tcp://127.0.0.1:1', 'bind' = 'false', 'timeout_ms' = '1000',
+        'max_message_size' = '16777216'
       };
       CREATE SQS CLIENT sqs_down CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1',

@@ -4438,16 +4438,31 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__zeromq__properties__bolero_zeromq_push_plan_keeps_socket_settings_in_order/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "zeromq-emitter-plan"
-invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value and deadlines, in its original order, and the host's start plan carries the declared batching policy."
+invariant = "The PUSH connector receives every resolved client entry, including the exact endpoint, bind value, message size and deadlines, in its original order, and the host's start plan carries the declared batching policy."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
 random_iterations = 256
 source = "src/runtime/emitter_connectors/zeromq_properties.rs"
 test = "runtime::emitter_connectors::zeromq::properties::bolero_zeromq_push_plan_keeps_socket_settings_in_order"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/zeromq/src/pull/__fuzz__/pull__announced_length_tests__bolero_a_peer_message_is_read_only_within_max_message_size/corpus"
+domain_version = 1
+features = []
+id = "zeromq-announced-lengths"
+invariant = "A peer's message of one to three frames reaches the production PULL ingestor, its first frame as the payload, exactly when its frames' bytes and 32 bytes for each frame fit the client's max_message_size; otherwise the socket closes that peer's connection when the first frame past the limit announces its length, before anything is reserved for it, and the ingestor reads nothing of the message."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-zeromq"
+random_iterations = 256
+source = "crates/connectors/zeromq/src/pull/announced_length_tests.rs"
+test = "pull::announced_length_tests::bolero_a_peer_message_is_read_only_within_max_message_size"
 test_target = "lib"
 
 [[target]]
@@ -4508,6 +4523,21 @@ package = "nervix-connector-redis"
 random_iterations = 256
 source = "crates/connectors/redis/src/pubsub/outcomes.rs"
 test = "pubsub::outcomes::tests::bolero_redis_replies_follow_their_declared_outcomes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__outcome_tests__bolero_broker_answers_keep_the_outcome_their_entity_declares/corpus"
+domain_version = 1
+features = []
+id = "pulsar-broker-answers"
+invariant = "Every server error of the Pulsar protocol, with a reason that refuses one message, a shadow topic's refusal, generated text, an empty reason or none, keeps its name as its external code and has exactly the outcome the Pulsar entities declare for it, read independently from the declaration: a refused credential or role and a topic the broker does not have are the emitter's and the ingestor's setup, a missing subscription the ingestor's, only a topic's answers name the topic, and a message is rejected for good only for a NotAllowedError whose reason is a topic's maxMessageSize or its maximum delivery delay."
+manifest = "Cargo.toml"
+max_input_bytes = 40
+package = "nervix-connector-pulsar"
+random_iterations = 256
+source = "crates/connectors/pulsar/src/topic/outcome_tests.rs"
+test = "topic::outcome_tests::bolero_broker_answers_keep_the_outcome_their_entity_declares"
 test_target = "lib"
 
 [[target]]

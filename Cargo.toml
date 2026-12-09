@@ -749,8 +749,10 @@ pyo3-build-config = "0.30"
 # the broker's optional redelivery count; a complete rustls client configuration taken from the
 # caller, a connection failure returned as it happened, and no credential in a trace; a producer
 # that sends only under a registration its broker took, registers again when its caller asks and
-# ends with its broker's close, and a connection attempt that outlives the caller that started it.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-rustls-client-config", default-features = false, features = [
+# ends with its broker's close, and a connection attempt that outlives the caller that started it;
+# a registration lost on a connection the driver stopped using ends that connection instead of
+# waiting for the producer's close there.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", branch = "nervix-end-stalled-connection", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }
@@ -937,6 +939,11 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
+# zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
+# one connection announcing a terabyte aborts the node. Pin the 0.4.1 fork whose
+# SocketOptions::max_message_size refuses a frame that would take its message past the limit
+# before reserving it, and drops only that peer, until a release offers a limit.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "924bb1da86bcc6ed623524835527baa132706f14" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

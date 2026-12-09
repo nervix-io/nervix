@@ -65,9 +65,11 @@ Feature: Pulsar clients authenticate to their broker
       | 1            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
       | 3            | a client certificate and a token | 'addr' = '{{pulsar_auth_tls_addr}}', 'auth_token' = '{{pulsar_auth_token}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'tls_cert_file' = '{{dev_tls}}/node.pem', 'tls_key_file' = '{{dev_tls}}/node-key.pem' |
 
-  # An emitter that cannot connect reports why as its transient status on whichever node runs it,
-  # and opens again on its RETRY POLICY, so the refusal shows the same way on any topology.
-  Scenario Outline: A broker's refusal of <credential> is a Pulsar emitter's transient status and says why
+  # An emitter that cannot connect reports why on whichever node runs it, so the refusal shows the
+  # same way on any topology. A credential the broker refuses is the emitter's setup, which an
+  # operator repairs, while a handshake that never completes is transient, and the emitter opens
+  # again on its RETRY POLICY either way.
+  Scenario Outline: A broker's refusal of <credential> is a Pulsar emitter's <status> and says why
     Given Pulsar with authentication is running
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -102,17 +104,103 @@ Feature: Pulsar clients authenticate to their broker
       """
     Then within "60s" DESCRIBE EMITTER "refused_out" on the leader node contains
       """
-      transient error: <reported>
+      <state>: <reported>
       """
 
     Examples:
-      | cluster_size | credential            | client_config                                                                                                     | reported                                                                          |
-      | 1            | a missing token       | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a missing token       | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a forged token        | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 3            | a forged token        | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
-      | 1            | a missing certificate | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
-      | 3            | a missing certificate | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | cluster_size | credential            | status           | state           | client_config                                                                                                     | reported                                                                          |
+      | 1            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a missing token       | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}'                                                                                   | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 3            | a forged token        | misconfiguration | misconfigured   | 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}'                                    | the PULSAR broker refused the connection with AuthenticationError                 |
+      | 1            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+      | 3            | a missing certificate | transient status | transient error | 'addr' = '{{pulsar_auth_tls_addr}}', 'tls_ca_file' = '{{dev_tls}}/ca.pem', 'auth_token' = '{{pulsar_auth_token}}' | no connection to the PULSAR broker opened: Connection error: received fatal alert |
+
+  # The broker refuses a token it did not sign when the ingestor's client connects, which no retry
+  # repairs, so the ingestor reports its setup until an operator gives it a credential the broker
+  # accepts.
+  Scenario Outline: A broker's refusal of a token is a Pulsar ingestor's misconfiguration and says why
+    Given Pulsar with authentication is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT forged CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_forged_token}}' };
+      CREATE PULSAR TOPIC INGESTOR forged_in
+        FROM forged TOPIC 'forged_in_{{test_id}}'
+          SUBSCRIPTION 'forged_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" DESCRIBE INGESTOR "forged_in" on the leader node contains
+      """
+      misconfigured: the PULSAR broker refused the connection with AuthenticationError
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The broker authenticates the token and grants its role nothing, so it refuses the role the
+  # lookup of the topic that comes before a producer or a consumer. Each entity names what it was
+  # refused, as its setup, without asking whether the topic exists.
+  Scenario Outline: A role its broker grants nothing is a Pulsar emitter's and ingestor's misconfiguration
+    Given Pulsar with authentication is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification ( user_id I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE PULSAR CLIENT outsider CONFIG { 'addr' = '{{pulsar_auth_addr}}', 'auth_token' = '{{pulsar_auth_unauthorized_token}}' };
+      CREATE PULSAR TOPIC EMITTER denied_out FROM notifications
+        TO outsider TOPIC 'denied_out_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+          ENCODE USING notification_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      CREATE PULSAR TOPIC INGESTOR denied_in
+        FROM outsider TOPIC 'denied_in_{{test_id}}'
+          SUBSCRIPTION 'denied_in_{{test_id}}' OWNED BY INGESTOR START AT EARLIEST TYPE SHARED
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING notification_codec
+        TO notifications
+          INHERIT ALL
+          UNPARAMETRIZED
+          FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "60s" DESCRIBE EMITTER "denied_out" on the leader node contains
+      """
+      misconfigured: access to topic 'persistent://public/default/denied_out_{{test_id}}' was refused: the PULSAR broker answered AuthorizationError
+      """
+    And within "60s" DESCRIBE INGESTOR "denied_in" on the leader node contains
+      """
+      misconfigured: the PULSAR broker refused a consumer of subscription 'denied_in_{{test_id}}' of topic 'persistent://public/default/denied_in_{{test_id}}' with AuthorizationError
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: A Pulsar client refuses a broker certificate <reason>
     Given Pulsar is running
