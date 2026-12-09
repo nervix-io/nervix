@@ -43,7 +43,7 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | HTTP REQUEST | Compare `HTTP REQUEST`: options, modes, headers, ingest metadata, ingest payload facts. Polling writes its whole request in the statement, a literal METHOD and HEADERS of literals or client secrets, and sends it to the client's endpoint URL as written; HEADERS is ingest-only. Emitting computes METHOD and PATH for each record as expressions beneath an origin endpoint and writes headers with write_header; PATH is emit-only. Polling reads the response's headers, status and due instant, while an emitter reads only whether its final response headers deliver, retry or reject the record. Both directions share one HTTP CLIENT transport: timeout_ms and the follow_redirects and proxy opt-ins. |
+| Entity | HTTP REQUEST | Compare `HTTP REQUEST`: options, modes, headers, ingest metadata, ingest payload facts. Both directions write their whole request head in the statement: a literal METHOD and HEADERS of literals or client secrets. Polling sends it to the client's endpoint URL as written. Emitting adds a literal PATH beneath an origin endpoint, which is emit-only, and sends each record's body with that one head. Polling reads the response's headers, status and due instant, while an emitter reads only whether its final response headers deliver, retry or reject the record. Both directions share one HTTP CLIENT transport: timeout_ms and the follow_redirects and proxy opt-ins. |
 | Reference | HTTP client |  |
 | Locator and validation rule | Not offered: The client's endpoint URL names the polled resource, its path and query included, so this body has no separate external-name locator. |  |
 | Modes (complete bodies after MODE) | NO ACK |  |
@@ -486,12 +486,12 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 
 | Capability | Declaration | Mirror and transport reason |
 | --- | --- | --- |
-| Entity | HTTP REQUEST | Compare `HTTP REQUEST`, `HTTP ENDPOINT`: options, modes, headers, reference. Polling writes its whole request in the statement, a literal METHOD and HEADERS of literals or client secrets, and sends it to the client's endpoint URL as written; HEADERS is ingest-only. Emitting computes METHOD and PATH for each record as expressions beneath an origin endpoint and writes headers with write_header; PATH is emit-only. Polling reads the response's headers, status and due instant, while an emitter reads only whether its final response headers deliver, retry or reject the record. Both directions share one HTTP CLIENT transport: timeout_ms and the follow_redirects and proxy opt-ins. |
+| Entity | HTTP REQUEST | Compare `HTTP REQUEST`, `HTTP ENDPOINT`: options, modes, headers, reference. Both directions write their whole request head in the statement: a literal METHOD and HEADERS of literals or client secrets. Polling sends it to the client's endpoint URL as written. Emitting adds a literal PATH beneath an origin endpoint, which is emit-only, and sends each record's body with that one head. Polling reads the response's headers, status and due instant, while an emitter reads only whether its final response headers deliver, retry or reject the record. Both directions share one HTTP CLIENT transport: timeout_ms and the follow_redirects and proxy opt-ins. |
 | Reference | HTTP client |  |
-| Locator and validation rule | Not offered: The client's endpoint names the origin, and each record's PATH expression names its target beneath it; PATH is a request option rather than an external-name locator. |  |
+| Locator and validation rule | Not offered: The client's endpoint names the origin, and the statement's PATH names the target of every request beneath it; PATH is a request option rather than an external-name locator. |  |
 | Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |  |
-| Options in statement order | `METHOD 'POST'` (expression); required<br>`PATH '/events'` (expression); required |  |
-| Headers | `write_header`; `sorted_by_name`, lowercase names: one value per name, the last one written for it; names in ascending byte order; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |  |
+| Options in statement order | `METHOD 'POST'` (string literal); required<br>`PATH '/events'` (string literal); required<br>`HEADERS { 'content-type' = 'application/json' }` (named string literals or client secrets); optional; omitted when unset |  |
+| Headers | Not offered: The statement's HEADERS, literals or client secrets, are the fields of every request the emitter sends, so no record writes a header with write_header. |  |
 | Connector events | None declared. |  |
 | Instancing | INSTANCES &lt;count&gt; \| INSTANCES PER PARTITION |  |
 | Body | ENCODE USING &lt;codec&gt; \| WITHOUT BODY |  |

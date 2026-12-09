@@ -388,7 +388,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -445,7 +445,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
   Scenario Outline: The report of an enforced STOP leaves out a record the destination took from a batch still on the wire on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "hold response until released"
-    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains '"id": "1"' with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -457,7 +457,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
@@ -472,8 +472,9 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -511,7 +512,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
   Scenario Outline: The report of a completed STOP leaves out a record the destination took from a batch its emitter retries on <cluster_size> nodes
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 503"
-    And HTTP receiver "api" answers requests for "/events/acme/1" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains '"id": "1"' with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -523,7 +524,7 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       """
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
@@ -538,8 +539,9 @@ Feature: A client reads what a DROP discarded and what a STOP cut as typed data
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1m ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """

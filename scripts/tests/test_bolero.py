@@ -533,6 +533,7 @@ class InventoryTests(unittest.TestCase):
             "sentry-refused-envelopes",
             "sentry-event-models",
             "sentry-emitter-plan",
+            "http-emitter-plan",
             "http-poll-response-headers",
             "http-emitter-requests",
             "mqtt-ingestor-plan",

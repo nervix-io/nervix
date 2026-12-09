@@ -24,6 +24,7 @@ use super::{
         EmitterOptionalText, EmitterText, OrderButtons, ValueArea, ValueRows, move_item,
     },
     event_target_checked, event_target_value,
+    ingestor_source_draft::RequestHeaderDraft,
 };
 
 #[component]
@@ -90,8 +91,9 @@ fn EmitterOption(
             </fieldset>
         </Show>
         {match keyword {
-            "METHOD" => view! { <EmitterText label=keyword class_name="create-emitter-method" signals=signals multiline=true read=|draft| draft.destination.method.clone() write=|draft, value| draft.destination.method = value /> }.into_any(),
-            "PATH" => view! { <EmitterText label=keyword class_name="create-emitter-path" signals=signals multiline=true read=|draft| draft.destination.path.clone() write=|draft, value| draft.destination.path = value /> }.into_any(),
+            "METHOD" => view! { <EmitterText label=keyword class_name="create-emitter-method" signals=signals read=|draft| draft.destination.method.clone() write=|draft, value| draft.destination.method = value /> }.into_any(),
+            "PATH" => view! { <EmitterText label=keyword class_name="create-emitter-path" signals=signals read=|draft| draft.destination.path.clone() write=|draft, value| draft.destination.path = value /> }.into_any(),
+            "HEADERS" => view! { <EmitterRequestHeadersEditor signals=signals /> }.into_any(),
             "SUBJECT" => view! { <EmitterText label=keyword class_name="create-emitter-subject" signals=signals read=|draft| draft.destination.subject.clone() write=|draft, value| draft.destination.subject = value /> }.into_any(),
             "ROUTING KEY" => view! { <EmitterText label=keyword class_name="create-emitter-routing-key" signals=signals multiline=true read=|draft| draft.destination.routing_key.clone() write=|draft, value| draft.destination.routing_key = value /> }.into_any(),
             "FIFO GROUP" => view! { <EmitterOptionalText label=keyword class_name="create-emitter-fifo-group" signals=signals read=|draft| draft.destination.fifo_group.clone() write=|draft, value| draft.destination.fifo_group = value /> }.into_any(),
@@ -113,6 +115,77 @@ fn EmitterOption(
         }}
     }
     .into_any()
+}
+
+/// The `HEADERS` an HTTP request emitter fixes for every request: each a literal value or the key
+/// of a secret on its client.
+#[component]
+fn EmitterRequestHeadersEditor(signals: CreateSignals) -> impl IntoView {
+    let pending = move || signals.progress.get().is_pending();
+    view! {
+        <fieldset class="create-field create-emitter-request-headers" data-option="HEADERS">
+            <legend>"HEADERS · optional fields of every request, literal or from a client secret"</legend>
+            <For each=move || { (0..signals.emitter.get().destination.request_headers.len()).collect::<Vec<_>>() }
+                key=|index| *index
+                children=move |index| view! {
+                    <div class="create-field-row">
+                        <label class="create-field"><span>"Name"</span>
+                            <input class="create-emitter-request-header-name" type="text" autocomplete="off"
+                                disabled=pending
+                                prop:value=move || match signals.emitter.get().destination.request_headers.get(index) {
+                                    Some(header) => header.name.clone(), None => String::new(),
+                                }
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    signals.emitter.update(|draft| {
+                                        if let Some(header) = draft.destination.request_headers.get_mut(index) { header.name = value; }
+                                    });
+                                    signals.edit();
+                                } />
+                        </label>
+                        <label class="create-field">
+                            <span>{move || if signals.emitter.get().destination.request_headers.get(index)
+                                .is_some_and(|header| header.client_secret) { "Client key" } else { "Value" }}</span>
+                            <input class="create-emitter-request-header-value" type="text" autocomplete="off"
+                                disabled=pending
+                                prop:value=move || match signals.emitter.get().destination.request_headers.get(index) {
+                                    Some(header) => header.value.clone(), None => String::new(),
+                                }
+                                on:input=move |event| {
+                                    let value = event_target_value(&event);
+                                    signals.emitter.update(|draft| {
+                                        if let Some(header) = draft.destination.request_headers.get_mut(index) { header.value = value; }
+                                    });
+                                    signals.edit();
+                                } />
+                        </label>
+                        <label class="create-check"><input class="create-emitter-request-header-secret" type="checkbox"
+                            prop:checked=move || signals.emitter.get().destination.request_headers.get(index)
+                                .is_some_and(|header| header.client_secret)
+                            disabled=pending
+                            on:change=move |event| {
+                                let client_secret = event_target_checked(&event);
+                                signals.emitter.update(|draft| {
+                                    if let Some(header) = draft.destination.request_headers.get_mut(index) { header.client_secret = client_secret; }
+                                });
+                                signals.edit();
+                            } /><span>"Client secret"</span></label>
+                        <button type="button" class="create-emitter-request-header-remove" disabled=pending
+                            on:click=move |_| {
+                                signals.emitter.update(|draft| {
+                                    if index < draft.destination.request_headers.len() { draft.destination.request_headers.remove(index); }
+                                });
+                                signals.edit();
+                            }>"Remove"</button>
+                    </div>
+                } />
+            <button type="button" class="create-emitter-request-headers-add" disabled=pending
+                on:click=move |_| {
+                    signals.emitter.update(|draft| draft.destination.request_headers.push(RequestHeaderDraft::default()));
+                    signals.edit();
+                }>"Add request header"</button>
+        </fieldset>
+    }
 }
 
 #[component]

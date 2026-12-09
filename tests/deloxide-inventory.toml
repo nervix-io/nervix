@@ -6485,13 +6485,13 @@ selections = [
 ]
 
 [[workload]]
-coverage = "Lowered header cardinality and byte limits are validated against known HTTP header names even when their values are dynamic."
+coverage = "Lowered header cardinality and byte limits are validated against the HEADERS an HTTP request emitter fixes for every request, for a stored emitter and for a new one."
 examples = 4
 feature = "tests/features/cluster/cluster_parameters.feature"
 id = "parameters.header-cap"
-invariant = "A parameter transition cannot invalidate a model's known HTTP header names or their byte requirement."
+invariant = "A parameter transition cannot invalidate a model's declared HTTP request headers or their byte requirement."
 invocation = "cluster-parameters"
-scenario = "A lower HTTP header <parameter> cap refuses known names with dynamic values on a cluster of <cluster_size>"
+scenario = "A lower HTTP request header <parameter> cap protects stored and new emitters on a cluster of <cluster_size>"
 selections = [
   "deloxide",
   "deloxide-order",

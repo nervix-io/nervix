@@ -4557,6 +4557,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__http__properties__bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "http-emitter-plan"
+invariant = "The plan an HTTP request emitter's connector opens with, read back, is what its statement and its client declare: the method as written, the path normalized on the client's origin with its query, the declared literal and client-secret headers in written order, the client's settings in their order, and the cluster's header bounds when it opens."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/http_properties.rs"
+test = "runtime::emitter_connectors::http::properties::bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__sentry__properties__bolero_the_plan_a_sentry_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 3
 features = []
@@ -5247,17 +5262,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/connectors/http/src/request/emitter/__fuzz__/request__emitter__request_tests__bolero_requests_carry_every_prepared_field_on_every_route/corpus"
-domain_version = 2
+corpus = "crates/connectors/http/src/request/emitter/__fuzz__/request__emitter__request_tests__bolero_requests_carry_every_declared_field_on_every_route/corpus"
+domain_version = 3
 features = []
 id = "http-emitter-requests"
-invariant = "For valid prepared requests over content-defining, contentless and extension methods in their case variants, named, IPv4 and IPv6 origins with and without default ports, plain targets, application headers with and without Accept, bounded bodies, and a route over HTTP/1.1, over HTTP/2 or forwarded by a proxy with or without its credentials, the request the emitter hands hyper carries exactly the prepared method, the target in origin form over HTTP/1.1 and in absolute form over HTTP/2 or through a forwarding proxy, Host and Connection over HTTP/1.1 only, the proxy's Proxy-Authorization when a forwarded request carries credentials, the Accept default, every application field as its exact UTF-8 bytes in order, a zero Content-Length only for a bodyless POST, PUT or PATCH in any ASCII case, and exactly the prepared body; and the tunnel request for the target is a CONNECT naming its host and port, as its Host, with the proxy's credentials."
+invariant = "For valid request heads over content-defining, contentless and extension methods in their case variants, named, IPv4 and IPv6 origins with and without default ports, plain targets, declared application headers with and without Accept, bounded bodies, and a route over HTTP/1.1, over HTTP/2 or forwarded by a proxy with or without its credentials, the opened head holds exactly the declared application fields, and the request the emitter hands hyper carries exactly the head's method, the target in origin form over HTTP/1.1 and in absolute form over HTTP/2 or through a forwarding proxy, Host and Connection over HTTP/1.1 only, the proxy's Proxy-Authorization when a forwarded request carries credentials, the Accept default, every declared application field once as its exact UTF-8 bytes, a zero Content-Length only for a bodyless POST, PUT or PATCH in any ASCII case, and exactly the body; and the tunnel request for the target is a CONNECT naming its host and port, as its Host, with the proxy's credentials."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-connector-http"
 random_iterations = 256
 source = "crates/connectors/http/src/request/emitter/request_tests.rs"
-test = "request::emitter::request_tests::bolero_requests_carry_every_prepared_field_on_every_route"
+test = "request::emitter::request_tests::bolero_requests_carry_every_declared_field_on_every_route"
 test_target = "lib"
 
 [[target]]

@@ -1035,13 +1035,15 @@ description of the whole chain, such as
 `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`, to its publish failure. The
 emitter reports that description as its transient error and runtime event for as long as the
 request stays pending, which `DESCRIBE EMITTER` shows. It names the status or the cause of the
-connection and never the evaluated target, a redirect's `Location`, a header value, a credential,
-the proxy's credentials or a body. A refused request is not an attempt failure: it is a record
+connection and never the target, a redirect's `Location`, a header value, a credential, the
+proxy's credentials or a body. A refused request is not an attempt failure: it is a record
 rejection with class `refused`, operation `publish` and its numeric status, and so is a redirect
 its client does not follow.
 
-HTTP request-field compilation retains the VM report beneath the emitter's request-field context
-and attaches its safe message for diagnostics; an invalid request program never starts the emitter.
+A declared header the HTTP emitter cannot carry once its client secrets are rendered, or one beyond
+the cluster's header limits when it opens, is an `InvalidDeclaredHeader` beneath
+`EmitterOpenError::InvalidConfiguration`, which never quotes the value; the host does not open the
+emitter again.
 
 A Prometheus query that fails is a `PrometheusQueryIngestorError` beneath `IngestorError::Read`, or
 beneath `IngestorError::Misconfigured` where only an operator repairs it: a request that could not be
@@ -1980,7 +1982,8 @@ ingestor. The subprotocol offer contributes its canonical field bytes to that ch
 which names only the ingestor and its domain. It names the offending header of a polling
 ingestor's `HEADERS`, and the client key of a `CLIENT SECRET` it cannot read, with the client where
 the key is undeclared. It never quotes the key's value, and neither does the connector's
-`InvalidHeader` when a rendered secret cannot be a header at open.
+`InvalidDeclaredHeader`, beneath `IngestorError::Open`, when a rendered secret cannot be a header at
+open.
 A polling header whose known name and literal or resolved client-secret value exceed committed
 policy produces `ClusterParameterLimit` at admission or parameter transition. Complete rendered
 headers are checked against the host-captured caps at connector open; an over-limit value keeps
@@ -2242,8 +2245,9 @@ domain's instantiation error instead. A build attempt clears the start failures 
 recorded before it can fail, so an ingestor never shows a failure a later attempt did not record.
 
 Emitter execution planning has typed failures for missing source relays or codecs, an unresolved
-or mismatched client, unsupported publishing mode, an invalid source predicate or route, invalid
-HTTP request fields, SQS ordering group or envelope, empty or invalid row mappings, nonliteral OTEL
+or mismatched client, unsupported publishing mode, an invalid source predicate or route, an HTTP
+request head no request can carry, an invalid SQS ordering group or envelope, empty or invalid row
+mappings, nonliteral OTEL
 resource attributes, and invalid Iceberg commit settings. Each report names the emitter and, for a
 source predicate, its relay. The decision fails before a new emitter plan or remote consumer edge is
 published. Binding a valid plan against installed schemas and UDFs may still fail during startup;
@@ -2304,8 +2308,8 @@ class, while the node stops, fails the commit: the typed `AdmissionError` stays 
 Starting an emitter on a node returns an `EmitterStartError` report. `EmitterStartError::Start`
 names the emitter and its domain, and the step that failed stays beneath it: an input relay the
 node has no schema or resolved parametrization for, a client whose configuration does not resolve, a
-codec the node has not instantiated or that cannot hold a batch, a route, HTTP request fields,
-ordering group, envelope or `FROM WHERE` that does not compile, with the compile failure beneath
+codec the node has not instantiated or that cannot hold a batch, a route, ordering group, envelope
+or `FROM WHERE` that does not compile, with the compile failure beneath
 it, and an invalid emitter client configuration or input collection policy. Starting a generator
 returns a `GeneratorError` report the same way: `GeneratorError::Start` names the generator and its
 domain above an output relay the node has not instantiated, an output program that does not compile,
@@ -2501,13 +2505,13 @@ What each failure gets:
 
 | Failure | Class |
 | --- | --- |
-| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, an HTTP request field, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
+| An expression of any clause (`SET`, `INHERIT`, route `WHERE`, `FILTER WHERE`, `FROM ... WHERE`, `CORRELATE WHERE`, `INVOKE`, `VALUES`, a `DEDUPLICATE ON` or reorderer `BY` key part, an envelope or ordering-group expression, a window aggregate argument, a `RATE LIMIT` measure) | `evaluation` |
 | A window result's calculation fails, for example by dividing by zero | `evaluation` |
 | Nervix cannot build the output row or batch of a window result | `internal` |
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
-| A required field left unset, a value a connector or an admission check refuses, a mapped value its row store does not hold, an invalid HTTP request field | `validation` |
+| A required field left unset, a value a connector or an admission check refuses, a mapped value its row store does not hold | `validation` |
 | A destination that refuses a record, a model that refuses a row, a guest's declared message error, an emitter publish that fails for good | `refused` |
 | The rows an emitter still holds when its `GIVE UP AFTER` passes, the staged rows it drops then, and under `ON LOST IN FLIGHT FAIL` the rows a broken transfer had written | `unavailable` |
 | Emitter work cut at a stop or shutdown deadline, and an ingested payload whose domain is not running or whose branch Nervix closed before it was routed | `interrupted` |
@@ -2807,21 +2811,20 @@ typed transport causes with the request URL removed. A non-`2xx` answer, a redir
 does not follow included, reports its numeric status without target, `Location` or header values.
 The ingestor host applies its general-error policy and may poll again on its next cadence.
 
-An HTTP emitter rejects a record at the first request field that fails, in the order it evaluates
-them: `METHOD`, `PATH`, and then each header write. A failed expression keeps the `evaluation`
-class and an invalid value has the `validation` class. Method and path failures report the `publish`
-operation and name their request field, `method` or `path`, beside the fields the expression reads;
-a header write reports `invoke` with its zero-based invocation position. A body the codec cannot
-encode rejects its record with the `encode` operation when a flush releases it. The message names
-the emitter and the violated rule and never quotes the evaluated value. An admitted request keeps
-its original source record and the materialized state its batch was admitted with until it
-completes, so every rejection of it after admission gives the handler the same input, state and
-attempted codec record that a request-field failure does.
+An HTTP emitter's request head is checked when its statement is: `CREATE` and `ALTER` refuse a
+method, a path or a declared header no request can carry, naming the emitter and never quoting a
+header value, such as
+`emitter 'deliver_event' in domain 'shop' cannot use its HEADERS: header 'X-Event' is set more than once`.
+A client secret whose value keeps a template is checked where the emitter opens, and one that
+cannot be a header refuses the emitter's configuration. A body the codec cannot encode rejects its
+record with the `encode` operation when a flush releases it. An admitted request keeps its original
+source record and the materialized state its batch was admitted with until it completes, so every
+rejection of it gives the handler the same input, state and attempted codec record.
 
 An HTTP endpoint's complete final `2xx` headers deliver the record. Other `3xx`/`4xx` statuses,
 except `401`, `403`, `407`, `408`, `425` and `429` and a redirect the client follows, reject only
 their record with class `refused` and operation `publish`; `101` has the same outcome. The rejection message includes the numeric
-status but no evaluated destination, headers or body. The exception statuses and `5xx` keep the
+status but no destination, headers or body. The exception statuses and `5xx` keep the
 request pending. `403` reports the permission refusal as a misconfiguration. `401` and `407`
 report transient authentication failures with their status. DNS, connection, TLS, timeout, malformed or oversized response
 headers, invalid final framing, loss before complete final headers, and a declared proxy that
@@ -3987,7 +3990,7 @@ the point where a value could otherwise enter a diagnostic:
 | An expression that fails for a row | The typed row error with its code and expression span, and in a message error the affected field paths |
 | A batch container that cannot be produced | The typed reason alone; the evaluation failure beneath it can quote the payload and is not rendered |
 | A row a database refuses | The SQLSTATE, code or named rejection; response text that could quote a bound value is discarded |
-| An HTTP request that fails or is refused | The status or the cause of the connection; never the evaluated target, a header value, a credential or a body |
+| An HTTP request that fails or is refused | The status or the cause of the connection; never the target, a header value, a credential or a body |
 | A broker address or a driver's connection error | The host and the cause of the connection failure; never the credentials of the address or a record |
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
