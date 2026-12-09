@@ -36,6 +36,23 @@ fn group_plan(broker: &MockCluster<'static, DefaultProducerContext>) -> KafkaTop
     plan(broker, KafkaGroupCommit::EachAcknowledgedBatch)
 }
 
+#[nervix_primitives::test]
+async fn opening_a_consumer_waits_for_a_connector_worker() {
+    let broker = cluster();
+    let executor = single_connector_worker();
+    let host = host_on(&executor);
+    let busy = BusyConnectorWorker::fill(&executor).await;
+    let mut opening = Box::pin(KafkaTopicIngestor::open(group_plan(&broker), &host, 0));
+
+    let first_poll = poll_fn(|context| Poll::Ready(opening.as_mut().poll(context))).await;
+    busy.release().await;
+
+    assert!(first_poll.is_pending(), "the only connector worker is busy");
+    opening
+        .await
+        .assured("the consumer opens when a worker is available");
+}
+
 /// An ingestor's own drop, at the end of its host's loop, lets the last handle go. Its consumer joined
 /// the group, so destroying it waits for the coordinator to answer its LeaveGroup request, which
 /// the held broker never does: that wait occupies a connector worker, not the dropping task.

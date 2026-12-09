@@ -240,7 +240,7 @@ impl KafkaGroupPartitionRead {
     async fn receive<'a>(
         &mut self,
         consumer: &'a KafkaConsumerHandle,
-        control: &KafkaControl,
+        control: &mut KafkaControl,
         topic: &KafkaTopicName,
         commits: &mut GroupCommits,
         group_id: &str,
@@ -248,10 +248,7 @@ impl KafkaGroupPartitionRead {
         loop {
             self.finish_pending(consumer, control, commits, group_id)
                 .await?;
-            let message = consumer
-                .recv()
-                .await
-                .map_err(|source| KafkaTopicIngestor::receive_failure(topic, source))?;
+            let message = KafkaTopicIngestor::receive_message(consumer, control, topic).await?;
             if u32::try_from(message.partition())
                 .is_ok_and(|index| self.partitions.contains(ExternalPartition::new(index)))
             {
@@ -341,6 +338,8 @@ pub enum KafkaTopicIngestorError {
         connector = ConnectorKind::Kafka
     )]
     RetirementAdmission,
+    #[error("the {connector} consumer's creation job failed", connector = ConnectorKind::Kafka)]
+    CreateConsumer,
     #[error("failed to initialize {connector} consumer", connector = ConnectorKind::Kafka)]
     Initialize,
     #[error("failed to receive from {connector} topic '{topic}'", connector = ConnectorKind::Kafka)]
@@ -726,46 +725,39 @@ impl IngestorConnector for KafkaTopicIngestor {
             } = plan;
             Box::pin(async move {
                 let config = offset_mode.consumer_config(&entries);
-                let control = KafkaControl::new(&config, host.executor()).change_context(
-                    IngestorError::Open {
-                        connector: ConnectorKind::Kafka.keyword(),
-                    },
-                )?;
-                let consumer = KafkaConsumerHandle::create(&config, host.executor())
+                let connector = ConnectorKind::Kafka.keyword();
+                let control = KafkaControl::new(&config, host.executor())
+                    .change_context(IngestorError::Open { connector })?;
+                // A consumer-group member services its group during a read allowance hold and
+                // while a payload waits for a data-path permit.
+                let allowance_hold = match &offset_mode {
+                    KafkaTopicIngestorOffsetMode::ConsumerGroup { .. } => Some(
+                        KafkaAllowanceHold::new(&config)
+                            .change_context(IngestorError::Open { connector })?,
+                    ),
+                    KafkaTopicIngestorOffsetMode::Domain { .. } => None,
+                };
+                let consumer = KafkaConsumerHandle::create(config, host.executor())
                     .await
-                    .change_context(IngestorError::Open {
-                        connector: ConnectorKind::Kafka.keyword(),
-                    })?;
-                let (offset_mode, allowance_hold) = match offset_mode {
+                    .change_context(IngestorError::Open { connector })?;
+                let offset_mode = match offset_mode {
                     KafkaTopicIngestorOffsetMode::ConsumerGroup {
                         group_id,
                         commit,
                         // The consumer's configuration above starts the group there.
                         start_at: _,
                         committed_partitions,
-                    } => {
-                        // A consumer-group member services its group whenever the host holds its
-                        // reads back: for its read allowance, and while a payload it read waits for
-                        // a data-path permit.
-                        let hold = KafkaAllowanceHold::new(&config).change_context(
-                            IngestorError::Open {
-                                connector: ConnectorKind::Kafka.keyword(),
-                            },
-                        )?;
-                        let mode = InstanceOffsetMode::ConsumerGroup {
-                            group_id,
-                            commit,
-                            committed_partitions: committed_partitions
-                                .map(KafkaGroupPartitionRead::new),
-                        };
-                        (mode, Some(hold))
-                    }
+                    } => InstanceOffsetMode::ConsumerGroup {
+                        group_id,
+                        commit,
+                        committed_partitions: committed_partitions
+                            .map(KafkaGroupPartitionRead::new),
+                    },
                     KafkaTopicIngestorOffsetMode::Domain { group_id: _ } => {
-                        let offsets =
-                            host.domain_offsets().change_context(IngestorError::Open {
-                                connector: ConnectorKind::Kafka.keyword(),
-                            })?;
-                        (InstanceOffsetMode::Domain { offsets }, None)
+                        let offsets = host
+                            .domain_offsets()
+                            .change_context(IngestorError::Open { connector })?;
+                        InstanceOffsetMode::Domain { offsets }
                     }
                 };
                 Ok(Self {
@@ -799,7 +791,7 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.finish_allowance_poll()
+        self.finish_read_control()
             .await
             .change_context(IngestorError::Suspend {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -831,6 +823,11 @@ impl IngestorConnector for KafkaTopicIngestor {
 
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
+            self.finish_read_control()
+                .await
+                .change_context(IngestorError::Resume {
+                    connector: ConnectorKind::Kafka.keyword(),
+                })?;
             let topic = self.topic.as_str().to_owned();
             self.control
                 .run(&self.consumer, move |consumer, _budget| {
@@ -870,7 +867,7 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.finish_allowance_poll()
+        self.finish_read_control()
             .await
             .change_context(IngestorError::Close {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -958,7 +955,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         let first = match &mut self.offset_mode {
             InstanceOffsetMode::Domain { .. } => {
                 nervix_primitives::select! {
-                    message = self.consumer.recv() => message.map_err(|source| Self::receive_failure(&self.topic, source)),
+                    message = Self::receive_message(&self.consumer, &mut self.control, &self.topic) => message,
                     () = cancellation.cancelled() => {
                         return Ok(IngestorBatch::Interrupted {
                             gathered: Vec::new(),
@@ -973,7 +970,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
             } => {
                 let read = Self::receive_group(
                     &self.consumer,
-                    &self.control,
+                    &mut self.control,
                     &self.topic,
                     committed_partitions.as_mut(),
                     &mut self.commits,
@@ -1029,7 +1026,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     ended_on_record = false;
                     break;
                 }
-                next = Self::receive_next(&self.consumer, &self.control, &self.topic, &mut self.offset_mode, &mut self.commits) => {
+                next = Self::receive_next(&self.consumer, &mut self.control, &self.topic, &mut self.offset_mode, &mut self.commits) => {
                     match next {
                         Ok(message) => {
                             match KafkaTopicIngestorMessage::from_message(message.detach()) {
@@ -1059,7 +1056,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_allowance_poll()
+        self.finish_read_control()
             .await
             .change_context(IngestorError::Acknowledge {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -1117,7 +1114,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_allowance_poll()
+        self.finish_read_control()
             .await
             .change_context(IngestorError::Reject {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -1184,6 +1181,17 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
 }
 
 impl KafkaTopicIngestor {
+    async fn receive_message<'a>(
+        consumer: &'a KafkaConsumerHandle,
+        control: &mut KafkaControl,
+        topic: &KafkaTopicName,
+    ) -> Result<rdkafka::message::BorrowedMessage<'a>, Report<KafkaTopicIngestorError>> {
+        control
+            .receive(consumer)
+            .await?
+            .map_err(|source| Self::receive_failure(topic, source))
+    }
+
     async fn finish_unadmitted_partition(&mut self) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let InstanceOffsetMode::ConsumerGroup {
             committed_partitions: Some(partitions),
@@ -1200,7 +1208,7 @@ impl KafkaTopicIngestor {
 
     async fn receive_group<'a>(
         consumer: &'a KafkaConsumerHandle,
-        control: &KafkaControl,
+        control: &mut KafkaControl,
         topic: &KafkaTopicName,
         partitions: Option<&mut KafkaGroupPartitionRead>,
         commits: &mut GroupCommits,
@@ -1212,16 +1220,13 @@ impl KafkaTopicIngestor {
                     .receive(consumer, control, topic, commits, group_id)
                     .await
             }
-            None => consumer
-                .recv()
-                .await
-                .map_err(|source| Self::receive_failure(topic, source)),
+            None => Self::receive_message(consumer, control, topic).await,
         }
     }
 
     async fn receive_next<'a>(
         consumer: &'a KafkaConsumerHandle,
-        control: &KafkaControl,
+        control: &mut KafkaControl,
         topic: &KafkaTopicName,
         mode: &mut InstanceOffsetMode,
         commits: &mut GroupCommits,
@@ -1242,10 +1247,9 @@ impl KafkaTopicIngestor {
                 )
                 .await
             }
-            InstanceOffsetMode::Domain { .. } => consumer
-                .recv()
-                .await
-                .map_err(|source| Self::receive_failure(topic, source)),
+            InstanceOffsetMode::Domain { .. } => {
+                Self::receive_message(consumer, control, topic).await
+            }
         }
     }
 
@@ -2081,7 +2085,7 @@ impl TopicPartitionInspector {
         let client_config = consumer_config(config, &group_id, false);
         let executor = host.executor();
         let control = KafkaControl::new(&client_config, executor.clone())?;
-        let consumer = KafkaConsumerHandle::create(&client_config, executor.clone()).await?;
+        let consumer = KafkaConsumerHandle::create(client_config, executor.clone()).await?;
         Ok(Self { control, consumer })
     }
 

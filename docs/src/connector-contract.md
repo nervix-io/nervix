@@ -2548,6 +2548,23 @@ topology's partition pauses in force. Settlement and teardown also wait for an i
 control poll. Domain-offset ingestors use explicit assignments and have no consumer-group
 membership to maintain.
 
+Kafka reads also service group changes while they are free to take records. When the group gives
+the consumer a set of partitions or takes them back, the driver yields the poll and the consumer
+keeps that one notice. A connector worker applies it before the ingestor polls for another record.
+The same worker applies a notice delivered during a held poll before the hold pauses its new
+assignment. The driver waits for its group thread to finish each assignment or revocation, with no
+timer of its own. If a read stops waiting, the notice stays with the consumer until a worker starts
+it. Once started, the worker keeps the consumer's control turn through the native reply. The next
+read, settlement or lifecycle operation waits for that turn. Retirement answers any notice the
+read already took before the native destructor handles the group's final revocation.
+
+Kafka opens consumers, partition inspectors and both initial and replacement producers on
+connector workers. The client waits for a connector permit before it can read its local TLS files
+and start its native threads. librdkafka gives its threads 60 seconds to initialize. Permit admission
+and local file reads have no timer. Creation takes the retirement charge before the client exists.
+If its caller stops waiting after creation started, a resulting client still retires on a connector
+worker. An emitter waits for that retirement before opening another producer.
+
 A clause with `OF` is paid once the read returned: the host measures every payload of the read
 once, before decoding, and admits each in order, dispatching what it admitted before it holds a
 payload that does not fit yet. Admission happens inside `intake_unacknowledged` and

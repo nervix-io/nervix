@@ -31,8 +31,8 @@
     nervix_lint,
     nervix::host_services(
         executor,
-        reason = "the Kafka topic emitter admits its producer's partition lookups and destruction \
-                  through its node's bounded executor"
+        reason = "the Kafka topic emitter admits producer creation, partition lookups and \
+                  destruction through its node's bounded executor"
     )
 )]
 
@@ -81,7 +81,7 @@ use nervix_models::{
     KAFKA_PRODUCER_DEFAULTED_KEYS, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
-    sync::oneshot,
+    sync::{StdArc, oneshot},
     time::{Instant, sleep, timeout_at},
 };
 use outcomes::{emitter_outcome, names_missing_topic};
@@ -218,23 +218,15 @@ impl Future for KafkaProducerDestruction {
     }
 }
 
-/// A producer, and the wait for its destruction.
-struct CreatedKafkaProducer {
-    producer: Retiring<KafkaProducer>,
-    destruction: KafkaProducerDestruction,
-}
-
 /// What an emitter creates its producers from, and what it knows of the one it has. Publishing
 /// reads hardly any of it, so it stays in one box beside the producer.
 struct KafkaProducerPreparation {
-    config: ClientConfig,
+    config: StdArc<ClientConfig>,
     executor: Executor,
     metadata: KafkaTopicMetadata,
     partition_from_branch: bool,
-    /// The destruction of the producer created last, absent until the first one is. An emitter
-    /// opens a producer only once the one before it is destroyed, so however often its broker ends
-    /// one, it never has two, and the connections of the ended one are closed before the next one's
-    /// open.
+    /// Resolves once the last creation fails or its producer is destroyed. Taking this before
+    /// creation also orders a retry after native work whose caller stopped waiting.
     destruction: Option<KafkaProducerDestruction>,
     standing: KafkaProducerStanding,
 }
@@ -487,6 +479,10 @@ enum KafkaProducerStartError {
         connector = ConnectorKind::Kafka
     )]
     RetirementAdmission,
+    #[error("the {connector} producer's creation job failed", connector = ConnectorKind::Kafka)]
+    CreationJob,
+    #[error("librdkafka could not create the {connector} producer", connector = ConnectorKind::Kafka)]
+    Creation,
 }
 
 /// Why a full native queue could not provide a place after every current-window answer settled.
@@ -680,7 +676,7 @@ impl KafkaTopicEmitter {
         Ok(Self {
             producer: None,
             preparation: Box::new(KafkaProducerPreparation {
-                config: producer_config,
+                config: StdArc::new(producer_config),
                 executor,
                 metadata,
                 partition_from_branch: config.partition_from_branch,
@@ -838,53 +834,48 @@ impl KafkaTopicEmitter {
         Ok(config)
     }
 
-    /// Creates the producer `config` describes, taking the charge of the job that will destroy it
-    /// on `executor` first.
+    /// Creates the producer on a connector worker with the charge for its eventual destruction.
     async fn create_producer(
-        config: &ClientConfig,
+        config: StdArc<ClientConfig>,
         executor: Executor,
-    ) -> EmitterStartResult<CreatedKafkaProducer> {
-        let retirement = match RetirementCharge::reserve(executor).await {
-            Ok(retirement) => retirement,
-            Err(refused) => {
-                let refused = refused.change_context(KafkaProducerStartError::RetirementAdmission);
-                let description = format!("{refused:#}");
-                return Err(refused
-                    .change_context(EmitterOpenError::Initialize {
-                        connector: ConnectorKind::Kafka.keyword(),
+        closes_with_the_producer: oneshot::Sender<Infallible>,
+    ) -> EmitterStartResult<Retiring<KafkaProducer>> {
+        let result = async {
+            let retirement = RetirementCharge::reserve(executor)
+                .await
+                .change_context(KafkaProducerStartError::RetirementAdmission)?;
+            retirement
+                .create(move || {
+                    let native = config.create_with_context(KafkaProducerContext::new())?;
+                    Ok(KafkaProducer {
+                        native,
+                        _destroyed: closes_with_the_producer,
                     })
-                    .attach_printable(description));
-            }
-        };
-        match config.create_with_context(KafkaProducerContext::new()) {
-            Ok(native) => {
-                let (closes_with_the_producer, destroyed) = oneshot::channel();
-                let producer = retirement.hold(KafkaProducer {
-                    native,
-                    _destroyed: closes_with_the_producer,
-                });
-                Ok(CreatedKafkaProducer {
-                    producer,
-                    destruction: KafkaProducerDestruction { destroyed },
                 })
-            }
-            Err(error) => {
-                let description = error.to_string();
-                Err(Report::new(error)
-                    .change_context(EmitterOpenError::Initialize {
-                        connector: ConnectorKind::Kafka.keyword(),
-                    })
-                    .attach_printable(description))
-            }
+                .await
+                .change_context(KafkaProducerStartError::CreationJob)?
+                .change_context(KafkaProducerStartError::Creation)
         }
+        .await;
+        result.map_err(|error| {
+            let description = match error.downcast_ref::<KafkaError>() {
+                Some(native) => native.to_string(),
+                None => format!("{error:#}"),
+            };
+            error
+                .change_context(EmitterOpenError::Initialize {
+                    connector: ConnectorKind::Kafka.keyword(),
+                })
+                .attach_printable(description)
+        })
     }
 
     /// Opens the emitter's producer: its first one, or another in place of one librdkafka ended.
     ///
     /// An ended producer answers no record it was not already sending, so it is let go once its
     /// broker answered those. It is destroyed before the next one is created, which then waits for
-    /// room for its own retirement charge while the emitter holds no other. A resume cancelled
-    /// meanwhile leaves the emitter without a producer, and the one after it goes on from there.
+    /// room for its own retirement charge while the emitter holds no other. If a resume stops
+    /// waiting while the constructor is running, the next resume waits for its result to retire.
     async fn open_producer(&mut self) -> EmitterLifecycleResult<EmitterResume> {
         if let Some(producer) = &self.producer
             && let Some(end) = KafkaProducerEnd::of(producer)
@@ -910,14 +901,18 @@ impl KafkaTopicEmitter {
             destruction.await;
             self.preparation.destruction = None;
         }
-        let created =
-            Self::create_producer(&self.preparation.config, self.preparation.executor.clone())
-                .await
-                .change_context(EmitterLifecycleError::Resume {
-                    connector: ConnectorKind::Kafka.keyword(),
-                })?;
-        self.preparation.destruction = Some(created.destruction);
-        self.producer = Some(created.producer);
+        let (closes_with_the_producer, destroyed) = oneshot::channel();
+        self.preparation.destruction = Some(KafkaProducerDestruction { destroyed });
+        let producer = Self::create_producer(
+            StdArc::clone(&self.preparation.config),
+            self.preparation.executor.clone(),
+            closes_with_the_producer,
+        )
+        .await
+        .change_context(EmitterLifecycleError::Resume {
+            connector: ConnectorKind::Kafka.keyword(),
+        })?;
+        self.producer = Some(producer);
         Ok(EmitterResume::Ready)
     }
 
@@ -1458,7 +1453,7 @@ impl nervix_connector::EmitterConnector for KafkaTopicEmitter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{num::NonZeroUsize, time::Duration};
+    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
 
     use error_stack::{AttachmentKind, Context, FrameKind, Report};
     use meticulous::ResultExt as _;
@@ -1891,8 +1886,13 @@ mod tests {
     async fn a_producer_initialization_failure_uses_the_connector_keyword() {
         let mut config = ClientConfig::new();
         config.set("queue.buffering.max.kbytes", "0");
-
-        let Err(failure) = KafkaTopicEmitter::create_producer(&config, Executor::default()).await
+        let (closes_with_the_producer, _destroyed) = oneshot::channel();
+        let Err(failure) = KafkaTopicEmitter::create_producer(
+            Arc::new(config),
+            Executor::default(),
+            closes_with_the_producer,
+        )
+        .await
         else {
             panic!("librdkafka refuses a zero queue capacity");
         };
