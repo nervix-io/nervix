@@ -599,7 +599,7 @@ resource quota above an admitted node's volume or of a node-unavailability timeo
 node's health-probe interval does not fit. Its listener bounds carry the gRPC listener's HTTP/2
 windows, send buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer, and
 its operational capabilities carry the web console pacing the node announces to its console
-sessions.
+sessions and the node's control-plane cadences, the domain clock's authority retry among them.
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.

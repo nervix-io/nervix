@@ -3510,6 +3510,33 @@ commits with `GROUP_AUTHORIZATION_FAILED`, which a consumer does not retry; a sc
 refuse only the next commit. The scenario publishes to it, observes its topics and reads a consumer
 group's committed offset through clients of its own, so no refusal reaches the shared broker.
 
+The shared Kafka broker also signs clients in on two TLS listeners, each presenting the scenario
+certificate authority's certificate for `localhost`: `{{kafka_scram_addr}}` with SCRAM-SHA-512 and
+`{{kafka_oauth_addr}}` with OAUTHBEARER. A scenario gives a user of its own a SCRAM credential through
+Kafka's `kafka-configs.sh` in the broker's container, as an operator does, before a client signs in
+as that user; the broker keeps the credential in its metadata. The OAUTHBEARER listener verifies a
+token's signature against a key set the broker is given when it starts, and accepts only a token
+issued for its expected audience. The broker therefore needs no token server to start or to verify,
+and a Kafka scenario that signs in with no token starts none.
+
+A scenario that signs in with a token starts the token server: a mock OAuth 2.0 authorization
+server, `ghcr.io/navikt/mock-oauth2-server`, behind an HTTPS front at `{{kafka_token_url}}` that
+presents the same certificate. The mock signs every token with a fixed test key, which protects
+nothing outside the suite's own containers, and issues a token to any client that asks. The front
+therefore authenticates each request to the token endpoint as RFC 6749 `client_secret_basic`
+against the clients scenarios admitted with their secrets, so a wrong client secret is refused
+before a token is issued. A client asks for the scope `{{kafka_token_scope}}` to get a token for the
+broker's audience; a token for any other audience is refused by the broker. Startup reads the
+issuer's key set before any token is issued, which gives the fixed key to the issuer the broker
+trusts, and then checks through the front that the issuer serves that key, so a mismatch fails
+the startup instead of every token scenario.
+
+The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`, for the same
+admitted clients. It issues an admitted client the same token, and refuses any other client with
+an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
+its client only after it has started against that endpoint, to show that a client reports a
+refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting
 the output failure. Their bounded subscription assertions therefore exercise replay and
