@@ -7,7 +7,7 @@
 //!   for its start keeps no room of it, which units a node prepares and from which snapshot, and
 //!   when what it prepared and never started is dropped.
 //! - **Depends on.** The runtime's domain rebuild, its state store and executor, and the sealed
-//!   container's encoding and opening charge.
+//!   container's encoder.
 //! - **Must not know.** How a snapshot travelled, placement decisions or connectors.
 
 #![cfg_attr(
@@ -608,6 +608,31 @@ mod shuttle_checks {
     use super::*;
     use crate::runtime::materialized_snapshot::{ContainerOpening, RestoredRows};
 
+    impl PartitionedRelay {
+        /// What opening one of `units`' containers at `revision`, transferred whole in memory,
+        /// admits of the state-read class before it decodes anything: the largest such share. The
+        /// opening reserves this share up front, which can be more than it keeps once open.
+        async fn admitted_by_one_transferred_unit(&self, units: &[Unit], revision: u64) -> u64 {
+            let executor = Executor::default();
+            let mut largest = 0;
+            for unit in units {
+                let container = self.container(*unit, revision).await;
+                let opening = ContainerOpening::of_container(
+                    &executor,
+                    &self.rows,
+                    &container,
+                    RestoredRows::Relay,
+                )
+                .assured("a container the fixture seals opens");
+                let admitted = opening
+                    .kept()
+                    .assured("a fixture container's share is a few kibibytes");
+                largest = largest.max(admitted);
+            }
+            largest
+        }
+    }
+
     /// Two relays of two units each are prepared beside each other in a class that holds one unit.
     /// Each unit is prepared, whichever relay takes room first, and the class is free again before
     /// any of them runs.
@@ -615,39 +640,26 @@ mod shuttle_checks {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
             let revision = 7;
-            let sizing_executor = Executor::default();
-            let mut snapshots = Vec::new();
-            let mut state_read_bytes = 0;
-            for unit in [Unit::partition(0), Unit::partition(1)] {
-                nervix_primitives::task::consume_budget().await;
-                let payload = relay.container(unit, revision).await;
-                let opening = ContainerOpening::of_container(
-                    &sizing_executor,
-                    &relay.rows,
-                    &payload,
-                    RestoredRows::Relay,
-                )
-                .assured("the test unit declares its opening charge");
-                let share = opening.kept().assured("the test unit's share fits in u64");
-                state_read_bytes = state_read_bytes.max(share);
-                snapshots.push((unit, payload));
-            }
-
-            let executor = executor_with_state_read(state_read_bytes);
+            let relay_units = [Unit::partition(0), Unit::partition(1)];
+            let executor = executor_with_state_read(
+                relay
+                    .admitted_by_one_transferred_unit(&relay_units, revision)
+                    .await,
+            );
             let runtime = Runtime::with_executor(executor.clone());
             let mut placements = Vec::new();
             for domain in ["first", "second"] {
                 let mut units = Vec::new();
-                for (unit, payload) in &snapshots {
+                for unit in relay_units {
                     let placement = RuntimeStatePlacement {
                         domain: crate::runtime::domain(domain),
-                        ..relay.placement(*unit)
+                        ..relay.placement(unit)
                     };
                     runtime.inner.passive_runtime_state_snapshots.insert(
                         placement.clone(),
                         PersistedRuntimeStateEntry {
-                            lsm: revision,
-                            payload: payload.clone(),
+                            lsm: 7,
+                            payload: relay.container(unit, revision).await,
                         },
                     );
                     units.push(placement);

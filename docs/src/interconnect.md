@@ -652,8 +652,9 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 `node` expression scope and the `SHOW NODES` statement in the archived vocabulary, an emitter
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
-failure is a misconfiguration and how long remains before it gives up its oldest retried unit.
-Peers must match it exactly.
+failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
+and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
