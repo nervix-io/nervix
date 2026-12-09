@@ -556,13 +556,14 @@ State Read share, which it waits for while it holds nothing of that class; a loa
 share gives everything back and reads the container again within the share it needed, so it never
 waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
 bulk charge, taken while the load holds nothing else of the bulk class. A container another node
-transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
-reads that in place, takes it as one State Read share, and only then takes the container with its
-decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
-that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
-database reader retains one snapshot and one stored chunk through all section reads. Replica
-installation checks monotonic revision under the existing exclusive assignment barrier before
-replacing any entry.
+transferred is written to disk as it arrives, and its load reads it from there like any stored
+container. A load's first share is an estimate from the container's size, or, for a container
+already in memory, a bound from its section lengths. Each group's branch keys are charged by what
+they keep once decoded, and the load returns the unused part of its share when the snapshot is
+open. A load holds no bulk memory while it waits for State Read, so work that holds State Read and
+waits for the bulk class never waits for it. A pinned database reader retains one snapshot and one
+stored chunk through all section reads. Replica installation checks monotonic revision under the
+existing exclusive assignment barrier before replacing any entry.
 
 The interconnect's outer and nested rkyv receive decoders acquire overlapping memory only through
 immediate admission. A queued reservation that needs the retained input therefore cannot form a

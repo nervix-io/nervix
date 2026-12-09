@@ -1554,8 +1554,8 @@ impl RestoredMaterializedSnapshot {
         }))
     }
 
-    /// The share a first attempt takes: exactly what a container in memory declares its sections
-    /// keep, or what the size of a container read from storage suggests, within the class.
+    /// The share a first attempt takes, within the class. For a container in memory its section
+    /// lengths give a bound. For a container read from storage its size gives a first estimate.
     fn first_share(
         executor: &Executor,
         cursor: &SealedSource<'_>,
@@ -1565,9 +1565,9 @@ impl RestoredMaterializedSnapshot {
     ) -> Result<u64, Report<MaterializedSnapshotError>> {
         let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
         let share = match cursor.scanned_retained_bytes(header.groups, schema)? {
-            // A container in memory declares exactly what its sections keep at most, so its open
-            // takes exactly that share and never runs again. A total past `u64` is past the class
-            // too, so it takes the whole class.
+            // A container in memory gives a bound from its sections' lengths, so its open can
+            // take that share at once. A total past `u64` is past the class too, so it takes the
+            // whole class.
             Some(sections) => match metadata_bytes.checked_add(sections) {
                 Some(total) => total.min(capacity),
                 None => capacity,
@@ -1683,8 +1683,8 @@ enum ShareSource {
     Provided(ProvidedShare),
 }
 
-/// A state-read share admitted for a container whose sections keep exactly `sections` bytes once
-/// decoded.
+/// A state-read share admitted for a container whose section lengths give a bound of `sections`
+/// bytes for the keys and columns it keeps once decoded.
 struct ProvidedShare {
     share: Reservation,
     sections: u64,
@@ -1718,8 +1718,8 @@ impl ShareSource {
                 RetainedShare::reserve(executor, share.max(metadata_bytes)).await
             }
             Self::Provided(ProvidedShare { share, sections }) => {
-                // A container opened within memory admitted for its declared layout has exactly
-                // that layout: what its sections keep is what the admission counted for them.
+                // The charge from the actual section lengths must match the charge admitted for
+                // those sections.
                 if cursor.scanned_retained_bytes(header.groups, schema)? != Some(sections) {
                     return Err(MaterializedSnapshotError::decoding(
                         "the container differs from its declared layout",
@@ -1881,8 +1881,8 @@ struct AdmittedContainer {
     sealed: ChargedBytes,
     /// The bulk memory its decoders draw from, one section at a time.
     scratch: Reservation,
-    /// What the opened rows draw the charges they keep from, admitted for sections that keep
-    /// exactly `sections` bytes once decoded.
+    /// What the opened rows draw their charges from, admitted with `sections` as the bound on the
+    /// decoded keys and columns.
     share: Reservation,
     sections: u64,
 }
