@@ -2,10 +2,12 @@
 
 This chapter owns the cryptography Nervix runs: the boundary its own code takes cryptography from
 and the providers it builds by purpose; the algorithm policy, with the interconnect's fixed set
-and the outward TLS policy; digests, randomness, password credentials and signing; the register of
-non-security hashes; the inventory of cryptography outside AWS-LC in the product graph; the check
-and the `non_aws_lc_crypto` count that hold these rules; the steps the later FIPS 140-3 migration
-takes and what it will refuse; and the guarantees, limits and evidence of all of it. The
+and the outward TLS policy; digests, randomness, password credentials, signing and symmetric
+encryption; the register of non-security hashes; the inventory of cryptography outside AWS-LC in
+the product graph; the check and the `non_aws_lc_crypto` count that hold these rules; the steps the
+later FIPS 140-3 migration takes and what it will refuse; the FIPS module manifest and what a
+release and a deployment may claim about the validated module; and the guarantees, limits and
+evidence of all of it. The
 Cryptography section of `AGENTS.md` states the rules every change follows, and this chapter
 defines them.
 
@@ -31,6 +33,12 @@ owns:
 - digests used for security, SHA-256 and SHA-512, and their constant-time comparison;
 - secure random values;
 - password derivation, PBKDF2-HMAC-SHA-512;
+- key derivation, NIST SP 800-108 counter mode with HMAC-SHA-256;
+- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key and the
+  invocation and length limits of NIST SP 800-38D;
+- key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
+- keyed lookup tags, full-width HMAC-SHA-256;
+- fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
 - signing: ECDSA P-256/SHA-256 with its key ownership, ES256 JWS, and the Ed25519 signature NATS
   authentication needs;
 - the linked module's runtime status.
@@ -71,6 +79,11 @@ does.
 | Backend status | `nervix_crypto::provider::module_mode` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode`, independently of TLS algorithm selection. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier. |
+| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
+| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, refusing a plaintext above the SP 800-38D length and the invocation after 2^32. |
+| Key wrapping | `nervix_crypto::key_wrap` uses AWS-LC's SP 800-38F AES-256 KW to wrap a 256-bit data key into 40 bytes and refuses a wrapped key that fails its integrity check. |
+| Keyed lookup tags | `nervix_crypto::mac` uses AWS-LC's HMAC-SHA-256 and returns the full 32-byte tag, verified in constant time. |
+| Secrets | `nervix_crypto::secret::SecretBytes` holds a fixed-width secret in one heap cell, compares it in constant time and clears it on drop; `Debug` names only its width. |
 | NATS user authentication | `nervix-crypto` prepares the Ed25519 signing key and signs the nonce with AWS-LC. The NATS connector owns seed and credentials decoding, public-key encoding and the driver callback. |
 | Other digests | BLAKE3, xxHash and MD5, for the non-security content checks, identities, fingerprints, sampling, sketches and expression functions in the [classification register](#classification-register). |
 
@@ -330,6 +343,32 @@ working-set reservation; signing runs on the bounded control executor with cance
 The maintained signer clears its owned private material. Raft persistence and replication carry
 the identity; public backup archives carry only its source UUID as display metadata.
 
+## Symmetric Encryption And Storage Keys
+
+The boundary's symmetric operations serve storage encryption, and the node's local key provider,
+`nervix-storage-keys`, is their first consumer. [Storage Keys](storage-keys.md) owns the operator's
+key document, the replacement rules, the derivation input and the metadata authority; this section
+owns how the boundary's operations behave.
+
+A `Sealer` is the one owner that seals under its key. Its nonce is a zero 32-bit field followed by
+a 64-bit big-endian invocation counter, the deterministic construction of SP 800-38D section
+8.2.1, so no nonce repeats while one sealer owns the key. It refuses the invocation after 2^32,
+the bound section 8.3 places on other constructions, and a plaintext longer than 2^39 - 256 bits.
+A key is sealed by one sealer only: a value sealed on several nodes, or across restarts, takes a
+key derived for it alone, such as the metadata authority's per-object header key derived from a
+fresh 128-bit object identity, so no GCM nonce space is shared across nodes or restored clones.
+Opening checks the full 128-bit tag; a value shorter than its tag, or one whose key, nonce,
+associated data or bytes differ, is refused with a typed error and leaves no plaintext.
+
+Key wrapping takes 256-bit keys only, so the wrapped form is always 40 bytes; `aws-lc-rs` clears
+its copy of the key-encryption key when each operation drops it, while the expanded AES key
+schedule it builds on the stack is not cleared. Derivation places
+the 32-bit counter before the caller's fixed input, as section 4.1 of SP 800-108r1 describes; the
+caller's encoding of that input keeps two different inputs from deriving the same key. A derived
+secret, an unwrapped key and every secret the provider reads are `SecretBytes`; buffers that held
+encoded secrets are cleared after decoding, which leaves the copies the operating system, a file
+cache, an environment block or a command line keep outside Nervix's control.
+
 ## Classification Register
 
 A site that uses a non-approved hash records its non-security purpose where it is written, and this
@@ -362,7 +401,7 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
-| `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication and restore. The database and installation authority select the generation; the digest does not authenticate an adversarially rewritten store. |
+| `src/runtime/state_store.rs` and `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
 | `crates/models/src/schema_fingerprint.rs` and `src/registry/graph.rs` | Identify schema-dependent state and domain-start generations. Configuration admission and schema validation happen independently. |
 | `crates/models/src/window_model_digest.rs` | Identify a canonical window definition for state matching, not authorize it. |
 | `crates/models/src/quiesce/impact.rs`: `BranchKeyFingerprint` | Identify a typed branch and derive its partition seed. The fingerprint neither encrypts nor authenticates branch values. |
@@ -549,9 +588,11 @@ what FIPS 140-3 does not approve. On top of it, the migration:
    gate](#the-check-and-the-count) admits in place of `aws-lc-sys`.
 2. **Adds the toolchain.** `aws-lc-fips-sys` builds AWS-LC's FIPS module from source, which needs Go
    and Perl beside CMake and a C toolchain on every host that builds a release image, as
-   `just test-signature-vectors fips` already does locally. The module is built as its security
-   policy specifies; a build option that changes the compiled module, such as that crate's
-   size-optimized build, may void its validation.
+   `just test-signature-vectors fips` already does locally. The crate builds the module with its
+   own options and the image builder's clang, not by its security policy's section 11.1 method; a
+   claim rests on the assumption, recorded in [FIPS Module Claims](#fips-module-claims), that this
+   build is an accepted installation of the validated module. A build option that changes the
+   compiled module further, such as that crate's size-optimized build, may void its validation.
 3. **Refuses a non-approved policy.** A FIPS build refuses to start, and refuses a commit, when a
    resolved TLS policy names an algorithm FIPS 140-3 does not approve. The record holds resolved
    typed lists, never an alias, so the refusal judges members. Signature schemes, which the
@@ -564,13 +605,147 @@ what FIPS 140-3 does not approve. On top of it, the migration:
    credentials-file authentication until the boundary has a validated signing service for it
    ([NATS Signing](#nats-signing-and-the-preparation-boundary)). Non-security uses, the register's
    entries and the inventory's non-security and unused rows, are not refused.
-5. **States the certificate's scope.** A FIPS 140-3 certificate validates one module version on the
-   operational environments it lists. The migration pins the module version its certificate names
-   and records the environments the release images run on against that list; a deployment on an
-   environment the certificate does not list runs the approved algorithms but claims no validated
-   module. `provider::module_mode` reports `ModuleMode::Fips` on the FIPS module.
+5. **States the certificate's scope.** A FIPS 140-3 certificate validates one module source on the
+   operational environments it lists. [FIPS Module Claims](#fips-module-claims) records the
+   module, the certificates and the release images, and decides what each release and each
+   deployment may claim: the tested environment, a port under the Management Manual's porting
+   rule, or nothing. A deployment the check does not admit runs the approved algorithms but claims
+   no validated module. `provider::module_mode` reports `ModuleMode::Fips` on the FIPS module.
 
 Until then, the ordinary build is preparation, with no FIPS-validation claim.
+
+## FIPS Module Claims
+
+A FIPS 140-3 certificate validates one module, built from one source, on the operational
+environments its security policy lists. `tests/fips-module.toml` records what a Nervix FIPS image
+may claim about the AWS-LC module it embeds, and `scripts/fips_module.py` decides each claim from
+it. Nothing else states a claim: an image or deployment the check does not admit claims no
+validated module, even while it runs the approved algorithms.
+
+### The Manifest
+
+| Entry | What it records |
+| --- | --- |
+| `[module]` | The `aws-lc-fips-sys` version and the checksum `Cargo.lock` records for it, the AWS-LC commit the crate bundles, the version string the module reports, its static linkage, the crate's symbol prefix, how the crate builds it, the build settings an approved build requires and those it forbids, and the assumptions a claim for that build rests on |
+| `[[certificate]]` | Each CMVP certificate that could cover the module: its status, validation and sunset dates and caveat, the exact sources it lists (commit and source-archive checksum, with the advisories that affect each), and the operational environments its security policy lists as tested |
+| `[[advisory]]` | Every advisory of `aws/aws-lc` that names an AWS-LC-FIPS version, with whether it affects the pinned module, does not, or is fixed in it, and the fix commit |
+| `[[assumption]]` | What a claim rests on where only AWS, the certificate holder, or atsec, the lab, can settle the question: the statement, its basis, what argues against it, its status (`assumed`, `confirmed` or `refuted`, with the answer's party, date and reference) and the task that tracks its confirmation |
+| `[recheck]` | When the certificates and advisories were last read from their public sources, the sources, what they showed, and how old a recheck a release may rely on (`max_age_days`) |
+| `[port]` and `[operator]` | The porting rule with its caveat, and what the operator of a deployment must do |
+| `[[target]]` | Each image a claim is for: its Dockerfile stage, platform, operating system, accelerator, and whether its build enables the FIPS module |
+| `[[host_os_confirmation]]` | Written confirmations from AWS or atsec that an Amazon Linux 2023 container on a host running another operating system counts as Amazon Linux 2023 |
+
+`just validate-fips-module`, which `just validate` and CI's checks run, holds the manifest to the
+repository: `Cargo.lock` must select exactly the pinned crate version and checksum, the symbol
+prefix must follow that version, each target must name a stage its Dockerfile defines, and the
+crate's source, when Cargo has downloaded it, must bundle the pinned commit
+(`package.metadata.aws-lc-fips-sys.commit-hash`). A change of the crate therefore updates the
+manifest in the same change: version, checksum, bundled commit, version string and prefix, with a
+new recheck. A new certificate or certificate update, an advisory and an answer from AWS or atsec
+are recorded in the manifest when they arrive, and a change of an image's Dockerfile, stage or
+operating system updates its target in the same change.
+
+### Releases
+
+`just fips-module-release <date>` judges every target for a release on that date; `--target`
+judges fewer, `--image` supplies each image's evidence and `--json` gives every reason a stable
+kind for tools. A target may claim the validated module only when all of these hold:
+
+1. **The source is certified.** An active certificate for the module's linkage, between its
+   validation and sunset dates, lists the exact commit and version string the module is built
+   from. The version string alone does not identify a source: three `aws-lc-fips-sys` releases
+   bundle different commits that all report "AWS-LC FIPS 4.2.0".
+2. **No advisory affects it.** A certified version an advisory affects is never pinned to obtain a
+   certificate number: the manifest is refused when an advisory is called fixed for a module pinned
+   to a source the certificate records it affects.
+3. **The recheck is current.** The certificates and advisories were rechecked no later than the
+   release date and at most `max_age_days` before it.
+4. **The operating system is listed.** The target's operating system is one the certificate lists.
+5. **The build enables the FIPS module, the approved way.** The image's evidence records the
+   crate's build settings: `AWS_LC_FIPS_SYS_USE_SYSTEM=0`, without which the crate links an AWS-LC
+   FIPS installation it finds through `OPENSSL_DIR` or pkg-config instead of building the pinned
+   source, and none of the settings that change the compiled module or replace it: a
+   size-optimized module, no assembly, no CPU Jitter entropy source (the module's validated one), a
+   sanitizer, unprefixed symbols or a system installation.
+6. **No assumption is refuted.** A claim that rests on an open assumption names it.
+7. **The image is identified completely.** Its evidence, a TOML file, records:
+
+   | Field | Meaning |
+   | --- | --- |
+   | `target`, `image`, `digest` | The manifest target, the image reference and its `sha256:` digest |
+   | `platform`, `os_id`, `os_version_id` | The image's platform and its `/etc/os-release` `ID` and `VERSION_ID`, each matching the target |
+   | `revision`, `built_on` | The full Nervix revision it was built from, and the build date, no later than the release |
+   | `[module]` `crate_version`, `crate_checksum`, `build_settings` | The crate the build's `Cargo.lock` selected, matching the manifest, and every `AWS_LC_FIPS_SYS_*` setting its build script reported, with its value |
+   | `[[executable]]` `path`, `version_symbol`, `approved_mode`, `reported_version` | For every executable and CPU-dispatch payload: the `nm` type of the prefixed `awslc_version_string` (`T`, linked into the executable), whether it started in approved mode with its self-tests and integrity test passed, and the version string it reported |
+   | `[accelerator]` `kind`, `cuda`, `cudnn`, `onnxruntime` | The CUDA image's runtime libraries; a CPU image records none |
+
+   These stand in for the checks section 11.1 of the security policy names: `bssl isfips`
+   printing 1, which needs the `bssl` tool the crate does not build, `awslc_version_string`
+   reporting the certified version, and `nm` showing the version symbol as `T`. The build that
+   enables the FIPS module records this evidence for each image it produces.
+
+### Deployments
+
+`just fips-module-deployment <date> <image evidence> <host evidence>` classifies one deployment of
+a released image. It applies every release condition, then the host's evidence:
+
+| Class | Where | What it claims |
+| --- | --- | --- |
+| `tested` | An Amazon Linux 2023 host running directly, with no hypervisor, on a machine type the certificate lists, of that machine's architecture | The module on an operational environment the certificate lists |
+| `ported` | An Amazon Linux 2023 host on any other general-purpose x86-64 or Arm64 platform, or under a hypervisor | The module ported under FIPS 140-3 Management Manual 7.9.2, which keeps a Level 1 software module compliant "on any general-purpose platform/processor that supports the specified operating system listed on the validation entry", with its caveat: "The CMVP makes no statement as to the correct operation of the module or the security strengths of the generated keys when ported and executed in an OE not listed on the validation certificate." |
+| `ported-with-confirmation` | A host running another operating system that a recorded written confirmation from AWS or atsec names | The port, resting on that confirmation, with the same caveat |
+| no claim | Anything else, with every reason | Nothing |
+
+A container shares its host's kernel, so the class follows the host's operating system as well as
+the image's. A CUDA host's NVIDIA driver is recorded but does not change the class: the GPU
+performs no module service. The host evidence, a TOML file, records:
+
+| Field | Meaning |
+| --- | --- |
+| `image_digest`, `recorded_on` | The digest of the image the host runs, matching the image evidence, and when the host was recorded, no later than the date judged |
+| `os_id`, `os_version_id`, `kernel` | The host's `/etc/os-release` `ID` and `VERSION_ID`, and `uname -r` |
+| `architecture`, `processor` | `uname -m`, `x86_64` or `aarch64`, and the processor model `lscpu` reports |
+| `platform` | The machine type, such as the EC2 instance type from the instance metadata service |
+| `hypervisor` | What `systemd-detect-virt` reports: `none` on bare metal |
+| `tracing_tools_absent` | The operator's attestation that ptrace, gdb, strace, ftrace, systemtap and userspace live patching are not used in the operational environment; the security policy (section 6.2) says their use means the module runs in a non-validated environment |
+| `nvidia_driver` | The driver version `nvidia-smi` reports; required for the CUDA image |
+
+### Assumptions
+
+Where only AWS or atsec can settle a question, the manifest records an assumption rather than
+waiting for an answer, and every claim that rests on one names it. `crate-build` assumes that a
+module `aws-lc-fips-sys` builds from its unmodified bundled source with `FIPS=1` and its own
+options, compiled by clang 23 with linux/arm64 cross-compiled on linux/amd64, is the validated
+module installed as the certificate's caveat requires. AWS presents the crate as the way to embed
+the module; against it, section 11.1 builds natively on Amazon Linux 2023 with its gcc toolchain,
+and the Management Manual (7.9.2) lets a user recompile a validated module only by the security
+policy's methods "without modification". When AWS or atsec answers, the assumption becomes
+`confirmed` or `refuted` with the answer's party, date and reference; a refuted assumption
+withdraws every claim that rests on it.
+
+Some things are never assumed. A claim starts only when a certificate's record lists the pinned
+source, and the manifest then pins exactly the source that certificate's security policy names.
+A host running another operating system gets no claim until a written confirmation is recorded.
+
+### The Path To A Claim
+
+At the recheck of 2026-12-08 no Nervix image may claim the validated module, and
+`just fips-module-release` names four reasons for each of the CPU images for linux/amd64 and
+linux/arm64 and the CUDA image for linux/amd64:
+
+- No certificate lists a source free of CVE-2026-134056. Certificate #5596 lists AWS-LC FIPS 4.0.0
+  at `1276fc7d`, which the advisory affects; the pinned 4.2.0 source at `b67630c7` carries the fix
+  and is on no certificate. A certificate that lists a fixed source lifts this reason once the
+  manifest pins exactly that source: AWS revalidating a fixed 4.x version, or certifying an AWS-LC 5
+  source that carries the fix (the AWS-LC 5 module in NIST's review comes from a snapshot older
+  than the fix).
+- The images run Debian 13, which #5596 does not list; they move to Amazon Linux 2023.
+- No build enables the FIPS module.
+- No image evidence exists.
+
+Each image follows the same path: a certified source, Amazon Linux 2023, a FIPS build that records
+its evidence and a recheck before each release. The CUDA image adds its runtime libraries to its
+evidence and its host's NVIDIA driver to each deployment's.
 
 ## Guarantees, Limits And Evidence
 
@@ -592,6 +767,11 @@ The preparation guarantees:
   work, and a user created at a smaller cost is padded to the largest admitted cost.
 - The private-key owners Nervix holds clear their material when dropped and never print it, and a
   cluster signer signs without exporting its key.
+- A sealer never repeats a nonce under its key and refuses an invocation or plaintext beyond the
+  SP 800-38D limits; a key wrap, an AES-GCM opening and an HMAC verification refuse every altered
+  bit they cover.
+- No storage key, derived key or metadata secret is persisted: each comes from the operator's key
+  document whenever a node reads it ([Storage Keys](storage-keys.md#what-is-never-stored)).
 
 Its limits:
 
@@ -609,12 +789,17 @@ Its limits:
   parser, establishes that a recorded purpose is true.
 - Native libraries built from source are outside the count, which reads crate names; this chapter
   lists their cryptography.
+- No certificate lists the module source the FIPS builds pin, and a claim for the crate's build
+  rests on an assumption AWS or atsec has not confirmed ([FIPS Module Claims](#fips-module-claims)).
+  The release check reads recorded evidence: it does not inspect an image or a host itself.
 
 Its evidence:
 
 | Claim | Evidence |
 | --- | --- |
 | The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties through `just test-crypto-properties` |
+| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291; the `crypto-aes256-gcm`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
@@ -622,6 +807,7 @@ Its evidence:
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |
 | The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` property |
+| The FIPS module manifest and the claims it decides | `just validate-fips-module` in `just validate` and CI's checks: the manifest against `Cargo.lock`, the crate's bundled commit and each target's Dockerfile stage, and the positive and negative manifest, image and host fixtures of `scripts/tests/test_fips_module.py`; `just fips-module-release` and `just fips-module-deployment` |
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.

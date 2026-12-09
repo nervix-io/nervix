@@ -384,7 +384,7 @@ revision and its publication.
 | `DEDUPLICATE ON`, reorderer `BY`, and `CORRELATE WHERE` | Once when the installed typed processor revision is bound, then shared by every branch |
 | Ingestor `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound when the ingestor starts, before its connector opens. Each ingestor unit binds its programs once; that unit's ingest groups share the bound programs. |
 | Reingestor `FROM ... WHERE`, `FILTER WHERE`, routes, and `PARAMETRIZED BY ... SET` | Lowered once by the domain's entrypoint plans, then bound for each input relay before that input's task starts |
-| Emitter `FROM ... WHERE`, routes, computed envelope values, HTTP request fields, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
+| Emitter `FROM ... WHERE`, routes, computed envelope values, SQS `FIFO GROUP`, `VALUES`, and OpenTelemetry mappings | Lowered once into the domain's typed emitter execution plans, then bound against installed schemas and UDFs when the task starts or swaps. Reconnects reuse the bound programs. |
 | Window aggregate argument and output programs, inferencer `INPUTS`, and inferencer output routes | Once when the installed typed processor revision is bound, then shared by every branch |
 | Generator routes | Lowered into typed ordered route plans from the committed schedule, then compiled once when the domain's execution is built or the generator is swapped; each branch task retains those compiled programs and the exact materialized source branch. |
 | Materialized-state `DEFAULT` | Compiled and executed in one step when the default binds |
@@ -396,15 +396,9 @@ input relay against its resolved branch contract. Those source contracts belong 
 emitter revision, so a source schema or partition-count change binds fresh programs.
 `PARTITION FROM BRANCH` alone carries that resolved partition contract and needs no value program.
 
-An HTTP emitter's route compiles without its `write_header` invocations, which are request fields.
-The emitter compiles its `METHOD`, `PATH` and header writes as one more program: `METHOD` and `PATH`
-are assignments into an internal, write-only request namespace, so neither is an input of the
-program, and the header writes are its invocations. It reads `input` as the original source record
-and, with a codec, `output` and `message` as the finalized record; without a body `message` is the
-source record. It runs once for each admitted batch over only the rows the route kept, with the
-batch's execution snapshot and materialized state, so a filtered record evaluates no request field,
-and a volatile call such as `uuid_v4()` yields the value the retained request resends on every
-retry.
+An HTTP emitter compiles no program for its request: its method, path and headers are literals of
+its statement, which the decision layer checks and hands its connector unchanged. With a codec body
+its route always compiles, because the route finalizes the record the codec encodes.
 
 ### The Runtime Bridge
 

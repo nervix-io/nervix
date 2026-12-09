@@ -27,9 +27,9 @@ use nervix_connector::{
     EmitterHttpRequest, EmitterRecord, EmitterRecordId, EmitterRecordPosition, EmitterRowRequest,
     PerRecordOutcome, PreparedRowRequest, RecordEnvelope, RejectedEmitterMember,
     RowRequestDivision, RowRequestOutcome, RowRequestOutcomeParts, RowRequestPart,
-    RowRequestPreparation,
+    RowRequestPreparation, RowRequestWriteEnd,
 };
-use nervix_models::LostInFlightAction;
+use nervix_models::{FailedErrorClass, LostInFlightAction};
 
 use super::{
     emitter_envelope::BatchEnvelope,
@@ -269,11 +269,10 @@ impl PreparedContent for EncodedPayload {
     }
 }
 
-/// An HTTP request for an HTTP emitter: the request fields its one record was admitted with, and its
-/// body.
+/// The body of an HTTP request for an HTTP emitter, which the connector sends with the head its
+/// plan fixes.
 #[derive(Debug)]
 pub(super) struct PreparedHttpRequest {
-    pub(super) fields: HttpRequestFields,
     /// Exactly the bytes the codec produced, or nothing for an emitter declared `WITHOUT BODY`.
     /// Every attempt sends these bytes, so the codec never runs again for a retry.
     pub(super) body: Option<Vec<u8>>,
@@ -300,9 +299,6 @@ impl PreparedContent for PreparedHttpRequest {
         let record = EmitterRecordId::new(index);
         EmitterHttpRequest {
             id: record,
-            method: self.fields.method.clone(),
-            target: self.fields.target.clone(),
-            headers: self.fields.headers.clone(),
             body: self.body.clone(),
             occurred_at,
         }
@@ -367,12 +363,13 @@ impl From<InvalidPayloadDivision> for RowRequestDivisionViolation {
     }
 }
 
-/// What one write of a row request emitter resolved, and whether it ended by dividing a request.
+/// What one write of a row request emitter resolved, and whether retained requests need another
+/// write before the host can finish this publication.
 pub(super) struct RowRequestAnswers {
     pub(super) answers: RowAnswers,
-    /// Whether the write divided a request: its parts, and every request handed over after it, are
-    /// retained unanswered for the next write, which the host sends at once.
-    pub(super) divided: bool,
+    /// A divided request or an unreadable response ends one write before its remaining requests.
+    /// The host sends those requests in the next write after settling this outcome.
+    pub(super) continue_writing: bool,
 }
 
 /// How a row request emitter's preparation of one projected batch broke the contract it is checked
@@ -712,9 +709,115 @@ impl<Content: PreparedContent> RetainedPayloads<Content, EmitterWork> {
     }
 }
 
-impl RetainedPayloads<RowRequestBody, EmitterWork> {
+/// A terminal export has left the retryable store but its source rows remain prepared until their
+/// unavailable message errors finish. A cancelled drain can resume this error delivery safely.
+struct PendingUnavailableRequest {
+    members: Vec<EmitterRecordPosition>,
+    next: usize,
+    error: RaisedMessageError<FailedErrorClass>,
+}
+
+#[derive(Default)]
+pub(super) struct RowRequestStore {
+    ready: PreparedPayloads<RowRequestBody>,
+    unavailable: Option<PendingUnavailableRequest>,
+}
+
+impl RowRequestStore {
+    pub(super) fn observed(context: &EmitterConnectorContext) -> Self {
+        Self {
+            ready: PreparedPayloads::observed(&context.interactions),
+            unavailable: None,
+        }
+    }
+
+    pub(super) fn held_in(mut self, line: &nervix_execution::HeldLine) -> Self {
+        self.ready = self.ready.held_in(line);
+        self
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ready.clear();
+        self.unavailable = None;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ready.is_empty() && self.unavailable.is_none()
+    }
+
+    pub(super) fn spread_over_members(&self, taken: &mut [bool]) -> bool {
+        // Preparation names one source batch. Thus a terminal request cannot join two batches
+        // when the buffer selects the batches it will remove together.
+        self.ready.spread_over_members(taken)
+    }
+
+    pub(super) async fn remap_batches(&mut self, positions: &[Option<usize>]) {
+        self.ready.remap_batches(positions).await;
+        if let Some(pending) = &mut self.unavailable {
+            let first = pending
+                .members
+                .first()
+                .verified("a prepared request carries at least one row");
+            let target = positions
+                .get(first.batch_index)
+                .verified("an unavailable request names a buffered source batch");
+            if let Some(index) = target {
+                for member in &mut pending.members {
+                    member.batch_index = *index;
+                }
+            } else {
+                self.unavailable = None;
+            }
+        }
+    }
+
+    pub(super) fn retain(
+        &mut self,
+        payload: PreparedPayload<RowRequestBody>,
+        batches: &mut [EmitterPublishBatch],
+    ) -> EmitterRuntimeResult<()> {
+        self.ready.retain(payload, batches)
+    }
+
+    pub(super) fn next_write(&self) -> PreparedWrite<EmitterRowRequest, EmitterWork> {
+        self.ready.next_write()
+    }
+
+    pub(super) async fn report_unavailable(
+        &mut self,
+        context: &EmitterConnectorContext,
+        batches: &mut [EmitterPublishBatch],
+    ) -> EmitterRuntimeResult<()> {
+        if self.unavailable.is_none() {
+            return Ok(());
+        }
+        let mut outcomes = context.interactions.record_outcomes();
+        while let Some(pending) = &self.unavailable {
+            nervix_primitives::task::consume_budget().await;
+            let Some(position) = pending.members.get(pending.next).copied() else {
+                self.unavailable = None;
+                break;
+            };
+            let mut error = pending.error.clone().widen();
+            error.occurred_at = row_execution_time(batches, position)?;
+            let newly_failed = route_row_error(context, batches, position, error).await?;
+            if newly_failed {
+                outcomes.fail();
+            }
+            let pending = self
+                .unavailable
+                .as_mut()
+                .verified("the pending request survives message error delivery");
+            pending.next = pending
+                .next
+                .checked_add(1)
+                .assured("the pending index advances through a vector already in memory");
+        }
+        Ok(())
+    }
+
     /// A row request emitter's answers for one write, applied to the members of the requests they
-    /// name, as [`Self::answers`] applies them.
+    /// name, as the ready payload store applies its other answers.
     ///
     /// A write that divided a request ended at it. It answers for the requests before that one
     /// alone, and the requests after it stay retained unanswered, which is no failure. The divided
@@ -730,36 +833,74 @@ impl RetainedPayloads<RowRequestBody, EmitterWork> {
         outcome: RowRequestOutcome,
         lost_in_flight: Option<LostInFlightAction>,
     ) -> EmitterRuntimeResult<RowRequestAnswers> {
-        let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
-        let Some(RowRequestDivision { id, parts }) = division else {
-            let answers = self.answers(batches, payloads, answers, lost_in_flight)?;
+        let RowRequestOutcomeParts { answers, end } = outcome.into_parts();
+        let Some(end) = end else {
+            let answers = self
+                .ready
+                .answers(batches, payloads, answers, lost_in_flight)?;
             return Ok(RowRequestAnswers {
                 answers,
-                divided: false,
+                continue_writing: false,
             });
         };
+        let id = match &end {
+            RowRequestWriteEnd::Divide(division) => division.id,
+            RowRequestWriteEnd::Unavailable(unavailable) => unavailable.id,
+        };
         let record = id.index();
-        let mut payload_parts = Vec::with_capacity(parts.len());
-        for RowRequestPart { members, body } in parts {
-            payload_parts.push(PayloadPart {
-                members,
-                content: RowRequestBody { body, members },
-            });
-        }
-        let division = self
-            .check_division(&payloads, record, payload_parts)
-            .map_err(|invalid| {
-                Report::new(EmitterRuntimeError::RowRequestDivision {
-                    record,
-                    violation: RowRequestDivisionViolation::from(invalid),
+        match end {
+            RowRequestWriteEnd::Unavailable(unavailable) => {
+                if record >= payloads.record_count() {
+                    return Err(Report::new(EmitterRuntimeError::UnknownEmitterRecord {
+                        record,
+                        records: payloads.record_count(),
+                    }));
+                }
+                let prefix = payloads.prefix(record);
+                let answers = self
+                    .ready
+                    .answers(batches, prefix, answers, lost_in_flight)?;
+                let payload = self.ready.take_answered(&payloads, record);
+                self.unavailable = Some(PendingUnavailableRequest {
+                    members: payload.members,
+                    next: 0,
+                    error: (*unavailable).into_error(),
+                });
+                Ok(RowRequestAnswers {
+                    answers,
+                    continue_writing: true,
                 })
-            })?;
-        let answers = self.answers(batches, payloads.before(record), answers, lost_in_flight)?;
-        self.divide(division);
-        Ok(RowRequestAnswers {
-            answers,
-            divided: true,
-        })
+            }
+            RowRequestWriteEnd::Divide(RowRequestDivision { parts, .. }) => {
+                let mut payload_parts = Vec::with_capacity(parts.len());
+                for RowRequestPart { members, body } in parts {
+                    payload_parts.push(PayloadPart {
+                        members,
+                        content: RowRequestBody { body, members },
+                    });
+                }
+                let division = self
+                    .ready
+                    .check_division(&payloads, record, payload_parts)
+                    .map_err(|invalid| {
+                        Report::new(EmitterRuntimeError::RowRequestDivision {
+                            record,
+                            violation: RowRequestDivisionViolation::from(invalid),
+                        })
+                    })?;
+                let answers = self.ready.answers(
+                    batches,
+                    payloads.before(record),
+                    answers,
+                    lost_in_flight,
+                )?;
+                self.ready.divide(division);
+                Ok(RowRequestAnswers {
+                    answers,
+                    continue_writing: true,
+                })
+            }
+        }
     }
 }
 
@@ -775,7 +916,7 @@ mod shuttle_tests;
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use nervix_connector::EmitterWriteError;
+    use nervix_connector::{EmitterWriteError, UnavailableRowRequest};
 
     use super::*;
     use crate::runtime::test_fixtures::{emitter_context, input_schema};
@@ -917,6 +1058,95 @@ mod tests {
         }
         assert_eq!(survivors[0].execution_now(), Timestamp::from_unix_nanos(20));
         assert_eq!(survivors[1].execution_now(), Timestamp::from_unix_nanos(40));
+    }
+
+    #[nervix_primitives::test]
+    async fn prepared_payloads_count_in_the_emitters_line_until_they_are_answered_or_cleared() {
+        let context = emitter_context();
+        let memory = nervix_execution::HeldMemory::new();
+        let held = |memory: &nervix_execution::HeldMemory| {
+            let report = memory.report();
+            let emitters = report
+                .bytes_of(nervix_models::HeldMemoryHolder::Emitters)
+                .assured("a report lists every kind of holder");
+            (emitters, report.total_bytes)
+        };
+        let (discard, _) = batch(&[1], 10);
+        let (first, first_acks) = batch(&[2, 3], 20);
+        let (middle, _) = batch(&[4], 30);
+        let (last, last_acks) = batch(&[5], 40);
+        let mut batches = vec![discard, first, middle, last];
+        let mut prepared = PreparedPayloads::observed(&context.interactions)
+            .held_in(&memory.line(nervix_models::HeldMemoryHolder::Emitters));
+        for candidate in [
+            payload(&[position(0, 0)], "[1]"),
+            payload(&[position(1, 0), position(1, 1), position(3, 0)], "[2,3,5]"),
+            payload(&[position(2, 0)], "[4]"),
+        ] {
+            prepared
+                .retain(candidate, &mut batches)
+                .assured("these members name distinct pending rows in the fixture batches");
+        }
+        assert_eq!(
+            held(&memory),
+            (13, 13),
+            "each prepared payload counts its own encoded bytes in the line and the total"
+        );
+        prepared
+            .remap_batches(&[None, Some(0), None, Some(1)])
+            .await;
+        assert_eq!(
+            held(&memory),
+            (7, 7),
+            "the payloads of discarded batches leave the count with them"
+        );
+        let mut survivors = batches
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, batch)| [1, 3].contains(&index).then_some(batch))
+            .collect::<Vec<_>>();
+        let write = prepared.next_write();
+        assert_eq!(
+            held(&memory),
+            (7, 7),
+            "a payload out for writing is still held"
+        );
+        let mut outcome = PerRecordOutcome::with_capacity(1);
+        outcome.deliver(EmitterRecordId::new(0));
+        let answers = prepared
+            .answers(&mut survivors, write.payloads, outcome, None)
+            .assured("the remapped write names the surviving fixture rows");
+        assert!(answers.unresolved.is_none());
+        assert!(prepared.is_empty());
+        assert_eq!(
+            held(&memory),
+            (0, 0),
+            "an answered payload leaves the count"
+        );
+        for completion in first_acks.into_iter().chain(last_acks) {
+            assert_eq!(completion.wait().await, AckOutcome::Ack);
+        }
+
+        let (next, _completions) = batch(&[6], 50);
+        let mut batches = vec![next];
+        prepared
+            .retain(payload(&[position(0, 0)], "[6]"), &mut batches)
+            .assured("the replacement batch has one pending row");
+        assert_eq!(held(&memory), (3, 3));
+        prepared.clear();
+        assert_eq!(held(&memory), (0, 0), "a cleared store holds nothing");
+        let (again, _completions) = batch(&[7], 60);
+        let mut batches = vec![again];
+        prepared
+            .retain(payload(&[position(0, 0)], "[7]"), &mut batches)
+            .assured("the next batch has one pending row");
+        assert_eq!(held(&memory), (3, 3));
+        drop(prepared);
+        assert_eq!(
+            held(&memory),
+            (0, 0),
+            "a dropped store gives back what it counted"
+        );
     }
 
     #[test]
@@ -1293,10 +1523,10 @@ mod tests {
         let context = emitter_context();
         let (first, _completions) = batch(&[1, 2, 3, 4], 10);
         let mut batches = vec![first];
-        let mut prepared = PreparedPayloads::observed(&context.interactions);
-        retain_row_request(&mut prepared, &mut batches, &[0], "first");
-        retain_row_request(&mut prepared, &mut batches, &[1, 2], "second");
-        retain_row_request(&mut prepared, &mut batches, &[3], "third");
+        let mut prepared = RowRequestStore::observed(&context);
+        retain_row_request(&mut prepared.ready, &mut batches, &[0], "first");
+        retain_row_request(&mut prepared.ready, &mut batches, &[1, 2], "second");
+        retain_row_request(&mut prepared.ready, &mut batches, &[3], "third");
         let write = prepared.next_write();
 
         let mut outcome = division(1, &[1, 1]);
@@ -1305,7 +1535,7 @@ mod tests {
             .row_request_answers(&mut batches, write.payloads, outcome, None)
             .expect("the division carries its request's rows once each");
 
-        assert!(answered.divided);
+        assert!(answered.continue_writing);
         assert!(
             answered.answers.unresolved.is_none(),
             "the requests after a division are no failure"
@@ -1349,6 +1579,54 @@ mod tests {
         );
     }
 
+    #[nervix_primitives::test]
+    async fn an_unreadable_response_leaves_no_retryable_request_while_its_error_is_reported() {
+        let context = emitter_context();
+        let memory = nervix_execution::HeldMemory::new();
+        let (batch, _completions) = batch(&[1, 2, 3], 10);
+        let mut batches = vec![batch];
+        let mut prepared = RowRequestStore::observed(&context)
+            .held_in(&memory.line(nervix_models::HeldMemoryHolder::Emitters));
+        retain_row_request(&mut prepared.ready, &mut batches, &[0, 1], "accepted");
+        retain_row_request(&mut prepared.ready, &mut batches, &[2], "next");
+        assert_eq!(memory.report().total_bytes, 12);
+        let write = prepared.next_write();
+        let mut outcome = RowRequestOutcome::with_capacity(2);
+        outcome.unavailable(UnavailableRowRequest::new(
+            EmitterRecordId::new(0),
+            Timestamp::from_unix_nanos(10),
+            "collector response exceeded receive limit".to_string(),
+        ));
+
+        let answered = prepared
+            .row_request_answers(&mut batches, write.payloads, outcome, None)
+            .assured("the terminal request names the first request in this write");
+        assert!(answered.continue_writing);
+        assert!(answered.answers.unresolved.is_none());
+        assert_eq!(batches[0].resolved_rows(), [false, false, false]);
+        assert_eq!(
+            memory.report().total_bytes,
+            4,
+            "the terminal export frees its encoded request while the later request stays held"
+        );
+        let retryable = prepared.next_write();
+        assert_eq!(retryable.records.len(), 1);
+        assert_eq!(retryable.records[0].body, b"next");
+        drop(retryable);
+
+        prepared
+            .report_unavailable(&context, &mut batches)
+            .await
+            .assured("the fixture has no error arm to fail delivery");
+        assert_eq!(batches[0].resolved_rows(), [true, true, false]);
+        let after = prepared.next_write();
+        assert_eq!(after.records.len(), 1);
+        assert_eq!(after.records[0].body, b"next");
+        drop(after);
+        drop(prepared);
+        assert_eq!(memory.report().total_bytes, 0);
+    }
+
     #[test]
     fn a_division_that_does_not_carry_its_requests_rows_once_each_in_parts_breaks_the_contract() {
         for (record, members, violation) in [
@@ -1379,9 +1657,9 @@ mod tests {
             let context = emitter_context();
             let (first, _completions) = batch(&[1, 2, 3, 4], 10);
             let mut batches = vec![first];
-            let mut prepared = PreparedPayloads::observed(&context.interactions);
-            retain_row_request(&mut prepared, &mut batches, &[0], "first");
-            retain_row_request(&mut prepared, &mut batches, &[1, 2, 3], "second");
+            let mut prepared = RowRequestStore::observed(&context);
+            retain_row_request(&mut prepared.ready, &mut batches, &[0], "first");
+            retain_row_request(&mut prepared.ready, &mut batches, &[1, 2, 3], "second");
             let write = prepared.next_write();
 
             let mut outcome = division(record, &members);

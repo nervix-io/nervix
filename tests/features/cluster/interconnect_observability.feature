@@ -11,7 +11,6 @@ Feature: Interconnection observability
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_relay_admission_wait_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_bulk_bytes_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_stream_resets_total"
-    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_interconnect_quota_failures_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_memory_reserved_bytes"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_memory_rejections_total"
     And node "<node_id>" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 16777216
@@ -82,7 +81,8 @@ Feature: Interconnection observability
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge observability-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -162,11 +162,6 @@ Feature: Interconnection observability
       """
       class="management"
       reason="capacity"
-      """
-    And node "node-1" observability metric "nervix_interconnect_quota_failures_total" with labels eventually equals 0
-      """
-      direction="outbound"
-      operation="liveness"
       """
     And node "node-1" observability metric "nervix_interconnect_connections" with labels eventually reaches at least 2
       """

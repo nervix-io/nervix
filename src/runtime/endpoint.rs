@@ -718,7 +718,8 @@ impl Runtime {
             1,
             binding.metrics.clone(),
             self.inner.data_plane.ingest_group_idle_flush(),
-        );
+        )
+        .held_in(self.executor());
         let (root, completion) = binding.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
         let mut decoding = BatchDecoding::new(
@@ -850,7 +851,8 @@ impl Runtime {
             1,
             binding.metrics.clone(),
             self.inner.data_plane.ingest_group_idle_flush(),
-        );
+        )
+        .held_in(self.executor());
         let metadata = payload.first_metadata_row();
         let mut decoding = BatchDecoding::new(
             &binding.codec,

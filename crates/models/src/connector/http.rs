@@ -3,10 +3,10 @@
 //! Layer: vocabulary.
 //!
 //! - **Owns.** The HTTP client Model and transport declaration, the polled request ingestor with its delivery mode, the ingestor
-//!   that reads an HTTP endpoint this cluster serves, the request emitter Model, and what each entity
-//!   declares.
-//!   Client declarations also own public configuration keys, types and confidentiality, and a polled
-//!   request owns how its headers read them.
+//!   that reads an HTTP endpoint this cluster serves, the request emitter Model with the request it
+//!   fixes, and what each entity declares.
+//!   Client declarations also own public configuration keys, types and confidentiality, and a
+//!   request's declared headers own how they read them.
 //! - **Depends on.** The shared ingestor and emitter declarations, expressions, the domain clock's
 //!   period and the names a body references.
 //! - **Must not know.** The HTTP client library, how a request is built,
@@ -37,13 +37,12 @@ use crate::{
     DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality,
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EndpointIngestMode,
-    EndpointName, EndpointType, Expression, FirstPoll, HeaderLayout, HeaderModel,
-    HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue, IngestAcknowledgement,
-    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
-    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
-    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
-    NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit,
-    PollIntakeBatch, PositionClass,
+    EndpointName, EndpointType, FirstPoll, HeaderLayout, HeaderModel, HttpApplicationHeaders,
+    HttpHeaderName, HttpHeaderValue, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
+    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
+    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
+    IngestorReference, IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm,
+    OptionPresence, OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
 };
 
 configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
@@ -107,7 +106,7 @@ pub const HTTP_DEFAULT_MAX_BODY_SIZE: PayloadSizeLimit =
         None => panic!("16 MiB fits in a 64-bit byte count"),
     };
 
-/// One request header, in the polling statement's written order.
+/// One request header, in the statement's written order.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -116,25 +115,25 @@ pub struct HttpRequestHeader {
     pub value: HttpRequestHeaderValue,
 }
 
-/// Where a polled request's header takes its value from.
+/// Where a request header takes its value from.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum HttpRequestHeaderValue {
     /// The value itself, which the statement states and so every inspection prints.
     Literal(String),
-    /// The whole key of a secret on the ingestor's client. The statement holds only this name, so
+    /// The whole key of a secret on the statement's client. The statement holds only this name, so
     /// inspection prints the name and never the value.
     ClientSecret(String),
 }
 
-/// Why a polling ingestor cannot send the `HEADERS` its statement declares.
+/// Why a request cannot carry the `HEADERS` its statement declares.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(
         outcome,
-        reason = "pure validation of a polled request's headers against its client's keys"
+        reason = "pure validation of a request's declared headers against its client's keys"
     )
 )]
 pub enum HttpRequestHeadersError {
@@ -270,40 +269,49 @@ impl HttpRequestIngestor {
     }
 
     /// Holds `HEADERS` to the fields a request can carry, reading each client secret from `client`.
-    ///
-    /// A refusal names keys and headers and never quotes a secret's value. A secret that keeps a
-    /// mount or instance template has its value only where the ingestor opens, so here it is held
-    /// only to being declared, and the connector refuses at open what it renders to.
     pub fn validate_headers(
         &self,
         client: &CreateClientHttp,
     ) -> error_stack::Result<(), HttpRequestHeadersError> {
-        let mut names = BTreeSet::new();
-        let mut validated =
-            HttpApplicationHeaders::with_limits(crate::HttpHeaderLimits::representable());
-        for header in &self.headers {
-            let name = HttpHeaderName::parse(&header.name).change_context_lazy(|| {
-                HttpRequestHeadersError::InvalidName {
-                    name: header.name.clone(),
-                }
-            })?;
-            if !names.insert(name.clone()) {
-                return Err(Report::new(HttpRequestHeadersError::RepeatedName {
-                    name: header.name.clone(),
-                }));
-            }
-            let Some(value) = header.value_from(client)? else {
-                continue;
-            };
-            validated
-                .insert(name, value)
-                .change_context(HttpRequestHeadersError::Limit)?;
-        }
-        validated
-            .validate_total()
-            .change_context(HttpRequestHeadersError::Limit)?;
-        Ok(())
+        validate_request_headers(&self.headers, client)
     }
+}
+
+/// Holds `headers`, a statement's `HEADERS`, to the fields a request can carry, reading each
+/// client secret from `client`.
+///
+/// A refusal names keys and headers and never quotes a secret's value. A secret that keeps a mount
+/// or instance template has its value only where the connector opens, so here it is held only to
+/// being declared, and the connector refuses at open what it renders to.
+fn validate_request_headers(
+    headers: &[HttpRequestHeader],
+    client: &CreateClientHttp,
+) -> error_stack::Result<(), HttpRequestHeadersError> {
+    let mut names = BTreeSet::new();
+    let mut validated =
+        HttpApplicationHeaders::with_limits(crate::HttpHeaderLimits::representable());
+    for header in headers {
+        let name = HttpHeaderName::parse(&header.name).change_context_lazy(|| {
+            HttpRequestHeadersError::InvalidName {
+                name: header.name.clone(),
+            }
+        })?;
+        if !names.insert(name.clone()) {
+            return Err(Report::new(HttpRequestHeadersError::RepeatedName {
+                name: header.name.clone(),
+            }));
+        }
+        let Some(value) = header.value_from(client)? else {
+            continue;
+        };
+        validated
+            .insert(name, value)
+            .change_context(HttpRequestHeadersError::Limit)?;
+    }
+    validated
+        .validate_total()
+        .change_context(HttpRequestHeadersError::Limit)?;
+    Ok(())
 }
 
 impl HttpRequestHeader {
@@ -324,7 +332,7 @@ impl HttpRequestHeader {
     }
 
     /// The value this header sends through `client`, or `None` for a client secret whose value
-    /// keeps a template until the ingestor opens.
+    /// keeps a template until the connector opens.
     fn value_from(
         &self,
         client: &CreateClientHttp,
@@ -830,25 +838,36 @@ connector_ingestors! {
     }
 }
 
-/// The request an HTTP client sends for every published payload, with the method and path each
-/// one computes.
+/// The request an HTTP client sends for every published payload. The statement fixes its method,
+/// its path and its headers, so every request the emitter sends has the same head and only its
+/// body comes from what the emitter publishes.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct HttpRequestEmitter {
     pub mode: HttpRequestPublishingMode,
     pub client: ClientName,
-    pub method: Expression,
-    pub path: Expression,
+    pub method: String,
+    pub path: String,
+    pub headers: Vec<HttpRequestHeader>,
+}
+
+impl HttpRequestEmitter {
+    /// Holds `HEADERS` to the fields a request can carry, reading each client secret from `client`.
+    pub fn validate_headers(
+        &self,
+        client: &CreateClientHttp,
+    ) -> error_stack::Result<(), HttpRequestHeadersError> {
+        validate_request_headers(&self.headers, client)
+    }
 }
 
 impl EmitterDeclaration for HttpRequestEmitter {
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
-        // A request's application fields: names in lowercase, a later write of a name replacing the
-        // earlier one, written in ascending order of name.
-        headers: Some(HeaderModel::lowercase(HeaderLayout::SortedByName)),
+        // The statement's `HEADERS` fix every request's fields, so no record writes one.
+        headers: None,
         reference: EmitterReferenceKind::Client(ConnectorKind::Http),
         body: EmitterBodyForm::CodecOrWithoutBody,
         payload: super::EmitterPayloadFormat::Codec,
@@ -864,7 +883,7 @@ impl EmitterDeclaration for HttpRequestEmitter {
                 keywords: "METHOD",
                 presence: OptionPresence::Required,
                 form: OptionForm::Value {
-                    value: OptionValue::Expression,
+                    value: OptionValue::Text,
                     example: "METHOD 'POST'",
                 },
             },
@@ -872,8 +891,16 @@ impl EmitterDeclaration for HttpRequestEmitter {
                 keywords: "PATH",
                 presence: OptionPresence::Required,
                 form: OptionForm::Value {
-                    value: OptionValue::Expression,
+                    value: OptionValue::Text,
                     example: "PATH '/events'",
+                },
+            },
+            OptionDeclaration {
+                keywords: "HEADERS",
+                presence: OptionPresence::Optional { default: None },
+                form: OptionForm::Value {
+                    value: OptionValue::RequestHeaders,
+                    example: "HEADERS { 'content-type' = 'application/json' }",
                 },
             },
         ],
@@ -910,10 +937,14 @@ impl EmitterEntityBody for HttpRequestEmitter {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum HttpRequestEmitterChange {
-    /// `SET METHOD <expression>`.
-    Method(Expression),
-    /// `SET PATH <expression>`.
-    Path(Expression),
+    /// `SET METHOD '<method>'`.
+    Method(String),
+    /// `SET PATH '<path>'`.
+    Path(String),
+    /// `SET HEADERS { … }`.
+    Headers(Vec<HttpRequestHeader>),
+    /// `DROP HEADERS`: every request sends no header of the application's.
+    DropHeaders,
     /// `SET MODE <mode>`.
     Mode(HttpRequestPublishingMode),
 }
@@ -928,6 +959,16 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
         match self {
             Self::Method(method) => entity.method = method.clone(),
             Self::Path(path) => entity.path = path.clone(),
+            Self::Headers(headers) => entity.headers = headers.clone(),
+            Self::DropHeaders => {
+                if entity.headers.is_empty() {
+                    return Err(Report::new(crate::AlterEmitterError::OptionNotWritten {
+                        entity: <HttpRequestEmitter as crate::EmitterEntityModel>::KIND,
+                        option: "HEADERS",
+                    }));
+                }
+                entity.headers.clear();
+            }
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
         Ok(())
@@ -935,8 +976,13 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
 
     fn to_canonical_plexus(&self) -> error_stack::Result<String, crate::CanonicalPlexusError> {
         let text = match self {
-            Self::Method(method) => format!("SET METHOD {}", crate::expression_to_plexus(method)?),
-            Self::Path(path) => format!("SET PATH {}", crate::expression_to_plexus(path)?),
+            Self::Method(method) => format!("SET METHOD {}", crate::string_literal(method)),
+            Self::Path(path) => format!("SET PATH {}", crate::string_literal(path)),
+            Self::Headers(headers) => format!(
+                "SET HEADERS {}",
+                crate::canonical::request_headers_to_plexus(headers)
+            ),
+            Self::DropHeaders => "DROP HEADERS".to_owned(),
             Self::Mode(mode) => format!("SET MODE {}", mode.publishing().to_canonical_plexus()),
         };
         Ok(text)
@@ -1031,6 +1077,44 @@ mod tests {
             .expect_err("the headers are refused")
             .current_context()
             .clone()
+    }
+
+    /// An emitter's fixed `HEADERS` are held to the rules a polled request's are, through the same
+    /// validation.
+    #[test]
+    fn an_emitters_headers_are_held_to_the_rules_of_a_polled_requests() {
+        let emitter = |headers| HttpRequestEmitter {
+            mode: HttpRequestPublishingMode::Ack {
+                retry_policy: crate::EmitterRetryPolicy {
+                    pacing: crate::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    },
+                    give_up_after: None,
+                    lost_in_flight: None,
+                },
+            },
+            client: ClientName::parse("source").assured("a valid client name"),
+            method: "POST".to_string(),
+            path: "/events".to_string(),
+            headers,
+        };
+        let declared = client(&[("secret.api_token", "Bearer fixture-token")]);
+        emitter(vec![
+            literal("accept", "application/json"),
+            secret("authorization", "secret.api_token"),
+        ])
+        .validate_headers(&declared)
+        .assured("a literal and a declared secret are valid");
+        let refused = emitter(vec![literal("x-route", "a"), literal("X-Route", "b")])
+            .validate_headers(&declared)
+            .expect_err("a name written twice is refused");
+        assert_eq!(
+            refused.current_context(),
+            &HttpRequestHeadersError::RepeatedName {
+                name: "X-Route".to_string(),
+            }
+        );
     }
 
     #[test]

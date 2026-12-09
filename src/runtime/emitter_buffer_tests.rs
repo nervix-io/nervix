@@ -322,67 +322,13 @@ fn publish_batch_requires_one_header_row_per_record() {
 }
 
 #[test]
-fn a_batch_counts_the_request_fields_of_its_rows() {
-    let fields = request_fields();
-    let expected: u64 = ("POST".len() + "/events".len() + "x-key".len() + "abc".len()).arch_into();
-    assert_eq!(fields.estimated_bytes(), expected);
-    let request_bytes = fields.estimated_bytes();
-    let plain = EmitterPublishBatch::from_batch(input_batch(), Timestamp::from_unix_nanos(100));
-    let with_requests =
-        EmitterPublishBatch::from_batch(input_batch(), Timestamp::from_unix_nanos(100))
-            .with_http_requests(AdmittedHttpRequests::published(vec![fields]))
-            .expect("one request for the one row");
-
-    assert_eq!(
-        with_requests.estimated_bytes(),
-        plain.estimated_bytes() + request_bytes
-    );
-    assert_eq!(
-        with_requests
-            .http_request(0)
-            .expect("the row has its request")
-            .target
-            .as_str(),
-        "/events"
-    );
-}
-
-/// The request fields `POST /events` with one `X-Key` header, which a row is admitted with.
-fn request_fields() -> HttpRequestFields {
-    let origin = nervix_models::HttpOrigin::parse("https://api.example.com")
-        .expect("the test origin has an HTTPS scheme and a host");
-    let mut headers = nervix_models::HttpApplicationHeaders::default();
-    headers
-        .insert(
-            nervix_models::HttpHeaderName::parse("X-Key").expect("a valid field name"),
-            nervix_models::HttpHeaderValue::parse("abc").expect("a valid field value"),
-        )
-        .expect("one short header is within the envelope");
-    HttpRequestFields {
-        method: nervix_models::HttpMethod::parse("POST", nervix_models::HttpBodyMode::WithoutBody)
-            .expect("POST is a valid method"),
-        target: origin.target("/events").expect("an origin-relative target"),
-        headers,
-    }
-}
-
-#[test]
-fn a_delivered_http_request_counts_its_codec_record_and_never_its_request_fields() {
+fn a_delivered_row_counts_its_record_unless_it_is_published_without_a_body() {
     let published = batch_of(&[1, 2]);
     let without_body =
         EmitterPublishBatch::from_batch(published.clone(), Timestamp::from_unix_nanos(100))
-            .with_http_requests(AdmittedHttpRequests::published(vec![
-                request_fields(),
-                request_fields(),
-            ]))
-            .expect("one request for each row");
+            .published_without_body();
     let with_body =
-        EmitterPublishBatch::from_batch(published.clone(), Timestamp::from_unix_nanos(100))
-            .with_http_requests(AdmittedHttpRequests::encoded(vec![
-                request_fields(),
-                request_fields(),
-            ]))
-            .expect("one request for each row");
+        EmitterPublishBatch::from_batch(published.clone(), Timestamp::from_unix_nanos(100));
 
     for mut batch in [without_body.clone(), with_body.clone()] {
         batch
@@ -414,19 +360,10 @@ fn a_delivered_http_request_counts_its_codec_record_and_never_its_request_fields
         .delivered_report()
         .expect("both requests were delivered");
     assert_eq!(encoded.messages, 2);
-    assert_eq!(
-        encoded.bytes,
-        published.estimated_bytes(),
-        "the method, target and header bytes are request metadata, not payload"
-    );
+    assert_eq!(encoded.bytes, published.estimated_bytes());
 
     let mut partly =
-        EmitterPublishBatch::from_batch(published.clone(), Timestamp::from_unix_nanos(100))
-            .with_http_requests(AdmittedHttpRequests::encoded(vec![
-                request_fields(),
-                request_fields(),
-            ]))
-            .expect("one request for each row");
+        EmitterPublishBatch::from_batch(published.clone(), Timestamp::from_unix_nanos(100));
     partly
         .mark_rejected(0)
         .expect("the first request can be refused");
@@ -1706,5 +1643,62 @@ fn a_kept_state_snapshot_counts_its_names_and_the_data_of_its_values() {
         kept.retained_bytes(),
         expected,
         "rows that are their own source rows keep only the state"
+    );
+}
+
+/// The buffer counts what each batch it holds carries in the node's line for emitters, and every
+/// batch leaving the buffer, by a drain or a clear, takes its count with it.
+#[nervix_primitives::test]
+async fn a_buffered_batch_counts_in_the_emitters_line_until_it_leaves_the_buffer() {
+    let context = emitter_context();
+    let memory = context.runtime.executor().held_memory().clone();
+    let emitters = || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::Emitters)
+            .assured("a report lists every kind of holder")
+    };
+    let mut buffer = EmitterBatchBuffer::new(
+        &context,
+        &FlushPolicy::Immediate,
+        Arc::new(EmitterBufferedMessages::default()),
+    );
+    let first = input_batch_with(1, 0, AckSet::empty());
+    let carried = first.held_bytes();
+    buffer
+        .retain_without_cadence(EmitterPublishBatch::from_input(
+            named("events"),
+            first,
+            Timestamp::from_unix_nanos(0),
+        ))
+        .assured("the fixture buffer has an initialized immediate flush policy");
+    assert_eq!(emitters(), carried);
+    assert!(
+        memory.report().total_bytes >= carried,
+        "the buffer claims what it holds"
+    );
+    let drained = buffer.drain_pending();
+    let copies = drained.clone();
+    drop(drained);
+    assert_eq!(
+        emitters(),
+        0,
+        "a drained batch leaves the line, and a copy counts nowhere"
+    );
+    drop(copies);
+    buffer
+        .retain_without_cadence(EmitterPublishBatch::from_input(
+            named("events"),
+            input_batch_with(2, 0, AckSet::empty()),
+            Timestamp::from_unix_nanos(0),
+        ))
+        .assured("the fixture buffer has an initialized immediate flush policy");
+    assert!(emitters() > 0);
+    buffer.clear();
+    assert_eq!(emitters(), 0);
+    assert_eq!(
+        memory.report().total_bytes,
+        0,
+        "the cleared batch's buffers are freed"
     );
 }

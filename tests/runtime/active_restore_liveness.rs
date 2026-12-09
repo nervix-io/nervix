@@ -37,6 +37,11 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
             .assured("selected header exists");
         let selected = vec![9; RESTORE_STATE_CHUNK_BYTES * 2 + 17];
         publish_periodic(&store, &checkpoint, 4, &selected);
+        assert_eq!(
+            store.checkpoint_chunks.len().assured("chunk count reads"),
+            3,
+            "the replacement removes the previous revision's chunks"
+        );
         let writer = store.checkpoint_stream_writer();
         let metadata = CheckpointMetadata {
             lsm: 5,
@@ -76,7 +81,8 @@ pub(in super::super) fn segmented_replacement_reclaims_incomplete_revisions_in_e
         let swept = store
             .reclaim_restore_staging(|_, _| true, || Ok(()))
             .assured("maintenance reclaims unselected revisions in the active namespace");
-        assert!(swept.reclaimed_bytes > u64::try_from(previous.len()).verified("payload fits"));
+        // The first interrupted stream wrote every chunk before its digest failed.
+        assert!(swept.reclaimed_bytes > u64::try_from(selected.len()).verified("payload fits"));
         assert_eq!(
             store.checkpoint_chunks.len().assured("chunk count reads"),
             3
@@ -192,7 +198,14 @@ pub(in super::super) fn selected_segmented_revisions_are_retained_while_other_ch
     let key = StateNamespace::Restored(19)
         .key(&checkpoint)
         .assured("placement fits");
-    let mut stale_chunk = chunk_prefix(&key, 2);
+    let mut stale_chunk = chunk_prefix(
+        &key,
+        &CheckpointMetadata {
+            lsm: 2,
+            length: 0,
+            digest: [0; 32],
+        },
+    );
     stale_chunk.extend_from_slice(&0_u64.to_be_bytes());
     store
         .checkpoint_chunks
@@ -242,7 +255,7 @@ pub(in super::super) fn selected_segmented_revisions_are_retained_while_other_ch
 }
 
 #[test]
-pub(in super::super) fn large_inline_replacement_needs_no_large_caller_owned_header_copy() {
+pub(in super::super) fn large_replacement_is_stored_in_chunks_beside_a_small_header() {
     let directory = tempfile::tempdir().assured("the test directory opens");
     let store = store(
         directory.path(),
@@ -253,18 +266,33 @@ pub(in super::super) fn large_inline_replacement_needs_no_large_caller_owned_hea
     let current = vec![9; RESTORE_STATE_CHUNK_BYTES * 64];
     store
         .persist_latest_snapshot(&checkpoint, 4, &current)
-        .assured("a large native inline checkpoint replaces restored segments");
-    store
-        .latest
-        .rotate_memtable_and_wait()
-        .assured("the large current header flushes to the database");
-    let swept = store
-        .reclaim_restore_staging(|_, _| false, || Ok(()))
-        .assured("maintenance handles a header larger than its own reservation");
-    assert!(swept.reclaimed_bytes > 8);
+        .assured("a large native checkpoint replaces restored segments");
+    let key = StateNamespace::Restored(19)
+        .key(&checkpoint)
+        .assured("placement fits");
+    let header = store
+        .db
+        .snapshot()
+        .get(&store.latest, &key)
+        .assured("the current header reads")
+        .assured("the current header exists");
+    assert!(
+        header.len() < RESTORE_STATE_CHUNK_BYTES,
+        "a header {} bytes long holds no payload",
+        header.len()
+    );
     assert_eq!(
         store.checkpoint_chunks.len().assured("chunk count reads"),
-        0
+        64,
+        "the large checkpoint is stored in chunks, and the restored one's chunks are removed"
+    );
+    store
+        .reclaim_restore_staging(|_, _| false, || Ok(()))
+        .assured("maintenance completes");
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        64,
+        "maintenance keeps the selected chunks"
     );
     assert_eq!(
         store
@@ -295,7 +323,14 @@ pub(in super::super) fn malformed_active_chunks_and_headers_fail_before_deletion
                 .insert(&key, b"corrupt")
                 .assured("the current header is truncated");
         } else {
-            let mut malformed_chunk = chunk_prefix(&key, 3);
+            let mut malformed_chunk = chunk_prefix(
+                &key,
+                &CheckpointMetadata {
+                    lsm: 3,
+                    length: 0,
+                    digest: [0; 32],
+                },
+            );
             malformed_chunk.extend_from_slice(&[0; 7]);
             store
                 .checkpoint_chunks

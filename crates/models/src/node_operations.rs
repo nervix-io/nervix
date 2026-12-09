@@ -260,6 +260,9 @@ capability_group! {
         model_inspection_timeout: ModelInspectionTimeout => ("control-plane-model-inspection-timeout", Duration, Duration::from_secs(30)),
         kafka_partition_watch_interval: LeaderKafkaPartitionWatchInterval => ("control-plane-kafka-partition-watch-interval", Duration, Duration::from_secs(1)),
         tls_reload_interval: InterconnectTlsReloadInterval => ("interconnect-tls-reload-interval", Duration, Duration::from_secs(1)),
+        storage_keys_reload_interval: StorageKeysReloadInterval => ("storage-keys-reload-interval", Duration, Duration::from_secs(10)),
+        storage_keys_max_document_bytes: StorageKeysMaxDocumentBytes => ("storage-keys-max-document-bytes", Count, 16 * 1024 * 1024),
+        storage_keys_max_entries: StorageKeysMaxEntries => ("storage-keys-max-entries", Count, 100_000),
         authentication_attempts_per_second: AuthenticationAttemptsPerSecond => ("authentication-attempts-per-second", Count, 10),
     }
 }

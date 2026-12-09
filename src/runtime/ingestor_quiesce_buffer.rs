@@ -38,6 +38,9 @@ pub(super) struct IngestorQuiesceBuffer {
     pub(super) bytes: usize,
     /// The bytes of the oldest payload while it is out for delivery.
     delivering: Option<usize>,
+    /// `bytes`, in the node's line for ingest: payloads the ingestor holds before decoding, for a
+    /// buffer its ingestor reports to the node's held memory.
+    held: Option<nervix_execution::HeldBytes>,
 }
 
 #[derive(Debug)]
@@ -168,6 +171,19 @@ impl IngestorQuiesceBuffer {
             pending,
             bytes: 0,
             delivering: None,
+            held: None,
+        }
+    }
+
+    /// Show the retained payloads in `line`, the node's line for ingest, from now on.
+    pub(super) fn held_in(&mut self, line: &nervix_execution::HeldLine) {
+        self.held = Some(line.hold(0));
+        self.observe_held();
+    }
+
+    fn observe_held(&mut self) {
+        if let Some(held) = &mut self.held {
+            held.resize(self.bytes.arch_into());
         }
     }
 
@@ -217,6 +233,7 @@ impl IngestorQuiesceBuffer {
             .bytes
             .checked_add(self.charge(payload_bytes))
             .assured("both operands count bytes of payloads this node already holds in memory");
+        self.observe_held();
     }
 
     pub(super) fn admit(&mut self, payload: BufferedIngestPayload, payload_bytes: usize) {
@@ -241,6 +258,7 @@ impl IngestorQuiesceBuffer {
             .bytes
             .checked_sub(self.charge(payload_bytes))
             .verified("the released payload's bytes were added when it was admitted");
+        self.observe_held();
         if self.delivering.is_none()
             && let RetainedIngestQueue::Endpoint(queue) = &mut self.pending
         {
@@ -303,6 +321,7 @@ impl IngestorQuiesceBuffer {
 
     pub(super) fn end(&mut self) {
         self.bytes = 0;
+        self.observe_held();
         self.delivering = None;
         match &mut self.pending {
             RetainedIngestQueue::Transport(queue) => queue.clear(),
@@ -462,5 +481,37 @@ impl Drop for RetainedDelivery<'_> {
         if let Some(payload) = self.payload.take() {
             self.control.end_delivery(DeliveryEnd::Returned(payload));
         }
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// What `memory` shows for ingest, and in total.
+    fn held(memory: &nervix_execution::HeldMemory) -> (u64, u64) {
+        let report = memory.report();
+        let line = report
+            .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+            .expect("a report lists every kind of holder");
+        (line, report.total_bytes)
+    }
+
+    #[test]
+    fn a_paused_ingestor_counts_what_it_retains_before_decoding() {
+        let memory = nervix_execution::HeldMemory::new();
+        let mut buffer = IngestorQuiesceBuffer::new(false);
+        buffer.account(100);
+        buffer.held_in(&memory.line(nervix_models::HeldMemoryHolder::Ingest));
+        assert_eq!(
+            held(&memory),
+            (100, 100),
+            "payloads held before decoding are the ingestor's own bytes"
+        );
+        buffer.account(50);
+        buffer.release(100);
+        assert_eq!(held(&memory), (50, 50));
+        buffer.end();
+        assert_eq!(held(&memory), (0, 0));
     }
 }

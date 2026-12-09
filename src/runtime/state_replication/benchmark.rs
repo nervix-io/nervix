@@ -237,6 +237,8 @@ pub struct ReplicaCatchUpBenchmark {
 /// An owner runtime that a replica reaches in the same process, counting the requests it answers.
 struct InProcessStateOwner {
     runtime: Runtime,
+    /// The replica whose store a fetched checkpoint is received into.
+    replica: Runtime,
     node: ClusterNodeName,
     requests: AtomicUsize,
 }
@@ -250,11 +252,44 @@ impl StateOwner for InProcessStateOwner {
         &self,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         self.requests.fetch_add(1, AtomicOrdering::Relaxed);
-        self.runtime
+        let Some(source) = self
+            .runtime
             .capture_state_checkpoint(placement, after_lsm)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.replica
+            .receive_in_process(&self.runtime, placement, source)
             .await
+            .map(Some)
+    }
+
+    async fn lifecycle_after(
+        &self,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
+    ) -> error_stack::Result<
+        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
+        StateReplicationError,
+    > {
+        self.requests.fetch_add(1, AtomicOrdering::Relaxed);
+        let Some(source) = self
+            .runtime
+            .capture_state_checkpoint(placement, after_lsm)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.runtime
+            .read_in_process(source)
+            .await
+            .change_context(StateReplicationError::Capture {
+                placement: placement.clone(),
+            })
+            .map(Some)
     }
 
     async fn checkpoint_listing(
@@ -331,7 +366,7 @@ impl ReplicaCatchUpBenchmark {
             let checkpoint = state
                 .latest_snapshot()
                 .assured("an empty deduplicator state encodes");
-            lifecycle.hold_passive_checkpoint(&placement, checkpoint);
+            lifecycle.hold_passive_checkpoint(&placement, checkpoint.lsm);
             entries.push(BranchSnapshotEntry {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
@@ -350,8 +385,9 @@ impl ReplicaCatchUpBenchmark {
             .install_replica_branch_lru_snapshot(&branch_lru, &lifecycle, lifecycle_snapshot)
             .assured("the benchmark branch lifecycle installs");
         Self {
-            replica,
+            replica: replica.clone(),
             owner: InProcessStateOwner {
+                replica,
                 runtime: owner,
                 node: owner_node,
                 requests: AtomicUsize::new(0),

@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 253] = [
+const SETTING_NAMES: [&str; 254] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -64,11 +64,9 @@ const SETTING_NAMES: [&str; 253] = [
     "runtime-catch-up-pages",
     "runtime-retained-removals",
     "runtime-snapshot-staging-bytes",
-    "runtime-snapshot-bytes",
     "runtime-event-capacity",
     "runtime-wasm-recovery-capacity",
     "runtime-immediate-flush-minimum",
-    "runtime-checkpoint-bytes",
     "runtime-wasm-epoch-tick-interval",
     "runtime-wasm-epoch-deadline-ticks",
     "runtime-wasm-guest-buffer-bytes",
@@ -273,6 +271,9 @@ const SETTING_NAMES: [&str; 253] = [
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
     "interconnect-tls-reload-interval",
+    "storage-keys-reload-interval",
+    "storage-keys-max-document-bytes",
+    "storage-keys-max-entries",
     "authentication-attempts-per-second",
     "session-frame-bytes",
     "session-transfer-bytes",

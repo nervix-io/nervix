@@ -184,21 +184,31 @@ scenarios = [
 capability = "METHOD"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
 ]
 
 [[capability]]
 capability = "MODE ACK"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
 ]
 
 [[capability]]
 capability = "PATH"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
+]
+
+[[capability]]
+capability = "HEADERS"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
 ]
 
 [[capability]]
@@ -2688,6 +2698,7 @@ capability = "error.external_code"
 entity = "OTEL LOGS EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/otel_export_retries.feature", scenario = "An OTEL Export request whose answer was lost is sent again byte for byte" },
+  { feature = "tests/features/runtime/otel_export_retries.feature", scenario = "An oversized OTEL gRPC response reports uncertain delivery without repeating the export" },
 ]
 
 [[capability]]

@@ -60,6 +60,8 @@ pub(crate) const MAX_REQUEST_MESSAGE_BYTES: usize = MAX_REQUEST_BODY_BYTES;
 pub(crate) enum GrpcAnswer {
     /// An empty response message, then `grpc-status: 0`.
     Accept,
+    /// A successful OTLP Logs Export response larger than the client's receive limit.
+    OversizedLogExportResponse,
     /// A trailers-only response carrying this status, which is never `OK`.
     Status(tonic::Code),
     /// A trailers-only response carrying this status, which is never `OK`, and a
@@ -653,7 +655,13 @@ impl GrpcCall {
             }
         }
         match self.state.next_answer() {
-            GrpcAnswer::Accept => self.accept(&mut respond),
+            GrpcAnswer::Accept => {
+                let empty_message = Bytes::from_static(&[0; MESSAGE_PREFIX_BYTES]);
+                self.respond_with_message(&mut respond, empty_message);
+            }
+            GrpcAnswer::OversizedLogExportResponse => {
+                self.respond_with_message(&mut respond, Self::oversized_log_export_response());
+            }
             GrpcAnswer::Status(code) => self.respond_with_status(&mut respond, code),
             GrpcAnswer::StatusWithRetryInfo { code, wait } => {
                 self.respond_with_retry_info(&mut respond, code, wait);
@@ -758,15 +766,38 @@ impl GrpcCall {
         }
     }
 
-    /// Answers with an empty response message and `grpc-status: 0`.
-    fn accept(&self, respond: &mut h2::server::SendResponse<Bytes>) {
+    fn oversized_log_export_response() -> Bytes {
+        use bytes::{BufMut as _, BytesMut};
+        use opentelemetry_proto::tonic::collector::logs::v1::{
+            ExportLogsPartialSuccess, ExportLogsServiceResponse,
+        };
+        use otel_prost::Message as _;
+
+        let response = ExportLogsServiceResponse {
+            partial_success: Some(ExportLogsPartialSuccess {
+                rejected_log_records: 0,
+                error_message: "x".repeat(4 * 1024 * 1024),
+            }),
+        };
+        let length = u32::try_from(response.encoded_len())
+            .assured("the fixture response is just over four MiB");
+        let mut message = BytesMut::new();
+        message.put_u8(0);
+        message.put_u32(length);
+        response
+            .encode(&mut message)
+            .assured("the fixture message buffer grows as needed");
+        message.freeze()
+    }
+
+    /// Answers with one framed response message and `grpc-status: 0`.
+    fn respond_with_message(&self, respond: &mut h2::server::SendResponse<Bytes>, message: Bytes) {
         let response = Self::response_head(Vec::new());
         // A client that reset the call no longer reads any part of its answer.
         let Ok(mut stream) = respond.send_response(response, false) else {
             return;
         };
-        let empty_message = Bytes::from_static(&[0; MESSAGE_PREFIX_BYTES]);
-        if stream.send_data(empty_message, false).is_err() {
+        if stream.send_data(message, false).is_err() {
             return;
         }
         let mut trailers = http::HeaderMap::new();

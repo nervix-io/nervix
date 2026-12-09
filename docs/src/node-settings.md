@@ -276,7 +276,7 @@ without adding a prerequisite or changing graph acceptance.
 | Server option | Default | Meaning |
 | --- | --- | --- |
 | `--interconnect-concurrent-handshakes` | 32 | Concurrent transport handshakes |
-| `--interconnect-incoming-queue-capacity` | 1,024 | General request and relay admission capacity |
+| `--interconnect-incoming-queue-capacity` | 1,024 | Relay admission capacity and the depth of a connection's incoming application queue |
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
@@ -337,8 +337,8 @@ size becomes known. The [stream slot layout](interconnect.md#traffic-and-resourc
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
 reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. Requests without a reserved kind
-also share `interconnect-incoming-queue-capacity`, and a refusal there is a typed capacity outcome.
+slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery
 wait for their peer for as long as the liveness below keeps the peer and its connection, and end
@@ -428,6 +428,7 @@ restarts. It changes neither the cluster's accepted Models nor an existing opera
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
+| Storage key re-check / largest key document / most key document secrets | 10s / 16 MiB / 100,000 |
 | Session frame / transfer / string bytes | 4 MiB / 64 MiB / 64 MiB |
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
@@ -438,8 +439,10 @@ restarts. It changes neither the cluster's accepted Models nor an existing opera
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
 
 The `--control-plane-*`, `--session-*`, `--client-link-*`,
-`--authentication-attempts-per-second` and `--interconnect-tls-reload-interval` options expose
-these capabilities; the generated server reference lists each option. The leader's partition
+`--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` and
+`--storage-keys-reload-interval`, `--storage-keys-max-document-bytes` and
+`--storage-keys-max-entries` options expose these capabilities; the generated server reference
+lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
 `--control-plane-kafka-partition-watch-interval` and its other sources every
 `--partition-topology-poll-interval`. `--control-plane-model-inspection-timeout` bounds the
@@ -1088,11 +1091,9 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
-| `--runtime-snapshot-bytes` | smaller of 64GiB, staging quota and temporary volume capacity | Largest snapshot staged by one transfer |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
-| `--runtime-checkpoint-bytes` | 256MiB | Largest state checkpoint accepted by an in-memory transfer |
 | `--runtime-wasm-epoch-tick-interval` | 1ms | WASM epoch preemption quantum |
 | `--runtime-wasm-epoch-deadline-ticks` | 1 | WASM epoch ticks before an asynchronous yield |
 | `--runtime-wasm-guest-buffer-bytes` | 64MiB | Maximum guest invocation buffer |
@@ -1105,9 +1106,10 @@ confirmation recheck follows assignment changes between reports. The replication
 idle replica catch-up rounds.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
-and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum, and a single
-snapshot cannot exceed the concurrent staging quota. Snapshot quotas must fit the volume holding
-the temporary directory, independently of the restore-staging quota on the database volume.
+and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
+larger than the whole concurrent staging quota is refused at once, since it could never be staged.
+The snapshot staging quota must fit the volume holding the temporary directory, independently of
+the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.
 A connector's declared intake capacity also applies when it is smaller than the configured group.
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
@@ -1137,8 +1139,11 @@ only with parallel Data workers; its bounded spin is followed by the selected th
 
 Framing, packed identity bits, sequential single-slot handoffs, accounting granules and persisted
 segment sizes remain fixed contracts, with their owning code and format chapters declaring why.
-A sleep-forever sentinel is not a maintenance cadence. The checkpoint transfer capacity remains
-independent of the guest buffer because non-guest state uses the same transfer owner.
+A sleep-forever sentinel is not a maintenance cadence. No setting bounds the size of a state
+checkpoint copy: a copy travels between nodes in `bulk_chunk_bytes` chunks, which each side reads
+from or writes to its state store one at a time, and only a node that decodes a copy reserves its
+exact size, once, from its `restore_metadata` pool (see [Cluster
+Interconnect](interconnect.md#membership-consensus-and-bulk-transfer)).
 
 ## The Startup Preflight
 
@@ -1164,10 +1169,9 @@ It refuses to start at the first check that fails, exiting with status `1` and
    lives on.
 4. It resolves its restore-staging quota against the total size of the volume that holds the
    database directory: `--restore-staging-max-bytes` when given, otherwise the smaller of 128 GiB
-   and that size, and requires the quota to fit that size. The two snapshot staging quotas
-   independently fit the measured temporary volume. Omitted snapshot staging is the smaller of
-   128 GiB and that volume's capacity; an omitted per-transfer bound is the smaller of 64 GiB,
-   the resolved staging quota and that capacity. Each quota is compared with the size on its own,
+   and that size, and requires the quota to fit that size. The snapshot staging quota fits the
+   measured temporary volume. Omitted snapshot staging is the smaller of 128 GiB and that
+   volume's capacity. Each quota is compared with the size on its own,
    and nothing the volume already holds is subtracted. Explicit values are refused when they do not
    fit, never reduced. The immutable node claim and runtime use these same resolved values.
 5. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
@@ -1472,9 +1476,10 @@ on defaults too. Typed reports retain the definition owner's cause without flatt
 server's command-line edge and printed under its own heading by `--help`. One group holds the
 node's identity, its tags, listen and advertised addresses, the session transport mode
 (`--grpc-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
-traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`)
-and its initial administrator (`--default-user`, `--init-default-user-password`). Those are what a
-node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence` and
+traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`),
+its initial administrator (`--default-user`, `--init-default-user-password`) and its storage key
+document (`--storage-keys-file` or `--storage-keys`, [Storage Keys](storage-keys.md)). Those are
+what a node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence` and
 `--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
 their own heading; they choose what the deadlock detector records and checks, and are not settings
 either. Every other group is the command-line form of one owner's class-typed group: each option is
@@ -1537,6 +1542,7 @@ describes, defaults included.
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
 | `--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` | node capability | authentication pacing and local TLS material refresh |
+| `--storage-keys-reload-interval`, `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) re-checks and document bounds |
 
 Cluster-parameter options are optional seeds for the first bootstrap. An explicit command-line
 or environment value, including a value equal to the default, refuses the start of every node that
@@ -1933,8 +1939,8 @@ is the help output, whose names and defaults come from the declarations.
 
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
-from it, the gossip interval, the clock-skew tolerance and the memory limit with where it came
-from. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
+from it, the gossip interval, the clock-skew tolerance, the memory limit with where it came
+from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
 shows each live node's prerequisites and the timings that differ from the leader's, and
 `nervix_cluster_timing_drift_nodes` counts those nodes. Committed parameters and capability
 records, once a node announces them, are reported beside the running values they govern, with the

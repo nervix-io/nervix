@@ -235,7 +235,8 @@ Feature: Sensitive data
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       """
     When these Plexus commands fail with "leak_sensitive"

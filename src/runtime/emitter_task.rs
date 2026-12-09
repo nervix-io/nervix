@@ -134,9 +134,8 @@ struct EmitterBatchContext<'a> {
     /// The envelope the emitter evaluates for every record its route keeps, absent where it writes
     /// none.
     envelope: Option<&'a CompiledEnvelope>,
-    /// The request fields an HTTP emitter evaluates for every record its route keeps, absent for
-    /// every other emitter.
-    http_requests: Option<&'a CompiledHttpRequestFields>,
+    /// Whether the emitter publishes its records without a body, as `WITHOUT BODY` declares.
+    without_body: bool,
     materialized_state: &'a [nervix_models::MaterializedStateDependency],
     /// The emitter task's kept remote acknowledgement timing, which every program it runs over a
     /// batch reports the batch's acknowledgements alive by while it waits.
@@ -205,13 +204,6 @@ pub(in crate::runtime) enum EmitterRuntimeError {
     },
     #[error("emitter route kept source row {row} outside the {row_count} rows it has groups for")]
     OrderingGroupRowOutOfBounds { row: usize, row_count: usize },
-    #[error("emitter HTTP request count {request_count} does not match row count {row_count}")]
-    HttpRequestCountMismatch {
-        request_count: usize,
-        row_count: usize,
-    },
-    #[error("emitter batch row {row} has no HTTP request")]
-    MissingHttpRequest { row: usize },
     #[error("emitter source row count {source_rows} does not match row count {row_count}")]
     SourceRowCountMismatch {
         source_rows: usize,
@@ -315,8 +307,6 @@ impl EmitterRuntimeError {
             | Self::HeaderCountMismatch { .. }
             | Self::OrderingGroupCountMismatch { .. }
             | Self::OrderingGroupRowOutOfBounds { .. }
-            | Self::HttpRequestCountMismatch { .. }
-            | Self::MissingHttpRequest { .. }
             | Self::SourceRowCountMismatch { .. }
             | Self::MissingSourceRow { .. }
             | Self::SelectOrderingGroups
@@ -396,8 +386,6 @@ impl EmitterRuntimeError {
             | Self::HeaderCountMismatch { .. }
             | Self::OrderingGroupCountMismatch { .. }
             | Self::OrderingGroupRowOutOfBounds { .. }
-            | Self::HttpRequestCountMismatch { .. }
-            | Self::MissingHttpRequest { .. }
             | Self::SourceRowCountMismatch { .. }
             | Self::MissingSourceRow { .. }
             | Self::SelectOrderingGroups
@@ -1101,8 +1089,6 @@ impl EmitterTask {
         };
         let programs = EmitterTaskPrograms::compile(
             &emitter,
-            &plan,
-            codec.as_ref(),
             &input_schema,
             &output_compiled_schema,
             compile_context,
@@ -1173,6 +1159,7 @@ impl EmitterTask {
         };
         let (flush_policy, mut flush_policy_updates) = watch::channel(emitter.flush_policy.clone());
         let error_arms_read_rows = emitter.error_arms_read_rows;
+        let without_body = emitter.without_body;
         let task_general_error_policy = emitter.general_error_policy.clone();
         let task_materialized_state = emitter.materialized_state.clone();
         let retention = EmitterBranchRetention::new(
@@ -1264,6 +1251,10 @@ impl EmitterTask {
                         task_work_cancel.send_replace(true);
                     }
                 }));
+            let held_buffers = runtime
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Buffers);
             let mut interaction_inputs = Vec::with_capacity(inputs.len());
             for input in inputs {
                 let interaction_input = match input_collect_policy {
@@ -1272,6 +1263,7 @@ impl EmitterTask {
                         input.fan_in,
                         policy,
                         domain_clock.clone(),
+                        held_buffers.clone(),
                     ),
                     None => RelayInteractionInput::immediate(input.relay, input.fan_in),
                 };
@@ -1377,7 +1369,7 @@ impl EmitterTask {
                 filter_map: programs.filter_map.as_ref(),
                 ordering_group: programs.ordering_group.as_ref(),
                 envelope: programs.envelope.as_ref(),
-                http_requests: programs.http_requests.as_ref(),
+                without_body,
                 materialized_state: &task_materialized_state,
                 remote_ack_timing: &context.remote_ack_timing,
             };
@@ -2462,24 +2454,13 @@ impl EmitterBatchContext<'_> {
         };
 
         let Some(filter_map) = self.filter_map else {
-            if let Some(requests) = self.http_requests {
-                // Without a route an HTTP emitter sends no body, so every source record is one
-                // request.
-                return self
-                    .prepare_http_requests(
-                        requests,
-                        input_relay,
-                        batch,
-                        HttpRequestInput::Published,
-                        &materialized_values,
-                        execution_now,
-                    )
-                    .await;
-            }
             // Without a filter map every source row publishes as it arrived, so the groups
             // already align with the batch row for row, and each row is its own envelope input.
-            let publish_batch =
-                EmitterPublishBatch::from_input(input_relay.clone(), batch, execution_now);
+            let publish_batch = self.published(EmitterPublishBatch::from_input(
+                input_relay.clone(),
+                batch,
+                execution_now,
+            ));
             let publish_batch = self
                 .with_envelopes(
                     publish_batch,
@@ -2492,13 +2473,11 @@ impl EmitterBatchContext<'_> {
             return self.with_error_route_inputs(publish_batch, None, &materialized_values);
         };
 
-        // The request fields of an HTTP emitter with a codec body, the envelope of any emitter
-        // whose route constructs its records, and the error route of such an emitter once a kept
-        // record fails after its route ran, read the original source record of every finalized
-        // record the route keeps, and the route consumes the source batch.
-        let reads_source_records = self.http_requests.is_some()
-            || self.envelope.is_some()
-            || self.keeps_error_route_inputs();
+        // The envelope of any emitter whose route constructs its records, and the error route of
+        // such an emitter once a kept record fails after its route ran, read the original source
+        // record of every finalized record the route keeps, and the route consumes the source
+        // batch.
+        let reads_source_records = self.envelope.is_some() || self.keeps_error_route_inputs();
         let source_records = match (reads_source_records, filter_map.codec_route) {
             (true, true) => Some(SourceRecords::of(&batch)),
             (true, false) | (false, _) => None,
@@ -2527,30 +2506,10 @@ impl EmitterBatchContext<'_> {
         // A plan that kept no row has no batch to publish, and the rows it rejected have just
         // been reported.
         let batch = plan.batch?;
-        if let Some(requests) = self.http_requests {
-            let input = match source_records {
-                Some(records) => HttpRequestInput::Source {
-                    records,
-                    rows: plan.source_rows,
-                },
-                // A route without a codec only filters, so the rows it keeps are source records.
-                None => HttpRequestInput::Published,
-            };
-            return self
-                .prepare_http_requests(
-                    requests,
-                    input_relay,
-                    batch,
-                    input,
-                    &materialized_values,
-                    execution_now,
-                )
-                .await;
-        }
         let publish_batch =
             match EmitterPublishBatch::new(input_relay.clone(), batch, plan.headers, execution_now)
             {
-                Ok(publish_batch) => publish_batch,
+                Ok(publish_batch) => self.published(publish_batch),
                 Err(error) => {
                     self.report_publish_batch_error(error);
                     return None;
@@ -2593,63 +2552,12 @@ impl EmitterBatchContext<'_> {
         self.with_error_route_inputs(publish_batch, built_from, &materialized_values)
     }
 
-    /// Evaluates the request fields of every row `batch` publishes, delivers the message error of
-    /// each row whose request cannot be sent, and buffers the rest with their requests.
-    async fn prepare_http_requests(
-        &self,
-        requests: &CompiledHttpRequestFields,
-        input_relay: &RelayName,
-        batch: RelayRecordBatch,
-        input: HttpRequestInput,
-        materialized_values: &HashMap<String, RuntimeValue>,
-        execution_now: Timestamp,
-    ) -> Option<EmitterPublishBatch> {
-        let prepared = requests
-            .prepare(
-                self.runtime.executor(),
-                self.remote_ack_timing,
-                self.emitter,
-                batch,
-                HttpRequestEvaluation {
-                    input,
-                    side_inputs: materialized_values,
-                    execution_now,
-                    header_limits: self.runtime.cluster_parameters().http_header_limits(),
-                },
-            )
-            .await;
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(failure) => {
-                self.report_general_error(failure.acks.iter(), failure.class(), &failure.error);
-                return None;
-            }
-        };
-        self.deliver_planned_message_errors(prepared.message_errors)
-            .await;
-        let AcceptedHttpRequests {
-            batch,
-            requests,
-            error_route_inputs,
-        } = prepared.accepted?;
-        let publish_batch =
-            match EmitterPublishBatch::new(input_relay.clone(), batch, None, execution_now) {
-                Ok(publish_batch) => publish_batch,
-                Err(error) => {
-                    self.report_publish_batch_error(error);
-                    return None;
-                }
-            };
-        let publish_batch = match publish_batch.with_http_requests(requests) {
-            Ok(publish_batch) => publish_batch,
-            Err(error) => {
-                self.report_publish_batch_error(error);
-                return None;
-            }
-        };
-        match self.keeps_error_route_inputs() {
-            true => self.keep_error_route_inputs(publish_batch, error_route_inputs),
-            false => Some(publish_batch),
+    /// `publish_batch` with its rows published as the emitter declares its body: without one for
+    /// an emitter declared `WITHOUT BODY`.
+    fn published(&self, publish_batch: EmitterPublishBatch) -> EmitterPublishBatch {
+        match self.without_body {
+            true => publish_batch.published_without_body(),
+            false => publish_batch,
         }
     }
 
