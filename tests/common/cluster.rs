@@ -47,7 +47,9 @@ use nervix_connector_kafka::testing_rdkafka::{
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
     error::{KafkaError, RDKafkaErrorCode},
-    message::{Header as KafkaHeader, Headers, Message, OwnedHeaders, Timestamp as KafkaTimestamp},
+    message::{
+        Headers, Message, OwnedHeaders, RawHeader as KafkaRawHeader, Timestamp as KafkaTimestamp,
+    },
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
@@ -3372,12 +3374,14 @@ impl Cluster {
         publish_kafka_with_headers(&self.dependencies, topic, payload, headers).await
     }
 
+    /// Publishes one record with `headers`, each a name, as bytes that need not be UTF-8, and its
+    /// value, in the order written.
     pub(crate) async fn publish_kafka_partition_with_headers(
         &self,
         topic: &str,
         partition: i32,
         payload: &str,
-        headers: &[(&str, &str)],
+        headers: &[(&[u8], &str)],
     ) -> io::Result<()> {
         publish_kafka_record(&self.dependencies, topic, Some(partition), payload, headers).await
     }
@@ -7540,7 +7544,11 @@ async fn publish_kafka_with_headers(
     payload: &str,
     headers: &[(&str, &str)],
 ) -> io::Result<()> {
-    publish_kafka_record(dependencies, topic, None, payload, headers).await
+    let headers: Vec<(&[u8], &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_bytes(), *value))
+        .collect();
+    publish_kafka_record(dependencies, topic, None, payload, &headers).await
 }
 
 /// Publishes every payload through one producer, so the ingestor polls them as one group.
@@ -7594,7 +7602,7 @@ async fn publish_kafka_record(
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     publish_kafka_record_through(
         kafka_client_config(dependencies)?,
@@ -7607,13 +7615,14 @@ async fn publish_kafka_record(
 }
 
 /// Publishes one record to `topic` through a producer that `client_config` connects to its broker,
-/// such as the mock broker a scenario owns.
+/// such as the mock broker a scenario owns. Each header is a name, as bytes that need not be UTF-8,
+/// and its value.
 pub(crate) async fn publish_kafka_record_through(
     mut client_config: ClientConfig,
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     let producer: FutureProducer = client_config
         .set("delivery.timeout.ms", "5000")
@@ -7632,9 +7641,9 @@ pub(crate) async fn publish_kafka_record_through(
                         let owned_headers = headers.iter().fold(
                             OwnedHeaders::new_with_capacity(headers.len()),
                             |owned_headers, (key, value)| {
-                                owned_headers.insert(KafkaHeader {
+                                owned_headers.insert_raw(KafkaRawHeader {
                                     key,
-                                    value: Some(*value),
+                                    value: Some(value.as_bytes()),
                                 })
                             },
                         );
