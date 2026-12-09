@@ -149,7 +149,7 @@ as `not_ready`; retry it with a fresh inspection. Continuations keep their usual
 control-revision fences.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` names that count and
-how far moving them has come:
+how far moving them has come, in all and for each unit of every entity that moves keys:
 
 ```text
 parametrizer: by_tenant
@@ -160,14 +160,31 @@ partition epoch: 2
 previous partitions: 4
 keys pending: 3
 keys claimed: 12
+deduplicator seen_orders partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=2
+deduplicator seen_orders partition 1: owner=node-2 held=2 claiming=0 waiting=0 claimed=1
+deduplicator seen_orders partition 5: owner=node-3 held=0 claiming=1 waiting=1 claimed=4
+relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5
 labels: {}
 ```
 
-The last line holds the parametrizer's [labels](entity-labels.md).
+The last line holds the parametrizer's [labels](entity-labels.md). The unit lines above are cut
+short: every unit of every entity that moves keys has one, in entity and partition order.
 
 `keys pending` counts the keys partitions still hold outside the partition the current count places
 them in, together with the claims in flight; `keys claimed` counts the keys the partitions' current
-owners claimed in this epoch. A partition the new count drops stays scheduled as a holding unit
+owners claimed in this epoch. Each unit line names the unit's owner and counts:
+
+- `held`: the keys the unit holds that the current count places in another partition, a released
+  key included until the partition that claimed it tells the unit to forget it;
+- `claiming`: the keys whose claim from another partition the unit has in flight;
+- `waiting`: the keys whose records wait in the unit for their key to be found or claimed;
+- `claimed`: the keys the unit claimed from another partition in this epoch.
+
+`keys pending` is the sum of every unit's `held` and `claiming`, and `keys claimed` the sum of its
+`claimed`. The report counts keys and never names one: reading the keys, claims and waiting records
+themselves is outside state inspection by decision. A unit whose owner cannot answer reports
+`unavailable (owner_unavailable)` in place of its counts, a unit that has not published them yet
+`unavailable (not_ready)`, and the totals then report the same in place of their counts. A partition the new count drops stays scheduled as a holding unit
 until it holds no key, and takes no new records. Once no partition holds a key outside its
 partition, the leader retires the transition, which pauses nothing: `previous partitions`
 disappears from `DESCRIBE PARAMETRIZER`, every partition stops claiming keys and the holding units are
