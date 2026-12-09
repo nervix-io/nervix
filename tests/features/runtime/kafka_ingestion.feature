@@ -1421,13 +1421,13 @@ Feature: Kafka ingestion
       | 3            | DOMAIN                                                              |
 
   @kafka_owned_broker_state
-  Scenario Outline: CREATE KAFKA CLIENT refuses a Kafka CONFIG that lets a consumer create topics
+  Scenario Outline: CREATE KAFKA CLIENT accepts a Kafka CONFIG that lets a consumer ask its broker to create topics
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus statements fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+    When these Plexus statements are executed on the leader node
       """
       CREATE KAFKA CLIENT kafka_main
       CONFIG {
@@ -1435,14 +1435,6 @@ Feature: Kafka ingestion
         'allow.auto.create.topics' = 'true'
       };
       """
-    And these Plexus statements are executed on the leader node
-      """
-      CREATE KAFKA CLIENT kafka_main
-      CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}'
-      };
-      """
-
     Examples:
       | cluster_size |
       | 1            |

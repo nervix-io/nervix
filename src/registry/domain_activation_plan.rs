@@ -150,6 +150,24 @@ pub(crate) struct PlannedCodec {
     pub(crate) encoding_rules: Vec<CodecEncodingRule>,
 }
 
+impl PlannedCodec {
+    /// Whether the codec decodes an ingested payload value by value as it arrives, so a transport
+    /// that hands it a payload as it arrives may do so.
+    pub(crate) fn decodes_value_by_value(&self) -> bool {
+        match &self.wire_format {
+            PlannedCodecWireFormat::JaqNative {
+                format,
+                transformations,
+            } => transformations.decode_value_by_value(*format),
+            PlannedCodecWireFormat::Json(_)
+            | PlannedCodecWireFormat::Cbor(_)
+            | PlannedCodecWireFormat::Avro(_)
+            | PlannedCodecWireFormat::Syslog
+            | PlannedCodecWireFormat::Protobuf(_) => false,
+        }
+    }
+}
+
 /// One signaling protocol as its domain activates it: the handshake its statement declares, with
 /// the time it may take already read.
 #[derive(Debug, Clone, PartialEq, Eq)]

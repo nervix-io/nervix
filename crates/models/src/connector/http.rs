@@ -82,6 +82,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("follow_redirects", V::Boolean),
+            // A poll whose codec reads its answer value by value waits at most this long for each
+            // next bytes of the answer, and requires it.
+            K::IDLE_TIMEOUT.read_by_ingestors(),
             K::optional("proxy", V::Url(&["http", "https"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
@@ -93,6 +96,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     )
     .with_secret_keys(HTTP_CLIENT_SECRET_KEY_PREFIX)
 };
+
+/// The clause that bounds what a polling request reads of its response body.
+pub const HTTP_MAX_BODY_SIZE_CLAUSE: &str = "MAX BODY SIZE";
 
 /// The most bytes a polling request reads when its statement omits `MAX BODY SIZE`.
 pub const HTTP_DEFAULT_MAX_BODY_SIZE: PayloadSizeLimit =
@@ -154,6 +160,27 @@ pub enum HttpRequestHeadersError {
     InvalidSecret { name: String, key: String },
 }
 
+/// Why a polling ingestor cannot read its answers the way its codec reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "pure validation of a polled request's client against the codec that reads its \
+                  answers"
+    )
+)]
+pub enum HttpRequestAnswerError {
+    #[error(
+        "codec '{codec}' reads each answer value by value, but client '{client}' does not set \
+         idle_timeout_ms, which bounds each silence while such an answer is read"
+    )]
+    IdleTimeoutRequired {
+        client: ClientName,
+        codec: crate::CodecName,
+    },
+}
+
 /// The request an HTTP client sends on a cadence of domain time, whose response is the payload.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -168,9 +195,78 @@ pub struct HttpRequestIngestor {
     pub quiesce: IngestQuiesceMode,
 }
 
+/// How a polling request reads its response body, which its codec decides, and so what its
+/// `MAX BODY SIZE` bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpBodyReading {
+    /// The codec reads the body whole, so a poll reads all of it first: `MAX BODY SIZE` bounds the
+    /// whole response.
+    Whole { max_body_size: PayloadSizeLimit },
+    /// The codec reads the body value by value as it arrives: `MAX BODY SIZE` bounds each value.
+    ValueByValue { max_value_size: PayloadSizeLimit },
+}
+
+impl HttpBodyReading {
+    /// How a body bounded by `max_body_size` is read by a codec that reads its payloads value by
+    /// value when `decodes_value_by_value` says so.
+    pub fn of(max_body_size: PayloadSizeLimit, decodes_value_by_value: bool) -> Self {
+        if decodes_value_by_value {
+            return Self::ValueByValue {
+                max_value_size: max_body_size,
+            };
+        }
+        Self::Whole { max_body_size }
+    }
+}
+
+impl std::fmt::Display for HttpBodyReading {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Whole { max_body_size } => write!(
+                formatter,
+                "read whole, {HTTP_MAX_BODY_SIZE_CLAUSE} {max_body_size} for the whole response"
+            ),
+            Self::ValueByValue { max_value_size } => write!(
+                formatter,
+                "read value by value, {HTTP_MAX_BODY_SIZE_CLAUSE} {max_value_size} for each value"
+            ),
+        }
+    }
+}
+
 impl HttpRequestIngestor {
     pub fn max_body_size_in_effect(&self) -> PayloadSizeLimit {
         self.max_body_size.unwrap_or(HTTP_DEFAULT_MAX_BODY_SIZE)
+    }
+
+    /// How this request reads its response body through `codec`.
+    pub fn body_reading(&self, codec: &crate::CreateCodec) -> HttpBodyReading {
+        HttpBodyReading::of(
+            self.max_body_size_in_effect(),
+            codec.wire_format.decodes_value_by_value(),
+        )
+    }
+
+    /// Holds a polled request whose `codec` reads each answer value by value to a `client` that
+    /// bounds each silence of such an answer, which its `idle_timeout_ms` does. A codec that reads
+    /// an answer whole reads no idle deadline.
+    pub fn validate_answer_reading(
+        &self,
+        client: &CreateClientHttp,
+        codec: &crate::CreateCodec,
+    ) -> error_stack::Result<(), HttpRequestAnswerError> {
+        if !codec.wire_format.decodes_value_by_value() {
+            return Ok(());
+        }
+        // A client configuration holds a few keys, each of them written in its statement.
+        let idle = DeadlineKey::IdleTimeout.key();
+        if client.config.iter().any(|entry| entry.key == idle) {
+            return Ok(());
+        }
+        Err(Report::new(HttpRequestAnswerError::IdleTimeoutRequired {
+            client: client.name.clone(),
+            codec: codec.name.clone(),
+        }))
     }
 
     /// Holds `HEADERS` to the fields a request can carry, reading each client secret from `client`.
@@ -272,22 +368,54 @@ impl HttpRequestHeader {
 }
 
 /// What the connector of a HTTP REQUEST ingestor holds and how long it waits.
+///
+/// A codec that reads the response whole, and one that reads it value by value as it arrives
+/// (`JAQ JSON` or `JAQ CBOR`), read it differently, so each declares its own buffer and wait.
 const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the response body",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("MAX BODY SIZE"),
-            overflow: BufferOverflow::FailPoll,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the response body, with a codec that reads it whole",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::FailPoll,
+            },
         },
-    }],
-    waits: &[DeclaredWait {
-        wait: "a request and the redirects it follows: name resolution, connection, TLS and each \
-               response",
-        bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
-            omitted: OmittedDeadline::Required,
+        DeclaredBuffer {
+            holds: "one value of the response body and the bytes the transport delivered after \
+                    it, with a codec that reads it value by value",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::RejectValue,
+            },
         },
-    }],
+        DeclaredBuffer {
+            holds: "response bodies retained during a BUFFER pause, per node and ingestor, a body \
+                    read value by value read whole while it fits",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("ON QUIESCE BUFFER MAX SIZE"),
+                overflow: BufferOverflow::DropAndCount,
+            },
+        },
+    ],
+    waits: &[
+        DeclaredWait {
+            wait: "a request and the redirects it follows: name resolution, connection, TLS and \
+                   each response, up to the final response's head with a codec that reads the \
+                   body value by value, and the whole body with one that reads it whole",
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "each next bytes of a body read value by value, not counting time Nervix is not \
+                   reading",
+            bound: WaitBound::Key {
+                key: DeadlineKey::IdleTimeout,
+                omitted: OmittedDeadline::Required,
+            },
+        },
+    ],
     driver_limits: &[
         "HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of \
          16,384 bytes or more as HTTP/2 counts them, are refused.",
@@ -414,7 +542,8 @@ impl IngestorDeclaration for HttpRequestIngestor {
         // value of a repeated field together under its name.
         headers: Some(HeaderModel::lowercase(HeaderLayout::RepeatsByName)),
         metadata: HTTP_REQUEST_METADATA,
-        payload: crate::IngestorPayloadDeclaration::BYTES,
+        // A codec that reads value by value decodes the response as it arrives.
+        payload: crate::IngestorPayloadDeclaration::ARRIVING_BYTES,
         host: IngestorHostPolicy {
             execution: IngestorExecution::ScheduledNode,
             drive: IngestorDrive::Polls(DeclaredPolls {
@@ -449,7 +578,7 @@ impl IngestorDeclaration for HttpRequestIngestor {
                 },
             },
             OptionDeclaration {
-                keywords: "MAX BODY SIZE",
+                keywords: HTTP_MAX_BODY_SIZE_CLAUSE,
                 presence: OptionPresence::Optional {
                     default: Some("16MiB"),
                 },
@@ -625,7 +754,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
             Self::MaxBodySize(limit) => entity.max_body_size = Some(*limit),
             Self::DropMaxBodySize => {
                 if entity.max_body_size.take().is_none() {
-                    return Err(Self::not_written("MAX BODY SIZE"));
+                    return Err(Self::not_written(HTTP_MAX_BODY_SIZE_CLAUSE));
                 }
             }
             Self::Every(every) => entity.every = *every,
@@ -1129,5 +1258,77 @@ mod tests {
             WaitBound::Clause("resume, client disconnect, or intake ending")
         );
         assert_eq!(bounds.deadline_keys(), Vec::new());
+    }
+
+    /// A codec over a one-field schema that reads `format`, with an `ON INGESTION` program when
+    /// `transforms` says so.
+    fn jaq_codec(format: crate::CodecJaqFormat, transforms: bool) -> crate::CreateCodec {
+        crate::CreateCodec {
+            labels: Default::default(),
+            name: crate::CodecName::parse("events_codec").assured("a valid codec name"),
+            wire_format: crate::CodecWireFormat::JaqNative {
+                format,
+                transformations: crate::CodecJaqTransformations {
+                    on_ingestion: transforms.then(|| ".".to_string()),
+                    on_emitting: (!transforms).then(|| ".".to_string()),
+                    on_emitting_batch: None,
+                },
+            },
+            schema: crate::SchemaName::parse("events").assured("a valid schema name"),
+            encoding_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_codec_that_reads_value_by_value_needs_its_clients_idle_timeout_ms() {
+        let streaming = jaq_codec(crate::CodecJaqFormat::Json, true);
+        let refused = polling(Vec::new())
+            .validate_answer_reading(&client(&[]), &streaming)
+            .expect_err("a silence of the answer has no bound");
+        assert!(matches!(
+            refused.current_context(),
+            HttpRequestAnswerError::IdleTimeoutRequired { client, codec }
+                if client.as_str() == "source" && codec.as_str() == "events_codec"
+        ));
+        assert!(
+            refused
+                .to_string()
+                .contains("client 'source' does not set idle_timeout_ms"),
+            "{refused}"
+        );
+
+        polling(Vec::new())
+            .validate_answer_reading(&client(&[("idle_timeout_ms", "1000")]), &streaming)
+            .assured("the client bounds each silence");
+        for whole in [
+            jaq_codec(crate::CodecJaqFormat::Yaml, true),
+            jaq_codec(crate::CodecJaqFormat::Json, false),
+        ] {
+            polling(Vec::new())
+                .validate_answer_reading(&client(&[]), &whole)
+                .assured("a codec that reads the answer whole reads no idle deadline");
+        }
+    }
+
+    #[test]
+    fn max_body_size_bounds_each_value_only_for_a_codec_that_reads_value_by_value() {
+        let mut ingestor = polling(Vec::new());
+        ingestor.max_body_size = Some("64KiB".parse().assured("a valid size"));
+        let streaming = ingestor.body_reading(&jaq_codec(crate::CodecJaqFormat::Cbor, true));
+        assert_eq!(
+            streaming.to_string(),
+            "read value by value, MAX BODY SIZE 64KiB for each value"
+        );
+        let whole = ingestor.body_reading(&jaq_codec(crate::CodecJaqFormat::Toml, true));
+        assert_eq!(
+            whole.to_string(),
+            "read whole, MAX BODY SIZE 64KiB for the whole response"
+        );
+        assert_eq!(
+            polling(Vec::new())
+                .body_reading(&jaq_codec(crate::CodecJaqFormat::Json, true))
+                .to_string(),
+            "read value by value, MAX BODY SIZE 16MiB for each value"
+        );
     }
 }
