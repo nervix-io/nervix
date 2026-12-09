@@ -75,8 +75,8 @@ Feature: Postgres emission
       """
     And within "20s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"beta"} | "id":"overflow" | "error_message":"POSTGRES TABLE VALUES key 'count' holds a U64 above the signed 64-bit maximum, which the store does not hold"
-      key={"tenant":"alpha"} | "id":"fine" | "error_message":"POSTGRES TABLE VALUES key 'stamps' holds a DATETIME finer than whole microseconds, which the store does not hold"
+      key={"tenant":"beta"} | "id":"overflow" | "error_message":"POSTGRES VALUES key 'count' holds a U64 above the signed 64-bit maximum, which the store does not hold"
+      key={"tenant":"alpha"} | "id":"fine" | "error_message":"POSTGRES VALUES key 'stamps' holds a DATETIME finer than whole microseconds, which the store does not hold"
       key={"tenant":"beta"} | "id":"uneven" | "error_message":"POSTGRES TABLE VALUES column 'stamps': Postgres arrays require equally long sublists at each level"
       """
 
@@ -115,9 +115,9 @@ Feature: Postgres emission
     And producer "events" submits batch "wrong column" with rows
       | seq |
       | 1   |
-    Then within "20s" the relay subscription receives a payload
+    Then within "20s" the relay subscription receives exactly one payload for each fragment set
       """
-      {"seq":1,"detail":"POSTGRES TABLE VALUES column 'items' requires a Postgres array column"}
+      "seq":1 | "detail":"POSTGRES TABLE VALUES column 'items' requires a Postgres array column"
       """
     And the Postgres table eventually contains exactly 0 rows
     When Postgres changes column "items" of the table to type "bigint[]"
