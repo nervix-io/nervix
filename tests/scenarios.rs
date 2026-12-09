@@ -33520,9 +33520,10 @@ async fn when_kafka_message_with_headers_is_published_to_partition(
         .map(str::trim)
         .filter(|header| !header.is_empty())
         .map(|header| {
-            header
+            let (name, value) = header
                 .split_once('=')
-                .expect("kafka header must be written as 'name=value'")
+                .expect("kafka header must be written as 'name=value'");
+            (name.as_bytes(), value)
         })
         .collect::<Vec<_>>();
     world
@@ -33530,6 +33531,48 @@ async fn when_kafka_message_with_headers_is_published_to_partition(
         .publish_kafka_partition_with_headers(&topic, partition, &payload, &headers)
         .await
         .expect("failed to publish kafka message with headers");
+}
+
+/// Publishes a record whose header names are written in hexadecimal, `name_hex=value`, so a name
+/// can hold any byte, a zero byte or bytes that are not UTF-8 included.
+#[when(
+    expr = "Kafka message with hex-named headers {string} is published to topic {string} \
+            partition {int}"
+)]
+async fn when_kafka_message_with_hex_named_headers_is_published_to_partition(
+    world: &mut ScenarioWorld,
+    headers: String,
+    topic: String,
+    partition: usize,
+    #[step] step: &Step,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let partition =
+        i32::try_from(partition).assured("Kafka partition ids in cucumber features fit i32");
+    let payload = expand_placeholders(world, docstring(step));
+    let mut decoded = Vec::new();
+    for header in headers
+        .split(',')
+        .map(str::trim)
+        .filter(|header| !header.is_empty())
+    {
+        let (name_hex, value) = header
+            .split_once('=')
+            .expect("kafka header must be written as 'name_hex=value'");
+        let mut name = vec![0_u8; name_hex.len() / 2];
+        faster_hex::hex_decode(name_hex.as_bytes(), &mut name)
+            .expect("kafka header name must be written as hexadecimal pairs");
+        decoded.push((name, value));
+    }
+    let headers: Vec<(&[u8], &str)> = decoded
+        .iter()
+        .map(|(name, value)| (name.as_slice(), *value))
+        .collect();
+    world
+        .cluster()
+        .publish_kafka_partition_with_headers(&topic, partition, &payload, &headers)
+        .await
+        .expect("failed to publish kafka message with hex-named headers");
 }
 
 #[when(expr = "Kafka topic {string} partition count is changed to {int}")]

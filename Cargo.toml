@@ -781,10 +781,13 @@ rcgen = { version = "0.13", default-features = false, features = [
 # that moves to another aws-lc-sys moves the fork too; `just ratchet` refuses a second AWS-LC.
 # It also names an error code as librdkafka's rd_kafka_err2name does, which the Kafka emitter
 # reports to its error routes, and tells a broker's codes from librdkafka's own. And it flushes a
-# producer on its own polling thread, which lets the Kafka emitter's finish park no thread.
-# And it gives every failed OAUTHBEARER OIDC token request a message, which librdkafka needs to
-# report the failure and ask again; without one a client stayed without a token, silently.
-rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov", default-features = false }
+# producer on its own polling thread, which lets the Kafka emitter's finish park no thread. It reads
+# a header's whole name, zero bytes included, through the fork's librdkafka read that returns the
+# name's size, and skips a name that is not UTF-8 instead of panicking (upstream PRs
+# confluentinc/librdkafka#5706 and fede1024/rust-rdkafka#884). And it gives every failed
+# OAUTHBEARER OIDC token request a message, which librdkafka needs to report the failure and ask
+# again; without one a client stayed without a token, silently.
+rdkafka = { git = "https://github.com/nervix-io/rust-rdkafka.git", branch = "nervix-aws-lc-fetch-stop-error-names", default-features = false }
 redis = { version = "1.1.0", default-features = false, features = [
   "aio",
   "bb8",
