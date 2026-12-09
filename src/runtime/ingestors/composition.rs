@@ -75,6 +75,12 @@ pub(super) trait IngestorComposition: Sized + Send + Sync {
         IngestorAckPolicy::None
     }
 
+    /// The most bytes one value of a payload may take while the host decodes it, which a
+    /// statement whose codec reads its payloads value by value declares.
+    fn value_limit(&self) -> Option<ValueLimit> {
+        None
+    }
+
     /// What this node prepares for the unit's connector beyond the services every connector shares.
     fn services(
         &self,
@@ -402,6 +408,7 @@ impl Runtime {
         );
         let host_loop = P::Loop::of(&plan);
         let instances = plan.instances();
+        let value_limit = plan.value_limit();
         let plan = IngestorPlan {
             connector: plan
                 .connector_plan(&unit, client, connector_host.handle())
@@ -419,7 +426,8 @@ impl Runtime {
         let instance = host_loop.instance(connector, &unit)?;
         Ok(IngestorStart {
             instance,
-            intake: IngestorIntakePolicy::declared(declared, acknowledgement),
+            intake: IngestorIntakePolicy::declared(declared, acknowledgement)
+                .bounding_values(value_limit),
             retry: IngestorRetryCadence::policy(acknowledgement, self.inner.data_plane),
             client_mounts,
             domain_offsets: offset_originator,

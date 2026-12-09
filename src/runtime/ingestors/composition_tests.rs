@@ -97,6 +97,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::$quiesced,
                     flushes_each: $flushes_each,
+                    value_limit: None,
                 },
                 "{}",
                 $entity::KIND
@@ -132,6 +133,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::Decided,
                     flushes_each: false,
+                    value_limit: None,
                 },
                 "{}",
                 $entity::KIND

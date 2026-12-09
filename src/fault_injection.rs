@@ -75,6 +75,8 @@ mod handoff_gate_link;
 mod health_links;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
+mod ingestor_quiesce_hold;
+pub(crate) use ingestor_quiesce_hold::IngestorHoldTurn;
 mod interest_visibility;
 mod licensing;
 mod listener_accept;
@@ -443,6 +445,8 @@ struct FaultInjectionState {
         DashMap<(DomainName, EmitterName), Arc<TestPause>, RandomState>,
     /// A source pauses once inside dispatch so a test can engage quiesce while its loop awaits.
     ingestor_dispatch_pauses: DashMap<DomainNodeRef, Arc<TestPause>, RandomState>,
+    /// Ingestors a scenario holds in an entity hold, and whether their hosts engaged it.
+    ingestor_holds: DashMap<DomainNodeRef, ingestor_quiesce_hold::IngestorHoldState, RandomState>,
     /// The next payload decoding through a codec holds once before the value of the given
     /// position, so a test observes what the values before it delivered while the rest of the
     /// payload is unread.
@@ -707,6 +711,7 @@ impl Default for FaultInjection {
                 stop_delays: DashMap::default(),
                 emitter_swap_after_detach_pauses: DashMap::default(),
                 ingestor_dispatch_pauses: DashMap::default(),
+                ingestor_holds: DashMap::default(),
                 payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),

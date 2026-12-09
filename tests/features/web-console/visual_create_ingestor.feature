@@ -342,6 +342,7 @@ Feature: Web console visual ingestor creation
       CREATE HTTP CLIENT visual_http_client CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000,
         'secret.visual_token' = 'Bearer visual-fixture-token'
       };
       """

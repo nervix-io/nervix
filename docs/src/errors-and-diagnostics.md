@@ -1478,16 +1478,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until it becomes available.
 Authentication and authorization refusals from the driver also show as `misconfigured`.
 Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
-a host-owned key, such as
-`allow.auto.create.topics` or `delivery.report.only.error`, is
+a host-owned key, such as `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
 client and owned key without its configured value. The emitter, ingestor and both inspectors
-enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
-as another name for a property the
-client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
+pass the client's `allow.auto.create.topics` setting to librdkafka, or leave its producer or
+consumer default in place when the client omits it. A key librdkafka reads as another name for a
+property the client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
 prefix. Both refusals sit beneath the same client context and carry no configured value.
@@ -4700,7 +4699,9 @@ boundary. Hyper enforces header capacity with 431 and closes incomplete headers 
 A read into an allocation the input charge does not cover yet waits for room before it reads;
 an input-memory refusal passes its complete admission report through the foreign I/O error, and
 the request ledger retains only its status classification. Idle and TLS setup expiry also carry typed
-connection-expiry reports in their I/O errors.
+connection-expiry reports in their I/O errors. The warning for a failed HTTP or HTTPS endpoint
+connection renders Hyper's error with every cause beneath it, so an idle expiry or a client's reset
+is named in the log rather than hidden behind "connection error".
 After an input refusal, Hyper completes the response and half-closes writes before the node
 discards residual transport bytes within `http-refusal-drain-timeout`. This prevents an ongoing
 upload's reset from erasing the response. The drain keeps the accepted connection's lease, uses

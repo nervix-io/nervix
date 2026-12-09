@@ -12,7 +12,7 @@
     nervix::layer(harness, reason = "owns the isolated broker fixture")
 )]
 
-use super::*;
+use super::{kafka_broker::KAFKA_CONTAINER_LISTENER, *};
 
 /// A few scenarios run on a broker of their own, so it takes far less memory than the shared one.
 const HEAP: &str = "-Xms256m -Xmx512m";
@@ -36,9 +36,6 @@ kill -TERM "$(cat /tmp/nervix-broker.pid)"
 while [ -e /tmp/nervix-broker.pid ]; do sleep 0.1; done
 "#;
 const START_SCRIPT: &str = "rm /tmp/nervix-broker-held";
-
-/// The broker's listener inside its container, which Kafka's tools there use.
-const CONTAINER_LISTENER: &str = "localhost:9093";
 
 /// How often a broker that starts again is asked whether it answers.
 const READINESS_INTERVAL: Duration = Duration::from_millis(200);
@@ -103,9 +100,21 @@ pub struct RestartableKafka {
 
 impl RestartableKafka {
     pub async fn start(scope: impl Into<String>) -> io::Result<Self> {
+        Self::start_with_topic_creation(scope, true).await
+    }
+
+    /// Starts an isolated broker that refuses implicit topic creation.
+    pub async fn start_without_topic_creation(scope: impl Into<String>) -> io::Result<Self> {
+        Self::start_with_topic_creation(scope, false).await
+    }
+
+    async fn start_with_topic_creation(
+        scope: impl Into<String>,
+        auto_create_topics: bool,
+    ) -> io::Result<Self> {
         let mut environment = DependencyEnvironment::new(scope, ContainerMode::Ephemeral);
         environment
-            .start_kafka_running(KafkaRun::Restartable)
+            .start_kafka_running(KafkaRun::Restartable, auto_create_topics)
             .await?;
         Ok(Self { environment })
     }
@@ -123,6 +132,12 @@ impl RestartableKafka {
         )
         .await?;
         Ok(())
+    }
+
+    /// Reads the broker's topic list without requesting metadata for a missing topic.
+    pub async fn topic_exists(&self, topic: &str) -> io::Result<bool> {
+        let topics = self.tool("kafka-topics.sh", &["--list"]).await?;
+        Ok(topics.lines().any(|listed| listed == topic))
     }
 
     /// The producers the broker knows by the id it gave them on the one partition of `topic`.
@@ -181,45 +196,21 @@ impl RestartableKafka {
         let mut command = vec![
             format!("/opt/kafka/bin/{tool}"),
             "--bootstrap-server".to_string(),
-            CONTAINER_LISTENER.to_string(),
+            KAFKA_CONTAINER_LISTENER.to_string(),
         ];
         for argument in arguments {
             command.push((*argument).to_string());
         }
-        self.execute(tool, command).await
+        execute_in(self.container(), tool, command).await
     }
 
     async fn run(&self, operation: &'static str, script: String) -> io::Result<String> {
-        self.execute(operation, vec!["sh".to_string(), "-c".to_string(), script])
-            .await
-    }
-
-    async fn execute(&self, operation: &'static str, command: Vec<String>) -> io::Result<String> {
-        let mut executed = self
-            .container()
-            .exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit()))
-            .await
-            .map_err(testcontainers_error(operation))?;
-        let output = executed
-            .stdout_to_vec()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        let exit_code = executed
-            .exit_code()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        if exit_code == Some(0) {
-            return String::from_utf8(output).map_err(io::Error::other);
-        }
-        let failure = executed
-            .stderr_to_vec()
-            .await
-            .map_err(testcontainers_error(operation))?;
-        Err(io::Error::other(format!(
-            "{operation} exited with {exit_code:?}: {}{}",
-            String::from_utf8_lossy(&output),
-            String::from_utf8_lossy(&failure)
-        )))
+        execute_in(
+            self.container(),
+            operation,
+            vec!["sh".to_string(), "-c".to_string(), script],
+        )
+        .await
     }
 }
 
