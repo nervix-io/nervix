@@ -41,9 +41,9 @@ use crate::registry::{
             validate_direct_value_mappings, validate_emitter_batch_container,
             validate_emitter_client, validate_emitter_envelope_expressions,
             validate_emitter_publishing_contract, validate_endpoint_paths,
-            validate_http_emitter_client, validate_http_literal_request_fields,
-            validate_http_request_expressions, validate_iceberg_client_pairing,
-            validate_ingestor_client, validate_ingestor_filter_where_for_internal_schemas,
+            validate_http_emitter_client, validate_http_request_head,
+            validate_iceberg_client_pairing, validate_ingestor_client,
+            validate_ingestor_filter_where_for_internal_schemas,
             validate_ingestor_rate_limit_measures, validate_ingestor_source,
             validate_sqs_fifo_group_expression, validate_vhost_hostnames,
         },
@@ -1477,7 +1477,7 @@ impl DomainState {
                         validate_emitter_batch_container(domain, identifier, emitter, codec_model)?;
                     }
 
-                    let mut http_origin = None;
+                    let mut http_request_client = None;
                     if let Some(client_name) = emitter.connector.client() {
                         let client = expect_kind(
                             domain,
@@ -1551,11 +1551,9 @@ impl DomainState {
                             Model::ClientHttp(http_client),
                         ) = (emitter.connector.as_ref(), client_model)
                         {
-                            http_origin = Some(validate_http_emitter_client(
-                                domain,
-                                identifier,
-                                http_client,
-                            )?);
+                            let origin =
+                                validate_http_emitter_client(domain, identifier, http_client)?;
+                            http_request_client = Some((origin, http_client));
                         }
                         graph.add_edge(client, source, EdgeKind::RequiredBy);
                     }
@@ -1633,14 +1631,6 @@ impl DomainState {
                             None => producer_schema,
                         },
                     };
-                    validate_http_request_expressions(
-                        domain,
-                        identifier,
-                        models,
-                        emitter,
-                        producer_schema,
-                        output_schema,
-                    )?;
                     validate_emitter_envelope_expressions(
                         domain,
                         identifier,
@@ -1657,8 +1647,14 @@ impl DomainState {
                         producer_schema,
                         output_schema,
                     )?;
-                    if let Some(origin) = &http_origin {
-                        validate_http_literal_request_fields(domain, identifier, origin, emitter)?;
+                    if let Some((origin, http_client)) = &http_request_client {
+                        validate_http_request_head(
+                            domain,
+                            identifier,
+                            origin,
+                            http_client,
+                            emitter,
+                        )?;
                     }
                     if let Some(codec_name) = emitter.body.codec() {
                         let consumer_schema =

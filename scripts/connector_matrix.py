@@ -460,7 +460,7 @@ def side_headers(surface, side):
         closing = "carry no transport headers and refuse `read_header` and `read_headers`"
     else:
         text = table(rows, ("Emitter", "Header model", "What a record's `write_header` calls become"))
-        closing = "write no transport headers and refuse `write_header`"
+        closing = "refuse `write_header`: their records write no headers of their own"
     if without:
         text += f"\n{', '.join(without)} {closing}.\n"
     return text

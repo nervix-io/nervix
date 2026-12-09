@@ -269,11 +269,10 @@ impl PreparedContent for EncodedPayload {
     }
 }
 
-/// An HTTP request for an HTTP emitter: the request fields its one record was admitted with, and its
-/// body.
+/// The body of an HTTP request for an HTTP emitter, which the connector sends with the head its
+/// plan fixes.
 #[derive(Debug)]
 pub(super) struct PreparedHttpRequest {
-    pub(super) fields: HttpRequestFields,
     /// Exactly the bytes the codec produced, or nothing for an emitter declared `WITHOUT BODY`.
     /// Every attempt sends these bytes, so the codec never runs again for a retry.
     pub(super) body: Option<Vec<u8>>,
@@ -300,9 +299,6 @@ impl PreparedContent for PreparedHttpRequest {
         let record = EmitterRecordId::new(index);
         EmitterHttpRequest {
             id: record,
-            method: self.fields.method.clone(),
-            target: self.fields.target.clone(),
-            headers: self.fields.headers.clone(),
             body: self.body.clone(),
             occurred_at,
         }

@@ -18,15 +18,15 @@ use nervix_models::{
     AckMode, AckWindow, ClientConfigEntry, ClientConfigSchemaError, ClientName, CodecName,
     CodecWireFormat, CreateClientHttp, CreateClientPrometheus, CreateClientS3, CreateClientSqs,
     CreateWireSchema, EmitterEntityKind, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    HttpEmitterEntity, HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError,
-    HttpRequestIngestMode, HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter,
-    IngestorEntity, IngestorName, JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
-    LostInFlightAction::Resend, MaterializedRelayState, MqttIngestMode, MqttIngestor, MqttQos,
-    MqttSession, MqttTopicIngestor, NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality,
-    OtelLogsEmitter, OtelMetric, OtelValueMapping, PostgresEmitter, PostgresTableEmitter,
-    ProcessorInputs, ProcessorOutputs, PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
+    HttpEndpointIngestor, HttpIngestor, HttpRequestFieldError, HttpRequestIngestMode,
+    HttpRequestIngestor, IcebergCatalog, IcebergTableEmitter, IngestorEntity, IngestorName,
+    JsonType, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, LostInFlightAction::Resend,
+    MaterializedRelayState, MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicIngestor,
+    NatsEmitter, NatsSubjectEmitter, OtelAggregationTemporality, OtelLogsEmitter, OtelMetric,
+    OtelValueMapping, PostgresEmitter, PostgresTableEmitter, ProcessorInputs, ProcessorOutputs,
+    PrometheusApiRootError, PulsarEmitter, PulsarEmitterEntity, PulsarTopicEmitter,
+    RabbitMqEmitter, RabbitMqEmitterEntity, RabbitMqQueueEmitter, RetryPolicy,
     RouteParametrization, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
     SqsEmitterEntity, SyslogCollectorEmitter, SyslogEmitter, WireSchemaField, WireSchemaName,
     ZeroMqEmitter, ZeroMqPushEmitter,
@@ -659,56 +659,6 @@ fn direct_values_type_failure_keeps_the_vm_compile_cause() {
 }
 
 #[test]
-fn http_request_type_failure_keeps_the_vm_compile_cause() {
-    let domain: DomainName = named("default");
-    let Model::Emitter(mut emitter) = emitter("emit", "events", "event_codec", "broker_out") else {
-        panic!("the emitter fixture constructs an emitter model");
-    };
-    let identifier = ModelName::from(&emitter.name);
-    emitter.body = nervix_models::EmitterBody::WithoutBody;
-    *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-        mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
-        },
-        client: named("api"),
-        method: nervix_plexus::parse_expression("input.value")
-            .expect("a field reference is a valid expression"),
-        path: nervix_plexus::parse_expression("'/events'")
-            .expect("a string literal is a valid expression"),
-    }));
-    let schema = CreateSchema {
-        labels: Default::default(),
-        name: named("event"),
-        fields: vec![SchemaField {
-            name: named("value"),
-            ty: ParseAsType::I64,
-            optional: false,
-            sensitive: false,
-        }],
-    };
-    let error = validate_http_request_expressions(
-        &domain,
-        &identifier,
-        &ModelIndex::new(),
-        &emitter,
-        &schema,
-        &schema,
-    )
-    .expect_err("HTTP METHOD must be an exact STRING");
-    assert!(matches!(
-        error.current_context(),
-        RegistryError::InvalidModel { domain, identifier, reason }
-            if domain == "default"
-                && identifier == "emit"
-                && reason.contains("HTTP METHOD and PATH require exact non-sensitive STRING")
-    ));
-    assert!(error.contains::<nervix_vm::CompileError>());
-}
-
-#[test]
 fn otel_literal_domains_are_admitted_by_the_registry_with_typed_refusals() {
     let domain = DomainName::parse("default").expect("valid domain");
     let identifier: ModelName = named("outgoing");
@@ -1169,30 +1119,12 @@ fn a_repeated_literal_header_write_is_refused_where_the_emitter_keeps_one_value_
         "route",
     );
 
-    // HTTP records field names in lowercase, so two spellings of one name are one name.
-    *emitter.connector = EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-        mode: nervix_models::HttpRequestPublishingMode::Ack {
-            retry_policy: without_limit(nervix_models::RetryPolicy {
-                backoff: "250ms".to_string(),
-                max_backoff: "30s".to_string(),
-            }),
-        },
-        client: named("api"),
-        method: Expression::Literal(nervix_models::Literal::String("POST".to_string())),
-        path: Expression::Literal(nervix_models::Literal::String("/events".to_string())),
-    }));
+    // Names that differ in letter case are two names where an emitter keeps them exactly.
     emitter.construction = nervix_plexus::parse_route_construction(
         "INHERIT ALL INVOKE write_header('X-Route', 'a'), write_header('Tenant', input.tenant), \
          write_header('x-route', 'b')",
     )
     .expect("valid construction");
-    refused(
-        &emitter,
-        EmitterEntityKind::Http(HttpEmitterEntity::Request),
-        "x-route",
-    );
-
-    // Names that differ in letter case are two names where an emitter keeps them exactly.
     *emitter.connector = EmitterEntity::Pulsar(PulsarEmitter::Topic(PulsarTopicEmitter {
         mode: nervix_models::PulsarTopicPublishingMode::NoAck {
             retry_policy: without_limit(nervix_models::RetryPolicy {
@@ -2937,5 +2869,182 @@ fn a_routing_key_is_an_exact_non_null_non_sensitive_string() {
             issue.to_string(),
             "ROUTING KEY requires an exact, non-null, non-sensitive STRING value"
         );
+    }
+}
+
+/// The HTTP emitter's fixed request head is held, before anything opens, to what every request can
+/// carry: its method for the body it selects, its path on its client's origin and its headers
+/// against its client's secrets.
+#[test]
+fn an_http_request_head_is_checked_against_its_body_origin_and_client() {
+    use nervix_models::{HttpRequestHeader, HttpRequestHeaderValue, HttpRequestHeadersError};
+
+    let domain: DomainName = named("default");
+    let identifier: ModelName = named("emit");
+    let client = CreateClientHttp {
+        labels: Default::default(),
+        max_requests: None,
+        name: named("api"),
+        mount: None,
+        config: vec![
+            ClientConfigEntry {
+                key: "endpoint".to_string(),
+                value: "https://api.example.com".to_string(),
+            },
+            ClientConfigEntry {
+                key: "timeout_ms".to_string(),
+                value: "5000".to_string(),
+            },
+            ClientConfigEntry {
+                key: "secret.api_token".to_string(),
+                value: "Bearer token".to_string(),
+            },
+        ],
+    };
+    let origin = super::validate_http_emitter_client(&domain, &identifier, &client)
+        .expect("the client names an origin and a timeout");
+    let header = |name: &str, value: HttpRequestHeaderValue| HttpRequestHeader {
+        name: name.to_string(),
+        value,
+    };
+    let emitter_with = |method: &str, path: &str, headers: Vec<HttpRequestHeader>, body| {
+        let Model::Emitter(mut emitter) = emitter("emit", "events", "event_codec", "api") else {
+            panic!("the emitter fixture constructs an emitter model");
+        };
+        emitter.body = body;
+        *emitter.connector = EmitterEntity::Http(nervix_models::HttpEmitter::Request(
+            nervix_models::HttpRequestEmitter {
+                mode: nervix_models::HttpRequestPublishingMode::Ack {
+                    retry_policy: without_limit(nervix_models::RetryPolicy {
+                        backoff: "250ms".to_string(),
+                        max_backoff: "30s".to_string(),
+                    }),
+                },
+                client: named("api"),
+                method: method.to_string(),
+                path: path.to_string(),
+                headers,
+            },
+        ));
+        emitter
+    };
+    let codec_body = || nervix_models::EmitterBody::Codec {
+        codec: named("event_codec"),
+    };
+    let check = |emitter: &CreateEmitter| {
+        super::validate_http_request_head(&domain, &identifier, &origin, &client, emitter)
+    };
+
+    check(&emitter_with(
+        "POST",
+        "/v1/a/../events?tag=a",
+        vec![
+            header(
+                "content-type",
+                HttpRequestHeaderValue::Literal("application/json".to_string()),
+            ),
+            header(
+                "authorization",
+                HttpRequestHeaderValue::ClientSecret("secret.api_token".to_string()),
+            ),
+        ],
+        codec_body(),
+    ))
+    .expect("a valid method, path and headers pass");
+    check(&emitter_with(
+        "GET",
+        "/health",
+        Vec::new(),
+        nervix_models::EmitterBody::WithoutBody,
+    ))
+    .expect("GET without a body passes");
+
+    for (emitter, reason, cause) in [
+        (
+            emitter_with("GET", "/events", Vec::new(), codec_body()),
+            "HTTP publish method is invalid",
+            Some(HttpRequestFieldError::MethodRequiresNoBody),
+        ),
+        (
+            emitter_with("TRACE", "/events", Vec::new(), codec_body()),
+            "HTTP publish method is invalid",
+            Some(HttpRequestFieldError::Method),
+        ),
+        (
+            emitter_with("POST", "//other.example/events", Vec::new(), codec_body()),
+            "HTTP publish path is invalid",
+            Some(HttpRequestFieldError::Target),
+        ),
+        (
+            emitter_with(
+                "POST",
+                "/events",
+                Vec::new(),
+                nervix_models::EmitterBody::Values,
+            ),
+            "HTTP publish method requires ENCODE USING or WITHOUT BODY",
+            None,
+        ),
+        (
+            emitter_with(
+                "POST",
+                "/events",
+                Vec::new(),
+                nervix_models::EmitterBody::Client,
+            ),
+            "HTTP publish method cannot use native CLIENT output",
+            None,
+        ),
+    ] {
+        let error = check(&emitter).expect_err("the head is refused");
+        assert!(
+            matches!(
+                error.current_context(),
+                RegistryError::InvalidModel { reason: found, .. } if found == reason
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.downcast_ref::<HttpRequestFieldError>(),
+            cause.as_ref()
+        );
+    }
+
+    for (headers, expected) in [
+        (
+            vec![
+                header("x-route", HttpRequestHeaderValue::Literal("a".to_string())),
+                header("X-Route", HttpRequestHeaderValue::Literal("b".to_string())),
+            ],
+            HttpRequestHeadersError::RepeatedName {
+                name: "X-Route".to_string(),
+            },
+        ),
+        (
+            vec![header(
+                "authorization",
+                HttpRequestHeaderValue::ClientSecret("secret.absent".to_string()),
+            )],
+            HttpRequestHeadersError::UndeclaredSecret {
+                name: "authorization".to_string(),
+                key: "secret.absent".to_string(),
+                client: named("api"),
+            },
+        ),
+    ] {
+        let error = check(&emitter_with("POST", "/events", headers, codec_body()))
+            .expect_err("the headers are refused");
+        assert_eq!(
+            error.current_context(),
+            &RegistryError::InvalidHttpEmitterHeaders {
+                domain: domain.clone(),
+                emitter: identifier.clone(),
+            }
+        );
+        assert_eq!(
+            error.downcast_ref::<HttpRequestHeadersError>(),
+            Some(&expected)
+        );
+        assert!(!format!("{error:?}").contains("Bearer token"));
     }
 }

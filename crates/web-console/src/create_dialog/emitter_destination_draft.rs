@@ -24,6 +24,7 @@ use super::{
     emitter_draft::{EmitterDraftError, required},
     emitter_envelope_draft::ValueDraft,
     emitter_publication_draft::PublicationDraft,
+    ingestor_source_draft::RequestHeaderDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,6 +58,8 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) subject: String,
     pub(super) method: String,
     pub(super) path: String,
+    /// The `HEADERS` an HTTP request emitter fixes for every request it sends.
+    pub(super) request_headers: Vec<RequestHeaderDraft>,
     pub(super) routing_key: String,
     pub(super) qos: Option<vocabulary::MqttQos>,
     pub(super) send: Option<vocabulary::SqsSend>,
@@ -408,10 +411,13 @@ impl EmitterDestinationDraft {
             vocabulary::HttpRequestEmitter {
                 mode: self.publication.http()?,
                 client: self.client()?,
-                method: parse_expression(&self.method)
-                    .change_context(EmitterDraftError::Invalid("HTTP method expression"))?,
-                path: parse_expression(&self.path)
-                    .change_context(EmitterDraftError::Invalid("HTTP path expression"))?,
+                method: required(&self.method, "HTTP method")?,
+                path: required(&self.path, "HTTP path")?,
+                headers: self
+                    .request_headers
+                    .iter()
+                    .map(vocabulary::HttpRequestHeader::from)
+                    .collect(),
             },
         )))
     }

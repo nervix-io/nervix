@@ -1655,14 +1655,14 @@ ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 
 | Key | Required | Value |
 | --- | --- | --- |
-| `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which each record's `PATH` names its target. |
+| `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which the emitter's `PATH` names the target of every request. |
 | `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll whose codec reads the body whole it covers name resolution, connection setup, TLS, the request and the whole response body; for one whose codec reads the body value by value, and for an emitted request, everything up to the complete final response headers. |
 | `idle_timeout_ms` | For value by value | A positive whole number of milliseconds that bounds each silence of an answer a polling ingestor reads value by value: how long the body may send nothing while Nervix waits for its next bytes, as [Client Deadlines](#client-deadlines) defines. Time Nervix spends not reading, while its graph takes the answer's messages, does not count. An `HTTP REQUEST` ingestor whose codec reads its answers value by value requires it, and `CREATE` and `ALTER` refuse one whose client leaves it out, naming the client and the codec, as in `client 'feed' does not set idle_timeout_ms`. Other ingestors and emitters do not read it. |
 | `follow_redirects` | No | `true` follows a redirect to the client's own origin; `false`, or leaving the key out, makes a redirect the response. See [HTTP client transport](emitters.md#http-client-transport). |
 | `proxy` | No | An `http` or `https` URL with a host, naming the proxy that every request of the client goes through. User information in it is sent to the proxy alone, as `Basic` proxy credentials. |
 | `tls_ca_file` | No | PEM certificate authorities that HTTPS trusts in addition to the Mozilla roots Nervix ships and the host's native roots, for polling and emitting alike. |
 | `tls_cert_file`, `tls_key_file` | Together | The PEM certificate chain and private key the client presents to authenticate over HTTPS. |
-| `secret.<name>` | No | A confidential string the operator names after the `secret.` prefix. A polling header sends it through `CLIENT SECRET 'secret.<name>'`; an emitter sends none of them. |
+| `secret.<name>` | No | A confidential string the operator names after the `secret.` prefix. A header of an `HTTP REQUEST` ingestor or emitter sends it through `CLIENT SECRET 'secret.<name>'`. |
 
 `CREATE HTTP CLIENT` refuses a configuration that cannot configure the client, and names the key: a
 key the client does not declare, a key written twice or not in lowercase, a missing `endpoint` or

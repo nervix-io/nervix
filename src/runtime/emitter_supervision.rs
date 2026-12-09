@@ -217,8 +217,6 @@ pub(crate) enum EmitterStartError {
     BatchCodec { codec: CodecName },
     #[error("the route program did not compile")]
     Route,
-    #[error("the HTTP request fields did not compile")]
-    HttpRequests,
     #[error("the ordering group did not compile")]
     OrderingGroup,
     #[error("the envelope did not compile")]

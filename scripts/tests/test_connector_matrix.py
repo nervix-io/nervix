@@ -371,7 +371,7 @@ class ConnectorMatrixTests(unittest.TestCase):
         self.assertIn("| `ordered_repeats`, exact names | `KAFKA TOPIC` | None |", headers)
         self.assertIn("headers", matrix.mirror(surface, "ingest", surface["ingest"][0], reasons()))
         surface["emit"][0]["headers"] = None
-        self.assertIn("`KAFKA TOPIC` write no transport headers and refuse `write_header`.",
+        self.assertIn("`KAFKA TOPIC` refuse `write_header`: their records write no headers of their own.",
                       matrix.side_headers(surface, "emit"))
         with self.assertRaisesRegex(ValueError, "emit_headers"):
             matrix.render_matrix(surface, reasons())

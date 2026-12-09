@@ -297,8 +297,8 @@ Connector completion follows the selected entity's declaration: delivery modes, 
 envelope clauses, property keys and client configuration keys stay specific to that entity.
 Expression positions offer ordinary functions, ingestor expressions also offer the header reads
 their entity supports, and emitter `INVOKE` offers header writes only for an entity that supports
-them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, HTTP `METHOD` and `PATH`,
-and constructions inside `ALTER`. After `metadata.`, an ingestor offers its declared metadata
+them. This includes ingestor `FILTER WHERE`, emitter input `WHERE`, and constructions inside
+`ALTER`. After `metadata.`, an ingestor offers its declared metadata
 fields. Suggestions come from the grammar at the cursor, so a duration or mode position does
 not offer expression functions.
 

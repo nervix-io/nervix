@@ -260,8 +260,11 @@ impl Arbitrary<'_> {
                 EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
                     mode: self.http_request_publication(),
                     client: self.name(),
-                    method: self.expression(),
-                    path: self.expression(),
+                    method: ["POST", "PUT", "PATCH", "DELETE"]
+                        [usize::from(self.entropy().byte() % 4)]
+                    .to_owned(),
+                    path: format!("/fixture-{}'\"\\", self.entropy().byte()),
+                    headers: self.http_request_headers(),
                 }))
             }
             EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => {

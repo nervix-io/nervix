@@ -241,6 +241,15 @@ referenced secret from the client's resolved configuration and checks the comple
 against those caps before opening a request, retaining sensitivity on secret values. Polling never
 reads a configuration Model to recover the method or the policy.
 
+An HTTP request emitter leaf carries the validated method, the path normalized on its client's
+origin as its target, and the header declarations with literal values or client-secret keys,
+beside its client reference. The emitter plan records whether an emitter publishes `WITHOUT BODY`,
+so a delivered bodyless record adds no payload bytes. Runtime composition renders the client and its
+mount once and captures the current HTTP header caps; when the connector opens, it reads each
+referenced secret from the client's resolved configuration and holds the complete headers to those
+caps, retaining sensitivity on secret values. No program is compiled for the request head, and the
+emitter never reads a configuration Model to recover it.
+
 An Iceberg plan carries the statement's validated catalog namespace with its table identity.
 Local opening uses exactly those namespace levels, independently of the Nervix domain name.
 Its commit-size value has already crossed the same positive whole-byte validation boundary as a

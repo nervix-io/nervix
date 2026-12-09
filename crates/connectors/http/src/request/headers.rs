@@ -2,9 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The fields a polling ingestor's `HEADERS` write on every request, once each client
-//!   secret has the value its resolved client configuration renders, held to the cluster's captured
-//!   header bounds and marked sensitive where a secret supplied it.
+//! - **Owns.** The fields a polling ingestor's or a request emitter's `HEADERS` write on every
+//!   request, once each client secret has the value its resolved client configuration renders,
+//!   held to the cluster's captured header bounds and marked sensitive where a secret supplied it.
 //! - **Depends on.** The vocabulary's request headers and header bounds, the resolved client
 //!   configuration, and the `http` crate's field types.
 //! - **Must not know.** Which entity sends the request, how it is sent, or when.
@@ -27,8 +27,13 @@ use error_stack::{Report, ResultExt as _};
 use http::{HeaderMap, HeaderName, HeaderValue};
 use nervix_connector::client_config_value;
 use nervix_models::{ClientConfigEntry, ConnectorKind, HttpRequestHeader, HttpRequestHeaderValue};
+use thiserror::Error;
 
-use super::HttpRequestIngestorError;
+/// A declared field that no request can carry once its client's secrets are rendered. The value
+/// itself is never quoted: it can be a client secret.
+#[derive(Debug, Error)]
+#[error("invalid HTTP request header")]
+pub(super) struct InvalidDeclaredHeader;
 
 /// The fields every request sends, as `declared` writes them. A client secret takes its value
 /// from the resolved `config`, which holds it rendered, and is marked sensitive so that no
@@ -38,28 +43,27 @@ pub(super) fn declared_headers(
     declared: &[HttpRequestHeader],
     config: &[ClientConfigEntry],
     limits: nervix_models::HttpHeaderLimits,
-) -> Result<HeaderMap, Report<HttpRequestIngestorError>> {
+) -> Result<HeaderMap, Report<InvalidDeclaredHeader>> {
     let mut headers = HeaderMap::new();
     let mut checked = nervix_models::HttpApplicationHeaders::with_limits(limits);
     for header in declared {
-        let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|source| {
-            Report::new(source).change_context(HttpRequestIngestorError::InvalidHeader)
-        })?;
+        let name = HeaderName::from_bytes(header.name.as_bytes())
+            .map_err(|source| Report::new(source).change_context(InvalidDeclaredHeader))?;
         let text = match &header.value {
             HttpRequestHeaderValue::Literal(value) => Cow::Borrowed(value.as_str()),
             HttpRequestHeaderValue::ClientSecret(key) => Cow::Owned(
                 client_config_value(config, key, ConnectorKind::Http)
-                    .change_context(HttpRequestIngestorError::InvalidHeader)?,
+                    .change_context(InvalidDeclaredHeader)?,
             ),
         };
         checked
             .insert(
                 nervix_models::HttpHeaderName::parse(&header.name)
-                    .change_context(HttpRequestIngestorError::InvalidHeader)?,
+                    .change_context(InvalidDeclaredHeader)?,
                 nervix_models::HttpHeaderValue::parse(&text)
-                    .change_context(HttpRequestIngestorError::InvalidHeader)?,
+                    .change_context(InvalidDeclaredHeader)?,
             )
-            .change_context(HttpRequestIngestorError::InvalidHeader)?;
+            .change_context(InvalidDeclaredHeader)?;
         let mut value = header_value(&text)?;
         value.set_sensitive(matches!(
             header.value,
@@ -69,16 +73,15 @@ pub(super) fn declared_headers(
     }
     checked
         .validate_total()
-        .change_context(HttpRequestIngestorError::InvalidHeader)?;
+        .change_context(InvalidDeclaredHeader)?;
     Ok(headers)
 }
 
 /// The field `value` writes. It takes the bytes `HttpHeaderValue` admits at `CREATE`, UTF-8
 /// included, so a value the registry accepted does not fail here.
-fn header_value(value: &str) -> Result<HeaderValue, Report<HttpRequestIngestorError>> {
-    HeaderValue::from_bytes(value.as_bytes()).map_err(|source| {
-        Report::new(source).change_context(HttpRequestIngestorError::InvalidHeader)
-    })
+fn header_value(value: &str) -> Result<HeaderValue, Report<InvalidDeclaredHeader>> {
+    HeaderValue::from_bytes(value.as_bytes())
+        .map_err(|source| Report::new(source).change_context(InvalidDeclaredHeader))
 }
 
 #[cfg(test)]
@@ -156,10 +159,7 @@ mod tests {
                 .expect("the complete field fits exactly");
             let error = declared_headers(&declared, &config, policy(bytes - 1))
                 .expect_err("the resolved value exceeds the captured byte cap");
-            assert!(matches!(
-                error.current_context(),
-                HttpRequestIngestorError::InvalidHeader
-            ));
+            assert!(matches!(error.current_context(), InvalidDeclaredHeader));
             assert!(!format!("{error:?}").contains(value));
         }
     }
@@ -209,10 +209,7 @@ mod tests {
             nervix_models::HttpHeaderLimits::default(),
         )
         .expect_err("a line break cannot be a header value");
-        assert!(matches!(
-            error.current_context(),
-            HttpRequestIngestorError::InvalidHeader
-        ));
+        assert!(matches!(error.current_context(), InvalidDeclaredHeader));
         assert!(!format!("{error:?}").contains("fixture"));
     }
 
@@ -226,9 +223,6 @@ mod tests {
         }];
         let error = declared_headers(&declared, &[], nervix_models::HttpHeaderLimits::default())
             .expect_err("the configuration holds no such key");
-        assert!(matches!(
-            error.current_context(),
-            HttpRequestIngestorError::InvalidHeader
-        ));
+        assert!(matches!(error.current_context(), InvalidDeclaredHeader));
     }
 }

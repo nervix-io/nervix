@@ -600,6 +600,12 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
+    /// The header refusal is the frame beneath, rendered once in the chain.
+    #[error("emitter '{emitter}' in domain '{domain}' cannot use its HEADERS")]
+    InvalidHttpEmitterHeaders {
+        domain: DomainName,
+        emitter: ModelName,
+    },
     /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]
     InvalidHttpRequestAnswers {

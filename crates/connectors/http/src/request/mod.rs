@@ -41,7 +41,7 @@ use std::{borrow::Cow, time::Duration};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig};
+pub use emitter::{HttpRequestEmitter, HttpRequestEmitterConfig, HttpRequestHead};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
@@ -126,9 +126,6 @@ pub enum HttpRequestIngestorError {
     InvalidEndpoint,
     #[error("invalid HTTP method")]
     InvalidMethod,
-    /// The header's value is never quoted: it can be a client secret.
-    #[error("invalid HTTP request header")]
-    InvalidHeader,
     #[error("failed to send HTTP ingestor request")]
     Request,
     #[error("HTTP ingestor returned status {status}")]

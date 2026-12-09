@@ -270,7 +270,6 @@ mod filter_map;
 mod force_flush;
 mod forced_recovery_decision;
 mod generator;
-mod http_request_fields;
 mod inferencer;
 mod inferencer_admission;
 pub(crate) use inferencer::probe_onnx_runtime;
@@ -548,10 +547,6 @@ use force_flush::{
     IngestorAckRootTrackers,
 };
 use generator::{GeneratorTask, GeneratorTaskSpec};
-use http_request_fields::{
-    AcceptedHttpRequests, AdmittedHttpRequests, CompiledHttpRequestFields, HttpRequestEvaluation,
-    HttpRequestFields, HttpRequestInput, HttpRequestSchemas,
-};
 use inferencer_state::ReplicatedInferencerState;
 use ingest_decoding::{
     BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
@@ -759,12 +754,11 @@ pub(in crate::runtime) use vm_compile::{
     compile_emitter_filter_map_program, compile_key_projection_program,
 };
 use vm_compile::{
-    CompiledMessageErrorSite, CompiledMessageErrorSites, GeneratorSetProgramSchemas,
-    OutputNamespaceInput, RouteProgram, RuntimeFilterScope, RuntimeVmCompileError,
-    RuntimeVmCompileResult, RuntimeVmSchema, RuntimeVmSchemaPair, bind_ingestor_filter_map_program,
-    bind_ingestor_measure_program, bind_parametrization_program,
-    bind_processor_output_filter_map_program, bind_scoped_filter_program,
-    collect_expression_field_paths, compile_emitter_filter_map_part,
+    CompiledMessageErrorSites, GeneratorSetProgramSchemas, OutputNamespaceInput, RouteProgram,
+    RuntimeFilterScope, RuntimeVmCompileError, RuntimeVmCompileResult, RuntimeVmSchema,
+    RuntimeVmSchemaPair, bind_ingestor_filter_map_program, bind_ingestor_measure_program,
+    bind_parametrization_program, bind_processor_output_filter_map_program,
+    bind_scoped_filter_program, collect_expression_field_paths, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,

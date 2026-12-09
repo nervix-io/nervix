@@ -205,32 +205,15 @@ impl EmitterObservations<Vec<EmitterRecord>> {
     }
 }
 
-/// HTTP content, separate from the identity and admission time retained in `writes`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpContent {
-    pub method: String,
-    pub target: String,
-    pub headers: Vec<(String, String)>,
-    pub body: Option<Vec<u8>>,
-}
-
 impl EmitterObservations<Vec<EmitterHttpRequest>> {
-    pub fn contents(&self) -> Vec<Vec<HttpContent>> {
+    /// The body of every request of every write, separate from the identity and admission time
+    /// retained in `writes`.
+    pub fn bodies(&self) -> Vec<Vec<Option<Vec<u8>>>> {
         let mut writes = Vec::with_capacity(self.writes.len());
         for write in &self.writes {
             let mut requests = Vec::with_capacity(write.len());
             for request in write {
-                let headers = request
-                    .headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str().to_string(), value.as_str().to_string()))
-                    .collect();
-                requests.push(HttpContent {
-                    method: request.method.as_str().to_string(),
-                    target: request.target.as_str().to_string(),
-                    headers,
-                    body: request.body.clone(),
-                });
+                requests.push(request.body.clone());
             }
             writes.push(requests);
         }

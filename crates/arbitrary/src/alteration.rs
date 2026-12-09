@@ -338,9 +338,11 @@ impl Arbitrary<'_> {
 
     /// A change to the body of `entity`, an `HTTP REQUEST` emitter.
     fn http_request_emitter_change(&mut self, entity: HttpRequestEmitter) -> EmitterChange {
-        let change = match self.entropy.byte() % 3 {
+        let change = match self.entropy.byte() % 5 {
             0 => HttpRequestEmitterChange::Method(entity.method),
             1 => HttpRequestEmitterChange::Path(entity.path),
+            2 => HttpRequestEmitterChange::Headers(entity.headers),
+            3 => HttpRequestEmitterChange::DropHeaders,
             _ => HttpRequestEmitterChange::Mode(entity.mode),
         };
         change.into()
