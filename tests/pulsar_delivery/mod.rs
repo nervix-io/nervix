@@ -1,8 +1,9 @@
 //! Public Pulsar delivery proofs, outside the product layer order.
 //!
 //! Layer: test harness.
-//! - **Owns.** A timed broker fault concurrent with an HTTP post, and the sequenced payloads a
-//!   Pulsar emitter publishes and its broker receives.
+//! - **Owns.** A timed broker fault concurrent with an HTTP post, a stall of the connection a
+//!   Pulsar producer was created on that leaves every other connection free, and the sequenced
+//!   payloads a Pulsar emitter publishes and its broker receives.
 //! - **Depends on.** The scenario's cluster, dependency forwarder and shared command steps.
 //! - **Must not know.** The Pulsar emitter's private state or a driver receipt.
 
@@ -30,6 +31,41 @@ async fn pause_after_producer_ready(world: &mut ScenarioWorld, within: String) {
         .assured(
             "the Pulsar fault must start after the producer creation reply reached its client",
         );
+}
+
+/// The connection the emitter's producer is registered on stops answering for good once the producer
+/// is ready, as one a broker stopped serving, while every other connection is forwarded: neither the
+/// client nor the broker learns that the other closed the stalled one.
+#[when(
+    expr = "the Pulsar endpoint stalls the connection its producer is registered on within \
+            {string}"
+)]
+async fn stall_after_producer_ready(world: &mut ScenarioWorld, within: String) {
+    let within = parse_duration_text(&within).assured("the fixture declares a readiness bound");
+    world
+        .stallable_tcp_proxies
+        .get("pulsar")
+        .verified("the scenario configured its Pulsar endpoint")
+        .stall_pulsar_after_producer_ready(within)
+        .await
+        .assured("the stall must start after the producer creation reply reached its client");
+}
+
+/// A client that stops waiting on a stalled connection reaches the broker on a new one. The window
+/// only bounds how long the step waits for it.
+#[then(
+    expr = "within {string} the stallable endpoint {string} accepts a connection beyond those it \
+            stalled"
+)]
+async fn accepts_beyond_stall(world: &mut ScenarioWorld, within: String, name: String) {
+    let within = parse_duration_text(&within).assured("the fixture declares a window");
+    world
+        .stallable_tcp_proxies
+        .get(&name)
+        .verified("the scenario configured the endpoint")
+        .accepted_beyond_stall(within)
+        .await
+        .assured("the client opens a new connection past those the stall holds");
 }
 
 #[when(expr = "this HTTP payload is posted while the Pulsar endpoint resumes after {string}")]

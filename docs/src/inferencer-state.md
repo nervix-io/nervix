@@ -144,8 +144,8 @@ state](./data-plane-concurrency.md#periodically-snapshotted-branch-state).
 ### Restore At Branch Creation
 
 A branch that is created reads the newest snapshot of its placement before it admits any work: the
-newest on the node's own storage, or the one a planned handoff transferred when it is at least as
-new. The snapshot is decoded as a charged job behind the node's data-path semaphore; its revision must be the revision it was
+newest on the node's own storage, which is also where a planned handoff or a forced recovery left
+the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path semaphore; its revision must be the revision it was
 stored under, and its tensors must have exactly the declared shapes. The branch then compares the
 snapshot's incarnation with its own:
 
@@ -239,9 +239,11 @@ it backwards. Every failure counts in `nervix_inferencer_snapshot_failures_total
 A replica learns of changed branches from the owner's checkpoint catalog, which records every
 publication, in rounds that run when the replica task starts, when the owner announces a checkpoint
 and once every replication poll interval. For each changed branch the owner answers with its newest
-published generation, encoded at request time, and the replica fetches it through the bulk pool,
-verifies its length and digest and installs it on its own storage. A replica can therefore hold a
-generation newer than the owner's last periodic write. See [Cluster
+published generation, encoded at request time and stored before the owner describes it, and the
+replica fetches it through the bulk pool from the owner's store, writing each chunk to its own
+store as it arrives; the copy becomes the replica's checkpoint once its length and digest match. A
+replica can therefore hold a generation newer than the owner's last periodic write, and no copy of
+it lives only in either node's memory. See [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer).
 
 ## Planned Handoff
@@ -253,9 +255,10 @@ reflects every input the source admitted before the hold, while the store holds 
 periodic snapshot. The capture therefore encodes that publication, and falls back to the store only
 for a branch without a routed state, as in a stopped domain.
 
-The source describes each captured snapshot by its revision, length and digest, the destination
-fetches it through the bulk stream and verifies it, and the destination restores it before
-activation. A fetch, verification or restore failure ends the handoff before the schedule changes.
+The source stores each captured snapshot and describes it by its revision, length and digest. The
+destination fetches it through the bulk stream into its own store and verifies it, keeps it there
+as the prepared copy until activation, and restores it when the branch starts, reading it once
+under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
 A later handoff onto a node that previously owned the unit replaces every snapshot it stored for
 that unit, so it never resumes from tensors it held before. See [Planned Ownership Handoffs And
 Failover](./control-plane.md#planned-ownership-handoffs-and-failover).

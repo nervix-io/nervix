@@ -2338,7 +2338,7 @@ hold it, or a `RestoreUploadFailed` that refuses the stream itself and leaves no
 | `InvalidStatement` | The start does not name exactly one `RESTORE` statement. |
 | `SizeMismatch` | The chunks add up to more or fewer bytes than the start declared. |
 | `DigestMismatch` | The archive's bytes do not have the digest the start declared. |
-| `QuotaExceeded` | The archive is larger than one staged artifact may be, or the leader's staging area cannot hold it now. |
+| `QuotaExceeded` | The archive is larger than the leader's whole staging quota, or the leader's staging area cannot hold it now. |
 | `StagingFailed` | The leader could not write the archive to its staging area. |
 
 A command outcome that names another execution reference is a protocol violation, even when the

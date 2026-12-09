@@ -19,11 +19,15 @@
 )]
 
 use error_stack::ResultExt as _;
-use nervix_interconnect::BranchCheckpointCursor;
+use nervix_execution::MemoryClass;
+use nervix_interconnect::{BranchCheckpointCursor, StateSnapshotEnvelope};
 
 use super::{
     branch_checkpoint_catalog::BranchCheckpointCatalog,
-    branch_lifecycle_state::AnnouncedCheckpoint, materialized_snapshot::MaterializedSnapshotError,
+    branch_lifecycle_state::AnnouncedCheckpoint,
+    materialized_snapshot::MaterializedSnapshotError,
+    state_checkpoint_transfer::CheckpointSource,
+    state_store::copies::{HeldCopy, ReceivedCopy},
     *,
 };
 
@@ -45,6 +49,29 @@ pub(in crate::runtime) struct RestorableBranchLifecycle {
     transferred: Option<RuntimeStatePlacement>,
 }
 
+/// A copy a transfer left, read whole for the unit starting on this node, and the
+/// `restore_metadata` charge of its exact length that covers it until the unit has decoded it.
+#[derive(Debug)]
+pub(in crate::runtime) struct ResumedCopy {
+    entry: PersistedRuntimeStateEntry,
+    charge: nervix_execution::Reservation,
+}
+
+impl ResumedCopy {
+    /// The copy, for the state that decodes it, and the charge its caller holds meanwhile.
+    pub(in crate::runtime) fn into_parts(
+        resumed: Option<Self>,
+    ) -> (
+        Option<PersistedRuntimeStateEntry>,
+        Option<nervix_execution::Reservation>,
+    ) {
+        match resumed {
+            Some(Self { entry, charge }) => (Some(entry), Some(charge)),
+            None => (None, None),
+        }
+    }
+}
+
 impl RestorableBranchLifecycle {
     pub(in crate::runtime) fn lsm(&self) -> u64 {
         self.snapshot.lsm
@@ -59,6 +86,7 @@ impl RestorableBranchLifecycle {
     }
 }
 
+mod forced_recovery;
 mod handoff;
 mod handoff_capture;
 mod ingestor_unit_layout;
@@ -72,7 +100,8 @@ pub(in crate::runtime) use handoff::{
     ActivatedRuntimeStateHandoff, OwnershipHandoffActivation,
     OwnershipHandoffActivationAuthorization, PreparedRuntimeStateHandoff,
 };
-use preparation::{ForcedRecoveryCheckpoint, RuntimeStatePreparationIdentity};
+pub(in crate::runtime) use ingestor_unit_layout::ProjectedIngestorUnitSlice;
+use preparation::{ForcedRecoveryCheckpoint, RecoveryCandidate, RuntimeStatePreparationIdentity};
 pub(in crate::runtime) use preparation::{
     PreparedForcedRuntimeStateRecovery, PreparedRuntimeStateSnapshot,
 };
@@ -82,13 +111,6 @@ use replica_catch_up::RemoteStateOwner;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
-
-/// The unit a forced ownership recovery prepares on this node: its scheduled node, and the replicas
-/// the recovery reads the unit's state from.
-struct ForcedRecoveryTarget {
-    scheduled: ExecutionNode,
-    recovery_sources: Vec<ClusterNodeName>,
-}
 
 impl Runtime {
     /// One process-local lifetime per constructed state, without changing record publication.
@@ -157,9 +179,14 @@ impl Runtime {
     ) -> Result<Option<RestorableBranchLifecycle>, Report<RuntimePersistenceError>> {
         // A transfer leaves a branch lifecycle as a prepared checkpoint when its owner starts at
         // once, and publishes it as the lifecycle this node holds otherwise.
-        if let Some(prepared) = self.inner.prepared_runtime_state_snapshots.get(placement) {
+        if self
+            .inner
+            .prepared_runtime_state_snapshots
+            .contains_key(placement)
+            && let Some(snapshot) = self.stored_runtime_state_snapshot(placement)?
+        {
             return Ok(Some(RestorableBranchLifecycle {
-                snapshot: prepared.snapshot.clone(),
+                snapshot,
                 transferred: Some(placement.clone()),
             }));
         }
@@ -195,7 +222,7 @@ impl Runtime {
         self.inner
             .prepared_runtime_state_snapshots
             .remove_if(&placement, |_, prepared| {
-                prepared.snapshot == restored.snapshot
+                prepared.copy.lsm == restored.snapshot.lsm
             });
     }
 
@@ -334,8 +361,8 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> Result<Held, Report<RuntimePersistenceError>> {
-        if let Some(snapshot) = lifecycle.passive_checkpoint(placement) {
-            return Ok(Held::Revision(snapshot.lsm));
+        if let Some(lsm) = lifecycle.passive_checkpoint(placement) {
+            return Ok(Held::Revision(lsm));
         }
         self.stored_replica_checkpoint(placement)
     }
@@ -348,10 +375,10 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(Held::Nothing);
         };
-        let Some(snapshot) = store.latest_snapshot(placement)? else {
-            return Ok(Held::Nothing);
-        };
-        Ok(Held::Revision(snapshot.lsm))
+        Ok(match store.latest_revision(placement)? {
+            Some(lsm) => Held::Revision(lsm),
+            None => Held::Nothing,
+        })
     }
 
     /// Hold in `lifecycle` the branch lifecycle this node's storage keeps for `placement`, when
@@ -398,6 +425,32 @@ impl Runtime {
 
     /// Refuse a checkpoint `owner` sent of `placement` unless this node still replicates the
     /// placement from that owner and the checkpoint is one of the placement.
+    /// Check that this node still replicates `placement` from `owner` before it installs a copy
+    /// the owner sent.
+    fn verify_replica_copy(
+        &self,
+        owner: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+    ) -> RuntimeStateResult<()> {
+        self.require_replica_assignment(owner, placement, lifecycle)?;
+        if self
+            .inner
+            .fault_injection
+            .state_replica_installation_fails()
+        {
+            return Err(RuntimeStateOperationError::replication(
+                "runtime state replica installation failed",
+            ));
+        }
+        if placement.state.kind() == RuntimeStateKind::Correlator {
+            return Err(RuntimeStateOperationError::replication(
+                "correlator buffers are not transferable runtime state",
+            ));
+        }
+        Ok(())
+    }
+
     fn verify_replica_checkpoint(
         &self,
         owner: &ClusterNodeName,
@@ -434,11 +487,14 @@ impl Runtime {
         &self,
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        snapshot: PersistedRuntimeStateEntry,
+        received: ReceivedCopy,
         lifecycle: &ReplicatedBranchLifecycle,
         held: Held,
     ) -> RuntimeStateResult<Held> {
-        self.verify_replica_checkpoint(owner, placement, &snapshot, lifecycle)?;
+        // The copy's length and digest matched the owner's description as it arrived, so it holds
+        // the owner's exact bytes. It is decoded once, when its unit starts on this node, which is
+        // the only time this node holds all of it.
+        self.verify_replica_copy(owner, placement, lifecycle)?;
         if placement.branch_key.is_some() {
             let named = lifecycle
                 .names(placement.branch_key.as_ref())
@@ -449,8 +505,9 @@ impl Runtime {
                 ));
             }
         }
+        let lsm = received.metadata().lsm;
         if let Held::Revision(held_lsm) = held
-            && held_lsm >= snapshot.lsm
+            && held_lsm >= lsm
         {
             // This node already holds the checkpoint, or a newer one, and its earlier
             // acknowledgement may have been lost: the owner keeps announcing a checkpoint until
@@ -459,33 +516,24 @@ impl Runtime {
                 .await?;
             return Ok(held);
         }
-        let snapshot = match self.inner.state_store.as_ref() {
-            Some(store) => {
-                let installed = store
-                    .persist_replica_snapshot_if_newer(placement, snapshot)
-                    .await
-                    .change_context(RuntimeStateOperationError::Persistence)?;
-                let Some(installed) = installed else {
-                    // The storage already holds this revision or a newer one.
-                    let stored = self
-                        .stored_replica_checkpoint(placement)
-                        .change_context(RuntimeStateOperationError::Persistence)?;
-                    if let Held::Revision(stored_lsm) = stored {
-                        self.acknowledge_durable_state_replica(owner, placement, stored_lsm)
-                            .await?;
-                    }
-                    return Ok(stored);
-                };
-                installed
+        let installed = received
+            .install_if_newer()
+            .await
+            .change_context(RuntimeStateOperationError::Persistence)?;
+        let Some(lsm) = installed else {
+            // The storage already holds this revision or a newer one.
+            let stored = self
+                .stored_replica_checkpoint(placement)
+                .change_context(RuntimeStateOperationError::Persistence)?;
+            if let Held::Revision(stored_lsm) = stored {
+                self.acknowledge_durable_state_replica(owner, placement, stored_lsm)
+                    .await?;
             }
-            None => snapshot,
+            return Ok(stored);
         };
         self.require_replica_assignment(owner, placement, lifecycle)?;
-        let lsm = snapshot.lsm;
-        lifecycle.hold_passive_checkpoint(placement, snapshot);
-        if self.inner.state_store.is_some() {
-            self.acknowledge_state_replica_install(owner, placement, lsm);
-        }
+        lifecycle.hold_passive_checkpoint(placement, lsm);
+        self.acknowledge_state_replica_install(owner, placement, lsm);
         Ok(Held::Revision(lsm))
     }
 
@@ -708,426 +756,6 @@ impl Runtime {
         Ok(PersistedRuntimeStateEntry { lsm: 0, payload })
     }
 
-    pub(crate) async fn prepare_forced_ownership_recovery(
-        &self,
-        request: nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
-        deadline: Instant,
-    ) -> OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation> {
-        let domain = &request.domain;
-        let entity = &request.entity;
-        let unit = request.unit;
-        let ForcedRecoveryTarget {
-            scheduled,
-            recovery_sources,
-        } = self.forced_recovery_target(&request, deadline).await?;
-        let mut checkpoints = Vec::new();
-        let mut resets = BTreeMap::new();
-
-        let branch_entries = if Self::node_has_branch_lifecycle(scheduled.kind()) {
-            let placement = self
-                .state_placement_for_unit(
-                    domain,
-                    RuntimeStateKind::BranchLru,
-                    scheduled.kind(),
-                    scheduled.identifier.clone(),
-                    unit,
-                    None,
-                )
-                .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                    kind: scheduled.kind(),
-                    identifier: scheduled.identifier.clone(),
-                })?;
-            let recovered = self
-                .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                .await?;
-            match recovered.snapshot {
-                Some(snapshot) => {
-                    let entries = decode_branch_lru_snapshot(&snapshot.payload)
-                        .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
-                    checkpoints.push((placement, snapshot));
-                    Some(entries)
-                }
-                None => {
-                    resets.insert(
-                        OwnershipStateComponent::BranchLifecycle,
-                        recovered.reset_cause,
-                    );
-                    if let Some(component) = Self::branch_state_component(&scheduled) {
-                        resets.insert(component, OwnershipStateResetCause::ExpiredBranchMetadata);
-                    }
-                    checkpoints.push((
-                        placement.clone(),
-                        self.empty_ownership_handoff_snapshot(&placement)?,
-                    ));
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        for (component, state) in Self::global_recovery_state_components(&scheduled) {
-            nervix_primitives::task::consume_budget().await;
-            let placement = self
-                .state_placement_for_unit(
-                    domain,
-                    state,
-                    scheduled.kind(),
-                    scheduled.identifier.clone(),
-                    unit,
-                    None,
-                )
-                .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                    kind: scheduled.kind(),
-                    identifier: scheduled.identifier.clone(),
-                })?;
-            let recovered = self
-                .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                .await?;
-            match recovered.snapshot {
-                Some(snapshot) => checkpoints.push((placement, snapshot)),
-                None => {
-                    resets.insert(component, recovered.reset_cause);
-                    checkpoints.push((
-                        placement.clone(),
-                        self.empty_ownership_handoff_snapshot(&placement)?,
-                    ));
-                }
-            }
-        }
-
-        if let Some(entries) = branch_entries
-            && let Some((component, state)) = Self::branch_recovery_state_component(&scheduled)
-        {
-            for entry in entries {
-                nervix_primitives::task::consume_budget().await;
-                let placement = self
-                    .state_placement_for_unit(
-                        domain,
-                        state,
-                        scheduled.kind(),
-                        scheduled.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
-                    .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                        kind: scheduled.kind(),
-                        identifier: scheduled.identifier.clone(),
-                    })?;
-                let recovered = self
-                    .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                    .await?;
-                match recovered.snapshot {
-                    Some(snapshot) => checkpoints.push((placement, snapshot)),
-                    None => {
-                        resets.entry(component).or_insert(recovered.reset_cause);
-                        checkpoints.push((
-                            placement.clone(),
-                            self.empty_forced_branch_state_snapshot(&placement).await?,
-                        ));
-                    }
-                }
-            }
-        }
-
-        self.prepare_ownership_handoff_wasm_guests(domain, &scheduled, &checkpoints)
-            .await?;
-        checkpoints.sort_by(|(left, _), (right, _)| {
-            u8::from(left.state.kind())
-                .cmp(&u8::from(right.state.kind()))
-                .then_with(|| {
-                    left.branch_key
-                        .as_ref()
-                        .map(BranchKey::as_str)
-                        .cmp(&right.branch_key.as_ref().map(BranchKey::as_str))
-                })
-        });
-        let entity_ref = entity.in_domain(domain);
-        let transition = ForcedRuntimeStateRecoveryTransition::from_request(&request, &entity_ref);
-        self.stage_forced_recovery_preparation(&request.round, &transition, checkpoints)?;
-        let resets = resets
-            .into_iter()
-            .map(|(component, cause)| OwnershipStateReset { component, cause })
-            .collect::<Vec<_>>();
-        Ok(nervix_interconnect::ForcedOwnershipRecoveryPreparation {
-            state_recovery: if resets.is_empty() {
-                OwnershipStateRecoveryOutcome::Unverified
-            } else {
-                OwnershipStateRecoveryOutcome::Reset
-            },
-            resets,
-        })
-    }
-
-    /// Waits, within `deadline`, for the schedule `request` was made under, and confirms that it
-    /// still assigns the request's unit to the lost owner and that the recovery reached its
-    /// destination, this node. Returns the unit's scheduled node and the replicas, neither the
-    /// lost owner nor this node, that the recovery reads the unit's state from.
-    async fn forced_recovery_target(
-        &self,
-        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
-        deadline: Instant,
-    ) -> OwnershipHandoffResult<ForcedRecoveryTarget> {
-        let source = &request.source;
-        let destination = &request.destination;
-        let entity = &request.entity;
-        let unit = request.unit;
-        let scheduled = self
-            .forced_recovery_node_until(
-                &request.domain,
-                &NodeUnitRef::new(entity.clone(), unit),
-                request.base_schedule_fingerprint,
-                deadline,
-            )
-            .await?;
-        if scheduled
-            .units
-            .get(&unit)
-            .and_then(|placement| placement.primary_node.as_ref())
-            != Some(source)
-        {
-            return Err(OwnershipHandoffError::participant(format!(
-                "{} '{}' is no longer assigned to lost owner '{}'",
-                entity.kind.as_str(),
-                entity.identifier.as_str(),
-                source
-            )));
-        }
-        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-            OwnershipHandoffError::participant("local node identity is unavailable")
-        })?;
-        let local_node = dispatcher.local_node_id();
-        if local_node != destination {
-            return Err(OwnershipHandoffError::participant(format!(
-                "forced ownership recovery targets node '{destination}' but reached '{local_node}'"
-            )));
-        }
-        let recovery_sources = scheduled
-            .units
-            .get(&unit)
-            .ok_or_else(|| OwnershipHandoffError::participant("scheduled unit is unavailable"))?
-            .assigned_nodes
-            .iter()
-            .filter(|node| *node != source && *node != destination)
-            .cloned()
-            .collect::<Vec<_>>();
-        Ok(ForcedRecoveryTarget {
-            scheduled,
-            recovery_sources,
-        })
-    }
-
-    fn global_recovery_state_components(
-        scheduled: &ExecutionNode,
-    ) -> Vec<(OwnershipStateComponent, RuntimeStateKind)> {
-        let mut components = Vec::new();
-        for component in scheduled.ownership_state_components() {
-            let state = match component {
-                OwnershipStateComponent::BranchAggregated => RuntimeStateKind::BranchAggregated,
-                OwnershipStateComponent::KafkaOffsets => RuntimeStateKind::KafkaOffset,
-                OwnershipStateComponent::MaterializedRelay => RuntimeStateKind::MaterializedRelay,
-                OwnershipStateComponent::BranchLifecycle
-                | OwnershipStateComponent::Deduplicator
-                | OwnershipStateComponent::WasmProcessor
-                | OwnershipStateComponent::WindowProcessor
-                | OwnershipStateComponent::Inferencer => continue,
-            };
-            components.push((component, state));
-        }
-        components
-    }
-
-    fn branch_state_component(scheduled: &ExecutionNode) -> Option<OwnershipStateComponent> {
-        Self::branch_recovery_state_component(scheduled).map(|(component, _)| component)
-    }
-
-    fn branch_recovery_state_component(
-        scheduled: &ExecutionNode,
-    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
-        if scheduled.inferencer_model.is_some() {
-            return Some((
-                OwnershipStateComponent::Inferencer,
-                RuntimeStateKind::Inferencer,
-            ));
-        }
-        Self::branch_recovery_state_component_kind(scheduled.kind())
-    }
-
-    fn branch_recovery_state_component_kind(
-        kind: ModelKind,
-    ) -> Option<(OwnershipStateComponent, RuntimeStateKind)> {
-        match kind {
-            ModelKind::Deduplicator => Some((
-                OwnershipStateComponent::Deduplicator,
-                RuntimeStateKind::Deduplicator,
-            )),
-            ModelKind::WasmProcessor => Some((
-                OwnershipStateComponent::WasmProcessor,
-                RuntimeStateKind::WasmProcessor,
-            )),
-            ModelKind::WindowProcessor => Some((
-                OwnershipStateComponent::WindowProcessor,
-                RuntimeStateKind::WindowProcessor,
-            )),
-            _ => None,
-        }
-    }
-
-    async fn empty_forced_branch_state_snapshot(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-        match placement.state.kind() {
-            RuntimeStateKind::Deduplicator => {
-                ReplicatedDeduplicatorState::new(placement.clone(), None)
-                    .change_context(OwnershipHandoffError::Persistence)?
-                    .latest_snapshot()
-                    .change_context(OwnershipHandoffError::Persistence)
-            }
-            RuntimeStateKind::WindowProcessor => {
-                ReplicatedWindowProcessorState::new(placement.clone(), None)
-                    .latest_snapshot(&self.inner.executor)
-                    .await
-                    .change_context(OwnershipHandoffError::Persistence)
-            }
-            RuntimeStateKind::Inferencer => {
-                let entry = crate::inferencer_state_snapshot::Snapshot {
-                    revision: 0,
-                    branch: None,
-                };
-                let executor = &self.inner.executor;
-                let limit = executor.limits().snapshot_section_bytes.as_u64();
-                let charge = executor
-                    .reserve(
-                        nervix_execution::MemoryClass::Bulk,
-                        crate::inferencer_state_snapshot::footprint([])
-                            .change_context(OwnershipHandoffError::Persistence)?,
-                    )
-                    .await
-                    .change_context(OwnershipHandoffError::Persistence)?;
-                let payload = executor
-                    .run(
-                        nervix_execution::CpuForm::Inline,
-                        charge,
-                        move |_charge, cancellation| entry.encode(limit, cancellation),
-                    )
-                    .await
-                    .change_context(OwnershipHandoffError::Persistence)?
-                    .change_context(OwnershipHandoffError::Persistence)?;
-                Ok(PersistedRuntimeStateEntry { lsm: 0, payload })
-            }
-            RuntimeStateKind::WasmProcessor => Ok(PersistedRuntimeStateEntry {
-                lsm: 0,
-                payload: Vec::new(),
-            }),
-            _ => Err(OwnershipHandoffError::state(format!(
-                "cannot synthesize branch-local {:?} state for forced recovery",
-                placement.state
-            ))),
-        }
-    }
-
-    /// The newest checkpoint of `placement` this node or one of `recovery_sources` holds.
-    ///
-    /// A source that liveness ended is skipped. A live source that has not answered when
-    /// `deadline`, the recovery's budget, passes fails the recovery instead: it may hold a newer
-    /// checkpoint than any other, and the recovery never resets or skips state a live replica
-    /// still holds.
-    async fn forced_recovery_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-        recovery_sources: &[ClusterNodeName],
-        deadline: Instant,
-    ) -> OwnershipHandoffResult<ForcedRecoveryCheckpoint> {
-        let mut valid_snapshots = Vec::new();
-        let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
-        match self.capture_state_checkpoint(placement, None).await {
-            Ok(Some(snapshot)) => {
-                if self
-                    .validate_ownership_handoff_snapshot(placement, &snapshot)
-                    .is_ok()
-                {
-                    valid_snapshots.push(snapshot);
-                } else {
-                    reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
-                }
-            }
-            Ok(None) => {}
-            Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
-        }
-
-        let mut requests = FuturesUnordered::new();
-        for source in recovery_sources {
-            nervix_primitives::task::consume_budget().await;
-            if Instant::now() >= deadline {
-                return Err(Report::new(OwnershipHandoffError::BudgetPassed));
-            }
-            requests.push(self.request_state_sync_with_deadline(
-                source,
-                placement,
-                None,
-                Some(nervix_interconnect::ExchangeDeadline::OperationCeiling(
-                    deadline,
-                )),
-            ));
-        }
-        while let Some(response) = requests.next().await {
-            nervix_primitives::task::consume_budget().await;
-            let snapshot = match response {
-                Ok(Some(snapshot)) => snapshot,
-                Ok(None) => continue,
-                Err(error) => {
-                    if let Some(nervix_interconnect::RequestError::DeadlinePassed { .. }) =
-                        error.downcast_ref::<nervix_interconnect::RequestError>()
-                    {
-                        return Err(error.change_context(OwnershipHandoffError::BudgetPassed));
-                    }
-                    continue;
-                }
-            };
-            if self
-                .validate_ownership_handoff_snapshot(placement, &snapshot)
-                .is_err()
-            {
-                if valid_snapshots.is_empty() {
-                    reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
-                }
-                continue;
-            }
-            valid_snapshots.push(snapshot);
-        }
-        let Some(latest_lsm) = valid_snapshots.iter().map(|snapshot| snapshot.lsm).max() else {
-            return Ok(ForcedRecoveryCheckpoint {
-                snapshot: None,
-                reset_cause,
-            });
-        };
-        let mut latest = valid_snapshots
-            .iter()
-            .filter(|snapshot| snapshot.lsm == latest_lsm);
-        let selected = latest
-            .next()
-            .verified("the maximum LSM was selected from at least one valid checkpoint");
-        if latest.any(|snapshot| snapshot != selected) {
-            return Ok(ForcedRecoveryCheckpoint {
-                snapshot: None,
-                reset_cause: OwnershipStateResetCause::ConflictingCheckpoint,
-            });
-        }
-        debug!(
-            domain = placement.domain.as_str(),
-            kind = placement.kind.as_str(),
-            name = placement.identifier.as_str(),
-            state = ?placement.state,
-            lsm = selected.lsm,
-            "selected surviving checkpoint for forced ownership recovery"
-        );
-        Ok(ForcedRecoveryCheckpoint {
-            snapshot: Some(selected.clone()),
-            reset_cause,
-        })
-    }
-
     #[cfg(test)]
     pub(crate) fn ownership_handoff_entity_is_frozen(&self, entity: &DomainNodeRef) -> bool {
         self.inner
@@ -1321,7 +949,7 @@ impl Runtime {
         domain: &DomainName,
         node: &ExecutionNode,
         unit: nervix_models::Unit,
-        checkpoints: &[(RuntimeStatePlacement, PersistedRuntimeStateEntry)],
+        branch_lifecycle: Option<&PersistedRuntimeStateEntry>,
     ) -> OwnershipHandoffResult<HashSet<RuntimeStatePlacement>> {
         let unplaceable = || OwnershipHandoffError::StatePlacement {
             kind: node.kind(),
@@ -1361,16 +989,13 @@ impl Runtime {
                 None,
             )
             .change_context_lazy(unplaceable)?;
-        let snapshot = checkpoints
-            .iter()
-            .find_map(|(placement, snapshot)| (placement == &branch_lru).then_some(snapshot))
-            .ok_or_else(|| {
-                OwnershipHandoffError::checkpoint(format!(
-                    "final branch lifecycle checkpoint is missing for {} '{}'",
-                    node.kind().as_str(),
-                    node.identifier.as_str()
-                ))
-            })?;
+        let snapshot = branch_lifecycle.ok_or_else(|| {
+            OwnershipHandoffError::checkpoint(format!(
+                "final branch lifecycle checkpoint is missing for {} '{}'",
+                node.kind().as_str(),
+                node.identifier.as_str()
+            ))
+        })?;
         expected.insert(branch_lru);
         let state_kind = match node.kind() {
             ModelKind::Inferencer if node.inferencer_model.is_some() => {
@@ -1689,7 +1314,10 @@ impl Runtime {
             store.activate_handoff_preparation(&transition, &prepared.checkpoints)?;
         }
         self.remove_runtime_state_for_unit(&key);
-        for (placement, snapshot) in &prepared.checkpoints {
+        // The activation selected every copy as this node's checkpoint of its placement. What
+        // follows records which ones a transfer left, so the unit starting here reads each once
+        // under a charge of its exact length; no payload is held in memory meanwhile.
+        for (placement, copy) in &prepared.checkpoints {
             if instantiate_now {
                 self.inner.prepared_runtime_state_snapshots.insert(
                     placement.clone(),
@@ -1698,19 +1326,22 @@ impl Runtime {
                             coordination: prepared.coordination.clone(),
                             operation_id: prepared.operation_id.clone(),
                         },
-                        snapshot: snapshot.clone(),
+                        copy: copy.metadata(),
                     },
                 );
             } else if placement.state.kind() == RuntimeStateKind::BranchLru {
-                self.replicated_branch_lifecycle(placement)
-                    .publish(snapshot.clone());
+                // A lifecycle is decoded into the branches it names, so this node holds it.
+                if let Some(snapshot) = self.stored_runtime_state_snapshot(placement)? {
+                    self.replicated_branch_lifecycle(placement)
+                        .publish(snapshot);
+                }
             } else if let Some(entity) = placement.branch_lifecycle() {
                 self.replicated_branch_lifecycle(&entity)
-                    .hold_passive_checkpoint(placement, snapshot.clone());
+                    .hold_passive_checkpoint(placement, copy.lsm());
             } else {
                 self.inner
                     .passive_runtime_state_snapshots
-                    .insert(placement.clone(), snapshot.clone());
+                    .insert(placement.clone(), copy.metadata());
             }
         }
         let remove = self
@@ -1828,11 +1459,8 @@ impl Runtime {
                     prepared
                         .checkpoints
                         .iter()
-                        .map(|(placement, snapshot)| {
-                            (
-                                placement.clone().published_in(generations),
-                                snapshot.clone(),
-                            )
+                        .map(|(placement, copy)| {
+                            (placement.clone().published_in(generations), copy.metadata())
                         })
                         .collect()
                 }
@@ -1851,25 +1479,30 @@ impl Runtime {
             }
         };
         self.remove_runtime_state_for_unit(&key);
-        for (placement, snapshot) in &checkpoints {
+        // The activation selected every recovered copy as this node's checkpoint of the
+        // placement it is published under; what follows records them for the unit starting here.
+        for (placement, copy) in &checkpoints {
             if instantiate_now {
                 self.inner.prepared_runtime_state_snapshots.insert(
                     placement.clone(),
                     PreparedRuntimeStateSnapshot {
                         preparation: RuntimeStatePreparationIdentity::ForcedRecovery,
-                        snapshot: snapshot.clone(),
+                        copy: *copy,
                     },
                 );
             } else if placement.state.kind() == RuntimeStateKind::BranchLru {
-                self.replicated_branch_lifecycle(placement)
-                    .publish(snapshot.clone());
+                // A lifecycle is decoded into the branches it names, so this node holds it.
+                if let Some(snapshot) = self.stored_runtime_state_snapshot(placement)? {
+                    self.replicated_branch_lifecycle(placement)
+                        .publish(snapshot);
+                }
             } else if let Some(entity) = placement.branch_lifecycle() {
                 self.replicated_branch_lifecycle(&entity)
-                    .hold_passive_checkpoint(placement, snapshot.clone());
+                    .hold_passive_checkpoint(placement, copy.lsm);
             } else {
                 self.inner
                     .passive_runtime_state_snapshots
-                    .insert(placement.clone(), snapshot.clone());
+                    .insert(placement.clone(), *copy);
             }
         }
         self.inner
@@ -2058,6 +1691,9 @@ impl Runtime {
         self.inner
             .passive_runtime_state_snapshots
             .retain(|placement, _| !matches_entity(placement));
+        self.inner
+            .projected_ingestor_unit_copies
+            .retain(|slice, _| !slice.is_of(unit));
     }
 
     #[cfg_attr(
@@ -2067,16 +1703,19 @@ impl Runtime {
             reason = "state installation consumes its one prepared checkpoint"
         )
     )]
-    pub(super) fn take_prepared_runtime_state_snapshot(
+    pub(super) fn take_prepared_runtime_state_copy(
         &self,
         placement: &RuntimeStatePlacement,
-    ) -> Option<PersistedRuntimeStateEntry> {
+    ) -> Option<CheckpointMetadata> {
         self.inner
             .prepared_runtime_state_snapshots
             .remove(placement)
-            .map(|(_, prepared)| prepared.snapshot)
+            .map(|(_, prepared)| prepared.copy)
     }
 
+    /// Whether a transfer left this node the copy of `placement` it now selects, for the unit
+    /// starting here to resume from once. Taking it consumes the record; the copy stays in the
+    /// store.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2084,23 +1723,171 @@ impl Runtime {
             reason = "state installation consumes its one transferred checkpoint"
         )
     )]
-    fn take_transferred_runtime_state_snapshot(
-        &self,
-        placement: &RuntimeStatePlacement,
-    ) -> Option<PersistedRuntimeStateEntry> {
-        if let Some(snapshot) = self.take_prepared_runtime_state_snapshot(placement) {
-            return Some(snapshot);
+    fn take_transferred_runtime_state_copy(&self, placement: &RuntimeStatePlacement) -> bool {
+        if self.take_prepared_runtime_state_copy(placement).is_some() {
+            return true;
         }
         if let Some(entity) = placement.branch_lifecycle()
             && let Some(lifecycle) = self.branch_lifecycle(&entity)
-            && let Some(snapshot) = lifecycle.take_passive_checkpoint(placement)
+            && lifecycle.take_passive_checkpoint(placement).is_some()
         {
-            return Some(snapshot);
+            return true;
         }
-        if let Some((_, snapshot)) = self.inner.passive_runtime_state_snapshots.remove(placement) {
-            return Some(snapshot);
+        self.inner
+            .passive_runtime_state_snapshots
+            .remove(placement)
+            .is_some()
+    }
+
+    /// The copy a transfer left for `placement`, read whole from this node's store for a unit that
+    /// decodes it from one buffer, or `None` when no transfer left one. A unit that can wait reads
+    /// it with [`Self::read_transferred_copy`] instead.
+    fn take_transferred_runtime_state_snapshot(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Result<Option<PersistedRuntimeStateEntry>, Report<RuntimePersistenceError>> {
+        if !self.take_transferred_runtime_state_copy(placement) {
+            return Ok(None);
         }
-        None
+        self.stored_runtime_state_snapshot(placement)
+    }
+
+    /// The copy a transfer left for `placement`, consumed once: `resumed`, when the unit starting
+    /// here read it with [`Self::read_transferred_copy`], or otherwise read whole from the store.
+    fn take_transferred_runtime_state(
+        &self,
+        placement: &RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> Result<Option<PersistedRuntimeStateEntry>, Report<RuntimePersistenceError>> {
+        let Some(entry) = resumed else {
+            return self.take_transferred_runtime_state_snapshot(placement);
+        };
+        // The record of the transfer goes with the copy the unit read for it.
+        self.take_transferred_runtime_state_copy(placement);
+        Ok(Some(entry))
+    }
+
+    /// Whether a transfer left this node the copy of `placement` it selects, for the unit starting
+    /// here to resume from once. Asking consumes nothing.
+    fn holds_transferred_copy(&self, placement: &RuntimeStatePlacement) -> bool {
+        if self
+            .inner
+            .prepared_runtime_state_snapshots
+            .contains_key(placement)
+            || self
+                .inner
+                .passive_runtime_state_snapshots
+                .contains_key(placement)
+        {
+            return true;
+        }
+        let Some(entity) = placement.branch_lifecycle() else {
+            return false;
+        };
+        let Some(lifecycle) = self.branch_lifecycle(&entity) else {
+            return false;
+        };
+        lifecycle.passive_checkpoint(placement).is_some()
+    }
+
+    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
+    /// starting here under one `restore_metadata` charge of its exact length, which the caller
+    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
+    /// the class, and covers exactly the copy read: when another copy replaced the one described
+    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
+    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    pub(in crate::runtime) async fn read_transferred_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
+        if !self.holds_transferred_copy(placement) {
+            return Ok(None);
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(None);
+        };
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(described) = store.selected_copy(placement)? else {
+                return Ok(None);
+            };
+            let length = described.metadata.length;
+            // The described copy's database view is given back before the charge waits.
+            drop(described);
+            let charge = self
+                .inner
+                .executor
+                .reserve(MemoryClass::RestoreMetadata, length.max(1))
+                .await
+                .change_context(RuntimePersistenceError::StorageAdmission)?;
+            let Some(selected) = store.selected_copy(placement)? else {
+                return Ok(None);
+            };
+            if selected.metadata.length == length {
+                let (entry, charge) = store.read_selected_copy(selected, charge).await?;
+                return Ok(Some(ResumedCopy { entry, charge }));
+            }
+        }
+    }
+
+    /// Refuse to prepare `length` bytes of `placement` for this node to take over when its whole
+    /// `restore_metadata` pool is smaller: the unit decodes its copy whole when it starts here, so
+    /// it could never run. The refusal names this node and both sizes and comes before the move
+    /// commits. A materialized relay restores from its sealed pieces and needs no such room.
+    pub(super) fn refuse_unrestorable_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        length: u64,
+    ) -> OwnershipHandoffResult<()> {
+        if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
+            return Ok(());
+        }
+        let capacity = self
+            .inner
+            .executor
+            .snapshot()
+            .restore_metadata_memory
+            .capacity_bytes;
+        if length <= capacity {
+            return Ok(());
+        }
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return Err(OwnershipHandoffError::participant(
+                "local node identity is unavailable",
+            ));
+        };
+        let node = dispatcher.local_node_id().clone();
+        Err(Report::new(OwnershipHandoffError::Unrestorable {
+            placement: placement.to_string(),
+            node,
+            length,
+            capacity,
+        }))
+    }
+
+    /// Read all of `copy`, a copy of `placement` this node's store holds, into one buffer under
+    /// one `restore_metadata` charge of its exact length, waiting for room while holding nothing
+    /// of the class.
+    pub(super) async fn read_prepared_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+    ) -> error_stack::Result<
+        (PersistedRuntimeStateEntry, nervix_execution::Reservation),
+        RuntimePersistenceError,
+    > {
+        let store = self
+            .inner
+            .state_store
+            .as_ref()
+            .ok_or_else(|| Report::new(RuntimePersistenceError::MissingHandoffPreparation))?;
+        let charge = self
+            .inner
+            .executor
+            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        store.read_held_copy(placement, copy, charge).await
     }
 
     pub(super) fn stored_runtime_state_snapshot(
@@ -2180,7 +1967,7 @@ impl Runtime {
         &self,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
         let state = match self.inner.state_replication_routing.resolve(placement) {
             Some(route) => route.state(),
             None => None,
@@ -2195,7 +1982,13 @@ impl Runtime {
         .await
     }
 
-    /// Complete the request through the exact handle selected at admission.
+    /// Complete the request through the exact handle selected at admission: with the newest
+    /// checkpoint after `after_lsm` that this node holds, read from where it is already held.
+    ///
+    /// A guest save is the save the WASM state holds, which is on stable storage before it is
+    /// published. Every other kind is answered from this node's store: when the live state the
+    /// handle publishes is newer than what the store holds, that revision is stored first, so no
+    /// revision is offered to another node before it is stored.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2207,70 +2000,115 @@ impl Runtime {
         &self,
         request: StateReplicationRequest,
         after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
         let placement = &request.placement;
         let capture = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
-        let state = request.state;
-        if let Some(state) = state {
-            match state.as_ref() {
-                ReplicatedState::Deduplicator(state) => {
-                    return state.snapshot_after(after_lsm).change_context_lazy(capture);
-                }
-                ReplicatedState::KafkaOffset(state) => {
-                    let snapshot = ReplicatedKafkaOffsetState::read(state)
-                        .latest_snapshot()
-                        .change_context_lazy(capture)?;
-                    return Ok(snapshot.after(after_lsm));
-                }
-                ReplicatedState::Inferencer(state) => {
-                    return state
-                        .snapshot_after(after_lsm, &self.inner.executor)
-                        .await
-                        .change_context_lazy(capture);
-                }
-                ReplicatedState::WindowProcessor(state) => {
-                    return state
-                        .snapshot_after(after_lsm, &self.inner.executor)
-                        .await
-                        .change_context_lazy(capture);
-                }
-                ReplicatedState::WasmProcessor(state) => {
-                    return Ok(state.snapshot_after(after_lsm));
-                }
-                ReplicatedState::BranchAggregated(state) => {
-                    let snapshot = nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "the explicit state-snapshot response captures one retained metrics \
-                         placement revision outside record execution",
-                        state.latest_snapshot(&self.inner.metrics)
-                    )
-                    .change_context_lazy(capture)?;
-                    return Ok(snapshot.after(after_lsm));
-                }
-                ReplicatedState::BranchLru(lifecycle) => {
-                    if let Some(held) = lifecycle.latest() {
-                        if !held.snapshot().is_after(after_lsm) {
-                            return Ok(None);
-                        }
-                        return Ok(Some(held.snapshot().clone()));
-                    }
-                }
-                // Materialized state travels as a sealed stream.
-                ReplicatedState::MaterializedRelay(_) => {}
-            }
+        if let Some(state) = request.state.as_ref()
+            && let ReplicatedState::WasmProcessor(state) = state.as_ref()
+        {
+            return Ok(state
+                .published_save_after(after_lsm)
+                .map(CheckpointSource::saved));
         }
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
-        let stored = store
-            .latest_snapshot(placement)
+        // A placement with live state is answered with that state's revision only, never with
+        // another revision the store happens to hold; the revision is stored first when the store
+        // does not hold it yet.
+        if let Some(state) = request.state.as_ref()
+            && !matches!(state.as_ref(), ReplicatedState::MaterializedRelay(_))
+        {
+            let Some(live) = self
+                .live_state_snapshot(placement, state, after_lsm)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let lsm = live.lsm;
+            if store
+                .latest_revision(placement)
+                .change_context_lazy(capture)?
+                != Some(lsm)
+            {
+                store
+                    .persist_latest_snapshot(placement, lsm, &live.payload)
+                    .change_context_lazy(capture)?;
+            }
+            drop(live);
+            // Only the revision the live state holds answers the request.
+            let selected = store
+                .selected_copy(placement)
+                .change_context_lazy(capture)?;
+            return match selected {
+                Some(copy) if copy.metadata.lsm == lsm => Ok(Some(CheckpointSource::stored(copy))),
+                _ => Ok(None),
+            };
+        }
+        let selected = store
+            .selected_copy(placement)
             .change_context_lazy(capture)?;
-        let Some(stored) = stored else {
+        let Some(copy) = selected else {
             return Ok(None);
         };
-        Ok(stored.after(after_lsm))
+        if let Some(after) = after_lsm
+            && copy.metadata.lsm <= after
+        {
+            return Ok(None);
+        }
+        Ok(Some(CheckpointSource::stored(copy)))
+    }
+
+    /// What the live state `state` publishes for `placement` when its revision is after
+    /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
+    /// stream and guest saves are already held, so neither has one.
+    async fn live_state_snapshot(
+        &self,
+        placement: &RuntimeStatePlacement,
+        state: &ReplicatedState,
+        after_lsm: Option<u64>,
+    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+        let capture = || StateReplicationError::Capture {
+            placement: placement.clone(),
+        };
+        match state {
+            ReplicatedState::Deduplicator(state) => {
+                state.snapshot_after(after_lsm).change_context_lazy(capture)
+            }
+            ReplicatedState::KafkaOffset(state) => {
+                let snapshot = ReplicatedKafkaOffsetState::read(state)
+                    .latest_snapshot()
+                    .change_context_lazy(capture)?;
+                Ok(snapshot.after(after_lsm))
+            }
+            ReplicatedState::Inferencer(state) => state
+                .snapshot_after(after_lsm, &self.inner.executor)
+                .await
+                .change_context_lazy(capture),
+            ReplicatedState::WindowProcessor(state) => state
+                .snapshot_after(after_lsm, &self.inner.executor)
+                .await
+                .change_context_lazy(capture),
+            ReplicatedState::BranchAggregated(state) => {
+                let snapshot = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "the explicit state-snapshot response captures one retained metrics placement \
+                     revision outside record execution",
+                    state.latest_snapshot(&self.inner.metrics)
+                )
+                .change_context_lazy(capture)?;
+                Ok(snapshot.after(after_lsm))
+            }
+            ReplicatedState::BranchLru(lifecycle) => {
+                let Some(held) = lifecycle.latest() else {
+                    return Ok(None);
+                };
+                Ok(held.snapshot().clone().after(after_lsm))
+            }
+            ReplicatedState::WasmProcessor(_) | ReplicatedState::MaterializedRelay(_) => Ok(None),
+        }
     }
 
     #[cfg_attr(
@@ -2359,7 +2197,61 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
         ceiling: Option<nervix_interconnect::ExchangeDeadline>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
+        let Some(descriptor) = self
+            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.receive_state_checkpoint(
+            target_node_id,
+            placement,
+            &descriptor,
+            nervix_interconnect::StateCheckpointRead::Published,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// [`Self::request_state_sync_with_deadline`] for a node that decodes the checkpoint at once,
+    /// receiving it into one buffer charged to its exact length.
+    pub(super) async fn request_state_snapshot_with_deadline(
+        &self,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
+        ceiling: Option<nervix_interconnect::ExchangeDeadline>,
+    ) -> error_stack::Result<
+        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
+        StateReplicationError,
+    > {
+        let Some(descriptor) = self
+            .request_state_description_with_deadline(target_node_id, placement, after_lsm, ceiling)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.fetch_state_checkpoint_charged(
+            &self.inner.executor,
+            target_node_id,
+            placement,
+            &descriptor,
+            nervix_interconnect::StateCheckpointRead::Published,
+        )
+        .await
+        .map(Some)
+    }
+
+    /// The description of the newest checkpoint of `placement` after `after_lsm` that
+    /// `target_node_id` holds, or `None` when it holds none.
+    pub(super) async fn request_state_description_with_deadline(
+        &self,
+        target_node_id: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
+        ceiling: Option<nervix_interconnect::ExchangeDeadline>,
+    ) -> error_stack::Result<Option<StateSnapshotEnvelope>, StateReplicationError> {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return Err(Report::new(StateReplicationError::DispatcherUnavailable {
                 target: target_node_id.clone(),
@@ -2382,25 +2274,13 @@ impl Runtime {
             target: target_node_id.clone(),
             placement: placement.clone(),
         })?;
-        let snapshot = response.result.map_err(|failure| {
+        response.result.map_err(|failure| {
             Report::new(StateReplicationError::RemoteFailure {
                 target: target_node_id.clone(),
                 placement: placement.clone(),
                 failure,
             })
-        })?;
-        match snapshot {
-            Some(snapshot) => self
-                .fetch_state_checkpoint(
-                    target_node_id,
-                    placement,
-                    &snapshot,
-                    nervix_interconnect::StateCheckpointRead::Published,
-                )
-                .await
-                .map(Some),
-            None => Ok(None),
-        }
+        })
     }
 
     pub(in crate::runtime) async fn persist_kafka_offset_snapshot(
@@ -2524,6 +2404,9 @@ impl Runtime {
         Ok(())
     }
 
+    /// The deduplicator state of `placement`, as [`Self::resumed_deduplicator_state`] builds it
+    /// when no copy was read for its unit, for tests and benchmarks.
+    #[cfg(any(test, feature = "benchmarks"))]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2536,7 +2419,26 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedDeduplicatorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
+        self.resumed_deduplicator_state(placement, None)
+    }
+
+    /// The deduplicator state of `placement` on this node: from `resumed`, the copy a transfer left
+    /// that the unit starting here read with [`Self::read_transferred_copy`], or else from a copy a
+    /// transfer left, the state this node already holds, or what its store holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "this operation installs, snapshots or retires retained execution state at \
+                      an explicit lifetime boundary"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_deduplicator_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedDeduplicatorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
         if transferred.is_none()
             && let Some(existing) = self.inner.replicated_deduplicator_states.get(&placement)
         {
@@ -2569,7 +2471,7 @@ impl Runtime {
         local_node: Option<&ClusterNodeName>,
     ) -> error_stack::Result<KafkaOffsetStateAssignment, RuntimePersistenceError> {
         let roles = StateReplicationRoles::new(primary_node, replica_nodes, required_replica_acks);
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
+        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
         let state = if transferred.is_none()
             && let Some(existing) = self.inner.replicated_kafka_offset_states.get(&placement)
         {
@@ -2624,55 +2526,63 @@ impl Runtime {
         placement: &RuntimeStatePlacement,
         schema: &StdArc<arrow_schema::Schema>,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let source = match self.take_transferred_runtime_state_snapshot(placement) {
-            // The opening takes the container's state-read share before it charges the container
-            // to the bulk class, and it waits for both.
-            Some(snapshot) => {
-                self.inner
-                    .restored_materialized_stream_states
-                    .remove(placement);
-                RelayContainerSource::Transferred(snapshot.payload)
+        // A copy a transfer left is already this node's selected checkpoint, so it is read from
+        // the store in bounded pieces like any other, and it replaces whatever the placement
+        // prepared earlier.
+        if self.take_transferred_runtime_state_copy(placement) {
+            self.inner
+                .restored_materialized_stream_states
+                .remove(placement);
+        } else {
+            let prepared = &self.inner.restored_materialized_stream_states;
+            let installed = &self.inner.replicated_materialized_stream_states;
+            if prepared.contains_key(placement) || installed.contains_key(placement) {
+                return Ok(());
             }
-            None => {
-                let prepared = &self.inner.restored_materialized_stream_states;
-                let installed = &self.inner.replicated_materialized_stream_states;
-                if prepared.contains_key(placement) || installed.contains_key(placement) {
-                    return Ok(());
-                }
-                let Some(store) = self.inner.state_store.as_ref() else {
-                    return Ok(());
-                };
-                let store = store.clone();
-                let placement = placement.clone();
-                let charge = self
-                    .inner
-                    .executor
-                    .reserve(
-                        nervix_execution::MemoryClass::Bulk,
-                        crate::runtime::RESTORE_STATE_WORKING_BYTES,
-                    )
-                    .await
-                    .change_context(RuntimePersistenceError::StorageAdmission)?;
-                let reader = self
-                    .inner
-                    .executor
-                    .run_blocking(charge, move |_charge, cancellation| {
-                        cancellation
-                            .check()
-                            .change_context(RuntimePersistenceError::Cancelled)?;
-                        store.checkpoint_reader(&placement)
-                    })
-                    .await
-                    .change_context(RuntimePersistenceError::StorageExecution)??;
-                let Some(reader) = reader else {
-                    return Ok(());
-                };
-                RelayContainerSource::Sealed(SealedSource::stored(
-                    self.inner.executor.clone(),
-                    reader,
-                ))
-            }
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(());
         };
+        let store = store.clone();
+        let opening = placement.clone();
+        let charge = self
+            .inner
+            .executor
+            .reserve(
+                nervix_execution::MemoryClass::Bulk,
+                crate::runtime::RESTORE_STATE_WORKING_BYTES,
+            )
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        let reader = self
+            .inner
+            .executor
+            .run_blocking(charge, move |_charge, cancellation| {
+                cancellation
+                    .check()
+                    .change_context(RuntimePersistenceError::Cancelled)?;
+                store.checkpoint_reader(&opening)
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        let Some(reader) = reader else {
+            return Ok(());
+        };
+        let source =
+            RelayContainerSource::Sealed(SealedSource::stored(self.inner.executor.clone(), reader));
+        self.install_materialized_stream_restore(placement, schema, source)
+            .await
+    }
+
+    /// Opens `source`, the sealed rows of `placement`, and keeps the state built from them until
+    /// the unit's relay publishes it. The opening takes the container's state-read share before it
+    /// charges any section it reads to the bulk class, and it waits for both.
+    pub(in crate::runtime) async fn install_materialized_stream_restore(
+        &self,
+        placement: &RuntimeStatePlacement,
+        schema: &StdArc<arrow_schema::Schema>,
+        source: RelayContainerSource<'_>,
+    ) -> error_stack::Result<(), RuntimePersistenceError> {
         let opened =
             RestoredMaterializedSnapshot::open_relay(&self.inner.executor, schema, source).await;
         let restored = match opened {
@@ -2770,8 +2680,10 @@ impl Runtime {
         plan: &crate::registry::InferencerStatePlan,
         executor: &Executor,
     ) -> error_stack::Result<Arc<ReplicatedInferencerState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
-        if transferred.is_none()
+        // A copy a transfer left is this node's selected checkpoint, read below under the
+        // inferencer's own bounded charge.
+        let transferred = self.take_transferred_runtime_state_copy(&placement);
+        if !transferred
             && let Some(route) = self.inner.state_replication_routing.resolve(&placement)
             && let Some(existing) = route.state()
             && let ReplicatedState::Inferencer(state) = existing.as_ref()
@@ -2784,16 +2696,10 @@ impl Runtime {
         let working_bytes = crate::inferencer_state_snapshot::working_bytes(limit)
             .change_context(RuntimePersistenceError::StorageAdmission)?;
         let initial = match &self.inner.state_store {
-            None => match transferred {
-                None => None,
-                Some(snapshot) => {
-                    let charge = executor
-                        .reserve(nervix_execution::MemoryClass::Bulk, working_bytes)
-                        .await
-                        .change_context(RuntimePersistenceError::StorageAdmission)?;
-                    Some((snapshot, charge))
-                }
-            },
+            None => {
+                let _ = working_bytes;
+                None
+            }
             Some(store) => {
                 let store = store.clone();
                 let placement = placement.clone();
@@ -2811,7 +2717,7 @@ impl Runtime {
                             .change_context(RuntimePersistenceError::Cancelled)?;
                         Ok::<_, Report<RuntimePersistenceError>>(
                             store
-                                .select_latest_snapshot(&placement, transferred, limit)?
+                                .select_latest_snapshot(&placement, limit)?
                                 .map(|snapshot| (snapshot, charge)),
                         )
                     })
@@ -2832,6 +2738,9 @@ impl Runtime {
         Ok(state)
     }
 
+    /// The window processor state of `placement`, as [`Self::resumed_window_processor_state`]
+    /// builds it when no copy was read for its unit, for tests.
+    #[cfg(test)]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2844,7 +2753,26 @@ impl Runtime {
         &self,
         placement: RuntimeStatePlacement,
     ) -> error_stack::Result<Arc<ReplicatedWindowProcessorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
+        self.resumed_window_processor_state(placement, None)
+    }
+
+    /// The window processor state of `placement` on this node: from `resumed`, the copy a transfer
+    /// left that the unit starting here read with [`Self::read_transferred_copy`], or else from a
+    /// copy a transfer left, the state this node already holds, or what its store holds.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "this operation installs, snapshots or retires retained execution state at \
+                      an explicit lifetime boundary"
+        )
+    )]
+    pub(in crate::runtime) fn resumed_window_processor_state(
+        &self,
+        placement: RuntimeStatePlacement,
+        resumed: Option<PersistedRuntimeStateEntry>,
+    ) -> error_stack::Result<Arc<ReplicatedWindowProcessorState>, RuntimePersistenceError> {
+        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
         if transferred.is_none()
             && let Some(existing) = self
                 .inner
@@ -2876,7 +2804,7 @@ impl Runtime {
         placement: RuntimeStatePlacement,
         primary_node: Option<ClusterNodeName>,
     ) -> error_stack::Result<Arc<ReplicatedBranchAggregatedState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state_snapshot(&placement);
+        let transferred = self.take_transferred_runtime_state_snapshot(&placement)?;
         if transferred.is_none()
             && let Some(existing) = self
                 .inner

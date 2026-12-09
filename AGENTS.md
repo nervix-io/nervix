@@ -149,6 +149,15 @@ ownership. State the target contract and name any contradiction and the layer it
   batches, payload attempts, handoff state, ACK guards, ACK tokens and ACK maps are in-memory
   hot-path state, never persisted. Selected execution state may use node-owned snapshot or
   replication mechanisms.
+- Execution state that a node snapshots, replicates or moves never lives only in memory: a node
+  stores a revision before it offers it to another node, and every copy it keeps for another node
+  (a replica's checkpoint, a prepared handoff or forced recovery, a Kafka start offer or seed, an
+  ingestor layout's projected checkpoint) lives in its state store. A copy crosses the interconnect
+  as a stream of bulk chunks, read from the store or from a save the sender already holds and
+  written to the receiver's store as each chunk arrives, so no side reserves memory for the whole
+  copy; only a node that decodes a copy, to run its unit or to project or apply it, reserves the
+  copy's exact size, once, before it reads the copy. [Cluster
+  Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.
 - A change that passed validation commits, and nothing after the commit fails it on a node:
@@ -1075,7 +1084,9 @@ apply throughout the transition.
 - A driver's or server's implicit creation of an entity as part of its own semantics is that
   system's decision, as when a Kafka or Pulsar broker creates a topic a producer opens or MongoDB
   creates a collection on the first insert into it. Nervix never overrides it with a forced setting
-  or with a check that refuses the entity.
+  or with a check that refuses the entity, unless the statement itself declares that the entity
+  must already exist, as a Pulsar `SUBSCRIPTION … PROVISIONED` does: its connector then checks the
+  entity without creating it, and a missing one is a misconfiguration.
 - An entity the external system does not create is provisioned by test setup, deployment policy or
   operator action. A connector looks it up where a read-only lookup exists, and a missing one
   surfaces by kind and name as an initialization or publish error in the misconfiguration class.

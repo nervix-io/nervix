@@ -555,16 +555,15 @@ budget. Its row metadata and the decoded columns it retains through installation
 State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
 share gives everything back and reads the container again within the share it needed, so it never
 waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
-bulk charge, taken while the load holds nothing else of the bulk class. A transferred container is
-already in memory. Its opener reads the header and section lengths in place and takes one State
-Read share for the row metadata, the decoded columns and an upper bound on the decoded branch
-keys. The opener then charges the container and its decoding scratch together to the bulk class.
-After decoding the identities, the opener charges the branch keys by what they keep and returns
-the unused State Read share when the snapshot is open. Work that holds State Read and waits for the
-bulk class therefore never waits for a transferred open that is still waiting for State Read. A
-pinned database reader retains one snapshot and one stored chunk through all section reads. Replica
-installation checks monotonic revision under the existing exclusive assignment barrier before
-replacing any entry.
+bulk charge, taken while the load holds nothing else of the bulk class. A container another node
+transferred is written to disk as it arrives, and its load reads it from there like any stored
+container. A load's first share is an estimate from the container's size, or, for a container
+already in memory, a bound from its section lengths. Each group's branch keys are charged by what
+they keep once decoded, and the load returns the unused part of its share when the snapshot is
+open. A load holds no bulk memory while it waits for State Read, so work that holds State Read and
+waits for the bulk class never waits for it. A pinned database reader retains one snapshot and one
+stored chunk through all section reads. Replica installation checks monotonic revision under the
+existing exclusive assignment barrier before replacing any entry.
 
 The interconnect's outer and nested rkyv receive decoders acquire overlapping memory only through
 immediate admission. A queued reservation that needs the retained input therefore cannot form a
@@ -1048,11 +1047,12 @@ room in a route's entry point, for an error relay while one of its routes' error
 required materialized state, and every one of those waits ends at the drop. A step that waits resolves none
 of the batch's acknowledgement shares before it ends, and a hand-over to an entry point reserves its
 place before it sends the batch, so the drop finds exactly what the batch still holds and releases
-it as done. It counts each message once while the batch is whole, and each route's share of a
-message once after the batch was split among its routes, as the route buffers count it. A drop that
-comes while the task still waits for its domain's routing releases what the task's relay delivered
-to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
-stream.
+it as done. The report counts each input message once if the drop releases any of its copies. This
+includes a message one route has handed on while another still holds its copy. With several routes,
+each route keeps the input positions until it hands the batch on and accounts for them in the node's
+held memory. A drop that comes while the task still waits for its domain's routing releases what the
+task's relay delivered to it. A stop and a force flush still wait for the batch in hand, which they
+order behind in the data stream.
 
 A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
 commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
@@ -1552,13 +1552,15 @@ entity a node holds no state for wakes nothing and creates no state.
 A replica installs a branch checkpoint only while the branch lifecycle it holds names the branch.
 Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
 installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
-replica task retains, instead of copying and decoding the lifecycle each time. Holding a replica's
-copy of a branch checkpoint compares revisions and moves the newer payload into an immutable
-publication owned by the entity lifecycle. Lifecycle pruning visits only that entity's passive
-copies without acquiring a registry shard. Catch-up steps and installation read the assignment
-slot the lifecycle retains. Cold assignment cleanup also discards superseded passive generations,
-while an already borrowed checkpoint can finish. Cold promotion consumes the passive copy;
-non-branch handoff snapshots remain in a cold recovery registry.
+replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
+a branch checkpoint lives in its state store, written there chunk by chunk as it arrives; holding
+it records only the newer revision in an immutable publication owned by the entity lifecycle, and
+no payload stays in memory. Lifecycle pruning visits only that entity's passive revisions without
+acquiring a registry shard. Catch-up steps and installation read the assignment slot the lifecycle
+retains. Cold assignment cleanup also discards superseded passive revisions. Cold promotion
+consumes the passive revision and reads the copy from the store under one `restore_metadata`
+charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
+recovery registry the same way.
 
 ### Replica catch-up
 

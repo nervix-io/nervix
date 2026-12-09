@@ -563,7 +563,7 @@ Every node publishes its restore checkpoint maintenance after each sweep that co
 `nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
 value bytes, their key count and the allowance the node configured or derived from its database
 volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
+count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
 checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
 family of their own: their transfers appear in the interconnection series and their conversions in
 the `bulk` and `restore_metadata` memory classes. [Backup And

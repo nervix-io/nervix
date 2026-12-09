@@ -96,7 +96,12 @@ fn forced_recovery_refuses_missing_or_stale_preparation_without_changing_state()
     store
         .persist_forced_recovery_preparation(
             &prepared_recovery,
-            &[(placement.clone(), stale_checkpoint)],
+            &[(
+                placement.clone(),
+                store
+                    .held_copy_of(&placement, &stale_checkpoint)
+                    .expect("the prepared copy should be written"),
+            )],
         )
         .expect("preparation should persist");
     let changed_incarnation = ForcedRuntimeStateRecoveryTransition {

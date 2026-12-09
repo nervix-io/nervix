@@ -1087,11 +1087,9 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
 | `--runtime-snapshot-staging-bytes` | smaller of 128GiB and temporary volume capacity | Concurrent temporary snapshot staging quota |
-| `--runtime-snapshot-bytes` | smaller of 64GiB, staging quota and temporary volume capacity | Largest snapshot staged by one transfer |
 | `--runtime-event-capacity` | 256 | Runtime events retained for a lagging observer |
 | `--runtime-wasm-recovery-capacity` | 32 | Guest-state recovery requests awaiting a decision |
 | `--runtime-immediate-flush-minimum` | 100us | Minimum timer interval for immediate branch flushes |
-| `--runtime-checkpoint-bytes` | 256MiB | Largest state checkpoint accepted by an in-memory transfer |
 | `--runtime-wasm-epoch-tick-interval` | 1ms | WASM epoch preemption quantum |
 | `--runtime-wasm-epoch-deadline-ticks` | 1 | WASM epoch ticks before an asynchronous yield |
 | `--runtime-wasm-guest-buffer-bytes` | 64MiB | Maximum guest invocation buffer |
@@ -1104,9 +1102,10 @@ confirmation recheck follows assignment changes between reports. The replication
 idle replica catch-up rounds.
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
-and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum, and a single
-snapshot cannot exceed the concurrent staging quota. Snapshot quotas must fit the volume holding
-the temporary directory, independently of the restore-staging quota on the database volume.
+and fit signed 64-bit accounting. Reconnect initial delay cannot exceed its maximum. A snapshot
+larger than the whole concurrent staging quota is refused at once, since it could never be staged.
+The snapshot staging quota must fit the volume holding the temporary directory, independently of
+the restore-staging quota on the database volume.
 Group size controls decoded grouping; sequential broker intake still requests exactly one message.
 A connector's declared intake capacity also applies when it is smaller than the configured group.
 Kafka partition watching follows `--control-plane-kafka-partition-watch-interval`, among the
@@ -1137,8 +1136,11 @@ selected thread yield.
 
 Framing, packed identity bits, sequential single-slot handoffs, accounting granules and persisted
 segment sizes remain fixed contracts, with their owning code and format chapters declaring why.
-A sleep-forever sentinel is not a maintenance cadence. The checkpoint transfer capacity remains
-independent of the guest buffer because non-guest state uses the same transfer owner.
+A sleep-forever sentinel is not a maintenance cadence. No setting bounds the size of a state
+checkpoint copy: a copy travels between nodes in `bulk_chunk_bytes` chunks, which each side reads
+from or writes to its state store one at a time, and only a node that decodes a copy reserves its
+exact size, once, from its `restore_metadata` pool (see [Cluster
+Interconnect](interconnect.md#membership-consensus-and-bulk-transfer)).
 
 ## The Startup Preflight
 
@@ -1164,10 +1166,9 @@ It refuses to start at the first check that fails, exiting with status `1` and
    lives on.
 4. It resolves its restore-staging quota against the total size of the volume that holds the
    database directory: `--restore-staging-max-bytes` when given, otherwise the smaller of 128 GiB
-   and that size, and requires the quota to fit that size. The two snapshot staging quotas
-   independently fit the measured temporary volume. Omitted snapshot staging is the smaller of
-   128 GiB and that volume's capacity; an omitted per-transfer bound is the smaller of 64 GiB,
-   the resolved staging quota and that capacity. Each quota is compared with the size on its own,
+   and that size, and requires the quota to fit that size. The snapshot staging quota fits the
+   measured temporary volume. Omitted snapshot staging is the smaller of 128 GiB and that
+   volume's capacity. Each quota is compared with the size on its own,
    and nothing the volume already holds is subtracted. Explicit values are refused when they do not
    fit, never reduced. The immutable node claim and runtime use these same resolved values.
 5. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)

@@ -348,7 +348,8 @@ Feature: Altering an ingestor or an emitter in place
       CREATE HTTP ENDPOINT altered_ingress ON altered_edge PATH '/alter-in-place';
       CREATE ZEROMQ CLIENT altered_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE HTTP ENDPOINT INGESTOR altered_ingestor
         FROM altered_ingress MODE NO ACK
