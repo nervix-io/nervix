@@ -1759,6 +1759,12 @@ Kafka keeps headers in the order the producer wrote them, including repeated nam
 match exactly, including letter case. [`read_header`](filter-map-functions.md#header-functions)
 returns the first value for a name, and `read_headers` returns all values for that name in order.
 
+A Kafka header name is read whole. Kafka allows a zero byte in a name, so `tenant` and a name
+made of `tenant`, a zero byte and `id` are two names, and
+`read_header(bytes_to_utf8(hex_decode('74656e616e74006964')))` reads only the second. Kafka does
+not check that a header name is UTF-8 text. A header whose name is not is skipped, since no
+`STRING` can name it, and the record and its other headers are read as usual.
+
 If a Kafka fetch fails while the ingestor is collecting a batch, Nervix first hands over the
 records it already read. The next read reports the Kafka error. `DESCRIBE INGESTOR` shows the reason
 and the ingestor's retry status.

@@ -5188,10 +5188,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/kafka/src/topic/__fuzz__/topic__ingestor__tests__bolero_written_kafka_headers_read_back_in_exact_order/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "kafka-record-headers"
-invariant = "Every bounded list of supported Kafka record header names and UTF-8 values reads back from the production writer and reader in exact order, preserving each repeated name, spelling, value and empty string."
+invariant = "Every bounded list of UTF-8 Kafka record header names, zero bytes included, and UTF-8 values reads back from the production writer and reader in exact order, preserving each whole name apart from its prefixes, each repeated name, spelling, value and empty string."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-kafka"
