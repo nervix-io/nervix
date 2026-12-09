@@ -436,3 +436,271 @@ Feature: Resource-backed lookups
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 0             |
+
+  Scenario Outline: A <format> lookup file is read value by value, so a value may span lines and a CBOR sequence loads
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "zip_codes_dir" with <format> file "zip_codes.<extension>" holding these values
+      """
+      {
+        "zip": "60601",
+        "city": "Chicago"
+      }
+      {"zip": "10001",
+       "city": "New York"}
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE RESOURCE zip_codes;
+      UPLOAD RESOURCE zip_codes VERSION '{{zip_codes_dir}}';
+      """
+    Then the last command output contains
+      """
+      uploaded resource version 1
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA zip_code_entry (
+        zip STRING,
+        city STRING
+      );
+
+      CREATE JAQ <format> CODEC zip_code_codec
+        TO SCHEMA zip_code_entry
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+
+      CREATE HASH MAP zip_codes_by_zip
+        KEY zip
+        FROM RESOURCE zip_codes VERSION 1
+        PATH 'zip_codes.<extension>'
+        DECODE USING zip_code_codec;
+
+      CREATE SCHEMA order_in (
+        tenant STRING,
+        order_id STRING,
+        zip STRING
+      );
+
+      CREATE SCHEMA order_out (
+        tenant STRING,
+        order_id STRING,
+        zip STRING,
+        city STRING OPTIONAL
+      );
+
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
+        tenant string,
+        order_id string,
+        zip string
+      );
+
+      CREATE WIRE JSON CODEC order_codec
+        FROM WIRE SCHEMA order_wire
+        TO SCHEMA order_in;
+
+      CREATE SCHEMA tenant_branch (
+        tenant STRING
+      );
+
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+
+      CREATE RELAY orders SCHEMA order_in PARAMETRIZED BY by_tenant;
+      CREATE RELAY enriched_orders SCHEMA order_out PARAMETRIZED BY by_tenant;
+
+      CREATE VHOST edge http-{{test_id}}.example.com;
+
+      CREATE HTTP ENDPOINT ingress
+        ON edge
+        PATH '/orders';
+
+      CREATE HTTP ENDPOINT INGESTOR order_intake
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING order_codec
+        TO orders
+          INHERIT ALL
+          PARAMETRIZED BY by_tenant
+          SET tenant = message.tenant
+          FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+
+      CREATE JUNCTION enrich_orders
+        FROM orders
+        PARAMETRIZED BY by_tenant
+        TO enriched_orders
+          INHERIT ALL
+          SET city = LOOKUP_HASH_MAP("zip_codes_by_zip", input.zip, "city")
+          FLUSH IMMEDIATE;
+
+      CREATE SUBSCRIPTION enriched_orders_subscription TO enriched_orders;
+
+      START;
+      """
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","order_id":"acme-1","zip":"60601"}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"globex","order_id":"globex-1","zip":"10001"}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"acme","order_id":"acme-2","zip":"10001"}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"globex","order_id":"globex-2","zip":"60601"}
+      """
+    Then within "10s" the relay subscription receives payloads
+      """
+      {"city":"Chicago","order_id":"acme-1","tenant":"acme","zip":"60601"}
+      {"city":"New York","order_id":"globex-1","tenant":"globex","zip":"10001"}
+      {"city":"New York","order_id":"acme-2","tenant":"acme","zip":"10001"}
+      {"city":"Chicago","order_id":"globex-2","tenant":"globex","zip":"60601"}
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE HASH MAP zip_codes_by_zip;
+      """
+    Then the last command output contains
+      """
+      entries: 2
+      """
+
+    Examples:
+      | cluster_size | format | extension |
+      | 1            | JSON   | json      |
+      | 3            | JSON   | json      |
+      | 1            | CBOR   | cbor      |
+      | 3            | CBOR   | cbor      |
+
+  Scenario Outline: A malformed value fails a lookup read value by value, naming the value and the line it starts on
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "zip_codes_dir" with JSON file "zip_codes.json" holding these values
+      """
+      {"zip": "60601", "city": "Chicago"}
+
+      {
+        "zip": "10001",
+        "city": "New York"
+      }
+      {
+        "zip": "60602",
+        "city":
+      }
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE zip_codes;
+      UPLOAD RESOURCE zip_codes VERSION '{{zip_codes_dir}}';
+      CREATE SCHEMA zip_code_entry ( zip STRING, city STRING );
+      CREATE JAQ JSON CODEC zip_code_codec
+        TO SCHEMA zip_code_entry
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      """
+    When these Plexus commands fail with "failed to load lookup 'zip_codes_by_zip': failed to decode lookup 'zip_codes_by_zip' value 2 starting on line 7"
+      """
+      CREATE HASH MAP zip_codes_by_zip
+        KEY zip
+        FROM RESOURCE zip_codes VERSION 1
+        PATH 'zip_codes.json'
+        DECODE USING zip_code_codec;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A line longer than the read buffer is counted while it is read and loads like any line
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "zip_codes_dir" with file "zip_codes.jsonl" holding these lines, "@PAD@" written as 256 KiB of padding
+      """
+      {"zip":"60601","city":"Chicago","note":"@PAD@"}
+      {"zip":"10001","city":"New York","note":"short"}
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE zip_codes;
+      UPLOAD RESOURCE zip_codes VERSION '{{zip_codes_dir}}';
+      CREATE SCHEMA zip_code_entry ( zip STRING, city STRING, note STRING );
+      CREATE WIRE JSON SCHEMA zip_code_entry_wire MODE STRICT (
+        zip string,
+        city string,
+        note string
+      );
+      CREATE WIRE JSON CODEC zip_code_entry_codec
+        FROM WIRE SCHEMA zip_code_entry_wire
+        TO SCHEMA zip_code_entry;
+      CREATE HASH MAP zip_codes_by_zip
+        KEY zip
+        FROM RESOURCE zip_codes VERSION 1
+        PATH 'zip_codes.jsonl'
+        DECODE USING zip_code_entry_codec;
+      """
+    When these Plexus commands are executed
+      """
+      DESCRIBE HASH MAP zip_codes_by_zip;
+      """
+    Then the last command output contains
+      """
+      entries: 2
+      """
+    When these Plexus commands are executed
+      """
+      LOOKUP zip_codes_by_zip KEY '10001';
+      """
+    Then the last command output contains
+      """
+      "city":"New York"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A lookup line its memory class could never hold is refused at once, naming the line
+    Given node-1 starts with execution-relay-memory-bytes = 1MiB
+    And node-2 starts with execution-relay-memory-bytes = 1MiB
+    And node-3 starts with execution-relay-memory-bytes = 1MiB
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has resource directory "zip_codes_dir" with file "zip_codes.jsonl" holding these lines, "@PAD@" written as 2048 KiB of padding
+      """
+      {"zip":"10001","city":"New York","note":"short"}
+      {"zip":"60601","city":"Chicago","note":"@PAD@"}
+      """
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE DOMAIN {{domain}};
+      CREATE RESOURCE zip_codes;
+      UPLOAD RESOURCE zip_codes VERSION '{{zip_codes_dir}}';
+      CREATE SCHEMA zip_code_entry ( zip STRING, city STRING, note STRING );
+      CREATE WIRE JSON SCHEMA zip_code_entry_wire MODE STRICT (
+        zip string,
+        city string,
+        note string
+      );
+      CREATE WIRE JSON CODEC zip_code_entry_codec
+        FROM WIRE SCHEMA zip_code_entry_wire
+        TO SCHEMA zip_code_entry;
+      """
+    When these Plexus commands fail with "failed to load lookup 'zip_codes_by_zip': lookup 'zip_codes_by_zip' line 2 is larger than its memory class can ever hold: an operation of"
+      """
+      CREATE HASH MAP zip_codes_by_zip
+        KEY zip
+        FROM RESOURCE zip_codes VERSION 1
+        PATH 'zip_codes.jsonl'
+        DECODE USING zip_code_entry_codec;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

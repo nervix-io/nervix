@@ -210,12 +210,8 @@ impl SessionServiceImpl {
             format!("parametrizer: {}", declaration.name.as_str()),
             format!("schema: {}", declaration.schema.as_str()),
             format!("ttl: {}", declaration.ttl),
+            format!("max branches: {}", declaration.max_branches),
         ];
-        if let Some(nervix_models::ParametrizerEviction::Lru { max_branches }) =
-            &declaration.eviction
-        {
-            lines.push(format!("max branches: {max_branches}"));
-        }
         if declaration.partitions.is_inherited() {
             lines.push(format!("partition declaration: {}", declaration.partitions));
             if let Some(layout) = domain_schedule.and_then(|schedule| {

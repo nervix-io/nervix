@@ -414,7 +414,8 @@ Feature: Plexus file formatting
       """
       create CLICKHOUSE TABLE EMITTER to_ch from notifications
         to clickhouse_client table 'my_table'
-        mode ack retry policy backoff 250ms max 30s values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
+        mode ack retry policy backoff 250ms max 30s on lost in flight resend
+        values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
         flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"

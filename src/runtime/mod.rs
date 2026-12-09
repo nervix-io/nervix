@@ -149,7 +149,6 @@ use nervix_wasm::{
 use ordered_float::OrderedFloat;
 use sorted_vec::SortedSet;
 use thiserror::Error;
-use tokio::io::AsyncBufReadExt;
 use tracing::{debug, error, info, trace, warn};
 use upon::Engine as TemplateEngine;
 
@@ -202,8 +201,8 @@ use crate::{
         ProtobufDescriptorPool, RuntimeProjectionComponent, RuntimeRecordBatch,
         RuntimeRecordBatchBuilder, RuntimeRecordMetadata, RuntimeRow, RuntimeSchemaError,
         RuntimeSchemaOperation, RuntimeValue, RuntimeValueColumn, RuntimeValueLocation,
-        RuntimeVmOperation, compile_codec_spec_with_protobuf, compile_schema, decode_with_codec,
-        parse_as_type_from_arrow, runtime_value_from_arrow_array,
+        RuntimeVmOperation, ValueLimit, compile_codec_spec_with_protobuf, compile_schema,
+        decode_with_codec, parse_as_type_from_arrow, runtime_value_from_arrow_array,
     },
     task_shutdown::JoinShutdown as _,
 };
@@ -248,6 +247,7 @@ mod emitter_publishing;
 mod emitter_record_writes;
 mod emitter_remote_consumers;
 mod emitter_retry;
+mod emitter_store_values;
 mod emitter_supervision;
 mod emitter_swap;
 mod emitter_task;
@@ -302,6 +302,7 @@ mod kafka_start;
 mod local_drain;
 mod local_save;
 mod lookup_hash_map;
+mod lookup_loading;
 mod lsm_sequence;
 mod materialized_partition_moves;
 mod materialized_read;
@@ -426,7 +427,7 @@ use branch_buffering::{
     RouteOutputError, RuntimeFlushPolicy, RuntimeInputCollectPolicy, RuntimeInputCollector,
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
-use branch_key::BranchScope;
+pub(crate) use branch_key::BranchScope;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
@@ -1111,6 +1112,7 @@ pub(crate) use relay_batch::{RelayMessage, RelayRecordBatch};
 pub(crate) use relay_channel::{RelayBroadcast, RelayReceiver as RelaySubscriptionReceiver};
 pub(crate) use relay_subscription::RelaySubscriptionDefinition;
 use relay_subscription::{RelaySubscriptionRefusal, RelaySubscriptions};
+pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};

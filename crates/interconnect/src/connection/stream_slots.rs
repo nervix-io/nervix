@@ -461,13 +461,7 @@ impl StreamSlotPartition {
             Self::Replication(quotas) => quotas.drain().await,
             Self::Bulk(quotas) => quotas.drain().await,
             Self::Shared { capacity, slots } => {
-                let permits: u32 = (*capacity)
-                    .try_into()
-                    .assured("stream slot counts are much smaller than u32::MAX");
-                let permit = StdArc::clone(slots)
-                    .acquire_many_owned(permits)
-                    .await
-                    .assured("interconnect stream-slot semaphores are never closed");
+                let permit = drain_quota(RequestSubquota::Shared, *capacity, slots).await;
                 drop(permit);
             }
         }
@@ -514,18 +508,12 @@ impl ManagementStreamSlotQuotas {
             (RequestSubquota::Terminal, MANAGEMENT_TERMINAL_STREAMS),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, permits) in quotas {
+        for (subquota, capacity) in quotas {
             nervix_primitives::task::consume_budget().await;
-            let permits: u32 = permits
-                .try_into()
-                .assured("management stream subquotas are much smaller than u32::MAX");
             let quota = self
                 .for_subquota(subquota)
                 .assured("the management drain list names only management subquotas");
-            let permit = StdArc::clone(quota)
-                .acquire_many_owned(permits)
-                .await
-                .assured("interconnect stream-slot semaphores are never closed");
+            let permit = drain_quota(subquota, capacity, quota).await;
             drained.push(permit);
         }
     }
@@ -557,18 +545,12 @@ impl ReplicationStreamSlotQuotas {
             (RequestSubquota::Append, REPLICATION_APPEND_STREAMS),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, permits) in quotas {
+        for (subquota, capacity) in quotas {
             nervix_primitives::task::consume_budget().await;
-            let permits: u32 = permits
-                .try_into()
-                .assured("replication stream subquotas are much smaller than u32::MAX");
             let quota = self
                 .for_subquota(subquota)
                 .assured("the replication drain list names only replication subquotas");
-            let permit = StdArc::clone(quota)
-                .acquire_many_owned(permits)
-                .await
-                .assured("interconnect stream-slot semaphores are never closed");
+            let permit = drain_quota(subquota, capacity, quota).await;
             drained.push(permit);
         }
     }
@@ -601,21 +583,39 @@ impl BulkStreamSlotQuotas {
             (RequestSubquota::Snapshot, BULK_SNAPSHOT_STREAMS),
         ];
         let mut drained = Vec::with_capacity(quotas.len());
-        for (subquota, permits) in quotas {
+        for (subquota, capacity) in quotas {
             nervix_primitives::task::consume_budget().await;
-            let permits: u32 = permits
-                .try_into()
-                .assured("bulk stream subquotas are much smaller than u32::MAX");
             let quota = self
                 .for_subquota(subquota)
                 .assured("the bulk drain list names only bulk subquotas");
-            let permit = StdArc::clone(quota)
-                .acquire_many_owned(permits)
-                .await
-                .assured("interconnect stream-slot semaphores are never closed");
+            let permit = drain_quota(subquota, capacity, quota).await;
             drained.push(permit);
         }
     }
+}
+
+/// Reclaim one subquota once its previously leased streams have finished.
+async fn drain_quota(
+    subquota: RequestSubquota,
+    capacity: usize,
+    slots: &StdArc<Semaphore>,
+) -> OwnedSemaphorePermit {
+    let available = slots.available_permits();
+    if available < capacity {
+        let outstanding = capacity
+            .checked_sub(available)
+            .verified("the check above found permits still leased");
+        debug!(
+            ?subquota,
+            outstanding, "connection drain waiting for stream leases"
+        );
+    }
+    let permits = u32::try_from(capacity)
+        .assured("stream-slot capacity is bounded by the connection's HTTP/2 setting");
+    StdArc::clone(slots)
+        .acquire_many_owned(permits)
+        .await
+        .assured("interconnect stream-slot semaphores are never closed")
 }
 
 /// Free slots across one connection's whole stream partition.

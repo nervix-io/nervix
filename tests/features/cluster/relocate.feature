@@ -18,7 +18,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA state_event_wire
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge state-{{test_id}}.example.com;
@@ -77,7 +77,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA state_event_wire
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge install-{{test_id}}.example.com;
@@ -145,7 +145,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA state_event_wire
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge state-{{test_id}}.example.com;
@@ -199,7 +199,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge stopped-{{test_id}}.example.com;
@@ -283,7 +283,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge empty-stopped-{{test_id}}.example.com;
@@ -565,7 +565,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY audited SCHEMA audit_entry PARAMETRIZED BY by_tenant;
@@ -705,7 +705,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -844,7 +844,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -994,7 +994,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -1131,7 +1131,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -1399,7 +1399,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA state_event_wire
         TO SCHEMA state_event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge forced-state-{{test_id}}.example.com;
@@ -1450,7 +1450,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA state_event ( tenant STRING, id I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
@@ -1504,7 +1504,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -2204,7 +2204,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA promote_event_wire
         TO SCHEMA promote_event;
       CREATE SCHEMA promote_tenant ( tenant STRING );
-      CREATE PARAMETRIZER promote_by_tenant SCHEMA promote_tenant TTL 5m;
+      CREATE PARAMETRIZER promote_by_tenant SCHEMA promote_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY promote_output SCHEMA promote_event PARAMETRIZED BY promote_by_tenant;
       CREATE KAFKA CLIENT promote_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -2632,7 +2632,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         FROM WIRE SCHEMA state_event_wire
         TO SCHEMA state_event;
       CREATE SCHEMA state_tenant ( tenant STRING );
-      CREATE PARAMETRIZER state_by_tenant SCHEMA state_tenant TTL 5m;
+      CREATE PARAMETRIZER state_by_tenant SCHEMA state_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY state_by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY reader_input SCHEMA state_event PARAMETRIZED BY state_by_tenant;

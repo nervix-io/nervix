@@ -613,11 +613,11 @@ impl PacedIngestorConnector for FakeIngestor {
         let headers = RetainedIngestHeaders::capture(&message);
         let metadata = RetainedIngestMetadata::capture(&message);
         Ok(IngestorPoll {
-            messages: vec![IngestorPollMessage {
+            answer: IngestorPollAnswer::Messages(vec![IngestorPollMessage {
                 payload: message.payload,
                 headers,
                 metadata,
-            }],
+            }]),
             undecodable: Vec::new(),
             dropped_header_values: 0,
             observed_at: scheduled_at,

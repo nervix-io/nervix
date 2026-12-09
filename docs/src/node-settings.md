@@ -67,7 +67,7 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--listener-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
 | `--listener-header-timeout` | 30 s | Complete HTTP/1 request head |
 | `--listener-tls-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
-| `--listener-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress |
+| `--listener-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
 | `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
 | `--listener-http-keepalive` | true | HTTP/1 connection reuse |
 | `--http-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
@@ -136,7 +136,13 @@ The startup preflight requires the intake pool to hold two body limits plus the 
 read scratch and collection metadata. An explicit inconsistent pair refuses startup before stores
 or listeners open.
 
-Read and write byte progress both renew idle time. A WebSocket upgrade retains the accepted
+Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
+stopped talking, never one whose client waits for an answer the node still owes: from an HTTP
+endpoint request's complete body until its answer is ready, while the endpoint waits for the
+graph's acknowledgement or for its paused ingestor to resume, the deadline holds, and the idle time
+starts again once the answer is ready. That wait ends as the ingestor's mode declares, at its
+`ACK TIMEOUT`, the client's disconnect or the intake's end ([endpoint
+manual](ingestors.md#http-endpoint)). A WebSocket upgrade retains the accepted
 socket's lease and deadline, so a silent peer waiting for its next frame eventually loses its
 connection. The frame size setting caps each frame's payload. The message size setting caps the
 assembled message across its frames. See the [endpoint manual](ingestors.md#websockets-endpoint)
@@ -319,9 +325,9 @@ describes the headroom it needs.
 A node keeps every peer it is given. Every member must reach every other member for consensus,
 health and relay delivery, so a node keeps a dial target, its connections and a relay owner for
 every peer, however many there are; the operator decides the cluster's size, which licensing never
-limits. Connections follow the peers: each peer gets the fixed
-[pool layout](interconnect.md#listener-and-peer-topology) of six connections in each direction, the five
-preconnected connections and the on-demand bulk connection, and at most
+limits. Each peer gets the fixed [pool layout](interconnect.md#listener-and-peer-topology) of six
+serving slots in each direction, the five preconnected slots and the on-demand bulk slot. A slot
+may also keep one draining predecessor during replacement. At most
 `interconnect-concurrent-handshakes` connections are in setup at once. One health round probes
 every peer together.
 
@@ -472,14 +478,18 @@ again. The initial membership, scheduling, health and resource pass delays deriv
 round. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-backup retries and restore conversion admission have their own `--control-plane-*` capabilities.
-Their defaults are 100ms for transaction application and for gate release and engagement, 200ms
-for clock progress, 50ms for backups, and a 30s restore conversion wait retried every 50ms.
+clock authority reassignment, backup retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
+gate release and engagement, 200ms for clock progress and for clock authority reassignment
+(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
-cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
+that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
+stopping node's drain request, its cordon and the cordon's release.
 `--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
 default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
 minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
@@ -1277,8 +1287,10 @@ defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include
 that buffer in their bulk admission before encoding. Captured-section reads group sixteen
 bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. Existing operation working-set checks
-still apply. Peer receive limits derive from these final limits before transport construction.
+read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
+line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
+holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+limits derive from these final limits before transport construction.
 
 `--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
 memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.

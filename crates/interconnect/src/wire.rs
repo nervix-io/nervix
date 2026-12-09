@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x7d, 0x2f, 0x79, 0x90, 0xf8, 0xb5, 0x35, 0x98, 0x57, 0x71, 0x48, 0xac, 0x7d, 0x35, 0xa3, 0x83,
-    0xee, 0x46, 0xd6, 0xb0, 0x1d, 0xbf, 0xbb, 0x65, 0x11, 0x28, 0x78, 0xf1, 0x86, 0x89, 0x8d, 0xb5,
+    0xa5, 0x7a, 0x93, 0x2e, 0x36, 0x66, 0x9c, 0x66, 0xb8, 0x67, 0xd2, 0x0c, 0x46, 0xf8, 0x91, 0x16,
+    0x2b, 0x9d, 0x7d, 0xd7, 0x9c, 0x36, 0x11, 0xa6, 0x0a, 0xd4, 0xe8, 0x1a, 0x6e, 0x6d, 0x42, 0x84,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -69,6 +69,11 @@ pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub(crate) struct ConnectionHello {
     pub(crate) class: PoolClass,
+    /// Position in the dialing peer's fixed array for this class.
+    #[rkyv(with = nervix_models::CountAsU64)]
+    pub(crate) slot: usize,
+    /// Position in the dialing process's sequence of connection attempts.
+    pub(crate) binding_sequence: u64,
     pub(crate) process_epoch: u64,
     pub(crate) node_id: ClusterNodeName,
     pub(crate) advertised_host: String,

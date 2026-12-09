@@ -150,6 +150,7 @@ impl ConnectionFailureReason {
             | TransportError::Closed(_) => Self::Setup,
             TransportError::RelayAckTiming
             | TransportError::Settings
+            | TransportError::InvalidConnectionSlot { .. }
             | TransportError::InvalidHandshake(_)
             | TransportError::StaleRoute { .. }
             | TransportError::InvalidServerName(_)
@@ -216,6 +217,7 @@ impl StreamResetReason {
             | TransportError::BulkReceiveWindowUnbacked { .. }
             | TransportError::InvalidServerName(_)
             | TransportError::Settings
+            | TransportError::InvalidConnectionSlot { .. }
             | TransportError::InvalidHandshake(_) => Self::Malformed,
             TransportError::Io(_)
             | TransportError::Tls(_)

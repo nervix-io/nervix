@@ -2791,8 +2791,8 @@ mod tests {
             EmbeddedRejection {
                 statement: "CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO \
                             clickhouse_client TABLE 'my_table' MODE ACK RETRY POLICY BACKOFF \
-                            250ms MAX 30s VALUES { 'tags' = 1e9 } BATCH MAX MESSAGES 500 MAX SIZE \
-                            8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'tags' = 1e9 } BATCH \
+                            MAX MESSAGES 500 MAX SIZE 8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
                 token: "1e9",
                 standalone: expression("1e9"),
             },

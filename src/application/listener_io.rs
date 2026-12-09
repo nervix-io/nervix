@@ -1,9 +1,11 @@
 //! I/O lifetimes and HTTP protocol timers at a listening boundary.
 //!
 //! Layer: edges.
-//! - **Owns.** Idle expiry, admission leases, Hyper timers, every limit the HTTP/1 and gRPC
-//!   protocol builders set, and completed-refusal transport teardown.
-//! - **Depends on.** Selected timers and permits, Tokio I/O traits and protocol timer traits.
+//! - **Owns.** Idle expiry, the answers a connection's node owes its client, admission leases,
+//!   Hyper timers, every limit the HTTP/1 and gRPC protocol builders set, and completed-refusal
+//!   transport teardown.
+//! - **Depends on.** Selected timers, permits and watch channels, Tokio I/O traits and protocol
+//!   timer traits.
 //! - **Must not know.** Routes, graphs or request execution.
 
 #![cfg_attr(nervix_lint, nervix::layer(edge, reason = "owns timed listener I/O"))]
@@ -15,9 +17,9 @@ use std::{
     time::Duration,
 };
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
-    sync::OwnedSemaphorePermit,
+    sync::{OwnedSemaphorePermit, watch},
     time::{Instant, Sleep, sleep, sleep_until, timeout},
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -55,12 +57,81 @@ impl<IO: AsyncRead + Unpin> RefusedTransport<IO> {
     }
 }
 
+/// The answers the node owes the client of one connection.
+///
+/// The idle deadline ends a connection whose client stopped talking. A client whose request the
+/// node is still answering is waiting on the node instead, so while an answer is owed the
+/// connection is not idle: its idle deadline holds, and it starts again once the answer is ready.
+/// The answer's own bounds end that wait, such as an endpoint's `ACK TIMEOUT`, the client leaving,
+/// which Hyper's read for the client's end still notices, or the node's shutdown.
+#[derive(Clone)]
+pub(in crate::application) struct OwedAnswers(watch::Sender<usize>);
+impl OwedAnswers {
+    /// Owe the client one answer until the returned answer drops.
+    pub(in crate::application) fn owe(&self) -> OwedAnswer {
+        self.0.send_modify(|owed| {
+            *owed = owed.checked_add(1).assured(
+                "a connection owes one answer for each request it is answering, and HTTP/1 \
+                 answers one request at a time",
+            );
+        });
+        OwedAnswer(self.0.clone())
+    }
+}
+
+/// One answer the node owes on its connection, which is no longer owed once this drops.
+pub(in crate::application) struct OwedAnswer(watch::Sender<usize>);
+impl Drop for OwedAnswer {
+    fn drop(&mut self) {
+        self.0.send_modify(|owed| {
+            *owed = owed
+                .checked_sub(1)
+                .assured("an owed answer was counted when it was created");
+        });
+    }
+}
+
+/// What a connection's I/O last saw of the answers its node owes.
+struct AnswerWatch {
+    /// Handed out to the connection's requests; kept here so the channel stays open as long as
+    /// the connection reads it.
+    sender: OwedAnswers,
+    seen: watch::Receiver<usize>,
+    /// Whether the node owed an answer when the I/O last looked.
+    owed: bool,
+}
+impl AnswerWatch {
+    fn new() -> Self {
+        let (sender, seen) = watch::channel(0);
+        Self {
+            sender: OwedAnswers(sender),
+            seen,
+            owed: false,
+        }
+    }
+    /// Whether an answer was owed or became ready since the I/O last looked. An answer that was
+    /// owed and became ready between two polls changes it too, though no poll saw it owed.
+    fn changed(&mut self) -> bool {
+        let changed = self
+            .seen
+            .has_changed()
+            .assured("the watch keeps a sender of its own, so its channel stays open");
+        if changed {
+            self.owed = *self.seen.borrow_and_update() > 0;
+        }
+        changed
+    }
+}
+
 /// Admission follows the actual I/O, including when HTTP transfers it to a WebSocket.
 pub(in crate::application) struct ListenerIo<IO> {
     io: IO,
     _lease: OwnedSemaphorePermit,
     idle: IdleDeadline,
     timeout: Duration,
+    /// The answers the node owes on the connection, once a server that answers requests asked
+    /// for them.
+    answers: Option<AnswerWatch>,
 }
 enum IdleDeadline {
     Armed(Pin<Box<Sleep>>),
@@ -77,9 +148,30 @@ impl<IO> ListenerIo<IO> {
             _lease: lease,
             idle,
             timeout,
+            answers: None,
         }
     }
+    /// The answers the node owes the connection's client, which its requests' handlers mark while
+    /// they prepare an answer.
+    pub(in crate::application) fn owed_answers(&mut self) -> OwedAnswers {
+        let answers = self.answers.get_or_insert_with(AnswerWatch::new);
+        answers.sender.clone()
+    }
     fn failure(&mut self, cx: &mut Context<'_>) -> Option<ConnectionExpiry> {
+        let mut owed = false;
+        let mut waited_on_node = false;
+        if let Some(answers) = &mut self.answers {
+            waited_on_node = answers.changed();
+            owed = answers.owed;
+        }
+        if waited_on_node {
+            // The client waited on the node for an answer since the last poll, so its idle time
+            // starts now.
+            self.progress();
+        }
+        if owed {
+            return None;
+        }
         match &mut self.idle {
             IdleDeadline::Unrepresentable => Some(ConnectionExpiry::Unrepresentable),
             IdleDeadline::Armed(timer) => timer
@@ -325,7 +417,6 @@ pub(super) fn grpc_builder(settings: ListenerSettings) -> tonic::transport::Serv
     not(any(feature = "shuttle", feature = "loom", feature = "deloxide"))
 ))]
 mod tests {
-    use meticulous::OptionExt as _;
     use nervix_primitives::sync::{Semaphore, StdArc};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use ubyte::ByteUnit;
@@ -385,6 +476,159 @@ mod tests {
         );
     }
 
+    /// A listener connection over one end of an in-memory pipe, with the given idle timeout.
+    fn connection(
+        idle_timeout: Duration,
+    ) -> (tokio::io::DuplexStream, ListenerIo<tokio::io::DuplexStream>) {
+        let lease = StdArc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .assured("the fixture's one semaphore permit is available");
+        let (peer, socket) = tokio::io::duplex(1024);
+        (peer, ListenerIo::new(socket, lease, idle_timeout))
+    }
+
+    /// The connection expiry a failed poll's I/O error carries.
+    fn expiry(error: &io::Error) -> ConnectionExpiry {
+        let report = error
+            .get_ref()
+            .and_then(|cause| {
+                cause.downcast_ref::<super::super::listener_capacity::ConnectionExpiryReport>()
+            })
+            .assured("the listener wraps its complete typed expiry report in the I/O error");
+        *report.0.current_context()
+    }
+
+    /// Hyper keeps a read pending while a request is being answered, to notice its client leave.
+    /// While the answer is owed, that read outlasts any number of idle deadlines; the client
+    /// leaving still ends it.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_read_waiting_for_the_clients_end_outlasts_the_idle_deadline_while_an_answer_is_owed()
+    {
+        let (peer, mut stream) = connection(Duration::from_secs(1));
+        let answers = stream.owed_answers();
+        let owed = answers.owe();
+        let mut received = [0; 1];
+        let waited = timeout(Duration::from_secs(10), stream.read(&mut received)).await;
+        assert!(
+            waited.is_err(),
+            "the read waits for the client however long the answer takes: {waited:?}"
+        );
+        drop(peer);
+        let read = stream
+            .read(&mut received)
+            .await
+            .assured("a client that leaves ends the read without an error");
+        assert_eq!(
+            read, 0,
+            "the client's end reaches the read while the answer is owed"
+        );
+        drop(owed);
+    }
+
+    /// An answer can be owed and become ready while nothing polls the connection. Its idle time
+    /// still starts once the answer is ready, so the answer can be written, and a client silent
+    /// for a whole idle timeout after it loses its connection as before.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn the_idle_deadline_starts_again_once_an_owed_answer_is_ready() {
+        let (mut peer, mut stream) = connection(Duration::from_secs(1));
+        let answers = stream.owed_answers();
+        let owed = answers.owe();
+        nervix_primitives::time::advance(Duration::from_secs(10)).await;
+        drop(owed);
+        stream
+            .write_all(b"answer")
+            .await
+            .assured("an answer written as soon as it is ready finds the connection open");
+        let mut written = [0; 6];
+        peer.read_exact(&mut written)
+            .await
+            .assured("the answer reached the client");
+        assert_eq!(&written, b"answer");
+        let before = Instant::now();
+        let mut received = [0; 1];
+        let error = stream
+            .read(&mut received)
+            .await
+            .expect_err("a client silent for a whole idle timeout after its answer loses it");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(expiry(&error), ConnectionExpiry::Idle);
+        assert!(
+            Instant::now().duration_since(before) >= Duration::from_secs(1),
+            "the idle time started when the answer was ready, not before the answer was owed"
+        );
+    }
+
+    /// A connection no answer is owed on keeps its idle deadline, even once its server asked for
+    /// the answers it could owe.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_connection_that_owes_no_answer_ends_at_its_idle_deadline() {
+        let (_peer, mut stream) = connection(Duration::from_secs(1));
+        let answers = stream.owed_answers();
+        drop(answers.owe());
+        let before = Instant::now();
+        let mut received = [0; 1];
+        let error = stream
+            .read(&mut received)
+            .await
+            .expect_err("a silent client loses its connection at the idle deadline");
+        assert_eq!(expiry(&error), ConnectionExpiry::Idle);
+        assert!(Instant::now().duration_since(before) >= Duration::from_secs(1));
+    }
+
+    /// Through the HTTP/1 server: a request whose service owes its answer for ten idle deadlines
+    /// receives the answer, where the read Hyper keeps for the client's end used to close the
+    /// connection at the first idle deadline.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_request_answered_after_the_idle_deadline_receives_its_answer() {
+        use http_body_util::Empty;
+        use hyper::{Response, body::Bytes, service::service_fn};
+        use hyper_util::rt::TokioIo;
+        use nervix_primitives::sync::{Arc, Notify};
+
+        let settings = ListenerSettings::resolve(ListenerOverrides {
+            idle_timeout: Some(Duration::from_secs(1)),
+            ..Default::default()
+        })
+        .assured("a one-second idle timeout is valid");
+        let (mut client, mut stream) = connection(settings.idle_timeout());
+        let answers = stream.owed_answers();
+        let called = Arc::new(Notify::new());
+        let ready = Arc::new(Notify::new());
+        let service_called = Arc::clone(&called);
+        let service_ready = Arc::clone(&ready);
+        let served = nervix_primitives::task::spawn(http_builder(settings).serve_connection(
+            TokioIo::new(stream),
+            service_fn(move |_request| {
+                let owed = answers.owe();
+                service_called.notify_one();
+                let ready = Arc::clone(&service_ready);
+                async move {
+                    ready.notified().await;
+                    drop(owed);
+                    Ok::<_, std::convert::Infallible>(Response::new(Empty::<Bytes>::new()))
+                }
+            }),
+        ));
+        client
+            .write_all(b"POST / HTTP/1.1\r\nhost: answers.example\r\ncontent-length: 0\r\n\r\n")
+            .await
+            .assured("the request fits the fixture's pipe");
+        called.notified().await;
+        nervix_primitives::time::advance(Duration::from_secs(10)).await;
+        ready.notify_one();
+        let mut response = [0; 12];
+        client
+            .read_exact(&mut response)
+            .await
+            .assured("the client receives the answer the service owed it");
+        assert_eq!(&response, b"HTTP/1.1 200");
+        drop(client);
+        served
+            .await
+            .assured("the connection task finishes")
+            .assured("the connection ends cleanly once its client leaves");
+    }
+
     #[nervix_primitives::test]
     async fn completed_io_keeps_its_byte_count_when_renewing_the_deadline_cannot_fit() {
         let lease = StdArc::new(Semaphore::new(1))
@@ -409,15 +653,6 @@ mod tests {
             .await
             .expect_err("the next poll reports the unrepresentable deadline before I/O");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        let report = error
-            .get_ref()
-            .and_then(|cause| {
-                cause.downcast_ref::<super::super::listener_capacity::ConnectionExpiryReport>()
-            })
-            .assured("the listener wraps its complete typed expiry report in the I/O error");
-        assert_eq!(
-            *report.0.current_context(),
-            ConnectionExpiry::Unrepresentable
-        );
+        assert_eq!(expiry(&error), ConnectionExpiry::Unrepresentable);
     }
 }
