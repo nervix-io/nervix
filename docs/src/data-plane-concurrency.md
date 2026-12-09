@@ -555,12 +555,14 @@ budget. Its row metadata and the decoded columns it retains through installation
 State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
 share gives everything back and reads the container again within the share it needed, so it never
 waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
-bulk charge, taken while the load holds nothing else of the bulk class. A container another node
-transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
-reads that in place, takes it as one State Read share, and only then takes the container with its
-decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
-that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
-database reader retains one snapshot and one stored chunk through all section reads. Replica
+bulk charge, taken while the load holds nothing else of the bulk class. A transferred container is
+already in memory. Its opener reads the header and section lengths in place and takes one State
+Read share for the row metadata, the decoded columns and an upper bound on the decoded branch
+keys. The opener then charges the container and its decoding scratch together to the bulk class.
+After decoding the identities, the opener charges the branch keys by what they keep and returns
+the unused State Read share when the snapshot is open. Work that holds State Read and waits for the
+bulk class therefore never waits for a transferred open that is still waiting for State Read. A
+pinned database reader retains one snapshot and one stored chunk through all section reads. Replica
 installation checks monotonic revision under the existing exclusive assignment barrier before
 replacing any entry.
 
