@@ -643,8 +643,10 @@ impl CorrelatorBranchState {
             }
         };
 
+        // Every candidate but the few that match stays waiting, so the list they go back in is
+        // taken once at its full size.
         let mut matching = Vec::new();
-        let mut remaining = Vec::new();
+        let mut remaining = Vec::with_capacity(candidates.len());
         for (pending, matched) in candidates.into_iter().zip(matched.iter()) {
             if matched {
                 matching.push(pending);

@@ -125,7 +125,7 @@ impl CorrelatorBranchState {
                 CorrelatorSide::Left => std::mem::take(&mut self.pending_left),
                 CorrelatorSide::Right => std::mem::take(&mut self.pending_right),
             };
-            let mut remaining = Vec::new();
+            let mut remaining = Vec::with_capacity(waiting.len());
             for entry in waiting {
                 if checked_add_duration_to_timestamp(entry.received_at, max_time) <= now {
                     self.stop_waiting(side, &entry);

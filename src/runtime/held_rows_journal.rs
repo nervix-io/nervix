@@ -12,13 +12,16 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::num::NonZeroU64;
+
 use ahash::HashSet;
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::Arc;
 
-/// Where a journal lists one entry it holds: entries are listed in the order they were held.
+/// Where a journal lists one entry it holds: entries are listed in the order they were held. The
+/// identity is never zero, so a holder keeps an optional one in eight bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) struct HeldEntry(u64);
+pub(super) struct HeldEntry(NonZeroU64);
 
 /// The entries one holder holds, in the order it took them, kept so that a snapshot of them costs
 /// two pointer copies whatever the holder holds.
@@ -50,7 +53,7 @@ pub(super) struct HeldRowsJournal<E> {
 impl<E> Default for HeldRowsJournal<E> {
     fn default() -> Self {
         Self {
-            next: 0,
+            next: 1,
             base: None,
             committed: None,
             pending: Vec::new(),
@@ -91,7 +94,8 @@ impl<E> Drop for ChangeGroup<E> {
 impl<E: Clone> HeldRowsJournal<E> {
     /// Holds `entry` after every entry held so far.
     pub(super) fn hold(&mut self, entry: E) -> HeldEntry {
-        let held = HeldEntry(self.next);
+        let held =
+            HeldEntry(NonZeroU64::new(self.next).assured("identities start at one and only grow"));
         self.next = self
             .next
             .checked_add(1)
