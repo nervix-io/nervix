@@ -578,8 +578,7 @@ is refused with `DuplicateRequestId`, and that refusal necessarily names the sam
 request still in flight.
 
 Completion resolves the semantic expectations of the composed Plexus grammar at the cursor.
-Connector functions use the selected entity's scope in filters, HTTP request expressions and
-`ALTER` constructions. Metadata candidates come from that ingestor's declaration; a timestamp
+Connector functions use the selected entity's scope in filters and `ALTER` constructions. Metadata candidates come from that ingestor's declaration; a timestamp
 position offers its datetime metadata fields. Header reads belong to supported ingestor entities
 and header writes to supported emitter `INVOKE` positions. A codec position offers the codecs
 that work in the direction its clause uses them, and a relay position the relays that agree with

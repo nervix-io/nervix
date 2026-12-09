@@ -1,10 +1,11 @@
 Feature: HTTP REQUEST emitter
   An HTTP REQUEST emitter sends one request for each eligible relay record to an operator-provisioned
-  endpoint, with an independently configured method, path, headers, and body. See
-  docs/specifications/http-emitter.md and tests/http-emitter-acceptance-ledger.md.
+  endpoint. Its statement fixes the method, path and headers every request sends, and the record is
+  the body its codec encodes, or the request has none. See docs/specifications/http-emitter.md and
+  tests/http-emitter-acceptance-ledger.md.
 
   @http_emitter_configuration
-  Scenario Outline: HTTP REQUEST emitter body selections round-trip through public configuration
+  Scenario Outline: HTTP REQUEST emitter body selections and request heads round-trip through public configuration
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -13,41 +14,44 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA event (event_id STRING, request_method STRING, request_path STRING);
-      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
-        event_id string, request_method string, request_path string
-      );
+      CREATE SCHEMA event (event_id STRING, payload STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'http://127.0.0.1:19080',
-        'timeout_ms' = 5000
+        'timeout_ms' = 5000,
+        'secret.api_token' = 'Bearer s3cr3t'
       };
       CREATE HTTP REQUEST EMITTER encoded FROM outgoing TO api
-        METHOD input.request_method PATH input.request_path
+        METHOD 'POST' PATH '/v1/events'
+        HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER empty FROM outgoing TO api
-        METHOD 'DELETE' PATH input.request_path
+        METHOD 'DELETE' PATH '/v1/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        WITHOUT BODY INVOKE write_header('X-Event', input.event_id)
+        WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
-      | emitter | clause                      |
-      | encoded | METHOD input.request_method |
-      | encoded | PATH input.request_path     |
-      | encoded | ENCODE USING event_codec    |
-      | empty   | WITHOUT BODY                |
+      | emitter | clause                                                                                              |
+      | encoded | METHOD 'POST'                                                                                       |
+      | encoded | PATH '/v1/events'                                                                                   |
+      | encoded | HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' } |
+      | encoded | ENCODE USING event_codec                                                                            |
+      | empty   | METHOD 'DELETE'                                                                                     |
+      | empty   | WITHOUT BODY                                                                                        |
     When these Plexus commands are executed on the leader node
       """
       DESCRIBE EMITTER encoded;
       """
+    # The statement holds the name of the client secret, never its value.
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD input.request_method PATH input.request_path
+      options: METHOD 'POST' PATH '/v1/events' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
       mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
       quiesce: none
       envelope: none
@@ -60,6 +64,10 @@ Feature: HTTP REQUEST emitter
       codec: event_codec
       body: codec
       """
+    And the last command output does not contain
+      """
+      s3cr3t
+      """
     When these Plexus commands are executed on the leader node
       """
       DESCRIBE EMITTER empty;
@@ -67,7 +75,7 @@ Feature: HTTP REQUEST emitter
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD 'DELETE' PATH input.request_path
+      options: METHOD 'DELETE' PATH '/v1/events'
       mode: ACK RETRY POLICY BACKOFF 250ms MAX 30s
       quiesce: none
       envelope: none
@@ -80,42 +88,37 @@ Feature: HTTP REQUEST emitter
       codec: none
       body: without body
       """
-    When these Plexus commands fail with "HTTP METHOD and PATH require exact non-sensitive STRING values"
-      """
-      CREATE HTTP REQUEST EMITTER invalid_method FROM outgoing TO api
-        METHOD 42 PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
+    # Each part of the request head changes on its own.
     When these Plexus commands are executed on the leader node
       """
       ALTER HTTP REQUEST EMITTER encoded SET CLIENT api,
         SET MODE ACK RETRY POLICY BACKOFF 500ms MAX 30s,
-        SET ENCODE USING event_codec;
+        SET ENCODE USING event_codec,
+        SET METHOD 'PUT',
+        SET PATH '/v2/events',
+        SET HEADERS { 'accept' = 'application/json' };
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
-      | emitter | clause                             |
-      | encoded | RETRY POLICY BACKOFF 500ms MAX 30s |
-      | encoded | ENCODE USING event_codec           |
+      | emitter | clause                                    |
+      | encoded | METHOD 'PUT'                              |
+      | encoded | PATH '/v2/events'                         |
+      | encoded | HEADERS { 'accept' = 'application/json' } |
+      | encoded | RETRY POLICY BACKOFF 500ms MAX 30s        |
+      | encoded | ENCODE USING event_codec                  |
     When these Plexus commands are executed on the leader node
       """
+      ALTER HTTP REQUEST EMITTER encoded DROP HEADERS;
       DESCRIBE EMITTER encoded;
       """
     Then the last command output contains
       """
       to: HTTP REQUEST api
-      options: METHOD input.request_method PATH input.request_path
+      options: METHOD 'PUT' PATH '/v2/events'
       mode: ACK RETRY POLICY BACKOFF 500ms MAX 30s
-      quiesce: none
-      envelope: none
-      batch: none
-      batch container: JSON record
-      flush: FLUSH IMMEDIATE
-      error arms: none
-      errors: ON GENERAL ERROR LOG
-      from: outgoing
-      codec: event_codec
-      body: codec
+      """
+    When these Plexus commands fail with "writes no HEADERS"
+      """
+      ALTER HTTP REQUEST EMITTER encoded DROP HEADERS;
       """
     When these Plexus commands fail with "emitter body selection does not support the retained construction"
       """
@@ -188,15 +191,13 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_configuration @http_emitter_validation
-  Scenario Outline: HTTP REQUEST emitter rejects unsafe literal request fields and implicit header leakage
+  Scenario Outline: HTTP REQUEST emitter refuses a method or path no request can carry at CREATE and ALTER, and implicit leakage
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
-      CREATE SCHEMA event (
-        id STRING, secret STRING SENSITIVE, optional_path STRING OPTIONAL, attempts I64
-      );
+      CREATE SCHEMA event (id STRING, secret STRING SENSITIVE);
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE SCHEMA body (id STRING);
       CREATE WIRE JSON SCHEMA body_wire MODE STRICT (id string);
@@ -205,9 +206,6 @@ Feature: HTTP REQUEST emitter
       CREATE WIRE JSON SCHEMA sensitive_body_wire MODE STRICT (id string, secret string);
       CREATE WIRE JSON CODEC sensitive_body_codec
         FROM WIRE SCHEMA sensitive_body_wire TO SCHEMA sensitive_body;
-      CREATE SCHEMA state_snapshot (path STRING);
-      CREATE RELAY latest_path SCHEMA state_snapshot UNPARAMETRIZED
-        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000
       };
@@ -222,21 +220,6 @@ Feature: HTTP REQUEST emitter
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "no matching USING MATERIALIZED STATE declaration"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH relay_state.latest_path.path
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus commands fail with "header"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        INVOKE write_header('Authorization', input.secret)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
     When these Plexus commands fail with "sensitive"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
@@ -245,58 +228,37 @@ Feature: HTTP REQUEST emitter
         INHERIT id, secret
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "publish method"
+    # CONNECT and TRACE are refused in any ASCII case, and a method is one HTTP token.
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'TRACE' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "publish path"
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH '//other.example/events'
+        METHOD 'connect' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "header name"
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        INVOKE write_header('Host', 'other.example')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus commands fail with "header value"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        INVOKE write_header('X-Reason', ' bad')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus commands fail with "STRING"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD input.attempts PATH '/events'
+        METHOD 'POST NOW' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "null"
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH input.optional_path
+        METHOD '' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "output"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH output.id
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus commands fail with "WITHOUT BODY"
+    # GET and HEAD send no body, in any ASCII case.
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: GET and HEAD require WITHOUT BODY"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'GET' PATH '/events'
@@ -304,61 +266,62 @@ Feature: HTTP REQUEST emitter
         INHERIT id
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "WITHOUT BODY"
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: GET and HEAD require WITHOUT BODY"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'HEAD' PATH '/events'
+        METHOD 'head' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
+    When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish path is invalid: path is not a valid origin-relative request target"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH concat('/events/', input.secret)
+        METHOD 'POST' PATH '//other.example/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "would store sensitive data in a non-sensitive output field"
+    # A refusal names the emitter and never quotes the path.
+    Then the last command error does not contain
       """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD input.secret PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus commands fail with "write_header name requires leak_sensitive(...)"
-      """
-      CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
-        METHOD 'POST' PATH '/events'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        INVOKE write_header(input.secret, 'value')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      other.example
       """
     When these Plexus commands are executed on the leader node
       """
       CREATE HTTP REQUEST EMITTER allowed FROM outgoing TO api
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        INVOKE write_header('Authorization', leak_sensitive(input.secret))
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER encoded FROM outgoing TO api
+        METHOD 'POST' PATH '/events'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
+        INHERIT id
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER extension FROM outgoing TO api
+        METHOD 'PURGE' PATH '/'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT unsafe_endpoint CONFIG {
         'endpoint' = 'http://key@api.example.com', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST EMITTER encoded FROM outgoing TO api
-        METHOD 'POST' PATH output.id
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
-        INHERIT id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER leaked_body FROM outgoing TO api
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING sensitive_body_codec
         INHERIT id SET secret = leak_sensitive(input.secret)
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      CREATE HTTP REQUEST EMITTER with_state FROM outgoing
-        USING MATERIALIZED STATE latest_path REQUIRED SKIP
-        TO api METHOD 'POST' PATH relay_state.latest_path.path
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    # ALTER holds a new method or path to the same rules, and a refused ALTER changes nothing.
+    When these Plexus commands fail with "model 'allowed' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
+      """
+      ALTER HTTP REQUEST EMITTER allowed SET METHOD 'TRACE';
+      """
+    When these Plexus commands fail with "model 'allowed' in domain '{{domain}}' is invalid: HTTP publish path is invalid: path is not a valid origin-relative request target"
+      """
+      ALTER HTTP REQUEST EMITTER allowed SET PATH '/events#fragment';
+      """
+    When these Plexus commands fail with "model 'encoded' in domain '{{domain}}' is invalid: HTTP publish method is invalid: GET and HEAD require WITHOUT BODY"
+      """
+      ALTER HTTP REQUEST EMITTER encoded SET METHOD 'GET';
       """
     When these Plexus commands fail with "origin"
       """
@@ -390,9 +353,106 @@ Feature: HTTP REQUEST emitter
       };
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
-      | emitter | clause                       |
-      | allowed | HTTP REQUEST EMITTER allowed |
-      | allowed | TO api                       |
+      | emitter   | clause                              |
+      | allowed   | HTTP REQUEST EMITTER allowed        |
+      | allowed   | TO api METHOD 'POST' PATH '/events' |
+      | encoded   | TO api METHOD 'POST' PATH '/events' |
+      | extension | TO api METHOD 'PURGE' PATH '/'      |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_emitter_configuration @http_emitter_validation
+  Scenario Outline: HTTP REQUEST emitter HEADERS that no request can carry are refused at CREATE and ALTER
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (id STRING);
+      CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = 'https://api.example.com', 'timeout_ms' = 5000,
+        'secret.api_token' = 'Bearer s3cr3t',
+        'secret.padded' = ' padded value'
+      };
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'host' is invalid or reserved"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'host' = 'other.example' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'x-reason' has an invalid value"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'x-reason' = ' bad' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'X-Route' is set more than once"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'x-route' = 'a', 'X-Route' = CLIENT SECRET 'secret.api_token' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'authorization' reads client secret 'secret.absent', which client 'api' does not declare"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.absent' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'authorization' reads client key 'timeout_ms', which is not a secret"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'timeout_ms' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: client secret 'secret.padded' of header 'authorization' is not a valid header value"
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.padded' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    # A refusal names the header and never quotes a value.
+    Then the last command error does not contain
+      """
+      padded value
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
+        METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'x-reason' has an invalid value"
+      """
+      ALTER HTTP REQUEST EMITTER deliver SET HEADERS { 'x-reason' = ' bad' };
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'X-Route' is set more than once"
+      """
+      ALTER HTTP REQUEST EMITTER deliver SET HEADERS { 'x-route' = 'a', 'X-Route' = CLIENT SECRET 'secret.api_token' };
+      """
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'authorization' reads client secret 'secret.absent', which client 'api' does not declare"
+      """
+      ALTER HTTP REQUEST EMITTER deliver SET HEADERS { 'authorization' = CLIENT SECRET 'secret.absent' };
+      """
+    # The client a stored emitter reads its secret from is held to that emitter's HEADERS too.
+    When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: client secret 'secret.api_token' of header 'authorization' is not a valid header value"
+      """
+      ALTER CLIENT api SET CONFIG { 'secret.api_token' = 'Bearer s3cr3t ' };
+      """
+    Then SHOW CREATE EMITTER on the leader node renders these clauses
+      | emitter | clause                                                         |
+      | deliver | HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' } |
 
     Examples:
       | cluster_size |
@@ -400,7 +460,7 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests @emitter_payload_observations
-  Scenario Outline: An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body
+  Scenario Outline: An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -411,17 +471,9 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (
-        event_id STRING,
-        request_method STRING,
-        request_path STRING,
-        tenant STRING,
-        payload STRING
-      );
+      CREATE SCHEMA outbound_event (event_id STRING, tenant STRING, payload STRING);
       CREATE WIRE JSON SCHEMA outbound_event_wire MODE STRICT (
         event_id string,
-        request_method string,
-        request_path string,
         tenant string,
         payload string
       );
@@ -450,51 +502,69 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP CLIENT api
         CONFIG {
           'endpoint' = '{{http_receiver.api}}',
-          'timeout_ms' = 5000
+          'timeout_ms' = 5000,
+          'secret.api_token' = 'Bearer s3cr3t'
         };
       CREATE HTTP REQUEST EMITTER deliver_event
         FROM outgoing
         ATTACHED
         TO api
-          METHOD input.request_method
-          PATH input.request_path
+          METHOD 'PATCH'
+          PATH '/v1/events?notify=true'
+          HEADERS {
+            'content-type' = 'application/json',
+            'authorization' = CLIENT SECRET 'secret.api_token',
+            'x-empty' = '',
+            'x-spaced' = 'a  b',
+            'x-city' = 'Zürich'
+          }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        INVOKE write_header('Content-Type', 'application/json'),
-               write_header('X-Tenant', input.tenant),
-               write_header('Idempotency-Key', input.event_id)
+        WHERE input.tenant != 'skipped'
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      {"event_id":"42","request_method":"PATCH","request_path":"/v1/events/42?notify=true","tenant":"north","payload":"first"}
+      {"event_id":"42","tenant":"north","payload":"first"}
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      {"event_id":"43","request_method":"POST","request_path":"/v2/tenants/south/events","tenant":"south","payload":"second"}
+      {"event_id":"43","tenant":"skipped","payload":"filtered"}
       """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      {"event_id":"44","tenant":"south","payload":"second"}
+      """
+    # Every request has the head the statement fixes: the client secret's value, an empty value, an
+    # internal run of spaces and UTF-8 bytes exactly as declared. The body is the record the route
+    # kept, and a record the route filters sends no request.
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      PATCH /v1/events/42?notify=true
+      PATCH /v1/events?notify=true
       Content-Type: application/json
-      X-Tenant: north
-      Idempotency-Key: 42
+      Authorization: Bearer s3cr3t
+      X-Empty:
+      X-Spaced: a  b
+      X-City: Zürich
 
       {"event_id":"42","payload":"first"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /v2/tenants/south/events
+      PATCH /v1/events?notify=true
       Content-Type: application/json
-      X-Tenant: south
-      Idempotency-Key: 43
+      Authorization: Bearer s3cr3t
+      X-Empty:
+      X-Spaced: a  b
+      X-City: Zürich
 
-      {"event_id":"43","payload":"second"}
+      {"event_id":"44","payload":"second"}
       """
+    And HTTP receiver "api" has captured exactly 2 requests
 
     And within "30s" DESCRIBE EMITTER "deliver_event" on the leader node contains
       """
@@ -522,18 +592,10 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (
-        event_id STRING,
-        request_method STRING,
-        request_path STRING,
-        tenant STRING,
-        payload STRING
-      );
+      CREATE SCHEMA outbound_event (event_id STRING, request_method STRING, payload STRING);
       CREATE WIRE JSON SCHEMA outbound_event_wire MODE STRICT (
         event_id string,
         request_method string,
-        request_path string,
-        tenant string,
         payload string
       );
       CREATE WIRE JSON CODEC outbound_event_codec
@@ -559,28 +621,23 @@ Feature: HTTP REQUEST emitter
         FROM outgoing WHERE input.request_method = 'DELETE'
         TO api
           METHOD 'DELETE'
-          PATH input.request_path
+          PATH '/v1/events'
+          HEADERS { 'x-tenant' = 'north' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
-        INVOKE write_header('Idempotency-Key', input.event_id),
-               write_header('X-Tenant', message.tenant),
-               write_header('X-Payload', payload)
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      {"event_id":"7","request_method":"DELETE","request_path":"/v1/events/7","tenant":"north","payload":"ignored"}
+      {"event_id":"7","request_method":"DELETE","payload":"ignored"}
       """
-    # Without a body there is no output record: `message` and bare fields read the source record.
     Then HTTP receiver "api" eventually receives at least 1 request
     And HTTP receiver "api" request 1 is
       """
-      DELETE /v1/events/7
-      Idempotency-Key: 7
+      DELETE /v1/events
       X-Tenant: north
-      X-Payload: ignored
       """
 
     And within "30s" DESCRIBE EMITTER "delete_event" on the leader node contains
@@ -603,6 +660,8 @@ Feature: HTTP REQUEST emitter
     # capture it, as a strict origin server does.
     Given HTTP receiver "api" is running and requires a declared length on POST, PUT and PATCH requests
     And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And HTTP receiver "deletes" is running
+    And HTTP receiver "deletes" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -611,7 +670,7 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (event_id STRING, request_method STRING);
+      CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
@@ -624,43 +683,57 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
-      CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api
-          METHOD input.request_method
-          PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
-          WITHOUT BODY
+      CREATE HTTP CLIENT deletes_api CONFIG {
+        'endpoint' = '{{http_receiver.deletes}}', 'timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST EMITTER post_event FROM outgoing
+        TO api METHOD 'POST' PATH '/post'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER put_event FROM outgoing
+        TO api METHOD 'PUT' PATH '/put'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER patch_event FROM outgoing
+        TO api METHOD 'PATCH' PATH '/patch'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER delete_event FROM outgoing
+        TO deletes_api METHOD 'DELETE' PATH '/delete'
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      [{"event_id":"1","request_method":"POST"},{"event_id":"2","request_method":"PUT"},{"event_id":"3","request_method":"PATCH"},{"event_id":"4","request_method":"DELETE"}]
+      [{"event_id":"1"}]
       """
-    # One emitter execution sends its requests one at a time in record order, and a refused request
-    # would be answered 411 rather than captured.
-    Then HTTP receiver "api" eventually receives at least 4 requests
-    And HTTP receiver "api" request 1 is
+    # Each emitter sends the one record with its own method; a refused request would be answered
+    # 411 rather than captured.
+    Then HTTP receiver "api" eventually receives at least 3 requests
+    And HTTP receiver "api" captured one request that is
       """
-      POST /events/1
+      POST /post
       Content-Length: 0
       """
-    And HTTP receiver "api" request 2 is
+    And HTTP receiver "api" captured one request that is
       """
-      PUT /events/2
+      PUT /put
       Content-Length: 0
       """
-    And HTTP receiver "api" request 3 is
+    And HTTP receiver "api" captured one request that is
       """
-      PATCH /events/3
+      PATCH /patch
       Content-Length: 0
       """
-    And HTTP receiver "api" request 4 is
+    And HTTP receiver "api" has captured exactly 3 requests
+    And HTTP receiver "deletes" eventually receives at least 1 request
+    And HTTP receiver "deletes" request 1 is
       """
-      DELETE /events/4
+      DELETE /delete
       """
-    And HTTP receiver "api" request 4 has no header "Content-Length"
-    And HTTP receiver "api" has captured exactly 4 requests
+    And HTTP receiver "deletes" request 1 has no header "Content-Length"
+    And HTTP receiver "deletes" has captured exactly 1 request
 
     Examples:
       | cluster_size |
@@ -672,8 +745,6 @@ Feature: HTTP REQUEST emitter
     Given HTTP receiver "posted" is running
     And HTTP receiver "posted" answers unscripted requests with "respond 202"
     And HTTP receiver "probed" is running
-    And HTTP receiver "computed" is running
-    And HTTP receiver "computed" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -682,17 +753,13 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (event_id STRING, request_method STRING, payload STRING);
+      CREATE SCHEMA outbound_event (event_id STRING, payload STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_body (event_id STRING, payload STRING);
       CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
       CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA event_body;
-      CREATE SCHEMA rejected_request (
-        event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
-      );
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -709,9 +776,6 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP CLIENT probed_api CONFIG {
         'endpoint' = '{{http_receiver.probed}}', 'timeout_ms' = 5000
       };
-      CREATE HTTP CLIENT computed_api CONFIG {
-        'endpoint' = '{{http_receiver.computed}}', 'timeout_ms' = 5000
-      };
       CREATE HTTP REQUEST EMITTER post_event FROM outgoing
         TO posted_api
           METHOD 'POST'
@@ -721,38 +785,31 @@ Feature: HTTP REQUEST emitter
         INHERIT event_id, payload
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
-      CREATE HTTP REQUEST EMITTER probe_event FROM outgoing
+      CREATE HTTP REQUEST EMITTER get_event FROM outgoing
         TO probed_api
-          METHOD input.request_method
-          PATH concat('/v1/events/', input.event_id)
+          METHOD 'GET'
+          PATH '/v1/probe'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
-      CREATE HTTP REQUEST EMITTER put_event FROM outgoing
-        TO computed_api
-          METHOD input.request_method
-          PATH concat('/v1/events/', input.event_id)
+      CREATE HTTP REQUEST EMITTER head_event FROM outgoing
+        TO probed_api
+          METHOD 'HEAD'
+          PATH '/v1/probe'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING event_body_codec
-        INHERIT event_id, payload
+          WITHOUT BODY
         FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              affected_fields = error.fields
         ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
-    # GET and HEAD are sent only by the emitter without a body. The emitter with a codec body
-    # rejects both records before publication and sends only the PUT.
+    # Every record sends the same request to each emitter's destination; only the emitter with a
+    # codec body carries the record.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      [{"event_id":"1","request_method":"GET","payload":"first"},{"event_id":"2","request_method":"HEAD","payload":"second"},{"event_id":"3","request_method":"PUT","payload":"third"}]
+      [{"event_id":"1","payload":"first"},{"event_id":"2","payload":"second"}]
       """
-    Then HTTP receiver "posted" eventually receives at least 3 requests
+    Then HTTP receiver "posted" eventually receives at least 2 requests
     And HTTP receiver "posted" request 1 is
       """
       POST /v1/events
@@ -765,239 +822,17 @@ Feature: HTTP REQUEST emitter
 
       {"event_id":"2","payload":"second"}
       """
-    And HTTP receiver "posted" request 3 is
+    And HTTP receiver "probed" eventually receives at least 4 requests
+    And HTTP receiver "probed" eventually captures requests that are
       """
-      POST /v1/events
-
-      {"event_id":"3","payload":"third"}
+      GET /v1/probe
       """
-    And HTTP receiver "probed" eventually receives at least 3 requests
-    And HTTP receiver "probed" request 1 is
+    And HTTP receiver "probed" eventually captures requests that are
       """
-      GET /v1/events/1
+      HEAD /v1/probe
       """
-    And HTTP receiver "probed" request 2 is
-      """
-      HEAD /v1/events/2
-      """
-    And HTTP receiver "probed" request 3 is
-      """
-      PUT /v1/events/3
-      """
-    And within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "event_id":"1" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.request_method","method"]
-      "event_id":"2" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.request_method","method"]
-      """
-    And HTTP receiver "computed" eventually receives at least 1 request
-    And HTTP receiver "computed" request 1 is
-      """
-      PUT /v1/events/3
-
-      {"event_id":"3","payload":"third"}
-      """
-    And HTTP receiver "computed" has captured exactly 1 request
-
-    Examples:
-      | cluster_size | fields_type |
-      | 1            | VEC<STRING> |
-      | 3            | VEC<STRING> |
-
-  @http_emitter_requests
-  Scenario Outline: A computed HTTP method keeps its exact spelling, and an empty, oversized, invalid or unavailable method rejects its record before publication
-    Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands are executed on the leader node
-      """
-      CREATE SCHEMA outbound_event (event_id STRING, request_method STRING, padding I64);
-      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA event_body (event_id STRING);
-      CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string);
-      CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA event_body;
-      CREATE SCHEMA rejected_request (
-        event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
-      );
-      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
-      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
-        FROM outgoing_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing
-          INHERIT ALL
-          UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER methods FROM outgoing
-        TO api
-          METHOD concat(input.request_method, repeat('X', input.padding))
-          PATH concat('/methods/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING event_body_codec
-        INHERIT event_id
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              affected_fields = error.fields
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
-      START;
-      """
-    # The rejected methods precede the accepted ones, so a rejected method that was sent would be
-    # captured first. Method m7 is one byte longer than the 64-byte limit and a4 is exactly 64 bytes.
-    # CONNECT, TRACE, GET and HEAD are recognized in any ASCII case, and a codec body rules out GET.
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
-      """
-      [{"event_id":"m1","request_method":"","padding":0},{"event_id":"m2","request_method":"PO ST","padding":0},{"event_id":"m3","request_method":"connect","padding":0},{"event_id":"m4","request_method":"Trace","padding":0},{"event_id":"m5","request_method":"CONNECT","padding":0},{"event_id":"m6","request_method":"get","padding":0},{"event_id":"m7","request_method":"M","padding":64},{"event_id":"a1","request_method":"purge","padding":0},{"event_id":"a2","request_method":"Patch","padding":0},{"event_id":"a3","request_method":"OPTIONS","padding":0},{"event_id":"a4","request_method":"M","padding":63}]
-      """
-    Then within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "event_id":"m1" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m2" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m3" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m4" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m5" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m6" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      "event_id":"m7" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_method","method"]
-      """
-    And HTTP receiver "api" eventually receives at least 4 requests
-    And HTTP receiver "api" request 1 is
-      """
-      purge /methods/a1
-
-      {"event_id":"a1"}
-      """
-    And HTTP receiver "api" request 2 is
-      """
-      Patch /methods/a2
-
-      {"event_id":"a2"}
-      """
-    And HTTP receiver "api" request 3 is
-      """
-      OPTIONS /methods/a3
-
-      {"event_id":"a3"}
-      """
-    And HTTP receiver "api" request 4 is
-      """
-      MXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX /methods/a4
-
-      {"event_id":"a4"}
-      """
-    And HTTP receiver "api" has captured exactly 4 requests
-
-    Examples:
-      | cluster_size | fields_type |
-      | 1            | VEC<STRING> |
-      | 3            | VEC<STRING> |
-
-  @http_emitter_requests
-  Scenario Outline: HTTP request fields read the original input and the finalized output, and a filtered record evaluates none of them
-    Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands are executed on the leader node
-      """
-      CREATE SCHEMA outbound_event (event_id STRING, tenant STRING, payload STRING, divisor I64);
-      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA event_body (event_id STRING, payload STRING);
-      CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
-      CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA event_body;
-      CREATE SCHEMA rejected_request (
-        event_id STRING, error_code STRING, operation STRING, operation_index U32 OPTIONAL
-      );
-      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
-      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
-        FROM outgoing_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing
-          INHERIT ALL
-          UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER shaped FROM outgoing
-        TO api
-          METHOD 'PUT'
-          PATH concat('/v1/', output.payload, '/', event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING event_body_codec
-        INHERIT event_id
-        SET payload = upper(input.payload)
-        WHERE input.tenant != 'skipped'
-        INVOKE write_header('X-Source-Payload', input.payload),
-               write_header('X-Message-Payload', message.payload),
-               write_header('X-Ratio', coalesce(TRY_CAST(100 / input.divisor AS STRING), 'none'))
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              operation_index = error.operation_index
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
-      START;
-      """
-    # Record 2 is filtered by the route: its path would contain a fragment and its ratio would
-    # divide by zero, but no request field is evaluated for it. Record 3 passes the route, and its
-    # ratio fails.
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
-      """
-      [{"event_id":"1","tenant":"north","payload":"first","divisor":4},{"event_id":"2","tenant":"skipped","payload":"a#b","divisor":0},{"event_id":"3","tenant":"south","payload":"third","divisor":0},{"event_id":"4","tenant":"west","payload":"fourth","divisor":5}]
-      """
-    Then HTTP receiver "api" eventually receives at least 2 requests
-    And HTTP receiver "api" request 1 is
-      """
-      PUT /v1/FIRST/1
-      X-Source-Payload: first
-      X-Message-Payload: FIRST
-      X-Ratio: 25
-
-      {"event_id":"1","payload":"FIRST"}
-      """
-    And HTTP receiver "api" request 2 is
-      """
-      PUT /v1/FOURTH/4
-      X-Source-Payload: fourth
-      X-Message-Payload: FOURTH
-      X-Ratio: 20
-
-      {"event_id":"4","payload":"FOURTH"}
-      """
-    And within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "event_id":"3" | "error_code":"evaluation" | "operation":"invoke" | "operation_index":2
-      """
-    And the relay subscription does not receive a payload containing fragments within "3s"
-      """
-      "event_id":"2"
-      """
-    And HTTP receiver "api" has captured exactly 2 requests
+    And HTTP receiver "probed" has captured exactly 4 requests
+    And HTTP receiver "posted" has captured exactly 2 requests
 
     Examples:
       | cluster_size |
@@ -1064,12 +899,11 @@ Feature: HTTP REQUEST emitter
         USING MATERIALIZED STATE routes REQUIRED WAIT
         TO api
           METHOD 'POST'
-          PATH concat(relay_state.routes.prefix, '/events/', event_id)
+          PATH '/tenants/north/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING guarded_body_codec
         INHERIT event_id
         SET payload = upper(input.payload)
-        INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -1087,9 +921,9 @@ Feature: HTTP REQUEST emitter
       """
       [{"route_key":"main","prefix":"/tenants/north"}]
       """
-    # Every request field of record 2 is valid when it is admitted. Its codec fails when the flush
-    # encodes its body, so neither its method, its path, its header nor any body is sent. Its error
-    # reads the tenant, which only the original input holds.
+    # Record 2's codec fails when the flush encodes its body, so no part of its request is sent. Its
+    # error reads the tenant, which only the original input holds, and the prefix the captured state
+    # held.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
       [{"event_id":"1","tenant":"north","payload":"first"},{"event_id":"2","tenant":"south","payload":"second"},{"event_id":"3","tenant":"west","payload":"third"}]
@@ -1099,15 +933,13 @@ Feature: HTTP REQUEST emitter
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /tenants/north/events/1
-      X-Tenant: north
+      POST /tenants/north/events
 
       {"event_id": "1", "payload": "FIRST"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /tenants/north/events/3
-      X-Tenant: west
+      POST /tenants/north/events
 
       {"event_id": "3", "payload": "THIRD"}
       """
@@ -1123,11 +955,10 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: HTTP header writes replace without case and every invalid write rejects its record without a request
+  Scenario Outline: HTTP request targets are normalized on the client origin, and an invalid target is refused when the emitter is declared
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And HTTP receiver "crowded" is running
-    And HTTP receiver "crowded" answers unscripted requests with "respond 204"
+    And placeholder "long_segment" holds 8192 repetitions of "a"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1136,26 +967,10 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (
-        event_id STRING,
-        replacement STRING,
-        header_name STRING,
-        header_value STRING,
-        first_bytes I64,
-        second_bytes I64,
-        crowd BOOL
-      );
+      CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA rejected_request (
-        event_id STRING,
-        error_code STRING,
-        operation STRING,
-        operation_index U32 OPTIONAL,
-        affected_fields <fields_type>
-      );
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
@@ -1169,350 +984,136 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
-      CREATE HTTP CLIENT crowded_api CONFIG {
-        'endpoint' = '{{http_receiver.crowded}}', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER headed FROM outgoing WHERE NOT input.crowd
-        TO api
-          METHOD 'POST'
-          PATH concat('/headers/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header('X-Replaced', input.replacement),
-               write_header(lower('X-REPLACED'), 'final'),
-               write_header('X-Empty', ''),
-               write_header('X-Spaced', 'a  b'),
-               write_header(input.header_name, input.header_value),
-               write_header('X-First', repeat('a', input.first_bytes)),
-               write_header('X-Second', repeat('b', input.second_bytes))
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              operation_index = error.operation_index,
-              affected_fields = error.fields
-        ON GENERAL ERROR LOG;
-      CREATE HTTP REQUEST EMITTER crowded FROM outgoing
-        TO crowded_api
-          METHOD 'POST'
-          PATH concat('/crowded/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header(CASE WHEN input.crowd THEN 'X-1' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-2' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-3' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-4' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-5' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-6' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-7' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-8' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-9' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-10' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-11' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-12' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-13' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-14' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-15' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-16' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-17' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-18' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-19' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-20' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-21' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-22' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-23' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-24' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-25' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-26' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-27' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-28' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-29' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-30' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-31' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-32' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-33' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-34' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-35' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-36' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-37' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-38' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-39' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-40' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-41' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-42' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-43' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-44' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-45' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-46' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-47' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-48' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-49' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-50' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-51' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-52' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-53' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-54' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-55' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-56' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-57' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-58' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-59' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-60' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-61' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-62' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-63' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-64' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-65' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-66' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-67' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-68' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-69' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-70' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-71' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-72' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-73' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-74' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-75' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-76' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-77' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-78' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-79' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-80' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-81' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-82' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-83' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-84' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-85' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-86' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-87' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-88' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-89' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-90' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-91' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-92' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-93' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-94' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-95' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-96' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-97' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-98' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-99' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-100' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-101' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-102' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-103' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-104' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-105' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-106' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-107' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-108' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-109' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-110' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-111' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-112' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-113' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-114' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-115' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-116' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-117' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-118' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-119' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-120' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-121' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-122' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-123' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-124' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-125' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-126' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-127' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-128' ELSE 'X-Same' END, ''),
-               write_header(CASE WHEN input.crowd THEN 'X-129' ELSE 'X-Same' END, '')
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              operation_index = error.operation_index,
-              affected_fields = error.fields
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
-      START;
       """
-    # Every rejected record precedes the records each emitter sends, so a rejected record that
-    # was sent would be captured first.
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+    # A target that leaves the origin, normalizes to a path beginning with //, holds an invalid
+    # escape, a fragment, a backslash or whitespace, is not origin-relative, or is one byte longer
+    # than 8 KiB is refused.
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      [{"event_id":"c1","replacement":"first","header_name":"X-Custom","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":true},{"event_id":"h1","replacement":" bad","header_name":"X-Custom","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h2","replacement":"first","header_name":"Host","header_value":"other.example","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h3","replacement":"first","header_name":"Bad Name","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h4","replacement":"first","header_name":"X-Injected","header_value":"a\r\nInjected: yes","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h5","replacement":"first","header_name":"X-Edge","header_value":"v ","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h6","replacement":"first","header_name":"X-Custom","header_value":"v","first_bytes":40000,"second_bytes":0,"crowd":false},{"event_id":"h7","replacement":"first","header_name":"X-Custom","header_value":"v","first_bytes":20000,"second_bytes":20000,"crowd":false},{"event_id":"h10","replacement":"first","header_name":"content-length","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h11","replacement":"first","header_name":"Transfer-Encoding","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h12","replacement":"first","header_name":"connection","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h13","replacement":"first","header_name":"Keep-Alive","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h14","replacement":"first","header_name":"Proxy-Connection","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h15","replacement":"first","header_name":"te","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h16","replacement":"first","header_name":"Trailer","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h17","replacement":"first","header_name":"UPGRADE","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h18","replacement":"first","header_name":"Expect","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h19","replacement":"first","header_name":":authority","header_value":"v","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h20","replacement":"first","header_name":"X-Custom","header_value":"a\u0000b","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h21","replacement":"first","header_name":"X-Custom","header_value":"a\u007fb","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h22","replacement":"first","header_name":"X-Custom","header_value":"\tv","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h23","replacement":"first","header_name":"X-Custom","header_value":"v\nInjected: yes","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h8","replacement":"first","header_name":"X-Custom","header_value":"custom value","first_bytes":1,"second_bytes":0,"crowd":false},{"event_id":"h9","replacement":"first","header_name":"x-EMPTY","header_value":"now set","first_bytes":0,"second_bytes":0,"crowd":false},{"event_id":"h24","replacement":"first","header_name":"X-City","header_value":"Z\u00fcrich","first_bytes":0,"second_bytes":0,"crowd":false}]
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '//other.example/events'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    Then within "30s" the relay subscription receives payloads containing all fragments
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      "event_id":"c1" | "error_code":"validation" | "operation":"invoke" | "operation_index":128 | "affected_fields":["input.crowd"]
-      "event_id":"h1" | "error_code":"validation" | "operation":"invoke" | "operation_index":0 | "affected_fields":["input.replacement"]
-      "event_id":"h2" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h3" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h4" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h5" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h6" | "error_code":"validation" | "operation":"invoke" | "operation_index":5 | "affected_fields":["input.first_bytes"]
-      "event_id":"h7" | "error_code":"validation" | "operation":"invoke" | "operation_index":6 | "affected_fields":["input.second_bytes"]
-      "event_id":"h10" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h11" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h12" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h13" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h14" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h15" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h16" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h17" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h18" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h19" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h20" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h21" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h22" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
-      "event_id":"h23" | "error_code":"validation" | "operation":"invoke" | "operation_index":4 | "affected_fields":["input.header_name","input.header_value"]
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/a/..//events'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    # Header values are sent as their UTF-8 bytes.
-    And HTTP receiver "api" eventually receives at least 3 requests
-    And HTTP receiver "api" request 1 is
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      POST /headers/h8
-      X-Replaced: final
-      X-Empty:
-      X-Spaced: a  b
-      X-Custom: custom value
-      X-First: a
-      X-Second:
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/events?value=%ZZ'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    And HTTP receiver "api" request 2 is
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      POST /headers/h9
-      X-Replaced: final
-      X-Empty: now set
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/events#fragment'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    And HTTP receiver "api" request 3 is
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      POST /headers/h24
-      X-City: Zürich
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/objects\a'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    And HTTP receiver "api" has captured exactly 3 requests
-    And HTTP receiver "crowded" eventually receives at least 24 requests
-    And HTTP receiver "crowded" request 1 is
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      POST /crowded/h1
-      X-Same:
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH 'https://other.example/events'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    And HTTP receiver "crowded" has captured exactly 24 requests
-
-    Examples:
-      | cluster_size | fields_type |
-      | 1            | VEC<STRING> |
-      | 3            | VEC<STRING> |
-
-  @http_emitter_requests
-  Scenario Outline: HTTP request targets are normalized on the client origin, and invalid targets are rejected before publication
-    Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
-      CREATE UNPACED DOMAIN {{domain}};
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/events with space'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
+      """
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '*'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
+      """
+      CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
+        METHOD 'POST' PATH '/{{long_segment}}'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (event_id STRING, request_path STRING, padding I64);
-      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA rejected_request (
-        event_id STRING, error_code STRING, operation STRING, affected_fields <fields_type>
-      );
-      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
-      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
-        FROM outgoing_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing
-          INHERIT ALL
-          UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER targeted FROM outgoing
-        TO api
-          METHOD 'POST'
-          PATH concat(input.request_path, repeat('a', input.padding))
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header('X-Event', input.event_id)
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              operation = error.operation,
-              affected_fields = error.fields
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
+      CREATE HTTP REQUEST EMITTER dotted FROM outgoing TO api
+        METHOD 'POST' PATH '/v1/a/../events?tag=a&tag=b&q=a+b'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER escaped FROM outgoing TO api
+        METHOD 'POST' PATH '/objects/a%2Fb'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER accented FROM outgoing TO api
+        METHOD 'POST' PATH '/café'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER empty_query FROM outgoing TO api
+        METHOD 'POST' PATH '/events?'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP REQUEST EMITTER accented_query FROM outgoing TO api
+        METHOD 'POST' PATH '/v1/café?city=Zürich&city=Bern'
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
-    # The rejected targets precede the accepted ones, so a rejected target that was sent would be
-    # captured first. Target r6 is one byte longer than the 8 KiB limit; r8, r9 and r10 hold
-    # whitespace, the asterisk form and a control character.
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+    # The statement keeps the path as written; every request sends it normalized on the origin.
+    Then SHOW CREATE EMITTER on the leader node renders these clauses
+      | emitter | clause                                   |
+      | dotted  | PATH '/v1/a/../events?tag=a&tag=b&q=a+b' |
+    When http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      [{"event_id":"r1","request_path":"//other.example/events","padding":0},{"event_id":"r2","request_path":"/a/..//events","padding":0},{"event_id":"r3","request_path":"/events?value=%ZZ","padding":0},{"event_id":"r4","request_path":"/events#fragment","padding":0},{"event_id":"r5","request_path":"/objects\\a","padding":0},{"event_id":"r6","request_path":"/","padding":8192},{"event_id":"r7","request_path":"https://other.example/events","padding":0},{"event_id":"r8","request_path":"/events with space","padding":0},{"event_id":"r9","request_path":"*","padding":0},{"event_id":"r10","request_path":"/events\u0001","padding":0},{"event_id":"a1","request_path":"/v1/a/../events?tag=a&tag=b&q=a+b","padding":0},{"event_id":"a2","request_path":"/objects/a%2Fb","padding":0},{"event_id":"a3","request_path":"/café","padding":0},{"event_id":"a4","request_path":"/events?","padding":0},{"event_id":"a5","request_path":"/v1/caf\u00e9?city=Z\u00fcrich&city=Bern","padding":0}]
+      [{"event_id":"1"}]
       """
-    Then within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "event_id":"r1" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r2" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r3" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r4" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r5" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r6" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r7" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r8" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r9" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      "event_id":"r10" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.padding","input.request_path","path"]
-      """
-    And HTTP receiver "api" eventually receives at least 5 requests
-    And HTTP receiver "api" request 1 is
+    Then HTTP receiver "api" eventually receives at least 5 requests
+    And HTTP receiver "api" captured one request that is
       """
       POST /v1/events?tag=a&tag=b&q=a+b
-      X-Event: a1
       """
-    And HTTP receiver "api" request 2 is
+    And HTTP receiver "api" captured one request that is
       """
       POST /objects/a%2Fb
-      X-Event: a2
       """
-    And HTTP receiver "api" request 3 is
+    And HTTP receiver "api" captured one request that is
       """
       POST /caf%C3%A9
-      X-Event: a3
       """
-    And HTTP receiver "api" request 4 is
+    And HTTP receiver "api" captured one request that is
       """
       POST /events?
-      X-Event: a4
       """
     # Non-ASCII characters in the query are percent-encoded too, and repeated keys keep their order.
-    And HTTP receiver "api" request 5 is
+    And HTTP receiver "api" captured one request that is
       """
       POST /v1/caf%C3%A9?city=Z%C3%BCrich&city=Bern
-      X-Event: a5
       """
     And HTTP receiver "api" has captured exactly 5 requests
 
     Examples:
-      | cluster_size | fields_type |
-      | 1            | VEC<STRING> |
-      | 3            | VEC<STRING> |
+      | cluster_size |
+      | 1            |
+      | 3            |
 
-  @http_emitter_requests
-  Scenario Outline: HTTP requests of interleaved branches keep their own values, and their errors stay in their branch
+  @http_emitter_requests @http_emitter_alter_head
+  Scenario Outline: ALTER changes the request head every later request sends
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -1523,14 +1124,108 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (
-        event_id STRING, tenant STRING, request_path STRING, payload STRING
-      );
+      CREATE SCHEMA outbound_event (event_id STRING);
+      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
+      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
+        FROM outgoing_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE HTTP CLIENT api CONFIG {
+        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000,
+        'secret.api_token' = 'Bearer s3cr3t'
+      };
+      CREATE HTTP REQUEST EMITTER published FROM outgoing
+        TO api METHOD 'POST' PATH '/v1/events' HEADERS { 'x-version' = '1' }
+          MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING outbound_events_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"1"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 1 request
+    And HTTP receiver "api" request 1 is
+      """
+      POST /v1/events
+      X-Version: 1
+
+      {"event_id": "1"}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER HTTP REQUEST EMITTER published SET METHOD 'PUT', SET PATH '/v2/events',
+        SET HEADERS { 'x-version' = '2', 'authorization' = CLIENT SECRET 'secret.api_token' };
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"2"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 2 requests
+    And HTTP receiver "api" request 2 is
+      """
+      PUT /v2/events
+      X-Version: 2
+      Authorization: Bearer s3cr3t
+
+      {"event_id": "2"}
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER HTTP REQUEST EMITTER published DROP HEADERS;
+      """
+    Then the last command output contains
+      """
+      quiesce level: ENTITY_PAUSE
+      """
+    When http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
+      """
+      [{"event_id":"3"}]
+      """
+    Then HTTP receiver "api" eventually receives at least 3 requests
+    And HTTP receiver "api" request 3 is
+      """
+      PUT /v2/events
+
+      {"event_id": "3"}
+      """
+    And HTTP receiver "api" request 3 has no header "X-Version"
+    And HTTP receiver "api" request 3 has no header "Authorization"
+    And HTTP receiver "api" has captured exactly 3 requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @http_emitter_requests
+  Scenario Outline: HTTP requests of interleaved branches keep their own records, and their errors stay in their branch
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA outbound_event (event_id STRING, tenant STRING, payload STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_body (event_id STRING, payload STRING);
-      CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
-      CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA event_body;
+      CREATE JAQ JSON CODEC event_body_codec TO SCHEMA event_body
+        WITH JAQ TRANSFORMATIONS
+          ON EMITTING 'if .payload == "unencodable" then error("unencodable") else {event_id: .event_id, payload: .payload} end';
       CREATE SCHEMA tenant_branch (tenant STRING);
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE SCHEMA rejected_request (event_id STRING, operation STRING);
@@ -1553,12 +1248,10 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER tenant_events FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/tenants/', input.tenant, input.request_path)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        INVOKE write_header('X-Tenant', input.tenant),
-               write_header('X-Event', event_id)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -1567,40 +1260,35 @@ Feature: HTTP REQUEST emitter
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
-    # The first record of each branch is rejected before any record of that branch is sent.
+    # The first record of each branch cannot be encoded, so it is rejected into its own branch and
+    # sends no request; the branch's later records are still sent.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      [{"event_id":"n1","tenant":"north","request_path":"/events#n1","payload":"north-1"},{"event_id":"s1","tenant":"south","request_path":"/events#s1","payload":"south-1"},{"event_id":"n2","tenant":"north","request_path":"/events/n2","payload":"north-2"},{"event_id":"s2","tenant":"south","request_path":"/events/s2","payload":"south-2"},{"event_id":"n3","tenant":"north","request_path":"/events/n3","payload":"north-3"}]
+      [{"event_id":"n1","tenant":"north","payload":"unencodable"},{"event_id":"s1","tenant":"south","payload":"unencodable"},{"event_id":"n2","tenant":"north","payload":"north-2"},{"event_id":"s2","tenant":"south","payload":"south-2"},{"event_id":"n3","tenant":"north","payload":"north-3"}]
       """
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "event_id":"n1" | "operation":"publish" | key={"tenant":"north"}
-      "event_id":"s1" | "operation":"publish" | key={"tenant":"south"}
+      "event_id":"n1" | "operation":"encode" | key={"tenant":"north"}
+      "event_id":"s1" | "operation":"encode" | key={"tenant":"south"}
       """
     And HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/events/n2
-      X-Tenant: north
-      X-Event: n2
+      POST /events
 
-      {"event_id":"n2","payload":"north-2"}
+      {"event_id": "n2", "payload": "north-2"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/events/n3
-      X-Tenant: north
-      X-Event: n3
+      POST /events
 
-      {"event_id":"n3","payload":"north-3"}
+      {"event_id": "n3", "payload": "north-3"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/events/s2
-      X-Tenant: south
-      X-Event: s2
+      POST /events
 
-      {"event_id":"s2","payload":"south-2"}
+      {"event_id": "s2", "payload": "south-2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 
@@ -1610,10 +1298,10 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: Interleaved branches of two source relays keep their own collection, request values and error routes, with one request awaiting a response at a time
+  Scenario Outline: Interleaved branches of two source relays keep their own collection, records and error routes, with one request awaiting a response at a time
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/tenants/north/a/n2" with "respond 404; after 100ms"
-    And HTTP receiver "api" answers requests for "/tenants/south/b/s3" with "respond 409; after 100ms"
+    And HTTP receiver "api" answers requests whose body contains '"event_id":"n2"' with "respond 404; after 100ms"
+    And HTTP receiver "api" answers requests whose body contains '"event_id":"s3"' with "respond 409; after 100ms"
     And HTTP receiver "api" answers unscripted requests with "respond 204; after 100ms"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -1664,12 +1352,10 @@ Feature: HTTP REQUEST emitter
         COLLECT FOR 200ms MAX BATCH SIZE 1MiB
         TO api
           METHOD 'POST'
-          PATH concat('/tenants/', input.tenant, '/', input.source, '/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        INVOKE write_header('X-Tenant', input.tenant),
-               write_header('X-Source', input.source)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -1697,49 +1383,37 @@ Feature: HTTP REQUEST emitter
     And HTTP receiver "api" eventually receives at least 6 requests
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/a/n1
-      X-Tenant: north
-      X-Source: a
+      POST /events
 
       {"event_id":"n1","payload":"a-n1"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/a/s1
-      X-Tenant: south
-      X-Source: a
+      POST /events
 
       {"event_id":"s1","payload":"a-s1"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/a/n2
-      X-Tenant: north
-      X-Source: a
+      POST /events
 
       {"event_id":"n2","payload":"a-n2"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/b/s2
-      X-Tenant: south
-      X-Source: b
+      POST /events
 
       {"event_id":"s2","payload":"b-s2"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/b/n3
-      X-Tenant: north
-      X-Source: b
+      POST /events
 
       {"event_id":"n3","payload":"b-n3"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/b/s3
-      X-Tenant: south
-      X-Source: b
+      POST /events
 
       {"event_id":"s3","payload":"b-s3"}
       """
@@ -1752,7 +1426,7 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: A retried HTTP request repeats its generated header and its encoded body exactly
+  Scenario Outline: A retried HTTP request repeats its encoded body exactly
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers with
       """
@@ -1790,25 +1464,25 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER stamped FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/v1/events/', input.event_id)
+          PATH '/v1/events'
+          HEADERS { 'content-type' = 'application/json' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING stamped_body_codec
         INHERIT event_id, payload
         SET nonce = uuid_v4()
-        INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
     # The receiver reads the first request in full and closes the connection without answering,
-    # so the emitter retries a request whose response it lost. The header value, the body nonce
-    # and the codec's encoding time are all generated once, when the request is prepared.
+    # so the emitter retries a request whose response it lost. The body nonce and the codec's
+    # encoding time are generated once, when the request is prepared.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
       [{"event_id":"1","payload":"first"}]
       """
     Then HTTP receiver "api" eventually receives at least 2 requests
-    And HTTP receiver "api" request 1 carries header "X-Attempt-Key" and a body containing "encoded_at"
+    And HTTP receiver "api" request 1 carries header "Content-Type" and a body containing "encoded_at"
     And HTTP receiver "api" request 2 repeats request 1
 
     Examples:
@@ -1817,7 +1491,7 @@ Feature: HTTP REQUEST emitter
       | 3            |
 
   @http_emitter_requests
-  Scenario Outline: HTTP request field failures keep their typed error, the captured materialized state and the attempted body
+  Scenario Outline: An explicitly leaked sensitive value reaches the endpoint in the body
     Given HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -1828,129 +1502,7 @@ Feature: HTTP REQUEST emitter
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (event_id STRING, request_path STRING, payload STRING);
-      CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA route (route_key STRING, method STRING, prefix STRING, token STRING SENSITIVE);
-      CREATE JAQ JSON CODEC routes_codec TO SCHEMA route
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
-      CREATE SCHEMA event_body (event_id STRING, payload STRING);
-      CREATE WIRE JSON SCHEMA event_body_wire MODE STRICT (event_id string, payload string);
-      CREATE WIRE JSON CODEC event_body_codec FROM WIRE SCHEMA event_body_wire TO SCHEMA event_body;
-      CREATE SCHEMA rejected_request (
-        event_id STRING,
-        error_code STRING,
-        error_message STRING,
-        operation STRING,
-        operation_index U32 OPTIONAL,
-        affected_fields <fields_type>,
-        state_method STRING,
-        attempted_payload STRING OPTIONAL
-      );
-      CREATE RELAY routes SCHEMA route UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;
-      CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
-      CREATE RELAY rejected_requests SCHEMA rejected_request UNPARAMETRIZED;
-      CREATE VHOST edge http-emitter-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT routes_ingress ON edge PATH '/routes';
-      CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
-      CREATE HTTP ENDPOINT INGESTOR routes_ingestor
-        FROM routes_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING routes_codec
-        TO routes
-          INHERIT ALL
-          UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
-      CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
-        FROM outgoing_ingress MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing
-          INHERIT ALL
-          UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER routed FROM outgoing
-        USING MATERIALIZED STATE routes REQUIRED WAIT
-        TO api
-          METHOD relay_state.routes.method
-          PATH concat(relay_state.routes.prefix, input.request_path)
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          ENCODE USING event_body_codec
-        INHERIT event_id
-        SET payload = upper(input.payload)
-        INVOKE write_header(
-          'Authorization', concat('Bearer ', leak_sensitive(relay_state.routes.token))
-        )
-        FLUSH IMMEDIATE
-        ON ANY ERROR SEND TO rejected_requests
-          SET event_id = input.event_id,
-              error_code = error.class,
-              error_message = error.message,
-              operation = error.operation,
-              operation_index = error.operation_index,
-              affected_fields = error.fields,
-              state_method = relay_state.routes.method,
-              attempted_payload = partial_output.payload
-        ON GENERAL ERROR LOG;
-      CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
-      START;
-      """
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/routes"
-      """
-      [{"route_key":"main","method":"PATCH","prefix":"/tenants/north","token":"secret-route-token"}]
-      """
-    # Record 2's target normalizes to a path that begins with //, which cannot leave the origin.
-    And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
-      """
-      [{"event_id":"1","request_path":"/events/1","payload":"first"},{"event_id":"2","request_path":"/../..//evil","payload":"second"},{"event_id":"3","request_path":"/events/3","payload":"third"}]
-      """
-    Then within "30s" the relay subscription receives payloads containing all fragments
-      """
-      "event_id":"2" | "error_code":"validation" | "operation":"publish" | "affected_fields":["input.request_path","path","relay_state.routes.prefix"] | "state_method":"PATCH" | "attempted_payload":"SECOND"
-      """
-    And the last relay subscription payload does not contain "operation_index"
-    And the last relay subscription payload does not contain "evil"
-    And the last relay subscription payload does not contain "secret-route-token"
-    And HTTP receiver "api" eventually receives at least 2 requests
-    And HTTP receiver "api" request 1 is
-      """
-      PATCH /tenants/north/events/1
-      Authorization: Bearer secret-route-token
-
-      {"event_id":"1","payload":"FIRST"}
-      """
-    And HTTP receiver "api" request 2 is
-      """
-      PATCH /tenants/north/events/3
-      Authorization: Bearer secret-route-token
-
-      {"event_id":"3","payload":"THIRD"}
-      """
-    And HTTP receiver "api" has captured exactly 2 requests
-
-    Examples:
-      | cluster_size | fields_type |
-      | 1            | VEC<STRING> |
-      | 3            | VEC<STRING> |
-
-  @http_emitter_requests
-  Scenario Outline: Explicitly leaked sensitive values reach the endpoint in the method, path, header and body
-    Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers unscripted requests with "respond 204"
-    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
-    And a <cluster_size> node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands are executed on the leader node
-      """
-      CREATE SCHEMA account_event (
-        account_id STRING SENSITIVE, verb STRING SENSITIVE, token STRING SENSITIVE, note STRING
-      );
+      CREATE SCHEMA account_event (account_id STRING SENSITIVE, note STRING);
       CREATE JAQ JSON CODEC account_events_codec TO SCHEMA account_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA account_body (account_id STRING SENSITIVE, note STRING);
@@ -1972,26 +1524,24 @@ Feature: HTTP REQUEST emitter
       };
       CREATE HTTP REQUEST EMITTER leaked FROM accounts
         TO api
-          METHOD leak_sensitive(input.verb)
-          PATH concat('/accounts/', leak_sensitive(input.account_id))
+          METHOD 'PUT'
+          PATH '/accounts'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING account_body_codec
         SET account_id = leak_sensitive(input.account_id),
             note = input.note
-        INVOKE write_header('Authorization', concat('Bearer ', leak_sensitive(input.token)))
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/accounts"
       """
-      [{"account_id":"acct-7","verb":"PUT","token":"tok-7","note":"renewed"}]
+      [{"account_id":"acct-7","note":"renewed"}]
       """
     Then HTTP receiver "api" eventually receives at least 1 request
     And HTTP receiver "api" request 1 is
       """
-      PUT /accounts/acct-7
-      Authorization: Bearer tok-7
+      PUT /accounts
 
       {"account_id":"acct-7","note":"renewed"}
       """

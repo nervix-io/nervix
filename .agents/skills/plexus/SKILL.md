@@ -136,7 +136,7 @@ For interactive authoring, the [CLI](https://docs.nervix.io/client-tools-cli.htm
 contract. Refer users to those chapters for cursor edits, transaction-aware candidates, codec and
 relay candidates narrowed to what the statement can accept, and completion status messages, and
 completing multi-word creation heads. For connector expression
-completion, including filters, HTTP request expressions, ALTER constructions, metadata fields and
+completion, including filters, ALTER constructions, metadata fields and
 entity-specific header functions, and for the collection aggregates a window route's bound admits,
 follow the CLI's Completion section.
 For live subscription, clock and notice output while editing, and terminal omission notices,
@@ -894,27 +894,32 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   query included, so declare one client for each polled resource; a client an `HTTP REQUEST`
   emitter also uses must name an origin, and
   [`HTTP CLIENT`](../../../docs/src/ingestors.md#http-client) lists the keys both directions share.
-- For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD <string_expression> PATH
-  <string_expression> MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>` followed by exactly
-  one of `ENCODE USING <codec>` or `WITHOUT BODY`. Do not add an ACK window, `ACK TIMEOUT`,
-  `NO ACK` or `BATCH`; see [Emitters](../../../docs/src/emitters.md#http-request-configuration)
-  for client origin and timeout requirements, request-field types and sensitivity, bodyless
-  construction, and ALTER rules. Each record is one request: route `WHERE` filters before any
-  request field is evaluated, a failed method, path, header write or body encoding rejects the
-  record through the emitter's error arms before any part of its request is sent, and a retry
-  resends the prepared request unchanged. Declare `Content-Type` and any idempotency key with
-  `write_header`, whose valid UTF-8 value reaches the request as the same bytes, including non-ASCII
-  characters; see [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx`
-  response headers deliver the record without waiting for the response body. `401`, `403`, `407`,
-  `408`, `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject
-  that record through the emitter's error arms. An HTTP client follows a redirect, on both sides,
-  only with `'follow_redirects' = true` and only to its own origin, and uses only its declared
+- For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
+  '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
+  followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
+  string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of
+  every request and a record supplies only the body: send different paths through separate emitters
+  with their own `WHERE`. Do not add an ACK window, `ACK TIMEOUT`, `NO ACK`, `BATCH` or
+  `write_header`; see [Emitters](../../../docs/src/emitters.md#http-request-configuration) for client
+  origin and timeout requirements, the method, path and header rules `CREATE` and `ALTER` check,
+  bodyless construction, and ALTER rules, which change the head with `SET METHOD`, `SET PATH` and
+  `SET|DROP HEADERS`. Declare `Content-Type` in `HEADERS`, and keep a credential out of the
+  statement: `SHOW CREATE` prints a literal, so write `'authorization' = CLIENT SECRET
+  'secret.<name>'` against a `secret.<name>` key of the client. Each record is one request: route
+  `WHERE` filters before any request is prepared, a body the codec cannot encode rejects the record
+  through the emitter's error arms before any part of its request is sent, and a retry resends the
+  prepared body unchanged with the same head; see
+  [HTTP requests](../../../docs/src/emitters.md#http-requests). Complete valid `2xx` response
+  headers deliver the record without waiting for the response body. `401`, `403`, `407`, `408`,
+  `425`, `429`, and `5xx` retain it for retry; other `3xx`/`4xx` statuses and `101` reject that
+  record through the emitter's error arms. An HTTP client follows a redirect, on both sides, only
+  with `'follow_redirects' = true` and only to its own origin, and uses only its declared
   `'proxy'`, never one from the environment; see [HTTP client
   transport](../../../docs/src/emitters.md#http-client-transport). A retained request holds later
   records behind it, and an `ATTACHED` emitter keeps every unresolved record's upstream
   acknowledgement open. One valid `Retry-After`, in whole seconds or as an HTTP date, can lengthen
   the physical wait up to `MAX`. A lost response can repeat a request the endpoint applied, so give
-  the endpoint a stable key such as `write_header('Idempotency-Key', input.event_id)`; see
+  the endpoint a stable key in the body, such as an `event_id` field the codec writes; see
   [HTTP retries](../../../docs/src/emitters.md#http-retries-and-acknowledgements). While a request
   is pending after a failed attempt, `DESCRIBE EMITTER` shows that failure's status or transport
   cause as its transient error until the request is delivered. Sent counters count each delivered

@@ -86,6 +86,96 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces/corpus"
+domain_version = 1
+features = []
+id = "crypto-aes256-gcm"
+invariant = "AES-256-GCM opens exactly each bounded generated plaintext its sealer sealed under its own nonce and associated data, no sealer repeats a nonce, and any flipped sealed bit or changed associated data is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_key_wrap_restores_the_complete_key_and_refuses_any_altered_bit/corpus"
+domain_version = 1
+features = []
+id = "crypto-aes256-key-wrap"
+invariant = "SP 800-38F AES-256 KW restores the complete 32-byte data key under its own key-encryption key, and any flipped bit of the 40-byte wrapped value is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_key_wrap_restores_the_complete_key_and_refuses_any_altered_bit"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_kbkdf_and_hmac_are_deterministic_and_bind_their_input/corpus"
+domain_version = 1
+features = []
+id = "crypto-kbkdf-hmac"
+invariant = "SP 800-108 counter-mode HMAC-SHA-256 derivation is deterministic, refuses an empty secret and derives equal keys exactly for equal fixed input; full-width HMAC-SHA-256 tags verify exactly the message they were computed over."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_kbkdf_and_hmac_are_deterministic_and_bind_their_input"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_selector_encoding_is_lossless_and_canonical/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-selector-encoding"
+invariant = "Every bounded generated valid selector's canonical encoding returns every component with its exact type and stays within the selector bound, and two selectors share an encoding exactly when they are equal."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_selector_encoding_is_lossless_and_canonical"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_document_limits_refuse_exactly_beyond_their_bounds/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-document-limits"
+invariant = "A generated key document is refused as too large exactly when it exceeds the byte limit, otherwise as naming too many secrets exactly when its generations and metadata secret exceed the entry limit, and is otherwise accepted with every key."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_document_limits_refuse_exactly_beyond_their_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-replacement-classes"
+invariant = "A replacement is refused whole exactly when it changes a held generation's bytes; otherwise each generation holds its read bytes, keeps its held bytes on invalid material, and is unavailable with the exact class of a missing, denied or never-valid secret."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_lease_round_trip/corpus"
 domain_version = 1
 features = []
@@ -4467,6 +4557,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__http__properties__bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration/corpus"
+domain_version = 1
+features = []
+id = "http-emitter-plan"
+invariant = "The plan an HTTP request emitter's connector opens with, read back, is what its statement and its client declare: the method as written, the path normalized on the client's origin with its query, the declared literal and client-secret headers in written order, the client's settings in their order, and the cluster's header bounds when it opens."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-server"
+random_iterations = 256
+source = "src/runtime/emitter_connectors/http_properties.rs"
+test = "runtime::emitter_connectors::http::properties::bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__sentry__properties__bolero_the_plan_a_sentry_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 3
 features = []
@@ -4873,10 +4978,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "postgres-insert-measures"
-invariant = "An insert of any run of a write's generated text columns, NULLs, quotes and multi-byte characters included, measures exactly its statement text, the table, column names and column types its check binds, and the text arrays the driver encodes for that run, and never less than the Bind message carrying those parameters and arrays."
+invariant = "For every run of rows, the measured Postgres insert is the SQL statement, the catalog-check parameters and all native arrays that SQLx encodes, including byte lists and their slice bounds. The measure also bounds the complete Bind message."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-connector-postgres"
@@ -5157,17 +5262,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "crates/connectors/http/src/request/emitter/__fuzz__/request__emitter__request_tests__bolero_requests_carry_every_prepared_field_on_every_route/corpus"
-domain_version = 2
+corpus = "crates/connectors/http/src/request/emitter/__fuzz__/request__emitter__request_tests__bolero_requests_carry_every_declared_field_on_every_route/corpus"
+domain_version = 3
 features = []
 id = "http-emitter-requests"
-invariant = "For valid prepared requests over content-defining, contentless and extension methods in their case variants, named, IPv4 and IPv6 origins with and without default ports, plain targets, application headers with and without Accept, bounded bodies, and a route over HTTP/1.1, over HTTP/2 or forwarded by a proxy with or without its credentials, the request the emitter hands hyper carries exactly the prepared method, the target in origin form over HTTP/1.1 and in absolute form over HTTP/2 or through a forwarding proxy, Host and Connection over HTTP/1.1 only, the proxy's Proxy-Authorization when a forwarded request carries credentials, the Accept default, every application field as its exact UTF-8 bytes in order, a zero Content-Length only for a bodyless POST, PUT or PATCH in any ASCII case, and exactly the prepared body; and the tunnel request for the target is a CONNECT naming its host and port, as its Host, with the proxy's credentials."
+invariant = "For valid request heads over content-defining, contentless and extension methods in their case variants, named, IPv4 and IPv6 origins with and without default ports, plain targets, declared application headers with and without Accept, bounded bodies, and a route over HTTP/1.1, over HTTP/2 or forwarded by a proxy with or without its credentials, the opened head holds exactly the declared application fields, and the request the emitter hands hyper carries exactly the head's method, the target in origin form over HTTP/1.1 and in absolute form over HTTP/2 or through a forwarding proxy, Host and Connection over HTTP/1.1 only, the proxy's Proxy-Authorization when a forwarded request carries credentials, the Accept default, every declared application field once as its exact UTF-8 bytes, a zero Content-Length only for a bodyless POST, PUT or PATCH in any ASCII case, and exactly the body; and the tunnel request for the target is a CONNECT naming its host and port, as its Host, with the proxy's credentials."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-connector-http"
 random_iterations = 256
 source = "crates/connectors/http/src/request/emitter/request_tests.rs"
-test = "request::emitter::request_tests::bolero_requests_carry_every_prepared_field_on_every_route"
+test = "request::emitter::request_tests::bolero_requests_carry_every_declared_field_on_every_route"
 test_target = "lib"
 
 [[target]]

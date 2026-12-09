@@ -126,6 +126,7 @@ mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
 mod stop_delays;
+mod storage_keys;
 mod subscription_opening;
 mod subscription_response;
 #[cfg(test)]
@@ -368,6 +369,9 @@ struct FaultInjectionState {
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
+    /// Each started node's published storage key provider, which a scenario reads to compare what
+    /// nodes derive.
+    storage_keys: DashMap<ClusterNodeName, nervix_storage_keys::StorageKeys, RandomState>,
     /// Consensus storage failures armed as each named node builds its storage, before it answers
     /// any Raft traffic.
     startup_consensus_faults: DashMap<ClusterNodeName, StartupConsensusFault, RandomState>,
@@ -689,6 +693,7 @@ impl Default for FaultInjection {
                 guest_save_interruptions: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
+                storage_keys: DashMap::default(),
                 startup_consensus_faults: DashMap::default(),
                 node_database_flushes: DashMap::default(),
                 executions: DashMap::default(),

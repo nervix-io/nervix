@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 249] = [
+const SETTING_NAMES: [&str; 252] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -269,6 +269,9 @@ const SETTING_NAMES: [&str; 249] = [
     "control-plane-model-inspection-timeout",
     "control-plane-kafka-partition-watch-interval",
     "interconnect-tls-reload-interval",
+    "storage-keys-reload-interval",
+    "storage-keys-max-document-bytes",
+    "storage-keys-max-entries",
     "authentication-attempts-per-second",
     "session-frame-bytes",
     "session-transfer-bytes",
