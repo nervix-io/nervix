@@ -72,6 +72,7 @@ ciborium = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
 cucumber = { workspace = true, features = ["libtest"] }
 error-stack = { workspace = true }
+faster-hex = { workspace = true }
 fjall = { workspace = true }
 flatbuffers = { workspace = true }
 flate2 = { workspace = true }
