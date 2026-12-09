@@ -83,33 +83,33 @@ ENV AARCH64_SYSROOT=/usr/aarch64-amazon-linux/sys-root
 # by its full path. The full GnuPG replaces the image's minimal one, which has no agent to import
 # keys with.
 RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowerasing \
-        autoconf \
-        automake \
-        ca-certificates \
-        cmake \
-        cpio \
-        dnf-plugins-core \
-        findutils \
-        fio \
-        gcc14 \
-        gcc14-c++ \
-        git \
-        glibc-devel \
-        glibc-static \
-        gnupg2 \
-        gzip \
-        libaio-devel \
-        libtool \
-        make \
-        openssl-devel \
-        perl \
-        pkgconf-pkg-config \
-        protobuf-compiler \
-        python3.13 \
-        tar \
-        util-linux \
-        which \
-        zstd \
+    autoconf \
+    automake \
+    ca-certificates \
+    cmake \
+    cpio \
+    dnf-plugins-core \
+    findutils \
+    fio \
+    gcc14 \
+    gcc14-c++ \
+    git \
+    glibc-devel \
+    glibc-static \
+    gnupg2 \
+    gzip \
+    libaio-devel \
+    libtool \
+    make \
+    openssl-devel \
+    perl \
+    pkgconf-pkg-config \
+    protobuf-compiler \
+    python3.13 \
+    tar \
+    util-linux \
+    which \
+    zstd \
     && dnf clean all \
     && ln -s /usr/bin/gcc14-gcc /usr/local/bin/cc \
     && ln -s /usr/bin/gcc14-gcc /usr/local/bin/gcc \
@@ -428,9 +428,9 @@ WORKDIR /tmp
 
 # The minimal image has curl; the download script also unpacks with tar and gzip.
 RUN microdnf --releasever=latest install -y --setopt=install_weak_deps=0 \
-        ca-certificates \
-        gzip \
-        tar \
+    ca-certificates \
+    gzip \
+    tar \
     && microdnf clean all
 
 COPY scripts/download_onnxruntime.sh /usr/local/bin/download-onnxruntime
