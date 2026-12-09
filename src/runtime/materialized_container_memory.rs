@@ -561,7 +561,7 @@ pub(in crate::runtime) struct ContainerOpening {
     /// The scratch the container's decoders draw from, one section at a time, giving it back after
     /// each: the most the header's or any one section's decoding takes.
     pub(in crate::runtime) scratch: u64,
-    /// What the opened rows keep of their sections: each group's branch keys and decoded columns.
+    /// What each group's branch keys and decoded columns keep at most, by their section lengths.
     pub(in crate::runtime) sections: u64,
     /// The opened rows' views and uniqueness table.
     pub(in crate::runtime) metadata: u64,
@@ -588,8 +588,8 @@ impl ContainerOpening {
         Ok(count.finish())
     }
 
-    /// What the opened rows keep: the share every step of the opening draws the charges it keeps
-    /// from.
+    /// The state-read share admitted before decoding. Each step draws its retained charges from
+    /// this bound, and the opener returns the unused part once the snapshot is open.
     pub(in crate::runtime) fn kept(&self) -> Result<u64, Report<MaterializedSnapshotError>> {
         self.sections
             .checked_add(self.metadata)

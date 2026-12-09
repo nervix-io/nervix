@@ -555,12 +555,14 @@ budget. Its row metadata and the decoded columns it retains through installation
 State Read share, which it waits for while it holds nothing of that class; a load that outgrows its
 share gives everything back and reads the container again within the share it needed, so it never
 waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
-bulk charge, taken while the load holds nothing else of the bulk class. A container another node
-transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
-reads that in place, takes it as one State Read share, and only then takes the container with its
-decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
-that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
-database reader retains one snapshot and one stored chunk through all section reads. Replica
+bulk charge, taken while the load holds nothing else of the bulk class. A transferred container is
+already in memory. Its opener reads the header and section lengths in place and takes one State
+Read share for the row metadata, the decoded columns and an upper bound on the decoded branch
+keys. The opener then charges the container and its decoding scratch together to the bulk class.
+After decoding the identities, the opener charges the branch keys by what they keep and returns
+the unused State Read share when the snapshot is open. Work that holds State Read and waits for the
+bulk class therefore never waits for a transferred open that is still waiting for State Read. A
+pinned database reader retains one snapshot and one stored chunk through all section reads. Replica
 installation checks monotonic revision under the existing exclusive assignment barrier before
 replacing any entry.
 
@@ -2142,9 +2144,12 @@ and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
-fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; and the
-claims it has in flight. Claimants read catalog pages from that publication and DESCRIBE PARAMETRIZER
-and the leader's retirement read the counts; neither reaches the owner's registry.
+fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
+claims it has in flight; and the keys whose input it parks. The last count changes when a key's
+first input parks and when its parked input is released, never for a further input of a key that
+already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
+publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
+the owner's registry.
 
 A claim moves one key's durable state from its holding unit to the unit the current count places
 it in. Its key is `(domain, entity, epoch, branch key)`.

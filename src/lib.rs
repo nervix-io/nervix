@@ -145,6 +145,28 @@ impl ConfiguredFaultInjection {
     pub(crate) const fn lowered_membership(&self) -> Option<usize> {
         None
     }
+
+    /// A node built without the test harness never holds a health round.
+    pub(crate) async fn hold_health_round_if_armed(&self, _node: &nervix_models::ClusterNodeName) {}
+
+    /// A node built without the test harness composes every health round from the whole of what its
+    /// gossip knows.
+    pub(crate) fn withhold_gossip_peers<Node>(
+        &self,
+        _observer: &nervix_models::ClusterNodeName,
+        _listed: &mut std::collections::BTreeMap<nervix_models::ClusterNodeName, Node>,
+        known: std::collections::BTreeMap<nervix_models::ClusterNodeName, Node>,
+    ) -> std::collections::BTreeMap<nervix_models::ClusterNodeName, Node> {
+        known
+    }
+
+    /// A node built without the test harness keeps no record of the live sets it publishes.
+    pub(crate) const fn observe_published_live_targets(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+        _live: &std::collections::BTreeSet<nervix_models::ClusterNodeName>,
+    ) {
+    }
 }
 
 pub use application::licensing::ConfiguredLicensingTestSupport;
