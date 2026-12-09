@@ -1,12 +1,12 @@
-//! Answers one node sends another wait for a place on a full worker class instead of being
-//! refused: relay status and grant answers, connection answers, accepted or refused, and acks, each
-//! bounded by the exchange it answers.
+//! Answers one node sends another are small, so they are encoded and decoded in the poll that
+//! handles them and never queue behind CPU-heavy work: relay status and grant answers, connection
+//! answers, accepted or refused, and acks each arrive while every data-path permit of the node that
+//! encodes or decodes them is held.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Holding a worker class full around one exchange, and the owner checks that each
-//!   answer waits with its own charge, arrives once the class frees and returns its charge once its
-//!   exchange ends.
+//! - **Owns.** Holding every permit of a CPU semaphore around one exchange, and the owner checks
+//!   that each answer arrives meanwhile without taking a data-path permit.
 //! - **Depends on.** The interconnect test fixture, its two bound transports and their executors.
 //! - **Must not know.** Product runtime graphs or what the answers carry for the runtime.
 
@@ -18,7 +18,7 @@
 use std::{collections::BTreeSet, time::Duration};
 
 use error_stack::Report;
-use nervix_execution::{ADMISSION_TOKEN_BYTES, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ADMISSION_TOKEN_BYTES, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainName, NodeEndpoint,
     PrerequisiteMismatch, PrerequisiteTimings, RelayName, RemoteAckOutcome, RemoteAckRegistration,
@@ -70,19 +70,19 @@ fn registration(ack_id: u64, registrar: &ClusterNodeName) -> RemoteAckRegistrati
     }
 }
 
-/// Every worker of one CPU class busy with a job the test releases. The next job the class is handed
-/// waits for a worker until the hold is released, and it is the only job counted as waiting.
-pub(crate) struct HeldCpuClass {
+/// Every permit of one CPU semaphore held by a job the test releases. A job the semaphore is handed
+/// next waits for a permit until the hold is released.
+pub(crate) struct HeldPermits {
     releases: Vec<nervix_primitives::sync::oneshot::Sender<()>>,
     jobs: Vec<nervix_primitives::task::JoinHandle<()>>,
 }
 
-impl HeldCpuClass {
-    pub(crate) async fn hold(executor: &Executor, class: CpuClass) -> Self {
-        let capacity = executor.snapshot().cpu_class(class);
+impl HeldPermits {
+    pub(crate) async fn hold(executor: &Executor, semaphore: CpuSemaphore) -> Self {
+        let permits = executor.snapshot().semaphore(semaphore).permits;
         let mut releases = Vec::new();
         let mut jobs = Vec::new();
-        for _ in 0..capacity.workers {
+        for _ in 0..permits {
             let (started, has_started) = nervix_primitives::sync::oneshot::channel();
             let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
             releases.push(release);
@@ -92,152 +92,24 @@ impl HeldCpuClass {
             let occupier = executor.clone();
             jobs.push(nervix_primitives::task::spawn(async move {
                 occupier
-                    .run_cpu(class, charge, move |_charge, _cancellation| {
-                        started
-                            .send(())
-                            .expect("the test awaits each occupying job");
+                    .run_behind(semaphore, charge, move |_charge, _cancellation| {
+                        started.send(()).expect("the test awaits each holding job");
                         released
                             .blocking_recv()
-                            .expect("the test releases each occupying job before it exits");
+                            .expect("the test releases each holding job before it exits");
                     })
                     .await
-                    .expect("an occupying job takes a worker");
+                    .expect("a holding job takes a permit");
             }));
             has_started
                 .await
-                .expect("an occupying job reports once it holds its worker");
+                .expect("a holding job reports once it holds its permit");
         }
         Self { releases, jobs }
     }
 
-    /// Let every occupying job exit, so the jobs waiting for a worker run, and wait for the
-    /// occupying jobs.
-    pub(crate) async fn release(self) {
-        for release in self.releases {
-            release
-                .send(())
-                .expect("each occupying job waits for its release");
-        }
-        for job in self.jobs {
-            job.await.expect("each holding job's task is joined");
-        }
-    }
-}
-
-/// Poll `future` once, which must leave it pending, announce that on `polled`, then finish it.
-/// A job that waits for a place has joined the line for one once it reports.
-async fn announce_after_first_poll<F: Future>(
-    future: F,
-    polled: nervix_primitives::sync::oneshot::Sender<()>,
-) -> F::Output {
-    let mut future = std::pin::pin!(future);
-    std::future::poll_fn(|context| match future.as_mut().poll(context) {
-        std::task::Poll::Ready(_) => {
-            panic!("a job behind every busy worker of its class cannot finish on its first poll")
-        }
-        std::task::Poll::Pending => std::task::Poll::Ready(()),
-    })
-    .await;
-    polled
-        .send(())
-        .expect("the test waits until each job has joined its line");
-    future.await
-}
-
-/// Every worker of one CPU class busy with a job the test releases, the jobs that arrive next left
-/// waiting for them.
-pub(crate) struct OccupiedWorkers {
-    executor: Executor,
-    class: CpuClass,
-    releases: Vec<nervix_primitives::sync::oneshot::Sender<()>>,
-    jobs: Vec<nervix_primitives::task::JoinHandle<()>>,
-}
-
-impl OccupiedWorkers {
-    pub(crate) async fn occupy(executor: &Executor, class: CpuClass) -> Self {
-        let workers = executor.snapshot().cpu_class(class).workers;
-        let mut occupied = Self {
-            executor: executor.clone(),
-            class,
-            releases: Vec::new(),
-            jobs: Vec::new(),
-        };
-        for _ in 0..workers {
-            let started = occupied.hold_worker();
-            started
-                .await
-                .expect("an occupying job reports once it holds its worker");
-        }
-        occupied
-    }
-
-    /// Submit a job that holds a worker until the test releases it, and return the signal it sends
-    /// once it holds one.
-    fn hold_worker(&mut self) -> nervix_primitives::sync::oneshot::Receiver<()> {
-        let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-        let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
-        self.releases.push(release);
-        let charge = self
-            .executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .expect("the test's bulk class has room for one byte per held job");
-        let occupier = self.executor.clone();
-        let class = self.class;
-        self.jobs.push(nervix_primitives::task::spawn(async move {
-            occupier
-                .run_cpu(class, charge, move |_charge, _cancellation| {
-                    started.send(()).expect("the test awaits each holding job");
-                    released
-                        .blocking_recv()
-                        .expect("the test releases each holding job before it exits");
-                })
-                .await
-                .expect("a holding job takes a worker");
-        }));
-        has_started
-    }
-
-    /// Keep every worker of the class busy past the job now waiting first for one. A job that will
-    /// hold a worker joins the line behind that job, then one worker frees: the first job runs, and
-    /// the holding job takes the worker after it. The next job the class is handed finds every
-    /// worker busy, and it stays so until the test releases the class.
-    pub(crate) async fn keep_full_after_head(mut self) -> Self {
-        let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-        let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
-        let charge = self
-            .executor
-            .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-            .expect("the test's bulk class has room for one byte per held job");
-        let holder = self.executor.clone();
-        let class = self.class;
-        let (joined, has_joined) = nervix_primitives::sync::oneshot::channel();
-        self.jobs.push(nervix_primitives::task::spawn(async move {
-            let job = holder.run_cpu(class, charge, move |_charge, _cancellation| {
-                started
-                    .send(())
-                    .expect("the test awaits the job that keeps the class full");
-                released
-                    .blocking_recv()
-                    .expect("the test releases the job that keeps the class full");
-            });
-            announce_after_first_poll(job, joined)
-                .await
-                .expect("the job that keeps the class full takes a worker");
-        }));
-        has_joined
-            .await
-            .expect("the job that keeps the class full joins its line");
-        let freed = self.releases.remove(0);
-        freed
-            .send(())
-            .expect("an occupying job waits for its release");
-        has_started
-            .await
-            .expect("the job that keeps the class full takes the freed worker");
-        self.releases.push(release);
-        self
-    }
-
+    /// Let every holding job exit, so the jobs waiting for a permit run, and wait for the holding
+    /// jobs.
     pub(crate) async fn release(self) {
         for release in self.releases {
             release
@@ -248,6 +120,25 @@ impl OccupiedWorkers {
             job.await.expect("each holding job's task is joined");
         }
     }
+}
+
+/// Every data-path permit of `executor` held, and the count of data-path jobs it had admitted once
+/// they were: an exchange that leaves the count unchanged took no data-path permit.
+async fn hold_data_path(executor: &Executor) -> (HeldPermits, u64) {
+    let held = HeldPermits::hold(executor, CpuSemaphore::DataPath).await;
+    let admitted = executor.snapshot().data_path.admitted;
+    (held, admitted)
+}
+
+/// Check that `executor` admitted no data-path job since it had admitted `admitted`, and that none
+/// waits for a permit: what the exchange encoded or decoded there ran in the poll that handled it.
+fn assert_no_data_path_job(executor: &Executor, admitted: u64, what: &str) {
+    let data_path = executor.snapshot().data_path;
+    assert_eq!(
+        data_path.admitted, admitted,
+        "{what} took no data-path permit"
+    );
+    assert_eq!(data_path.waiting, 0, "{what} waits for no data-path permit");
 }
 
 /// Wait until `condition` holds of `executor`, failing with `what` if it does not within a
@@ -313,110 +204,74 @@ async fn relay_one_delivery(
     Ok(())
 }
 
-/// The receiver has already decided a grant, and the grant already holds its relay memory, so a
-/// receiver whose control class is full holds the grant's answer back instead of refusing it and
-/// leaving the grant to be reconciled. The delivery is granted and taken in once the class frees,
-/// and a sender that drops the delivery resets the exchange, which ends the answer's wait and
-/// returns its charge.
+/// The answer to a relay grant is small, so a receiver whose every data-path permit is held still
+/// encodes it at once: the delivery is granted and taken in while the permits stay held.
 #[nervix_primitives::test]
-async fn a_relay_grant_answer_waits_for_a_place_on_its_receivers_full_control_class() {
-    for sender_gives_up in [false, true] {
-        let mut transports = connected_with_options(TransportOptions::default()).await;
-        relay_one_delivery(&mut transports, 1)
-            .await
-            .expect("an idle receiver grants the first delivery");
+async fn a_relay_grant_answer_is_sent_while_its_receivers_data_path_permits_are_held() {
+    let mut transports = connected_with_options(TransportOptions::default()).await;
+    relay_one_delivery(&mut transports, 1)
+        .await
+        .expect("an idle receiver grants the first delivery");
 
-        let executor_b = transports.transport_b.inner.executor().clone();
-        let held = HeldCpuClass::hold(&executor_b, CpuClass::Control).await;
-        let reserved = executor_b.memory(MemoryClass::Management).reserved_bytes;
-        let transport_a = transports.transport_a.clone();
-        let node_b = transports.node_b.clone();
-        let payload = routed_delivery(2, transports.transport_a.node_id());
-        let sending = nervix_primitives::task::spawn(async move {
-            transport_a
-                .send(&node_b, Envelope::RelayPayload(payload))
-                .await
-        });
-        eventually(
-            &executor_b,
-            "the grant's answer waiting with its charge",
-            |executor| executor.memory(MemoryClass::Management).reserved_bytes > reserved,
-        )
-        .await;
-
-        if sender_gives_up {
-            // Dropping the delivery resets its grant exchange, which ends the answer's wait.
-            sending.abort();
-            eventually(
-                &executor_b,
-                "the sender's reset ending the grant answer's wait",
-                |executor| executor.memory(MemoryClass::Management).reserved_bytes <= reserved,
-            )
-            .await;
-            held.release().await;
-        } else {
-            held.release().await;
-            timeout(Duration::from_secs(10), sending)
-                .await
-                .expect("the delivery is sent before the test deadline")
-                .expect("the sending task is joined")
-                .expect("the grant's answer arrives once the receiver's class frees");
-            let received = timeout(Duration::from_secs(10), transports.incoming_b.recv())
-                .await
-                .expect("the granted relay should enter the application queue")
-                .expect("the application queue should remain open");
-            assert!(matches!(received.envelope, Envelope::RelayPayload(_)));
-        }
+    let executor_b = transports.transport_b.inner.executor().clone();
+    let (held, admitted) = hold_data_path(&executor_b).await;
+    let payload = routed_delivery(2, transports.transport_a.node_id());
+    timeout(
+        Duration::from_secs(10),
         transports
             .transport_a
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-        transports
-            .transport_b
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-    }
+            .send(&transports.node_b, Envelope::RelayPayload(payload)),
+    )
+    .await
+    .expect("the delivery is granted while the receiver's permits stay held")
+    .expect("the grant's answer arrives");
+    let received = timeout(Duration::from_secs(10), transports.incoming_b.recv())
+        .await
+        .expect("the granted relay should enter the application queue")
+        .expect("the application queue should remain open");
+    assert!(matches!(received.envelope, Envelope::RelayPayload(_)));
+    assert_no_data_path_job(&executor_b, admitted, "the grant exchange");
+
+    held.release().await;
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
-/// A grant's answer that reaches a sender whose control class is full waits for a place to be
-/// decoded rather than turning the delivery indeterminate, refusing nothing, and the delivery is
-/// taken in once the class frees.
+/// A grant's answer that reaches a sender whose every data-path permit is held is decoded at once,
+/// and the delivery is taken in while the permits stay held.
 #[nervix_primitives::test]
-async fn a_relay_grant_answer_waits_for_a_place_on_its_senders_full_control_class() {
+async fn a_relay_grant_answer_is_decoded_while_its_senders_data_path_permits_are_held() {
     let mut transports = connected_with_options(TransportOptions::default()).await;
     relay_one_delivery(&mut transports, 1)
         .await
         .expect("an idle receiver grants the first delivery");
 
     let executor_a = transports.transport_a.inner.executor().clone();
-    let held = HeldCpuClass::hold(&executor_a, CpuClass::Control).await;
-    let reserved = executor_a.memory(MemoryClass::Management).reserved_bytes;
-    let transport_a = transports.transport_a.clone();
-    let node_b = transports.node_b.clone();
+    let (held, admitted) = hold_data_path(&executor_a).await;
     let payload = routed_delivery(2, transports.transport_a.node_id());
-    let sending = nervix_primitives::task::spawn(async move {
-        transport_a
-            .send(&node_b, Envelope::RelayPayload(payload))
-            .await
-    });
-
-    eventually(
-        &executor_a,
-        "the grant's answer waiting to be decoded with its charge",
-        |executor| executor.memory(MemoryClass::Management).reserved_bytes > reserved,
+    timeout(
+        Duration::from_secs(10),
+        transports
+            .transport_a
+            .send(&transports.node_b, Envelope::RelayPayload(payload)),
     )
-    .await;
-    held.release().await;
-    timeout(Duration::from_secs(10), sending)
-        .await
-        .expect("the delivery is sent before the test deadline")
-        .expect("the sending task is joined")
-        .expect("the grant's answer is decoded once the sender's class frees");
+    .await
+    .expect("the delivery is sent while the sender's permits stay held")
+    .expect("the grant's answer is decoded");
     let received = timeout(Duration::from_secs(10), transports.incoming_b.recv())
         .await
         .expect("the granted relay should enter the application queue")
         .expect("the application queue should remain open");
     assert!(matches!(received.envelope, Envelope::RelayPayload(_)));
+    assert_no_data_path_job(&executor_a, admitted, "the grant exchange");
+
+    held.release().await;
     transports
         .transport_a
         .shutdown(crate::test_teardown_ceiling())
@@ -454,99 +309,44 @@ async fn every_preconnected_pool_bound(transports: &ConnectedTransports) {
     }
 }
 
-/// The accepting node's answer to a connection hello carries the binding it has already validated
-/// and registered, so an acceptor whose control class fills between the hello and the answer holds
-/// the answer back, with its own charge, instead of failing the binding: the connection binds and
-/// its first request is answered once the class frees. A dialing node that stops dialing, at its
-/// setup deadline or because it shuts down, closes the connection, and that ends the acceptor's
-/// wait and returns the answer's charge.
+/// A connection hello and the accepting node's answer are small, so an acceptor whose every
+/// data-path permit is held still decodes the hello and encodes its answer at once: the connection
+/// binds and its first request is answered while the permits stay held.
 #[nervix_primitives::test]
-async fn a_connection_answer_waits_for_a_place_on_its_acceptors_full_control_class() {
-    // Half of the answer's 4 KiB first granule: a queued hello's own charges are far smaller.
-    let answer_charge = 2 * 1024;
-    for dialer_gives_up in [false, true] {
-        // The setup deadline outlasts the test, so only the test decides when the dialer stops.
-        let transports = connected_with_options(TransportOptions {
-            connection_setup_timeout: Duration::from_secs(600),
-            ..TransportOptions::default()
-        })
-        .await;
-        transports
-            .transport_b
-            .register_handler::<AnswerProbe, _, _>(|_context, _request| async move {
-                AnswerProbeResponse
-            })
-            .expect("the bulk handler registers");
-        every_preconnected_pool_bound(&transports).await;
-
-        let executor_b = transports.transport_b.inner.executor().clone();
-        let occupied = OccupiedWorkers::occupy(&executor_b, CpuClass::Control).await;
-        let transport_a = transports.transport_a.clone();
-        let node_b = transports.node_b.clone();
-        // A bulk connection is dialed on first use, so this request starts exactly one handshake.
-        let requesting = nervix_primitives::task::spawn(async move {
-            transport_a.request(&node_b, AnswerProbe).await
-        });
-        eventually(
-            &executor_b,
-            "the hello waiting first for the busy control workers",
-            |executor| executor.snapshot().cpu_class(CpuClass::Control).waiting == 1,
+async fn a_connection_answer_is_sent_while_its_acceptors_data_path_permits_are_held() {
+    let transports = connected_with_options(TransportOptions::default()).await;
+    transports
+        .transport_b
+        .register_handler::<AnswerProbe, _, _>(
+            |_context, _request| async move { AnswerProbeResponse },
         )
-        .await;
-        // The queued hello holds its own small charges, which it gives back once decoded; the
-        // answer's encoding then holds its whole first granule.
-        let baseline = executor_b.memory(MemoryClass::Management).reserved_bytes;
-        let held = occupied.keep_full_after_head().await;
-        eventually(
-            &executor_b,
-            "the answer waiting with its charge",
-            |executor| {
-                executor.memory(MemoryClass::Management).reserved_bytes
-                    >= baseline
-                        .checked_add(answer_charge)
-                        .expect("a test's charges are small")
-            },
-        )
-        .await;
+        .expect("the bulk handler registers");
+    every_preconnected_pool_bound(&transports).await;
 
-        if dialer_gives_up {
-            // The dial runs in its pool's connection worker, so the dialing node stops it by
-            // cancelling that worker, as its setup deadline does.
-            requesting.abort();
-            transports
-                .transport_a
-                .shutdown(crate::test_teardown_ceiling())
-                .await;
-            eventually(
-                &executor_b,
-                "the dialing node's departure ending the answer's wait",
-                |executor| {
-                    executor.memory(MemoryClass::Management).reserved_bytes
-                        < baseline
-                            .checked_add(answer_charge)
-                            .expect("a test's charges are small")
-                },
-            )
-            .await;
-            held.release().await;
-        } else {
-            held.release().await;
-            let response = timeout(Duration::from_secs(10), requesting)
-                .await
-                .expect("the request is answered before the test deadline")
-                .expect("the requesting task is joined")
-                .expect("the connection binds once the acceptor's class frees");
-            assert_eq!(response, AnswerProbeResponse);
-            transports
-                .transport_a
-                .shutdown(crate::test_teardown_ceiling())
-                .await;
-        }
+    let executor_b = transports.transport_b.inner.executor().clone();
+    let (held, admitted) = hold_data_path(&executor_b).await;
+    // A bulk connection is dialed on first use, so this request starts exactly one handshake.
+    let response = timeout(
+        Duration::from_secs(10),
         transports
-            .transport_b
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-    }
+            .transport_a
+            .request(&transports.node_b, AnswerProbe),
+    )
+    .await
+    .expect("the connection binds while the acceptor's permits stay held")
+    .expect("the request is answered");
+    assert_eq!(response, AnswerProbeResponse);
+    assert_no_data_path_job(&executor_b, admitted, "the handshake and its request");
+
+    held.release().await;
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
 /// Two transports of one cluster whose Raft heartbeats lie beyond each other's compatibility bound,
@@ -642,106 +442,48 @@ impl MismatchedTransports {
     }
 }
 
-/// A refusal is the accepting node's verdict on the prerequisites the dialing node sent, which the
-/// dialing node reports, and which ends its join, so an acceptor whose control class fills between
-/// the hellos and their refusals holds each refusal back, with its own charge, instead of closing
-/// the binding without one: the dialing node reads the mismatch once the class frees. A dialing
-/// node that stops dialing closes its connections, and that ends the acceptor's waits and returns
-/// the refusals' charges.
+/// A refusal is the accepting node's verdict on the prerequisites the dialing node sent, and it is
+/// small, so an acceptor whose every data-path permit is held still encodes it at once: the dialing
+/// node reads the mismatch, which ends its join, while the permits stay held.
 #[nervix_primitives::test]
-async fn a_connection_refusal_waits_for_a_place_on_its_acceptors_full_control_class() {
-    // Half of one refusal's 4 KiB first granule: a queued hello's own charges are far smaller.
-    let refusal_charge = 2 * 1024;
-    let hellos = PoolClass::preconnected_connections_per_peer();
-    for dialer_gives_up in [false, true] {
-        // The setup deadline outlasts the test, so only the test decides when the dialer stops.
-        let transports = MismatchedTransports::bind(TransportOptions {
-            connection_setup_timeout: Duration::from_secs(600),
-            ..TransportOptions::default()
-        })
-        .await;
-        let executor_b = transports.accepting_executor.clone();
-        let occupied = OccupiedWorkers::occupy(&executor_b, CpuClass::Control).await;
-        let mut progress = transports.dialing.join_progress();
-        // Nothing else dials the accepting node, so these are the only handshakes it sees.
-        transports.dial();
-        eventually(
-            &executor_b,
-            "every preconnected hello waiting for the busy control workers",
-            |executor| executor.snapshot().cpu_class(CpuClass::Control).waiting == hellos,
-        )
-        .await;
-        // The queued hellos hold their own small charges, which each gives back once decoded; a
-        // refusal's encoding then holds its whole first granule.
-        let baseline = executor_b.memory(MemoryClass::Management).reserved_bytes;
-        let held = occupied.keep_full_after_head().await;
-        eventually(
-            &executor_b,
-            "a refusal waiting with its charge",
-            |executor| {
-                executor.memory(MemoryClass::Management).reserved_bytes
-                    >= baseline
-                        .checked_add(refusal_charge)
-                        .expect("a test's charges are small")
-            },
-        )
-        .await;
-        assert_eq!(
-            *progress.borrow(),
-            JoinProgress::Joining,
-            "no refusal reaches the dialing node while the acceptor's class is full"
-        );
+async fn a_connection_refusal_is_sent_while_its_acceptors_data_path_permits_are_held() {
+    let transports = MismatchedTransports::bind(TransportOptions::default()).await;
+    let executor_b = transports.accepting_executor.clone();
+    let (held, admitted) = hold_data_path(&executor_b).await;
+    let mut progress = transports.dialing.join_progress();
+    // Nothing else dials the accepting node, so these are the only handshakes it sees.
+    transports.dial();
+    let ended = timeout(
+        Duration::from_secs(10),
+        progress.wait_for(|progress| *progress != JoinProgress::Joining),
+    )
+    .await
+    .expect("a refusal reaches the dialing node while the acceptor's permits stay held")
+    .expect("the dialing transport keeps its join progress")
+    .clone();
+    assert_eq!(
+        ended,
+        JoinProgress::Refused(transports.refusal()),
+        "the refusal the dialing node read names the accepting node's mismatch and ends its join"
+    );
+    assert_no_data_path_job(&executor_b, admitted, "the refused handshakes");
 
-        if dialer_gives_up {
-            transports
-                .dialing
-                .shutdown(crate::test_teardown_ceiling())
-                .await;
-            eventually(
-                &executor_b,
-                "the dialing node's departure ending the refusals' waits",
-                |executor| {
-                    executor.memory(MemoryClass::Management).reserved_bytes
-                        < baseline
-                            .checked_add(refusal_charge)
-                            .expect("a test's charges are small")
-                },
-            )
-            .await;
-            held.release().await;
-        } else {
-            held.release().await;
-            let ended = timeout(
-                Duration::from_secs(10),
-                progress.wait_for(|progress| *progress != JoinProgress::Joining),
-            )
-            .await
-            .expect("a refusal reaches the dialing node before the test deadline")
-            .expect("the dialing transport keeps its join progress")
-            .clone();
-            assert_eq!(
-                ended,
-                JoinProgress::Refused(transports.refusal()),
-                "the refusal the dialing node read names the accepting node's mismatch and ends \
-                 its join"
-            );
-            transports
-                .dialing
-                .shutdown(crate::test_teardown_ceiling())
-                .await;
-        }
-        transports
-            .accepting
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-    }
+    held.release().await;
+    transports
+        .dialing
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .accepting
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }
 
-/// An ack carries the outcome of a delivery its sender already resolved, which nothing presents
-/// again, so a sender whose data class is full holds the ack's encoding back, with its own charge,
-/// instead of refusing it, and the ack reaches its registrar once the class frees.
+/// An ack carries the outcome of a delivery its sender already resolved, and it is small, so a
+/// sender whose every data-path permit is held still encodes it at once, and the ack reaches its
+/// registrar while the permits stay held.
 #[nervix_primitives::test]
-async fn an_ack_waits_for_a_place_on_its_senders_full_data_class() {
+async fn an_ack_is_sent_while_its_senders_data_path_permits_are_held() {
     let mut transports = connected_with_options(TransportOptions::default()).await;
     let node_a = transports.transport_a.node_id().clone();
     let ack =
@@ -758,31 +500,22 @@ async fn an_ack_waits_for_a_place_on_its_senders_full_data_class() {
     assert!(matches!(received.envelope, Envelope::Ack(_)));
 
     let executor_a = transports.transport_a.inner.executor().clone();
-    let held = HeldCpuClass::hold(&executor_a, CpuClass::Data).await;
-    let reserved = executor_a.memory(MemoryClass::Management).reserved_bytes;
-    let transport_a = transports.transport_a.clone();
-    let node_b = transports.node_b.clone();
-    let second = ack(2);
-    let sending =
-        nervix_primitives::task::spawn(async move { transport_a.send(&node_b, second).await });
-
-    eventually(
-        &executor_a,
-        "the ack's encoding waiting with its charge",
-        |executor| executor.memory(MemoryClass::Management).reserved_bytes > reserved,
+    let (held, admitted) = hold_data_path(&executor_a).await;
+    timeout(
+        Duration::from_secs(10),
+        transports.transport_a.send(&transports.node_b, ack(2)),
     )
-    .await;
-    held.release().await;
-    timeout(Duration::from_secs(10), sending)
-        .await
-        .expect("the ack is sent before the test deadline")
-        .expect("the sending task is joined")
-        .expect("the ack is encoded once the sender's class frees");
+    .await
+    .expect("the ack is sent while the sender's permits stay held")
+    .expect("the ack is encoded");
     let received = timeout(Duration::from_secs(10), transports.incoming_b.recv())
         .await
         .expect("the second ack reaches its registrar before the test deadline")
         .expect("the application queue should remain open");
     assert!(matches!(received.envelope, Envelope::Ack(_)));
+    assert_no_data_path_job(&executor_a, admitted, "the ack");
+
+    held.release().await;
     transports
         .transport_a
         .shutdown(crate::test_teardown_ceiling())
@@ -793,94 +526,43 @@ async fn an_ack_waits_for_a_place_on_its_senders_full_data_class() {
         .await;
 }
 
-/// A relay admission status is the receiver's verdict on an attempt, and a cancellation it answers
-/// is already applied, so a receiver whose control class fills between the query and its answer
-/// holds the answer back, with its own charge, instead of refusing it: the sender receives the
-/// status once the class frees. A sender that stops waiting, at its deadline or otherwise, resets
-/// the exchange, and that ends the receiver's wait and returns the answer's charge.
+/// A relay admission status is the receiver's verdict on an attempt, and it is small, so a receiver
+/// whose every data-path permit is held still decodes the query and encodes its answer at once: the
+/// sender receives the status while the permits stay held.
 #[nervix_primitives::test]
-async fn a_relay_status_answer_waits_for_a_place_on_its_receivers_full_control_class() {
-    // Half of the answer's 4 KiB first granule: a queued query's own charges are far smaller.
-    let answer_charge = 2 * 1024;
-    for sender_gives_up in [false, true] {
-        // The deadline outlasts the test, so only the test decides when the sender stops waiting.
-        let transports = connected_with_options(TransportOptions {
-            ..TransportOptions::default()
-        })
-        .await;
-        every_preconnected_pool_bound(&transports).await;
-        // A delivery the receiver never saw has no retained attempt, so nothing but this query
-        // reaches the receiver's control class.
-        let delivery = RelayDelivery {
-            channel_incarnation: [9; 16],
-            sequence: 0,
-        };
+async fn a_relay_status_answer_is_sent_while_its_receivers_data_path_permits_are_held() {
+    let transports = connected_with_options(TransportOptions::default()).await;
+    every_preconnected_pool_bound(&transports).await;
+    // A delivery the receiver never saw has no retained attempt, so the receiver answers that it
+    // knows nothing of it.
+    let delivery = RelayDelivery {
+        channel_incarnation: [9; 16],
+        sequence: 0,
+    };
 
-        let executor_b = transports.transport_b.inner.executor().clone();
-        let occupied = OccupiedWorkers::occupy(&executor_b, CpuClass::Control).await;
-        let transport_a = transports.transport_a.clone();
-        let node_b = transports.node_b.clone();
-        let querying = nervix_primitives::task::spawn(async move {
-            transport_a
-                .relay_admission_status(
-                    &node_b,
-                    delivery,
-                    nervix_models::RemoteAckTiming::default(),
-                )
-                .await
-        });
-        eventually(
-            &executor_b,
-            "the query waiting first for the busy control workers",
-            |executor| executor.snapshot().cpu_class(CpuClass::Control).waiting == 1,
-        )
-        .await;
-        // The queued query holds its own small charges, which it gives back once decoded; the
-        // status's encoding then holds its whole first granule.
-        let baseline = executor_b.memory(MemoryClass::Management).reserved_bytes;
-        let held = occupied.keep_full_after_head().await;
-        eventually(
-            &executor_b,
-            "the status waiting with its charge",
-            |executor| {
-                executor.memory(MemoryClass::Management).reserved_bytes
-                    >= baseline
-                        .checked_add(answer_charge)
-                        .expect("a test's charges are small")
-            },
-        )
-        .await;
+    let executor_b = transports.transport_b.inner.executor().clone();
+    let (held, admitted) = hold_data_path(&executor_b).await;
+    let status = timeout(
+        Duration::from_secs(10),
+        transports.transport_a.relay_admission_status(
+            &transports.node_b,
+            delivery,
+            nervix_models::RemoteAckTiming::default(),
+        ),
+    )
+    .await
+    .expect("the status arrives while the receiver's permits stay held")
+    .expect("the status is answered");
+    assert_eq!(status, RelayAdmissionStatus::Unknown);
+    assert_no_data_path_job(&executor_b, admitted, "the status exchange");
 
-        if sender_gives_up {
-            querying.abort();
-            eventually(
-                &executor_b,
-                "the sender's reset ending the status's wait",
-                |executor| {
-                    executor.memory(MemoryClass::Management).reserved_bytes
-                        < baseline
-                            .checked_add(answer_charge)
-                            .expect("a test's charges are small")
-                },
-            )
-            .await;
-            held.release().await;
-        } else {
-            held.release().await;
-            let status = timeout(Duration::from_secs(10), querying)
-                .await
-                .expect("the status arrives before the test deadline")
-                .expect("the querying task is joined")
-                .expect("the status is answered once the receiver's class frees");
-            assert_eq!(status, RelayAdmissionStatus::Unknown);
-        }
-        transports
-            .transport_a
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-        transports
-            .transport_b
-            .shutdown(crate::test_teardown_ceiling())
-            .await;
-    }
+    held.release().await;
+    transports
+        .transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    transports
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
 }

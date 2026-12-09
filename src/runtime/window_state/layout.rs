@@ -53,22 +53,26 @@ impl WindowCheckpointLayout {
         let working = Self::admit_metadata(executor, native_bytes).await?;
         let inspecting = executor.clone();
         executor
-            .run_cpu(CpuClass::Bulk, working, move |memory, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(WindowSnapshotError::Execution)?;
-                let payload = content(&source).ok_or_else(|| {
-                    Report::new(WindowSnapshotError::Invalid {
-                        issue: WindowSnapshotIssue::Header,
-                    })
-                })?;
-                let layout = Self::parse(payload, &inspecting, lifetime, Some(cancellation))?;
-                let admitted = layout.map(|layout| AdmittedWindowLayout {
-                    layout,
-                    _memory: memory,
-                });
-                Ok((source, admitted))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                working,
+                move |memory, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(WindowSnapshotError::Execution)?;
+                    let payload = content(&source).ok_or_else(|| {
+                        Report::new(WindowSnapshotError::Invalid {
+                            issue: WindowSnapshotIssue::Header,
+                        })
+                    })?;
+                    let layout = Self::parse(payload, &inspecting, lifetime, Some(cancellation))?;
+                    let admitted = layout.map(|layout| AdmittedWindowLayout {
+                        layout,
+                        _memory: memory,
+                    });
+                    Ok((source, admitted))
+                },
+            )
             .await
             .change_context(WindowSnapshotError::Execution)?
     }

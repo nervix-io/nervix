@@ -1,11 +1,10 @@
-Feature: A window processor reopens its windows while the bulk workers are full
+Feature: A window processor reopens its windows while Bulk memory is full
   A window processor that starts reopens the windows its checkpoint holds before it takes any input.
-  After a restart that checkpoint comes from storage, so reopening it decodes the window's rows on
-  the node's bulk workers. When every bulk worker is busy, the reopen waits for a place on them,
-  and the node counts it among the jobs waiting for a worker. The first worker that frees takes it,
-  and the window then continues with the rows it held when the node stopped.
+  After a restart that checkpoint comes from storage, so reopening it decodes the window's rows in
+  the node's Bulk memory. When that class has no room, the reopen waits for it, and the window
+  then continues with the rows it held when the node stopped.
 
-  Scenario Outline: A window processor that restarts while bulk execution on its node is saturated waits for a place and keeps its open window on <cluster_size> nodes
+  Scenario Outline: A window processor that restarts while Bulk memory on its node is full waits for room and keeps its open window on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -51,18 +50,15 @@ Feature: A window processor reopens its windows while the bulk workers are full
       """
     Then the last command output owner is saved as placeholder "window_owner"
     # After the restart the owner reopens the window from storage. Its restore is held once it has
-    # read the window's lifecycle, so the bulk workers are full before it opens the window.
+    # read the window's lifecycle, so Bulk memory is full before it opens the window.
     When the next branch restore of window processor "sliding_readings" is held
     And the cluster is restarted
     Then within "60s" the branch restore of window processor "sliding_readings" reaches its hold
-    When bulk execution on node "{{window_owner}}" is saturated
+    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
     And the held branch restore of window processor "sliding_readings" is released
-    Then within "60s" a bulk job waits for a place on node "{{window_owner}}"
-    When bulk execution is released on every node
-    Then node "{{window_owner}}" observability metric "nervix_execution_jobs_waiting" with labels eventually equals 0
-      """
-      class="bulk_cpu"
-      """
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
+    When bulk memory on every node is released
+    Then within "60s" node "{{window_owner}}" grants its whole bulk memory
     Then node "node-1" eventually observes a stable leader
     When these Plexus commands are executed on the leader node
       """

@@ -77,7 +77,7 @@ use nervix_client_wire::{
     SubscriptionRefusal, SubscriptionType, SuggestRequest, UnsubscribeDisposition,
     UnsubscribeOutcome, UnsubscribeRequest, VerifiedFrame, WireDecodeError, WireEncodeError,
 };
-use nervix_execution::{CpuClass, ExecutionError, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, MemoryClass};
 use nervix_models::{
     CommandExecutionReference, CreateSubscription, DeleteSubscription, DomainName,
     TransactionInspectionRequest, UserName,
@@ -520,8 +520,8 @@ impl SessionShared {
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let limits = *self.limits();
         let encoded = executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_charge, _cancellation| {
                     encode_presented_state_reply(reply, &limits, state_format)

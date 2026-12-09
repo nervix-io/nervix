@@ -32,8 +32,8 @@ use arrow_schema::{
 };
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuClass, ExecutionError,
-    ExecutionFailure, Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuForm, CpuSemaphore,
+    ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -222,10 +222,12 @@ impl ArrowBodyCarriage {
         }
     }
 
-    const fn cpu_class(self) -> CpuClass {
+    /// How encoding or decoding a body of this carriage runs: inline while the body is small, and
+    /// behind the data-path semaphore once it is larger, since one Arrow write or read over the
+    /// whole body cannot yield. Both carriages are data-plane work.
+    const fn form(self) -> CpuForm {
         match self {
-            Self::Relay => CpuClass::Data,
-            Self::SnapshotSection => CpuClass::Bulk,
+            Self::Relay | Self::SnapshotSection => CpuForm::BySize(CpuSemaphore::DataPath),
         }
     }
 
@@ -296,7 +298,7 @@ impl RuntimeRecordBatch {
         let limit = carriage.encoded_limit(executor);
         let batch = self.batch.clone();
         executor
-            .run_cpu(carriage.cpu_class(), charge, move |charge, cancellation| {
+            .run(carriage.form(), charge, move |charge, cancellation| {
                 cancellation
                     .check()
                     .change_context(ArrowBodyError::Cancelled)?;
@@ -332,8 +334,8 @@ impl RuntimeRecordBatch {
             .checked_add(charge.encoded.min(limit))
             .ok_or_else(|| Report::new(ArrowBodyError::Admission))?;
         executor
-            .run_cpu_growing(
-                CpuClass::Bulk,
+            .run_growing(
+                CpuForm::BySize(CpuSemaphore::DataPath),
                 MemoryClass::Bulk,
                 bytes.max(1),
                 project,
@@ -375,8 +377,8 @@ impl RuntimeRecordBatch {
             .merge(encoded)
             .change_context(ArrowBodyError::Admission)?;
         executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
                 reservation,
                 move |reservation, cancellation| {
                     let (working, encoded) = reservation
@@ -430,8 +432,8 @@ impl RuntimeRecordBatch {
         // otherwise runs again under the charge it needs once the class has room for it.
         let estimate: u64 = self.batch.get_array_memory_size().arch_into();
         executor
-            .run_cpu_growing(
-                carriage.cpu_class(),
+            .run_growing(
+                carriage.form(),
                 carriage.memory_class(),
                 estimate.min(limit),
                 self.batch.clone(),
@@ -906,8 +908,8 @@ async fn decode_body_within(
         .decoded_limit
         .min(contract.carriage.decoded_limit(executor));
     let decoded = executor
-        .run_cpu(
-            contract.carriage.cpu_class(),
+        .run(
+            contract.carriage.form(),
             reservation,
             move |charge, cancellation| {
                 let decoded =
@@ -1070,7 +1072,7 @@ mod framing_tests {
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
     #[nervix_primitives::test]
-    async fn accepted_work_relay_decoding_waits_for_data_room() {
+    async fn accepted_work_relay_decoding_waits_for_relay_room() {
         let executor = crate::runtime::single_worker_executor();
         let section = SealedSection::sealed(&executor).await;
         let schema = super::super::compile_schema(&nervix_models::CreateSchema {
@@ -1095,21 +1097,27 @@ mod framing_tests {
             .charge_owned(MemoryClass::Relay, section.bytes)
             .await
             .assured("the relay budget holds a three-row body");
-        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+        // Every byte of relay room the body left is held, so its decode waits for room.
+        let held = executor
+            .try_reserve(
+                MemoryClass::Relay,
+                executor.memory(MemoryClass::Relay).available_bytes(),
+            )
+            .assured("the relay class admits all its free room");
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,
             executor.limits().relay_decoded_bytes.as_u64(),
         ));
         let first = futures_util::poll!(decoding.as_mut());
-        filled.release().await;
+        drop(held);
         assert!(
             first.is_pending(),
             "an accepted relay body waits without becoming a delivery failure"
         );
         let decoded = decoding
             .await
-            .assured("the body opens after the worker place frees");
+            .assured("the body opens once relay room frees");
         assert_eq!(decoded.batch().num_rows(), 3);
         assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
     }
@@ -1572,8 +1580,8 @@ mod decoding_charge_tests {
                 carriage: ArrowBodyCarriage::SnapshotSection,
             };
             let (held, decoded) = executor
-                .run_cpu(
-                    CpuClass::Bulk,
+                .run(
+                    CpuForm::Inline,
                     executor.charge_nothing(MemoryClass::Bulk),
                     move |_charge, cancellation| {
                         crate::test_allocator::peak_of(|| {

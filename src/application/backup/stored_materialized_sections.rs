@@ -20,7 +20,7 @@ use nervix_backup::{
     MaterializedIdentitiesRecord, MaterializedRecordIdentity, MaterializedRelayDescriptor,
     SectionContent, SectionPath, StateField,
 };
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_interconnect::{RemoteOperationFailure, RuntimeState};
 use nervix_models::{DomainName, ScheduledDomain};
 
@@ -114,31 +114,35 @@ impl SessionServiceImpl {
                 let domain = request.domain.clone();
                 let entity = placement.identifier.clone();
                 let bytes = executor
-                    .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                        let mut identities = Vec::with_capacity(group.identities.len());
-                        for (branch, watermarks) in group.identities {
-                            cancellation.check().change_context(
-                                nervix_backup::ArchiveWriteError::Encode {
-                                    kind: MaterializedIdentitiesRecord::KIND,
-                                },
-                            )?;
-                            identities.push(MaterializedRecordIdentity {
-                                branch: branch.map_fields(StateField::from_remote),
-                                watermarks,
-                            });
-                        }
-                        let bytes = MaterializedIdentitiesRecord {
-                            domain,
-                            entity,
-                            unit: placement.unit,
-                            group: index,
-                            identities,
-                        }
-                        .encode()?;
-                        Ok::<_, Report<nervix_backup::ArchiveWriteError>>(ChargedBytes::from_owned(
-                            bytes, charge,
-                        ))
-                    })
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::Control),
+                        charge,
+                        move |charge, cancellation| {
+                            let mut identities = Vec::with_capacity(group.identities.len());
+                            for (branch, watermarks) in group.identities {
+                                cancellation.check().change_context(
+                                    nervix_backup::ArchiveWriteError::Encode {
+                                        kind: MaterializedIdentitiesRecord::KIND,
+                                    },
+                                )?;
+                                identities.push(MaterializedRecordIdentity {
+                                    branch: branch.map_fields(StateField::from_remote),
+                                    watermarks,
+                                });
+                            }
+                            let bytes = MaterializedIdentitiesRecord {
+                                domain,
+                                entity,
+                                unit: placement.unit,
+                                group: index,
+                                identities,
+                            }
+                            .encode()?;
+                            Ok::<_, Report<nervix_backup::ArchiveWriteError>>(
+                                ChargedBytes::from_owned(bytes, charge),
+                            )
+                        },
+                    )
                     .await
                     .change_context_lazy(|| {
                         failure_context(&request.domain, "backup state section operation failed")

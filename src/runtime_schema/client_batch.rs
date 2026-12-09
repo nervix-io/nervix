@@ -32,7 +32,7 @@ use arrow_schema::{DataType as ArrowDataType, Schema as ArrowSchema};
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, ExecutionError, Executor, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, ExecutionError, Executor, MemoryClass};
 use nervix_models::ClientBatchDefect;
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -286,17 +286,21 @@ impl CompiledSchema {
             .change_context(ClientBatchError::Busy)?;
         let expected = StdArc::clone(&self.arrow_schema);
         let decoded = executor
-            .run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ClientBatchError::Busy)?;
-                RuntimeRecordBatch::from_client_body(
-                    &body,
-                    &expected,
-                    limits.max_rows,
-                    decoded_limit,
-                )
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                reservation,
+                move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ClientBatchError::Busy)?;
+                    RuntimeRecordBatch::from_client_body(
+                        &body,
+                        &expected,
+                        limits.max_rows,
+                        decoded_limit,
+                    )
+                },
+            )
             .await;
         match decoded {
             Ok(batch) => batch,

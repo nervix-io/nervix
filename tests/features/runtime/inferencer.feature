@@ -1,6 +1,6 @@
 Feature: Inferencer resources
   @inferencer_inspection_admission @deloxide_stress
-  Scenario Outline: Inferencer model inspection waits for a full bulk queue and completes once it frees
+  Scenario Outline: Inferencer model inspection waits for a control permit and completes once one frees
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has ONNX fixture resource directory "onnx_model"
     And the leader node is configured with these Plexus commands
@@ -14,7 +14,7 @@ Feature: Inferencer resources
       CREATE RELAY scored SCHEMA scored UNPARAMETRIZED;
       """
     Then the current leader node is saved as placeholder "inspection_leader"
-    When bulk execution on node "{{inspection_leader}}" is saturated
+    When control execution on node "{{inspection_leader}}" is saturated
     And this Plexus command request begins executing in the background on the leader node
       """
       CREATE INFERENCER score_model FROM features
@@ -28,7 +28,7 @@ Feature: Inferencer resources
         FLUSH IMMEDIATE;
       """
     Then the background command request has not completed within "2s"
-    When bulk execution on node "{{inspection_leader}}" is released
+    When control execution is released on every node
     Then the background command request succeeds
     Then the last command output contains
       """

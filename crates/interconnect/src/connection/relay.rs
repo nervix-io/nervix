@@ -256,7 +256,6 @@ impl TransportState {
         let request = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionRequest {
                 sender_epoch: self.process_epoch,
@@ -284,7 +283,6 @@ impl TransportState {
         // read with the room its decoding takes.
         let response = wire::decode_rkyv_within::<RelayAdmissionResponse>(
             &self.executor,
-            CpuClass::Control,
             response.bytes,
             response.decoding,
         )
@@ -353,7 +351,6 @@ impl TransportState {
         let metadata = wire::encode_rkyv(
             &self.executor,
             MemoryClass::Relay,
-            CpuClass::Data,
             self.executor.limits().relay_encoded_bytes.as_u64(),
             grant,
         )
@@ -449,7 +446,6 @@ impl TransportState {
         // leaving the grant to be reconciled. It was read with the room its decoding takes.
         let grant = wire::decode_rkyv_within::<RelayGrantResponse>(
             &self.executor,
-            CpuClass::Control,
             grant_response.bytes,
             grant_response.decoding,
         )
@@ -717,7 +713,6 @@ impl TransportState {
             &mut respond,
             wire::decode_rkyv_within::<RelayAdmissionRequest>(
                 &self.executor,
-                CpuClass::Control,
                 received.bytes,
                 received.decoding,
             ),
@@ -794,7 +789,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayAdmissionResponse {
                 receiver_epoch: self.process_epoch,
@@ -834,7 +828,6 @@ impl TransportState {
         let response = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             RelayGrantResponse {
                 receiver_epoch: self.process_epoch,
@@ -899,7 +892,6 @@ impl TransportState {
             held_until,
             wire::decode_rkyv_within::<RelayGrantRequest>(
                 &self.executor,
-                CpuClass::Data,
                 received.bytes,
                 received.decoding,
             ),

@@ -84,7 +84,6 @@ impl TransportState {
         let bytes = wire::encode_rkyv(
             &self.executor,
             class.memory_class(),
-            class.cpu_class(),
             class.control_body_limit(&self.executor),
             control,
         )
@@ -107,7 +106,6 @@ impl TransportState {
         // for nothing behind it.
         wire::decode_rkyv_within::<ControlEnvelope>(
             &self.executor,
-            class.cpu_class(),
             response.bytes,
             response.decoding,
         )

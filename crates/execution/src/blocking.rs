@@ -153,17 +153,13 @@ impl BlockingRuntime {
     )]
     pub(crate) fn dispatch(
         &self,
-        owner: crate::workers::QueueOwner,
         mut next: impl FnMut() -> bool + Send + 'static,
     ) -> JoinHandle<()> {
         #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
         if let Some(protected) = &self.protected {
             return task::spawn_blocking_on(&protected.handle, move || while next() {});
         }
-        match owner {
-            crate::workers::QueueOwner::Cpu(_) => task::spawn_cpu(next),
-            crate::workers::QueueOwner::Consensus => task::spawn_blocking(move || while next() {}),
-        }
+        task::spawn_blocking(move || while next() {})
     }
 
     /// Run one CPU job a semaphore already admitted: on the protected blocking threads, which hold

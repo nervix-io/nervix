@@ -15,7 +15,9 @@ use std::ops::Range;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{Cancellation, ChargedBytes, CpuClass, MemoryClass, Reservation};
+use nervix_execution::{
+    Cancellation, ChargedBytes, CpuForm, CpuSemaphore, MemoryClass, Reservation,
+};
 use nervix_primitives::sync::Arc;
 
 use super::{SnapshotStagingError, StagedArtifact};
@@ -109,9 +111,11 @@ impl MappedArtifact {
         let view = self.clone();
         self.inner
             .executor
-            .run_cpu(CpuClass::Bulk, working, move |working, cancellation| {
-                inspect(&view.inner.bytes, working, cancellation)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                working,
+                move |working, cancellation| inspect(&view.inner.bytes, working, cancellation),
+            )
             .await
             .change_context(SnapshotStagingError::Execution)
     }
@@ -142,13 +146,17 @@ impl MappedArtifact {
         let view = self.clone();
         self.inner
             .executor
-            .run_cpu(CpuClass::Bulk, working, move |working, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(SnapshotStagingError::Cancelled)?;
-                let bytes = view.inner.bytes[range].to_vec();
-                Ok::<_, Report<SnapshotStagingError>>(ChargedBytes::from_owned(bytes, working))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                working,
+                move |working, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(SnapshotStagingError::Cancelled)?;
+                    let bytes = view.inner.bytes[range].to_vec();
+                    Ok::<_, Report<SnapshotStagingError>>(ChargedBytes::from_owned(bytes, working))
+                },
+            )
             .await
             .change_context(SnapshotStagingError::Execution)?
     }

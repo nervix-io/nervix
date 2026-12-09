@@ -205,8 +205,8 @@ impl RequestContext {
     }
 }
 
-/// A value that the transport can validate and encode as bounded rkyv. Each job waits for a place
-/// on its class's CPU queue like every job.
+/// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
+/// decoded inline, a larger one behind the data-path semaphore.
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -223,7 +223,6 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
         limit: u64,
         charge: Reservation,
     ) -> impl Future<Output = Result<(Vec<u8>, Reservation), Report<TransportError>>> + Send;
@@ -234,7 +233,6 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// memory.
     fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -250,7 +248,6 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// that input. Room beyond what the payload needs is given back.
     fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -268,36 +265,28 @@ where
         class: PoolClass,
         limit: u64,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            limit,
-            self,
-        )
-        .await
-        .map(wire::EncodedPayload::into_parts)
+        wire::encode_rkyv_payload(&executor, class.memory_class(), limit, self)
+            .await
+            .map(wire::EncodedPayload::into_parts)
     }
 
     async fn encode_rkyv_within(
         self,
         executor: Executor,
-        class: PoolClass,
         limit: u64,
         charge: Reservation,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload_within(&executor, class.cpu_class(), limit, self, charge)
+        wire::encode_rkyv_payload_within(&executor, limit, self, charge)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
 
     async fn decode_rkyv_charged_within(
         executor: Executor,
-        class: PoolClass,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_within::<Self>(&executor, class.cpu_class(), payload, decoded)
+        wire::decode_rkyv_within::<Self>(&executor, payload, decoded)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -307,23 +296,17 @@ where
         class: PoolClass,
         payload: Vec<u8>,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload::<Self>(
-            &executor,
-            class.memory_class(),
-            class.cpu_class(),
-            payload,
-        )
-        .await
-        .map(wire::Decoded::into_parts)
+        wire::decode_rkyv_payload::<Self>(&executor, class.memory_class(), payload)
+            .await
+            .map(wire::Decoded::into_parts)
     }
 
     async fn decode_rkyv_within(
         executor: Executor,
-        class: PoolClass,
         payload: Vec<u8>,
         room: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_payload_within::<Self>(&executor, class.cpu_class(), payload, room)
+        wire::decode_rkyv_payload_within::<Self>(&executor, payload, room)
             .await
             .map(wire::Decoded::into_parts)
     }
@@ -1873,7 +1856,6 @@ impl Transport {
         let body = wire::encode_rkyv(
             self.inner.executor(),
             M::CLASS.memory_class(),
-            M::CLASS.cpu_class(),
             M::CLASS.control_body_limit(self.inner.executor()),
             opening,
         )

@@ -438,7 +438,7 @@ mod tests {
         );
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             scope.record(
                 ProgramRun {
                     executor: &executor,

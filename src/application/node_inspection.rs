@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_consensus::{CommittedNodeObservations, GossipState};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, MemoryClass};
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, InspectionFormat, NodeInspection, NodeInspectionRow,
     NodeLoss, ShowNodes,
@@ -85,7 +85,7 @@ impl NodeObservations {
         let consensus = service.inner.consensus.clone();
         let availability = service.inner.cluster.availability_state().await;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_, cancellation| {
+            .run(CpuForm::Inline, reservation, move |_, cancellation| {
                 let selector = show
                     .selector
                     .as_ref()

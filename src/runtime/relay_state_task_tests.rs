@@ -15,7 +15,7 @@
 
 use std::time::Duration;
 
-use nervix_execution::{CapacityWaits, CpuClass, MemoryClass};
+use nervix_execution::{CapacityWaits, MemoryClass};
 use nervix_interconnect::{
     PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey,
     RemoteOperationFailure, RuntimeState,
@@ -28,7 +28,7 @@ use nervix_primitives::{
 
 use super::{materialized_read::MaterializedStateWait, *};
 use crate::{
-    runtime::{FilledCpuPlace, single_worker_executor},
+    runtime::single_worker_executor,
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -319,18 +319,24 @@ async fn start_holder(
 }
 
 #[nervix_primitives::test]
-async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_commands() {
+async fn a_materialized_row_release_waits_for_bulk_room_beside_other_input_and_commands() {
     let budget = Duration::from_secs(30);
     let executor = single_worker_executor();
     let waits = CapacityWaits::new();
     let runtime = Runtime::with_executor(executor.reporting_waits_to(&waits));
     let holder = start_holder(&runtime, Some(7), nonzero_capacity(1024)).await;
 
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
+    let memory = executor
+        .reserve(
+            MemoryClass::Bulk,
+            executor.snapshot().bulk_memory.capacity_bytes,
+        )
+        .await
+        .assured("the fixture holds all bulk memory");
     let release = request_beta_release(&runtime, &holder.task.commands, &holder.subject);
     timeout(budget, waits.began())
         .await
-        .assured("the holder's release waits for the occupied worker");
+        .assured("the holder's release waits for bulk room");
 
     let mut changed = MaterializedStateWait::new(&runtime.inner.materialized_state_changed);
     holder.submit_gamma().await;
@@ -365,10 +371,10 @@ async fn a_materialized_row_release_waits_for_bulk_beside_other_input_and_comman
     .await
     .assured("the holder updates the sibling row while encoding waits");
 
-    filled.release().await;
+    drop(memory);
     let released = timeout(budget, release)
         .await
-        .assured("the release completes once the worker is available")
+        .assured("the release completes once bulk room is available")
         .assured("the request task completes")
         .assured("the holder releases the row");
     assert!(matches!(

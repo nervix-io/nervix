@@ -1200,7 +1200,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert_eq!(data_path.admitted, 1);
         assert_eq!(data_path.completed, 1);
-        assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }
 
@@ -1285,7 +1284,6 @@ mod tests {
         let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
         assert!(data_path.admitted >= 1);
         assert_eq!(data_path.admitted, data_path.completed);
-        assert_eq!(snapshot.data_cpu.admitted, 0);
         assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
     }
 }

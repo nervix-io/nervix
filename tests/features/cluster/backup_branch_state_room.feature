@@ -1,6 +1,6 @@
 Feature: Deduplicator and window restore conversions held back by a full node
-  A restoring node whose bulk execution is saturated holds a deduplicator or window conversion back
-  until it frees, for longer than the node's restore admission wait, which bounds only a full
+  A restoring node whose Bulk memory is full holds a deduplicator or window conversion back until
+  room frees, for longer than the node's restore admission wait, which bounds only a full
   staging quota, and the restore completes instead of failing. A restore takes the memory of each
   conversion from the share it holds, or gives back everything it holds of a class before it waits
   for more of it, so a full class delays a restore and never stops it. A keyspace the class could
@@ -59,7 +59,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       START;
       """
 
-  Scenario Outline: A deduplicator keyspace converted while the restoring node's bulk execution is saturated waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A deduplicator keyspace converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -103,12 +103,13 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}} RESUME" of backup archive "held-keyspace.nvxb" is streamed to node "{{leader}}" under execution reference "held_keyspace" in the background with outcome recovery
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    When bulk execution on node "{{leader}}" is saturated
+    When bulk memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
-    # The conversion waits for a place for longer than the node's one-second restore admission
-    # wait, which bounds only a full staging quota: a full queue holds it back and never ends it.
-    And physical time passes for "3s"
-    When bulk execution on node "{{leader}}" is released
+    Then within "30s" a charge waits for bulk memory on node "{{leader}}"
+    # The conversion waits for room for longer than the node's one-second restore admission wait,
+    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    When physical time passes for "3s"
+    And bulk memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And the command finalization pause on node "{{leader}}" is released
@@ -159,7 +160,7 @@ Feature: Deduplicator and window restore conversions held back by a full node
       | 1            | 0             | executed       |
       | 3            | 1             | recovered      |
 
-  Scenario Outline: A window converted while the restoring node's bulk execution is saturated waits and resumes exactly on <cluster_size> nodes
+  Scenario Outline: A window converted while the restoring node's Bulk memory is full waits and resumes exactly on <cluster_size> nodes
     Given restored-1 starts with control-plane-restore-admission-wait = 1s
     And restored-2 starts with control-plane-restore-admission-wait = 1s
     And restored-3 starts with control-plane-restore-admission-wait = 1s
@@ -206,12 +207,13 @@ Feature: Deduplicator and window restore conversions held back by a full node
     And command finalization on node "{{leader}}" pauses before its outcome is recorded
     When restore "DOMAIN {{domain}} RESUME" of backup archive "held-window.nvxb" is streamed to node "{{leader}}" under execution reference "held_window" in the background with outcome recovery
     Then the restore of domain "{{domain}}" pauses before it converts its first deduplicator or window state
-    When bulk execution on node "{{leader}}" is saturated
+    When bulk memory on node "{{leader}}" keeps only "1" bytes free
     And the paused restore conversion of domain "{{domain}}" is released
-    # The conversion waits for a place for longer than the node's one-second restore admission
-    # wait, which bounds only a full staging quota: a full queue holds it back and never ends it.
-    And physical time passes for "3s"
-    When bulk execution on node "{{leader}}" is released
+    Then within "30s" a charge waits for bulk memory on node "{{leader}}"
+    # The conversion waits for room for longer than the node's one-second restore admission wait,
+    # which bounds only a full staging quota: a full class holds it back and never ends it.
+    When physical time passes for "3s"
+    And bulk memory on node "{{leader}}" is released
     Then the background restore's outcome is held on node "{{leader}}" before it is recorded
     When restore coordinator "{{leader}}" yields leadership in a multi-node cluster
     And the command finalization pause on node "{{leader}}" is released

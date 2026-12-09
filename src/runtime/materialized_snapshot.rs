@@ -50,7 +50,8 @@ use container_memory::{
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    AdmissionError, BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass,
+    Reservation,
 };
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -759,38 +760,43 @@ impl MaterializedGeneration {
         let records = Arc::clone(&self.records);
         let group = group.clone();
         let (bytes, working) = executor
-            .run_cpu(CpuClass::Bulk, job, move |charge, cancellation| {
-                // The section takes its bound of the job, and the rest covers the identities and
-                // the arena while they exist.
-                let (output, working) = charge
-                    .split(seal.section)
-                    .change_context(MaterializedSnapshotError::Admission)?;
-                let mut identities = Vec::with_capacity(group.len());
-                for record in &records[group] {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    identities.push(SealedRecordIdentity {
-                        branch: BranchKey::to_remote_key(&record.branch),
-                        watermarks: record.row.metadata().to_remote(),
-                    });
-                }
-                let section = archive_identities(
-                    SealedRecordIdentities { identities },
-                    seal.arena,
-                    BudgetedBuffer::with_limit(output, limit),
-                )?;
-                let written: u64 = section.len().arch_into();
-                debug_assert!(
-                    written <= seal.section,
-                    "an identity section of {written} bytes outgrew the {} bytes it was charged",
-                    seal.section
-                );
-                Ok::<_, Report<MaterializedSnapshotError>>((
-                    ChargedBytes::from_buffer(section),
-                    working,
-                ))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                job,
+                move |charge, cancellation| {
+                    // The section takes its bound of the job, and the rest covers the identities and
+                    // the arena while they exist.
+                    let (output, working) = charge
+                        .split(seal.section)
+                        .change_context(MaterializedSnapshotError::Admission)?;
+                    let mut identities = Vec::with_capacity(group.len());
+                    for record in &records[group] {
+                        cancellation
+                            .check()
+                            .change_context(MaterializedSnapshotError::Execution)?;
+                        identities.push(SealedRecordIdentity {
+                            branch: BranchKey::to_remote_key(&record.branch),
+                            watermarks: record.row.metadata().to_remote(),
+                        });
+                    }
+                    let section = archive_identities(
+                        SealedRecordIdentities { identities },
+                        seal.arena,
+                        BudgetedBuffer::with_limit(output, limit),
+                    )?;
+                    let written: u64 = section.len().arch_into();
+                    debug_assert!(
+                        written <= seal.section,
+                        "an identity section of {written} bytes outgrew the {} bytes it was \
+                         charged",
+                        seal.section
+                    );
+                    Ok::<_, Report<MaterializedSnapshotError>>((
+                        ChargedBytes::from_buffer(section),
+                        working,
+                    ))
+                },
+            )
             .await
             .change_context(MaterializedSnapshotError::Execution)??;
         charges.give_back(working)?;
@@ -1233,7 +1239,7 @@ impl RestoredMaterializedSnapshot {
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let snapshot = match source {
             // A relay's sealed state is opened for a transfer, a replication stream or a stored
-            // read, none of which answers a caller that waits on it, so a full bulk queue holds
+            // read, none of which answers a caller that waits on it, so a full memory class holds
             // it back.
             RelayContainerSource::Sealed(source) => {
                 Self::open_sealed_relay(executor, schema, source).await?
@@ -1247,33 +1253,38 @@ impl RestoredMaterializedSnapshot {
                 memory,
             } => Self::open_received_relay(executor, schema, sealed, layout, memory).await?,
         };
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut branches = ahash::HashSet::with_capacity_and_hasher(
-                    snapshot.records.len(),
-                    ahash::RandomState::default(),
-                );
-                for record in &snapshot.records {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    if record.branch.is_none() && snapshot.records.len() != 1 {
-                        return Err(MaterializedSnapshotError::decoding(
-                            "an unparametrized materialized relay contains one record",
-                        ));
-                    }
-                    if !branches.insert(record.branch.clone()) {
-                        return Err(MaterializedSnapshotError::decoding(
-                            "duplicate materialized branch identity",
-                        ));
-                    }
+        // The check runs on this task in cooperative units of records, yielding between them.
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"
+            )
+        )]
+        let mut branches = ahash::HashSet::with_capacity_and_hasher(
+            snapshot.records.len(),
+            ahash::RandomState::default(),
+        );
+        for unit in snapshot
+            .records
+            .chunks(nervix_execution::COOPERATIVE_UNIT_ITEMS)
+        {
+            for record in unit {
+                if record.branch.is_none() && snapshot.records.len() != 1 {
+                    return Err(MaterializedSnapshotError::decoding(
+                        "an unparametrized materialized relay contains one record",
+                    ));
                 }
-                Ok(snapshot)
-            })
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?
+                if !branches.insert(record.branch.clone()) {
+                    return Err(MaterializedSnapshotError::decoding(
+                        "duplicate materialized branch identity",
+                    ));
+                }
+            }
+            nervix_execution::yield_unit().await;
+        }
+        drop(branches);
+        Ok(snapshot)
     }
 
     /// Opens a relay container a reader received into memory it admitted before receiving it.
@@ -2482,45 +2493,37 @@ async fn encode_resident_container(
         length = next;
     }
     let reservation = charges.container(executor, length).await?;
-    let bytes = executor
-        .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-            cancellation
-                .check()
-                .change_context(MaterializedSnapshotError::Execution)?;
-            let mut buffer = BudgetedBuffer::with_limit(charge, length);
-            buffer
-                .write_all(&SEALED_SNAPSHOT_MAGIC)
-                .map_err(MaterializedSnapshotError::encoding)?;
-            buffer
-                .write_all(&header_length.to_le_bytes())
-                .map_err(MaterializedSnapshotError::encoding)?;
-            buffer
-                .write_all(header.as_ref())
-                .map_err(MaterializedSnapshotError::encoding)?;
-            for section in &sections {
-                cancellation
-                    .check()
-                    .change_context(MaterializedSnapshotError::Execution)?;
-                let section_length = u32::try_from(section.bytes.len()).map_err(|_| {
-                    MaterializedSnapshotError::encoding("a section is unaddressable")
-                })?;
-                buffer
-                    .write_all(&[u8::from(section.kind)])
-                    .map_err(MaterializedSnapshotError::encoding)?;
-                buffer
-                    .write_all(&section_length.to_le_bytes())
-                    .map_err(MaterializedSnapshotError::encoding)?;
-                buffer
-                    .write_all(section.bytes.as_ref())
-                    .map_err(MaterializedSnapshotError::encoding)?;
-            }
-            Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_buffer(buffer))
-        })
-        .await
-        .change_context(MaterializedSnapshotError::Execution)??;
+    // The copy runs on this task in cooperative units, yielding between them, so a container of
+    // large sections never keeps the async worker from its other tasks.
+    let mut buffer = BudgetedBuffer::with_limit(reservation, length);
+    write_in_units(&mut buffer, &SEALED_SNAPSHOT_MAGIC).await?;
+    write_in_units(&mut buffer, &header_length.to_le_bytes()).await?;
+    write_in_units(&mut buffer, header.as_ref()).await?;
+    for section in &sections {
+        let section_length = u32::try_from(section.bytes.len())
+            .map_err(|_| MaterializedSnapshotError::encoding("a section is unaddressable"))?;
+        write_in_units(&mut buffer, &[u8::from(section.kind)]).await?;
+        write_in_units(&mut buffer, &section_length.to_le_bytes()).await?;
+        write_in_units(&mut buffer, section.bytes.as_ref()).await?;
+    }
+    let bytes = ChargedBytes::from_buffer(buffer);
     Ok(bytes)
 }
 
+/// Write `bytes` into `buffer` one cooperative unit at a time, yielding between units.
+async fn write_in_units(
+    buffer: &mut BudgetedBuffer,
+    bytes: &[u8],
+) -> Result<(), Report<MaterializedSnapshotError>> {
+    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+    for chunk in bytes.chunks(unit) {
+        buffer
+            .write_all(chunk)
+            .map_err(MaterializedSnapshotError::encoding)?;
+        nervix_execution::yield_unit().await;
+    }
+    Ok(())
+}
 /// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
 /// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
 /// takes no scratch.
@@ -2530,7 +2533,7 @@ async fn encode_header_within(
     charge: Reservation,
 ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
     executor
-        .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
+        .run(CpuForm::Inline, charge, move |charge, cancellation| {
             cancellation
                 .check()
                 .change_context(MaterializedSnapshotError::Execution)?;
@@ -2587,16 +2590,20 @@ where
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let (decoded, scratch) = executor
-        .run_cpu(CpuClass::Bulk, scratch, move |charge, cancellation| {
-            let decoded = match cancellation
-                .check()
-                .change_context(MaterializedSnapshotError::Execution)
-            {
-                Ok(()) => decode_aligned_rkyv(bytes.as_ref()),
-                Err(error) => Err(error),
-            };
-            (decoded, charge)
-        })
+        .run(
+            CpuForm::BySize(CpuSemaphore::DataPath),
+            scratch,
+            move |charge, cancellation| {
+                let decoded = match cancellation
+                    .check()
+                    .change_context(MaterializedSnapshotError::Execution)
+                {
+                    Ok(()) => decode_aligned_rkyv(bytes.as_ref()),
+                    Err(error) => Err(error),
+                };
+                (decoded, charge)
+            },
+        )
         .await
         .change_context(MaterializedSnapshotError::Execution)?;
     Ok((decoded?, scratch))

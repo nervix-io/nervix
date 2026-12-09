@@ -9,7 +9,7 @@
 
 use error_stack::ResultExt as _;
 use nervix_connector::{ClientResourceMounts, ResolvedClientConfig, render_client_config_template};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 
 use super::*;
 
@@ -321,15 +321,19 @@ impl Runtime {
             .change_context_lazy(not_completed)?;
         let descriptor_id = id.clone();
         let compiled = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(RuntimeResourceError::ProtobufTask {
-                        resource: descriptor_id.identifier.clone(),
-                        version: descriptor_id.version,
-                    })?;
-                compile_config.compile_descriptor_set(&store, &descriptor_id)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(RuntimeResourceError::ProtobufTask {
+                            resource: descriptor_id.identifier.clone(),
+                            version: descriptor_id.version,
+                        })?;
+                    compile_config.compile_descriptor_set(&store, &descriptor_id)
+                },
+            )
             .await
             .change_context_lazy(not_completed)?;
         let file_descriptor_set = compiled?;

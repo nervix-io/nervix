@@ -142,6 +142,20 @@ impl Arbitrary<'_> {
 
     /// Current local gossip capabilities: a positive receive queue within native channel limits
     /// and a positive tombstone grace of at most `u32::MAX` whole seconds.
+    /// A complete current CPU permit claim: every semaphore has at least one permit, with the
+    /// record's full positive range.
+    pub fn node_cpu_permit_capabilities(&mut self) -> nervix_models::CpuPermitCapabilities {
+        let mut permits = || {
+            std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                .assured("the generated permit count is positive")
+        };
+        nervix_models::CpuPermitCapabilities {
+            data_path: permits(),
+            password: permits(),
+            control: permits(),
+        }
+    }
+
     pub fn node_membership_capabilities(&mut self) -> nervix_models::MembershipCapabilities {
         let queue = std::num::NonZeroU64::new(self.entropy.boundary_biased(1..=65_536))
             .assured("the generated gossip queue is positive");
@@ -418,6 +432,7 @@ impl Arbitrary<'_> {
                 engines: self.node_engine_capabilities(),
                 connector_host: self.node_connector_host_capabilities(),
                 membership: self.node_membership_capabilities(),
+                cpu_permits: self.node_cpu_permit_capabilities(),
                 cpu_count: cpu,
                 memory_bytes: memory,
                 receive,

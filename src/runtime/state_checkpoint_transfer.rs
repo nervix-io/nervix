@@ -22,7 +22,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::MemoryClass;
 use nervix_interconnect::{
     FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope, StreamHandlerError,
     StreamingResponse,
@@ -132,28 +132,24 @@ impl Runtime {
             .reserve(MemoryClass::RestoreMetadata, length.max(1))
             .await
             .change_context_lazy(capture)?;
-        let chunk_bytes = executor.limits().bulk_chunk_bytes.as_u64().arch_into();
-        executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                let mut hasher = blake3::Hasher::new();
-                for chunk in snapshot.payload.chunks(chunk_bytes) {
-                    cancellation.check()?;
-                    hasher.update(chunk);
-                }
-                let descriptor = StateSnapshotEnvelope {
-                    lsm: snapshot.lsm,
-                    length,
-                    digest: *hasher.finalize().as_bytes(),
-                };
-                Ok::<_, nervix_execution::Cancelled>(DescribedStateCheckpoint {
-                    snapshot,
-                    descriptor,
-                    reservation: charge,
-                })
-            })
-            .await
-            .change_context_lazy(capture)?
-            .change_context_lazy(capture)
+        // Hashing runs on this task in units of one cooperative unit each, yielding between them,
+        // so a large checkpoint never keeps the async worker from its other tasks.
+        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+        let mut hasher = blake3::Hasher::new();
+        for chunk in snapshot.payload.chunks(unit) {
+            hasher.update(chunk);
+            nervix_execution::yield_unit().await;
+        }
+        let descriptor = StateSnapshotEnvelope {
+            lsm: snapshot.lsm,
+            length,
+            digest: *hasher.finalize().as_bytes(),
+        };
+        Ok(DescribedStateCheckpoint {
+            snapshot,
+            descriptor,
+            reservation,
+        })
     }
 
     /// The state handle is selected at admission. A handoff may request a committed WASM revision

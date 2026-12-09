@@ -5323,10 +5323,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 38
+domain_version = 39
 features = []
 id = "node-settings-command-line"
-invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path and password permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides all CPU places, every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
+invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path, password and control permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -6195,10 +6195,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 34
+domain_version = 35
 features = []
 id = "node-records"
-invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
+invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-consensus"

@@ -7,7 +7,7 @@ use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::{
     Arc, OwnedSemaphorePermit, Semaphore, StdArc, TryAcquireError,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use thiserror::Error;
 
@@ -366,6 +366,7 @@ impl MemoryBudget {
             permits: StdArc::clone(&self.permits),
             permit,
             allowance: self.allowance.clone(),
+            growth_ceiling: None,
         }
     }
 }
@@ -384,9 +385,49 @@ pub struct Reservation {
     /// The permits of the class these bytes took. A charge of no bytes takes none.
     permit: Option<OwnedSemaphorePermit>,
     allowance: Option<StdArc<AllowanceHold>>,
+    /// Present while the charge belongs to a growing job's inline attempt: growth beyond it is a
+    /// shortfall, so the job runs again behind its semaphore rather than on the async worker.
+    growth_ceiling: Option<StdArc<GrowthCeiling>>,
+}
+
+/// The most a charge may grow to while the inline attempt it belongs to runs.
+///
+/// A growing job whose first charge is small enough to run inline may find it needs far more than
+/// that while it runs; growing in place would keep the async worker for as long as the large job
+/// takes. While the attempt runs, growth beyond the ceiling is refused as a [`Shortfall`] of the
+/// whole target, so the job gives everything back and its next attempt, larger than an inline job,
+/// runs behind its semaphore. Once the attempt has returned, the ceiling no longer applies to any
+/// charge the job handed back.
+#[derive(Debug)]
+pub(crate) struct GrowthCeiling {
+    bytes: u32,
+    active: AtomicBool,
+}
+
+impl GrowthCeiling {
+    pub(crate) fn new(bytes: u64) -> StdArc<Self> {
+        StdArc::new(Self {
+            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            active: AtomicBool::new(true),
+        })
+    }
+
+    /// End the inline attempt: the ceiling no longer bounds any charge it was set on.
+    pub(crate) fn end(&self) {
+        self.active.store(false, Ordering::Release);
+    }
+
+    fn bounds(&self, target: u32) -> bool {
+        self.active.load(Ordering::Acquire) && target > self.bytes
+    }
 }
 
 impl Reservation {
+    /// Bound this charge's growth by `ceiling` while the inline attempt it belongs to runs.
+    pub(crate) fn bound_growth(&mut self, ceiling: &StdArc<GrowthCeiling>) {
+        self.growth_ceiling = Some(StdArc::clone(ceiling));
+    }
+
     pub fn class(&self) -> MemoryClass {
         self.class
     }
@@ -423,6 +464,7 @@ impl Reservation {
             permits,
             mut permit,
             allowance,
+            growth_ceiling,
         } = self;
         let first_permit = permit.as_mut().map(|permit| {
             permit
@@ -440,6 +482,7 @@ impl Reservation {
                 permits: StdArc::clone(&permits),
                 permit: first_permit,
                 allowance: allowance.clone(),
+                growth_ceiling: growth_ceiling.clone(),
             },
             Self {
                 class,
@@ -448,6 +491,7 @@ impl Reservation {
                 permits,
                 permit,
                 allowance,
+                growth_ceiling,
             },
         ))
     }
@@ -528,6 +572,22 @@ impl Reservation {
                 class: self.class.as_str(),
                 requested: bytes,
                 capacity,
+            }));
+        }
+        if let Some(ceiling) = &self.growth_ceiling
+            && ceiling.bounds(target)
+        {
+            return Err(Report::new(AdmissionError::BudgetExhausted {
+                class: self.class.as_str(),
+                requested: u64::from(
+                    target
+                        .checked_sub(self.bytes)
+                        .verified("a target at or below the charge returned above"),
+                ),
+            })
+            .attach(Shortfall {
+                class: self.class,
+                needed: target.into(),
             }));
         }
         let additional = target.checked_sub(self.bytes).ok_or_else(|| {

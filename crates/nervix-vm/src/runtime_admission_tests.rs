@@ -4,7 +4,7 @@ use std::num::NonZeroUsize;
 
 use arrow_array::{Int64Array, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use nervix_execution::{CpuPermitCounts, CpuSemaphore, ExecutionConfig, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, CpuSemaphore, ExecutionConfig};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::{
     StdArc,
@@ -172,19 +172,14 @@ fn increment_batch(program: &CompiledProgram, rows: usize) -> TypedBatch {
     .expect("the batch matches the program's input")
 }
 
-/// An executor with one worker per class and one permit per semaphore, so a test can keep the
-/// only data-path permit busy.
-fn single_worker_executor() -> Executor {
+/// An executor with one permit per semaphore, so a test can keep the only data-path permit busy.
+fn single_permit_executor() -> Executor {
     let one = NonZeroUsize::MIN;
     Executor::new(ExecutionConfig {
-        workers: WorkerCounts {
-            control_cpu: one,
-            data_cpu: one,
-            bulk_cpu: one,
-        },
         permits: CpuPermitCounts {
             data_path: one,
             password: one,
+            control: one,
         },
         connector_blocking_permits: Some(one),
         ..ExecutionConfig::default()
@@ -210,12 +205,11 @@ async fn a_small_batch_without_unbounded_calls_runs_inline() {
         .expect("the program executes");
 
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
 }
 
 #[nervix_primitives::test]
-async fn a_large_batch_runs_on_the_data_workers_under_a_relay_charge_of_its_columns() {
+async fn a_large_batch_runs_behind_the_data_path_semaphore_under_a_relay_charge_of_its_columns() {
     let executor = Executor::default();
     let program = two_header_program();
     let batch = header_batch(&program, crate::VmInlineRowLimit::DEFAULT + 1);
@@ -234,8 +228,9 @@ async fn a_large_batch_runs_on_the_data_workers_under_a_relay_charge_of_its_colu
         .await
         .expect("the first call announces itself");
     let running = executor.snapshot();
-    assert_eq!(running.data_cpu.running, 1);
-    assert_eq!(running.semaphore(CpuSemaphore::DataPath).admitted, 0);
+    let data_path = running.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.running, 1);
     assert_eq!(running.relay_memory.reserved_bytes, expected_charge);
 
     drop(control.release);
@@ -244,7 +239,7 @@ async fn a_large_batch_runs_on_the_data_workers_under_a_relay_charge_of_its_colu
         .expect("the execution task completes")
         .expect("the program executes");
     let finished = executor.snapshot();
-    assert_eq!(finished.data_cpu.completed, 1);
+    assert_eq!(finished.semaphore(CpuSemaphore::DataPath).completed, 1);
     assert_eq!(finished.relay_memory.reserved_bytes, 0);
 }
 
@@ -266,7 +261,6 @@ async fn an_unbounded_call_runs_behind_the_data_path_semaphore_whatever_the_batc
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
 
@@ -275,7 +269,7 @@ async fn an_unbounded_call_runs_behind_the_data_path_semaphore_whatever_the_batc
 /// the permit frees.
 #[nervix_primitives::test]
 async fn a_held_data_path_permit_holds_the_execution_until_it_frees() {
-    let executor = single_worker_executor();
+    let executor = single_permit_executor();
     let program = two_header_program();
     let (held_context, mut held) = scripted_injector(FunctionExecutionPolicy::Unbounded);
     let holding = nervix_primitives::task::spawn({
@@ -404,7 +398,7 @@ async fn an_abandoned_execution_stops_at_its_next_instruction() {
 }
 
 #[nervix_primitives::test]
-async fn a_lowered_inline_limit_admits_a_single_row_to_data_workers() {
+async fn a_lowered_inline_limit_runs_a_single_row_behind_the_data_path_semaphore() {
     use meticulous::ResultExt as _;
     let executor = Executor::default();
     let settings = crate::VmSettings::resolve(crate::VmSettingOverrides {
@@ -420,7 +414,8 @@ async fn a_lowered_inline_limit_admits_a_single_row_to_data_workers() {
         .assured("the admitted increment executes");
     assert_eq!(result.batch.row_count(), 1);
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.data_cpu.completed, 1);
-    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
+    let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
+    assert_eq!(data_path.admitted, 1);
+    assert_eq!(data_path.completed, 1);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }

@@ -38,7 +38,7 @@ use flatbuffers::{Allocator, FlatBufferBuilder};
 use guest_proposals::{GUEST_WASM_FEATURES, RELAXED_SIMD_DETERMINISTIC};
 pub use guest_proposals::{RefusedWasmProposal, RefusedWasmProposals};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
@@ -739,27 +739,31 @@ impl WasmRuntime {
             .await
             .change_context(WasmProcessorError::CompileExecution)?;
         let compiled = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(WasmProcessorError::CompileExecution)?;
-                let module = match Module::new(&engine, &wasm) {
-                    Ok(module) => module,
-                    Err(source) => {
-                        return Err(WasmProcessorError::compile_failure(
-                            &wasm,
-                            source,
-                            cancellation,
-                        ));
-                    }
-                };
-                refuse_module_beyond_guest_contract(&module)?;
-                let mut linker = Linker::<BranchStore>::new(&engine);
-                define_host_functions(&mut linker)?;
-                linker
-                    .instantiate_pre(&module)
-                    .map_err(|source| Report::new(WasmProcessorError::Link(source)))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(WasmProcessorError::CompileExecution)?;
+                    let module = match Module::new(&engine, &wasm) {
+                        Ok(module) => module,
+                        Err(source) => {
+                            return Err(WasmProcessorError::compile_failure(
+                                &wasm,
+                                source,
+                                cancellation,
+                            ));
+                        }
+                    };
+                    refuse_module_beyond_guest_contract(&module)?;
+                    let mut linker = Linker::<BranchStore>::new(&engine);
+                    define_host_functions(&mut linker)?;
+                    linker
+                        .instantiate_pre(&module)
+                        .map_err(|source| Report::new(WasmProcessorError::Link(source)))
+                },
+            )
             .await
             .change_context(WasmProcessorError::CompileExecution)?;
         let instance_pre = compiled?;
@@ -6693,8 +6697,8 @@ mod tests {
             .expect("the bulk workers compile the module");
 
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.bulk_cpu.admitted, 1);
-        assert_eq!(snapshot.bulk_cpu.completed, 1);
+        assert_eq!(snapshot.control.admitted, 1);
+        assert_eq!(snapshot.control.completed, 1);
         assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
     }
 }

@@ -49,8 +49,6 @@ pub(super) enum InputRefusal {
     BodyTimeout,
     #[error("http_input_memory_capacity")]
     MemoryCapacity,
-    #[error("http_input_worker_capacity")]
-    WorkerCapacity,
     #[error("http_body_invalid")]
     InvalidBody,
 }
@@ -59,9 +57,7 @@ impl InputRefusal {
         match self {
             Self::BodyCapacity => StatusCode::PAYLOAD_TOO_LARGE,
             Self::BodyTimeout => StatusCode::REQUEST_TIMEOUT,
-            Self::ConnectionCapacity | Self::MemoryCapacity | Self::WorkerCapacity => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::ConnectionCapacity | Self::MemoryCapacity => StatusCode::SERVICE_UNAVAILABLE,
             Self::InvalidBody => StatusCode::BAD_REQUEST,
         }
     }

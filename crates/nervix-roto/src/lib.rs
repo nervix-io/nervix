@@ -41,7 +41,7 @@ use arrow_select::{nullif::nullif, zip::zip};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto;
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     DurationLiteralUnit, DurationValue, ParseAsType, Timestamp, UdfArgument, UdfLanguage, UdfName,
     UdfReturn,
@@ -1391,9 +1391,11 @@ impl UdfExecutor {
             Err(error) => return Err(error.change_context(UdfError::CompileExecution)),
         };
         let compiled = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                Self::compile_sync(models, limits, Some(cancellation))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |_charge, cancellation| Self::compile_sync(models, limits, Some(cancellation)),
+            )
             .await;
         match compiled {
             Ok(compiled) => compiled,
@@ -2797,8 +2799,8 @@ test counts_to_its_limit {
 
         assert!(!compiled.is_empty());
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.bulk_cpu.admitted, 1);
-        assert_eq!(snapshot.bulk_cpu.completed, 1);
+        assert_eq!(snapshot.control.admitted, 1);
+        assert_eq!(snapshot.control.completed, 1);
         assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
     }
 }

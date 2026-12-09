@@ -235,7 +235,7 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
     let mut reingestor_drop = ReingestorDrop::never_requested();
     let filtered = accepted_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         runtime.filter_reingestor_batch(
             ReingestorDispatchContext {
                 routing: &routing,
@@ -284,7 +284,7 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
 /// Waits until `waiting` jobs wait for a place on the data class of `executor`.
 async fn wait_until_data_jobs_wait(executor: &Executor, waiting: usize) {
     timeout(Duration::from_secs(10), async {
-        while executor.snapshot().data_cpu.waiting < waiting {
+        while executor.snapshot().data_path.waiting < waiting {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -321,7 +321,7 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     let (signal, drops) = watch::channel(None);
     let (answer, _answers) = mpsc::channel(1);
     let mut reingestor_drop = ReingestorDrop::watching(drops);
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let remote_ack_timing = SharedRemoteAckTiming::default();
     let materialized_values = HashMap::default();
     let filtered = {
@@ -349,7 +349,7 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
                     return false;
                 }
                 // The filler's queued job and the predicate's.
-                if executor.snapshot().data_cpu.waiting >= 2 {
+                if executor.snapshot().data_path.waiting >= 2 {
                     return true;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -387,7 +387,7 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     );
     filled.release().await;
     assert_eq!(
-        executor.snapshot().data_cpu.waiting,
+        executor.snapshot().data_path.waiting,
         0,
         "the predicate gave up its place in line"
     );
@@ -1367,7 +1367,7 @@ impl BufferingReingestor {
         .await
         .expect("the batch's first poll ends within its test deadline");
         assert_eq!(
-            executor.snapshot().data_cpu.waiting,
+            executor.snapshot().data_path.waiting,
             2,
             "the filler's queued job and the batch's program wait for the class's worker"
         );
@@ -1481,7 +1481,7 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
         flush: FlushPolicy::Immediate,
         ..BufferingReingestorSetup::default()
     });
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let completion = reingestor.deliver_rows(&[1, 2, 3]).await;
     // The filler's queued job and the route program's.
     wait_until_data_jobs_wait(&executor, 2).await;
@@ -1515,7 +1515,7 @@ async fn a_drop_ends_a_batch_waiting_for_a_data_worker_and_releases_each_message
         "nothing of the dropped batch reaches its route"
     );
     assert_eq!(
-        executor.snapshot().data_cpu.waiting,
+        executor.snapshot().data_path.waiting,
         0,
         "the dropped batch gave up its place in line"
     );
@@ -1688,7 +1688,7 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     reingestor.hold_the_next_batch();
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
 
@@ -1703,7 +1703,7 @@ async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
     dropped.assert_nothing_handed_on();
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 /// A drop that comes just as the route's program ends reaches the batch between the rows the
@@ -1728,7 +1728,7 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     reingestor.hold_the_next_batch();
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
 
@@ -1743,7 +1743,7 @@ async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_route
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
     dropped.assert_nothing_handed_on();
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 /// A drop of a reingestor whose route's arm waits for a data worker on a full class, to decide
@@ -1771,7 +1771,7 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
     // The filler's queued job and the arm's condition.
     wait_until_data_jobs_wait(&executor, 2).await;
@@ -1788,7 +1788,7 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
     dropped.assert_nothing_handed_on();
     filled.release().await;
     assert_eq!(
-        executor.snapshot().data_cpu.waiting,
+        executor.snapshot().data_path.waiting,
         0,
         "the dropped arm gave up its place in line"
     );
@@ -2326,7 +2326,8 @@ mod drop_shuttle {
     fn a_drop_racing_a_batch_waiting_for_a_data_worker() {
         shuttle::future::block_on(async {
             let executor = single_worker_executor();
-            let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+            let filled =
+                FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
             let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
                 runtime: Runtime::with_environment(
                     RuntimeEnvironment::transient(executor.clone()),
@@ -2392,7 +2393,7 @@ mod drop_shuttle {
                 AckOutcome::Ack,
                 "the source hears every message done"
             );
-            assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+            assert_eq!(executor.snapshot().data_path.waiting, 0);
         });
     }
 }

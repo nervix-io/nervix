@@ -56,7 +56,6 @@ impl TransportState {
             &mut respond,
             wire::decode_rkyv_within::<ControlEnvelope>(
                 &self.executor,
-                peer.class.cpu_class(),
                 received.bytes,
                 received.decoding,
             ),
@@ -99,7 +98,6 @@ impl TransportState {
             let encoding = wire::encode_answer(
                 &self.executor,
                 peer.class.memory_class(),
-                peer.class.cpu_class(),
                 peer.class.control_body_limit(&self.executor),
                 ControlEnvelope::Response(response),
                 exchange_reset(&mut respond),

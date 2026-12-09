@@ -22,7 +22,7 @@
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::RemoteRuntimeRecordMetadata;
 
 use super::{
@@ -153,20 +153,24 @@ impl MaterializedCheckpointReader {
             .merge(scratch)
             .change_context(MaterializedSnapshotError::Admission)?;
         let (identities, metadata) = executor
-            .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                let mut projected = Vec::with_capacity(identities.identities.len());
-                for identity in identities.identities {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    projected.push((identity.branch, identity.watermarks));
-                }
-                let (metadata, scratch) = charge
-                    .split(kept)
-                    .change_context(MaterializedSnapshotError::Admission)?;
-                drop(scratch);
-                Ok::<_, Report<MaterializedSnapshotError>>((projected, metadata))
-            })
+            .run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                charge,
+                move |charge, cancellation| {
+                    let mut projected = Vec::with_capacity(identities.identities.len());
+                    for identity in identities.identities {
+                        cancellation
+                            .check()
+                            .change_context(MaterializedSnapshotError::Execution)?;
+                        projected.push((identity.branch, identity.watermarks));
+                    }
+                    let (metadata, scratch) = charge
+                        .split(kept)
+                        .change_context(MaterializedSnapshotError::Admission)?;
+                    drop(scratch);
+                    Ok::<_, Report<MaterializedSnapshotError>>((projected, metadata))
+                },
+            )
             .await
             .change_context(MaterializedSnapshotError::Execution)??;
         let columns = self

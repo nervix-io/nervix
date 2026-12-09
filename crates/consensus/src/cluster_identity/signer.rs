@@ -13,7 +13,7 @@
 use std::fmt;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{CpuForm, Executor, MemoryClass, Reservation};
 use nervix_licensing_protocol::document::{Document, DocumentLimits, DocumentSigner};
 use nervix_primitives::sync::Arc;
 
@@ -96,8 +96,8 @@ impl ClusterSigner {
         // refusing it.
         self.inner
             .executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Inline,
                 reservation,
                 move |_reservation, cancellation| -> Result<String, Report<ClusterIdentityError>> {
                     cancellation
@@ -172,8 +172,8 @@ impl Proposer {
             .change_context(ConsensusError::ClusterIdentity)?;
         let signer_executor = executor.clone();
         let signer = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Inline,
                 reservation,
                 move |_reservation,
                       cancellation|

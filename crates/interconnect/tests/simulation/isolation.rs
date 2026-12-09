@@ -8,15 +8,9 @@
 //!   transport and executor snapshots, and Turmoil link holds.
 //! - **Must not know.** Runtime graphs, persistent stores, or connector behavior.
 
-use std::{
-    future::{Future, poll_fn},
-    pin::Pin,
-    task::Poll,
-};
-
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
     RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
@@ -37,8 +31,8 @@ const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
 const MANAGEMENT_SHARED_STREAMS: usize = 32;
-/// Burst requests beyond the one the hub's bulk worker runs, which wait for that worker.
-const WAITING_JOBS: usize = 10;
+/// Bulk requests the hub sends in one burst.
+const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// Twice the default bulk receive window, so an unread stream stops at its window with as much
 /// again left to send.
@@ -116,7 +110,7 @@ impl InterconnectRequest for DiscoveryProbe {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Discovery;
 }
 
-/// A typed request on the bulk pool, encoded and decoded by the bulk CPU class.
+/// A small typed request on the bulk pool, encoded and decoded in the poll that handles it.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct BulkProbe;
 
@@ -158,18 +152,13 @@ impl InterconnectStreamRequest for ResourceStream {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
-/// Worker and permit counts fixed independently of the machine, so every replay admits the same
-/// jobs.
+/// Permit counts fixed independently of the machine, so every replay admits the same jobs.
 fn executor() -> Executor {
     Executor::new(ExecutionConfig {
-        workers: WorkerCounts {
-            control_cpu: NonZeroUsize::MIN,
-            data_cpu: NonZeroUsize::MIN,
-            bulk_cpu: NonZeroUsize::MIN,
-        },
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
             password: NonZeroUsize::MIN,
+            control: NonZeroUsize::MIN,
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
@@ -209,16 +198,6 @@ fn node(name: &str) -> ClusterNodeName {
 
 fn live(names: &[&str]) -> BTreeSet<ClusterNodeName> {
     names.iter().map(|name| node(name)).collect()
-}
-
-/// Poll `future` exactly once, so the caller can observe what that first poll admitted.
-async fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
-    let mut future = Some(future);
-    poll_fn(|context| {
-        let future = future.take().assured("the poll function runs once");
-        Poll::Ready(future.poll(context))
-    })
-    .await
 }
 
 /// The ceilings every observation of one host is checked against.
@@ -269,12 +248,6 @@ impl HostBounds {
             );
         }
         let executor = &observation.executor;
-        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
-            assert!(
-                workers.running <= workers.workers,
-                "{host}: {observation:?}"
-            );
-        }
         for (_, permits) in executor.semaphores() {
             assert!(
                 permits.running <= permits.permits,
@@ -366,10 +339,6 @@ impl Observation {
         assert_eq!(self.transport.relay_attempts, 0, "{host}: {self:?}");
         assert_eq!(self.transport.relay_grants, 0, "{host}: {self:?}");
         let executor = &self.executor;
-        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
-            assert_eq!(workers.running, 0, "{host}: {self:?}");
-            assert_eq!(workers.waiting, 0, "{host}: {self:?}");
-        }
         for (_, permits) in executor.semaphores() {
             assert_eq!(permits.running, 0, "{host}: {self:?}");
             assert_eq!(permits.waiting, 0, "{host}: {self:?}");
@@ -916,7 +885,7 @@ impl HubHost {
     async fn run(mut self) -> Result<(), io::Error> {
         self.connect().await;
         self.saturate_stalled_management().await;
-        self.saturate_bulk_execution().await;
+        self.burst_bulk_requests().await;
         self.stall_bulk_flow_control().await;
         self.isolate_relay_channels().await;
         self.hold_stalled_link().await;
@@ -1119,76 +1088,45 @@ impl HubHost {
             .record(HUB, "the healthy peer's pools served the hub and the peer");
     }
 
-    /// One burst finds the bulk worker busy with the first of its requests, and the rest wait for
-    /// that worker, each holding only its own charge, while a control job in the same pass starts
-    /// at once; every request of the burst is answered once the class drains.
-    async fn saturate_bulk_execution(&mut self) {
+    /// One burst of small bulk requests and a liveness request in the same pass are each encoded and
+    /// decoded in the poll that handles them, taking no data-path permit; every request is answered
+    /// and the bulk class drains.
+    async fn burst_bulk_requests(&mut self) {
         let before = self.observe();
-        let mut single = Box::pin(self.transport.request(&self.healthy.node, BulkProbe));
-        assert!(poll_once(single.as_mut()).await.is_pending());
-        let one = self.observe();
-        assert_eq!(one.executor.bulk_cpu.running, 1);
-        assert_eq!(one.executor.bulk_cpu.waiting, 0);
-        let charge = one
-            .executor
-            .bulk_memory
-            .reserved_bytes
-            .checked_sub(before.executor.bulk_memory.reserved_bytes)
-            .assured("an admitted encode adds its charge");
-        assert!(charge > 0, "{one:?}");
-        single
+        self.transport
+            .request(&self.healthy.node, BulkProbe)
             .await
             .assured("an uncontended bulk request completes");
 
-        let burst_size = WAITING_JOBS.checked_add(1).assured("the burst is small");
         let requests =
-            (0..burst_size).map(|_| self.transport.request(&self.healthy.node, BulkProbe));
-        let mut burst = Box::pin(join_all(requests));
-        let mut control = Box::pin(self.transport.request(&self.healthy.node, LivenessRequest));
-        assert!(poll_once(burst.as_mut()).await.is_pending());
-        assert!(poll_once(control.as_mut()).await.is_pending());
-        let saturated = self.observe();
-        let bulk = saturated.executor.bulk_cpu;
-        assert_eq!(bulk.running, 1, "{saturated:?}");
-        assert_eq!(
-            bulk.waiting, WAITING_JOBS,
-            "the burst beyond the running request waits for the worker: {saturated:?}"
-        );
-        let burst_charge = charge
-            .checked_mul(u64::try_from(burst_size).assured("the burst is small"))
-            .assured("the burst's charges are small");
-        assert_eq!(
-            saturated.executor.bulk_memory.reserved_bytes, burst_charge,
-            "each request of the burst holds only its own charge: {saturated:?}"
-        );
-        assert_eq!(saturated.executor.control_cpu.running, 1, "{saturated:?}");
-        assert_eq!(saturated.executor.control_cpu.waiting, 0, "{saturated:?}");
-        self.trace.record(
-            HUB,
-            format!("bulk worker busy with {WAITING_JOBS} waiting; control job started"),
-        );
-
+            (0..BURST_REQUESTS).map(|_| self.transport.request(&self.healthy.node, BulkProbe));
+        let burst = join_all(requests);
+        let control = self.transport.request(&self.healthy.node, LivenessRequest);
         let (results, liveness) = tokio::join!(burst, control);
-        let liveness = liveness.assured("control work runs beside a saturated bulk class");
+        let liveness = liveness.assured("liveness runs beside a burst of bulk requests");
         assert_eq!(liveness.peer, *self.transport.node_id());
         for (index, result) in results.iter().enumerate() {
             if let Err(error) = result {
-                panic!(
-                    "bulk request {index} of the burst is answered once the worker frees: \
-                     {error:?}"
-                );
+                panic!("bulk request {index} of the burst is answered: {error:?}");
             }
         }
+        let answered = self.observe();
+        assert_eq!(
+            answered.executor.data_path.admitted, before.executor.data_path.admitted,
+            "small requests and their answers take no data-path permit: {answered:?}"
+        );
         let bulk_before = before.executor.bulk_memory.reserved_bytes;
         self.wait_until("the bulk class drained", |observation| {
-            let bulk = observation.executor.bulk_cpu;
-            bulk.running == 0
-                && bulk.waiting == 0
-                && observation.executor.bulk_memory.reserved_bytes == bulk_before
+            observation.executor.bulk_memory.reserved_bytes == bulk_before
         })
         .await;
-        self.trace
-            .record(HUB, format!("{burst_size} bulk requests answered; drained"));
+        self.trace.record(
+            HUB,
+            format!(
+                "{BURST_REQUESTS} bulk requests and a liveness request answered without a \
+                 data-path permit; drained"
+            ),
+        );
     }
 
     /// The stalled peer opens resource streams and reads nothing of them for a long time. HTTP/2

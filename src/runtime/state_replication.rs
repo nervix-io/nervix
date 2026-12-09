@@ -1006,8 +1006,8 @@ impl Runtime {
                     .await
                     .change_context(OwnershipHandoffError::Persistence)?;
                 let payload = executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
+                    .run(
+                        nervix_execution::CpuForm::Inline,
                         charge,
                         move |_charge, cancellation| entry.encode(limit, cancellation),
                     )
@@ -2589,7 +2589,7 @@ impl Runtime {
             );
             state
         };
-        let parallelism = self.executor().snapshot().data_cpu.workers;
+        let parallelism = self.executor().snapshot().data_path.permits;
         let assignment = match self.running_offset_originator(&placement) {
             Some(unit) => ReplicatedKafkaOffsetState::bind_running(
                 &state,
@@ -2753,7 +2753,7 @@ impl Runtime {
             &state,
             roles,
             local_node,
-            self.executor().snapshot().data_cpu.workers,
+            self.executor().snapshot().data_path.permits,
         )
     }
 

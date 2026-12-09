@@ -26,7 +26,7 @@ use arrow_schema::{FieldRef, Schema as ArrowSchema};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 use nervix_primitives::sync::{Arc, StdArc};

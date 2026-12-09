@@ -336,13 +336,12 @@ impl StateReplicationRouting {
         nervix_lint,
         nervix::context(observer, reason = "counts current published inference state")
     )]
-    pub(in crate::runtime) fn describe_inferencer(
+    pub(in crate::runtime) async fn describe_inferencer(
         &self,
         target: &DomainNodeUnitRef,
         expected: Option<nervix_interconnect::RuntimeState>,
         bytes_per_branch: u64,
         replicas: Vec<ClusterNodeName>,
-        cancellation: &nervix_execution::Cancellation,
     ) -> Result<nervix_models::InferencerStateSummary, Report<RuntimeObservationError>> {
         use nervix_models::{InferencerReplicaProgress, InferencerStateSummary};
         let mut summary = InferencerStateSummary {
@@ -358,11 +357,12 @@ impl StateReplicationRouting {
                 })
                 .collect(),
         };
-        let published = self.current.load();
+        // The scan runs on the caller's task in cooperative units of routes over the publication it
+        // holds, yielding between units.
+        let published = self.current.load_full();
+        let mut cooperative = nervix_execution::CooperativeUnits::new();
         for route in published.routes.values() {
-            cancellation
-                .check()
-                .change_context(RuntimeObservationError::InferencerCancelled)?;
+            cooperative.item().await;
             let placement = route.placement();
             if placement.domain != target.entity.domain
                 || placement.kind != target.entity.node.kind

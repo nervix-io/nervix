@@ -33,7 +33,7 @@ use bytes::Bytes;
 use error_stack::Report;
 use h2::server;
 use http::StatusCode;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::MemoryClass;
 use nervix_models::{ClusterNodeName, ConsensusFloors, NodePrerequisites, PrerequisiteMismatch};
 use nervix_primitives::{sync::watch, time::timeout};
 use tracing::{debug, warn};
@@ -162,7 +162,6 @@ impl TransportState {
         let refusal = wire::encode_answer(
             &self.executor,
             MemoryClass::Management,
-            CpuClass::Control,
             self.executor.limits().management_event_bytes.as_u64(),
             ConnectionAnswer::Refused {
                 mismatch: mismatch.clone(),

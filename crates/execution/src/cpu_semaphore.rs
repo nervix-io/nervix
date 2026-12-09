@@ -1,5 +1,5 @@
 //! The CPU semaphores: one for data-path work that consumes CPU and cannot yield, one for password
-//! work. A job waits for a permit holding no thread, in the order the jobs asked, and runs on the
+//! work and one for heavy control-plane work that cannot yield. A job waits for a permit holding no thread, in the order the jobs asked, and runs on the
 //! node's protected blocking threads while it holds the permit.
 //!
 //! Layer: engines and infrastructure.
@@ -36,14 +36,22 @@ use crate::{
 pub enum CpuSemaphore {
     /// Data-path work that consumes CPU and cannot yield: operator code the node cannot bound, which
     /// is user-defined function calls, JAQ transformations, inferencer model runs and the render of
-    /// a WASM guest's state. It has one permit for each CPU by default, so a graph of such work can
-    /// use the whole machine, and a program that never returns holds only its own permit.
+    /// a WASM guest's state, and every other piece of data-plane or interconnect work too large to
+    /// run inline that cannot be cut into units, such as a whole relay body's encoding. It has one
+    /// permit for each CPU by default, so a graph of such work can use the whole machine, and a
+    /// program that never returns holds only its own permit.
     DataPath,
     /// Password hashing and verification. Anyone who can reach a listener can make a node verify a
     /// password, so this work holds only its own permits: a burst of attempts never takes what
     /// data-path work needs, and data-path work that holds every one of its permits never keeps an
     /// operator from authenticating.
     Password,
+    /// Heavy control-plane work that consumes CPU and cannot yield: what a statement, a
+    /// transaction, a restore or the node's start needs and that does not run for each message,
+    /// such as compiling a user-defined function, a WASM module, a protobuf descriptor or an ONNX
+    /// model. It has one permit by default, so compiles never pile up on the node's CPUs, and a
+    /// statement never waits behind operator code.
+    Control,
 }
 
 impl CpuSemaphore {
@@ -51,6 +59,7 @@ impl CpuSemaphore {
         match self {
             Self::DataPath => "data_path",
             Self::Password => "password",
+            Self::Control => "control",
         }
     }
 }
@@ -267,6 +276,14 @@ impl CpuPermits {
         }
     }
 
+    /// A permit held by the test itself, parking no thread, until the returned hold is dropped. In
+    /// the Turmoil build a blocking job runs as one step of the simulated scheduler, so a job that
+    /// blocked until the test released it would stop the only thread the release can run on.
+    #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
+    pub(crate) async fn hold(&self) -> HeldPermit {
+        self.acquire(None).await
+    }
+
     async fn wait_for_permit(&self, waits: Option<&CapacityWaits>) -> OwnedSemaphorePermit {
         self.counts.waiting.fetch_add(1, Ordering::AcqRel);
         let waiting = WaitingForPermit(&self.counts.waiting);
@@ -331,7 +348,7 @@ impl<S, F> Drop for Withdrawal<'_, S, F> {
 }
 
 /// A granted permit, counted as completed and returned to its semaphore when dropped.
-struct HeldPermit {
+pub(crate) struct HeldPermit {
     permit: Option<OwnedSemaphorePermit>,
     counts: Arc<PermitCounts>,
 }

@@ -328,7 +328,6 @@ impl TransportState {
             &mut respond,
             wire::decode_rkyv_within::<StreamRequestEnvelope>(
                 &self.executor,
-                class.cpu_class(),
                 received.bytes,
                 received.decoding,
             ),

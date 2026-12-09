@@ -40,9 +40,7 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -1693,7 +1691,6 @@ impl TransportState {
             let body = wire::encode_rkyv(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -1725,7 +1722,6 @@ impl TransportState {
             // exchange bounds the wait.
             let answer = wire::decode_rkyv_within::<ConnectionAnswer>(
                 &self.executor,
-                CpuClass::Control,
                 accepted.bytes,
                 accepted.decoding,
             )
@@ -1978,7 +1974,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        CpuClass::Data,
                         class.control_body_limit(&self.executor),
                         ack,
                     )
@@ -2007,7 +2002,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        class.cpu_class(),
                         class.control_body_limit(&self.executor),
                         control,
                     )
@@ -2249,7 +2243,6 @@ impl TransportState {
             .await?;
             let hello = wire::decode_rkyv_within::<ConnectionHello>(
                 &self.executor,
-                CpuClass::Control,
                 hello.bytes,
                 hello.decoding,
             )
@@ -2282,7 +2275,6 @@ impl TransportState {
             let accepted = wire::encode_answer(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2501,7 +2493,6 @@ impl TransportState {
                 &mut respond,
                 wire::decode_rkyv_within::<nervix_models::RemoteAckResolution>(
                     &self.executor,
-                    CpuClass::Control,
                     received.bytes,
                     received.decoding,
                 ),

@@ -1336,9 +1336,10 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
     assert_eq!(beta.key, string_branch_key("tenant", "beta"));
     assert_eq!(acme.message_count(), 1);
     assert_eq!(beta.message_count(), 1);
-    // The input's branches were built by one data-worker job, whose charge was returned with it.
+    // A two-row input is below the inline bound, so its branches were built in the caller's own
+    // poll without a data-path permit, and the charge came back with them.
     let snapshot = executor.snapshot();
-    assert_eq!(snapshot.data_cpu.completed, 1);
+    assert_eq!(snapshot.semaphore(CpuSemaphore::DataPath).admitted, 0);
     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
 }
 
@@ -2060,7 +2061,12 @@ async fn ingestor_and_reingestor_routes_apply_size_boundaries_independently_per_
 #[nervix_primitives::test]
 async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowledgements() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+    let held = executor
+        .try_reserve(
+            MemoryClass::Relay,
+            executor.memory(MemoryClass::Relay).available_bytes(),
+        )
+        .assured("the idle relay class admits all its free room");
 
     let ack_timing = SharedRemoteAckTiming::default();
     let mut prepared = Box::pin(prepare_parametrized_entrypoint_input(
@@ -2072,14 +2078,13 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 
     assert!(
         futures_util::poll!(prepared.as_mut()).is_pending(),
-        "accepted input must wait for a worker place without failing or losing its \
-         acknowledgements"
+        "accepted input must wait for relay room without failing or losing its acknowledgements"
     );
-    filled.release().await;
+    drop(held);
 
     let branches = prepared
         .await
-        .assured("the input is valid and the data class has room again");
+        .assured("the input is valid and the relay class has room again");
     assert_eq!(branches.len(), 1);
     let batch = branches
         .into_iter()
@@ -2094,7 +2099,12 @@ async fn accepted_work_parametrized_input_waits_for_room_and_keeps_its_acknowled
 #[nervix_primitives::test]
 async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+    let held = executor
+        .try_reserve(
+            MemoryClass::Relay,
+            executor.memory(MemoryClass::Relay).available_bytes(),
+        )
+        .assured("the idle relay class admits all its free room");
     let (acks, mut completion) = AckSet::root();
     let row = parametrized_input("acme", 10);
     let mut input = RelayRecordBatch::concat(vec![row.clone(), row.clone(), row])
@@ -2120,10 +2130,10 @@ async fn accepted_work_branch_input_keeps_acknowledgements_alive_during_wait() {
         };
         assert_eq!(progress, AckProgress::Alive);
     }
-    filled.release().await;
+    drop(held);
     let branches = prepared
         .await
-        .assured("the input completes after worker room frees");
+        .assured("the input completes after relay room frees");
     for branch in branches {
         let branch = branch.assured("the retained branch is valid");
         assert_eq!(branch.message_count(), 3);
@@ -2159,7 +2169,6 @@ async fn an_unfolding_payload_runs_behind_the_data_path_semaphore() {
     let data_path = snapshot.semaphore(CpuSemaphore::DataPath);
     assert_eq!(data_path.admitted, 1);
     assert_eq!(data_path.completed, 1);
-    assert_eq!(snapshot.data_cpu.admitted, 0);
     assert_eq!(
         snapshot.relay_memory.reserved_bytes, 0,
         "the job's charge goes back once its messages are appended"

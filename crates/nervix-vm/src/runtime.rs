@@ -59,9 +59,7 @@ use chrono::DateTime;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
-use nervix_execution::{
-    Cancellation, CpuClass, CpuSemaphore, ExecutionError, Executor, MemoryClass,
-};
+use nervix_execution::{Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass};
 use nervix_models::Timestamp;
 use nervix_primitives::sync::StdArc;
 use nervix_recovery::Reported as _;
@@ -880,13 +878,9 @@ async fn execute_program_for_work(
             Some(cancellation),
         )
     };
-    let executed = if calls_unbounded {
-        executor
-            .run_behind(CpuSemaphore::DataPath, reservation, job)
-            .await
-    } else {
-        executor.run_cpu(CpuClass::Data, reservation, job).await
-    };
+    let executed = executor
+        .run_behind(CpuSemaphore::DataPath, reservation, job)
+        .await;
     match executed {
         Ok(result) => result,
         Err(error) => {

@@ -852,7 +852,6 @@ impl TransportState {
             wire::decode_rkyv_payload::<RequestEnvelope>(
                 &self.executor,
                 class.memory_class(),
-                class.cpu_class(),
                 opening,
             ),
         )

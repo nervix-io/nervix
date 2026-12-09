@@ -46,7 +46,7 @@ pub struct ListenerArgs {
     pub http_body_timeout: Option<HumanDuration>,
     #[arg(id = HttpRefusalDrainTimeout::NAME, long = HttpRefusalDrainTimeout::NAME, env = "NERVIX_HTTP_REFUSAL_DRAIN_TIMEOUT", help = super::settings::capability_help::<HttpRefusalDrainTimeout>("Transport drain after a completed HTTP input refusal", HumanDuration(<HttpRefusalDrainTimeout as SettingDefinition>::default_value(&()))))]
     pub http_refusal_drain_timeout: Option<HumanDuration>,
-    #[arg(id = HttpBodyCopyBytes::NAME, long = HttpBodyCopyBytes::NAME, env = "NERVIX_HTTP_BODY_COPY_BYTES", help = super::settings::capability_help::<HttpBodyCopyBytes>("Body bytes a data worker moves between cancellation checks", HumanBytes(<HttpBodyCopyBytes as SettingDefinition>::default_value(&()))))]
+    #[arg(id = HttpBodyCopyBytes::NAME, long = HttpBodyCopyBytes::NAME, env = "NERVIX_HTTP_BODY_COPY_BYTES", help = super::settings::capability_help::<HttpBodyCopyBytes>("Body bytes one cooperative unit of a growing body copies before it yields, at most 64 KiB", HumanBytes(<HttpBodyCopyBytes as SettingDefinition>::default_value(&()))))]
     pub http_body_copy_bytes: Option<HumanBytes>,
     #[arg(id = WebsocketMessageBytes::NAME, long = WebsocketMessageBytes::NAME, env = "NERVIX_WEBSOCKET_MESSAGE_BYTES", help = super::settings::capability_help::<WebsocketMessageBytes>("Largest ingest endpoint WebSocket message", HumanBytes(<WebsocketMessageBytes as SettingDefinition>::default_value(&()))))]
     pub websocket_message_bytes: Option<HumanBytes>,

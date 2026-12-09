@@ -31,7 +31,7 @@ use nervix_client_wire::{
     NoticeLevel, ServerFrame, ServerNotice, SessionEndReason, SessionLimits,
 };
 use nervix_dataflow_graph::DataflowGraph;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::{DomainName, DomainStatus, RelayName, RequestedResourceVersion};
 use nervix_primitives::{
     sync::{Arc, broadcast::error::RecvError},
@@ -334,8 +334,8 @@ impl SessionServiceImpl {
         };
         let snapshot_domain = domain.clone();
         let encoded = executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::BySize(CpuSemaphore::Control),
                 reservation,
                 move |_charge, _cancellation| {
                     encode_snapshot(&snapshot_domain, &graph, &entities, &limits)

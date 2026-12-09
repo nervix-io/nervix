@@ -26,7 +26,7 @@ use std::{
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::DnsLookupFailure;
-use nervix_execution::{CpuClass, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{CpuSemaphore, Executor, MemoryClass};
 use nervix_interconnect::{PeerResolver, PeerTarget, TransportEntropy};
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -215,8 +215,9 @@ fn simulated_hosts_keep_their_own_names_sockets_and_clocks() {
 #[test]
 fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
     let scenario = Scenario {
-        name: "bounded CPU worker",
-        fault_plan: "none; one host runs a bounded job in every CPU and memory class",
+        name: "bounded CPU job",
+        fault_plan: "none; one host runs a bounded job behind every CPU semaphore and in every \
+                     memory class",
         seeds: &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
     };
     scenario.check(config, |run| {
@@ -228,28 +229,12 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                     HostSupervisor::run(async move {
                         let scheduler_thread = nervix_primitives::thread::current().id();
                         let executor = Executor::default();
-                        for (cpu, memory) in [
-                            (CpuClass::Control, MemoryClass::Management),
-                            (CpuClass::Data, MemoryClass::Commands),
-                            (CpuClass::Bulk, MemoryClass::Relay),
-                            (CpuClass::Bulk, MemoryClass::Bulk),
-                        ] {
-                            nervix_primitives::task::consume_budget().await;
-                            let reservation = executor
-                                .try_reserve(memory, 1024)
-                                .expect("the memory class starts with room");
-                            let job_thread = executor
-                                .run_cpu(cpu, reservation, |_, _| {
-                                    nervix_primitives::thread::current().id()
-                                })
-                                .await
-                                .expect("the bounded job completes");
-                            assert_eq!(job_thread, scheduler_thread);
-                            trace.record("worker", format!("{cpu:?} job ran on the scheduler"));
-                        }
-                        // A job a CPU semaphore admits is one bounded job on the same scheduler.
+                        // A job a CPU semaphore admits is one bounded job on the scheduler.
                         for (semaphore, memory) in [
+                            (CpuSemaphore::Control, MemoryClass::Management),
+                            (CpuSemaphore::DataPath, MemoryClass::Commands),
                             (CpuSemaphore::DataPath, MemoryClass::Relay),
+                            (CpuSemaphore::DataPath, MemoryClass::Bulk),
                             (CpuSemaphore::Password, MemoryClass::Credentials),
                         ] {
                             nervix_primitives::task::consume_budget().await;
@@ -269,11 +254,6 @@ fn bounded_cpu_job_runs_on_the_simulated_scheduler() {
                             );
                         }
                         let snapshot = executor.snapshot();
-                        for workers in [snapshot.control_cpu, snapshot.data_cpu, snapshot.bulk_cpu]
-                        {
-                            assert_eq!(workers.running, 0);
-                            assert_eq!(workers.waiting, 0);
-                        }
                         for (_, permits) in snapshot.semaphores() {
                             assert_eq!(permits.running, 0);
                             assert_eq!(permits.waiting, 0);

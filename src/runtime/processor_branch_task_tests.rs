@@ -194,8 +194,11 @@ async fn waiting_branch_task_for_test(
         let charge = executor
             .try_reserve(nervix_execution::MemoryClass::Relay, 1)
             .assured("the test's accepted job has one byte of working memory");
-        let mut run =
-            Box::pin(executor.run_cpu(nervix_execution::CpuClass::Data, charge, |_, _| ()));
+        let mut run = Box::pin(executor.run_behind(
+            nervix_execution::CpuSemaphore::DataPath,
+            charge,
+            |_, _| (),
+        ));
         assert!(futures_util::poll!(run.as_mut()).is_pending());
         ready
             .send(())
@@ -221,7 +224,7 @@ async fn waiting_branch_task_for_test(
 #[nervix_primitives::test]
 async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -256,7 +259,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
     ended
         .await
         .expect_err("the branch ended on its own, dropping its completion guard");
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 /// An enforced stop ends a branch at once, also a branch that waits for a worker with its command
@@ -265,7 +268,7 @@ async fn a_planned_stop_waits_for_the_accepted_work_its_branch_holds() {
 #[nervix_primitives::test]
 async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_once() {
     let executor = single_worker_executor();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
     let (response, _answer) = oneshot::channel();
     entry
@@ -297,7 +300,7 @@ async fn an_enforced_stop_ends_a_waiting_branch_with_a_full_command_queue_at_onc
         .expect_err("ending the task drops its unsent completion guard");
     assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
     filled.release().await;
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
 }
 
 #[cfg(feature = "shuttle")]
@@ -329,7 +332,7 @@ mod accepted_work_shuttle {
                     let executor = single_worker_executor();
                     let filled = FilledCpuPlace::fill_with_bulk_charge(
                         &executor,
-                        nervix_execution::CpuClass::Data,
+                        nervix_execution::CpuSemaphore::DataPath,
                     )
                     .await;
                     let (entry, ended) = waiting_branch_task_for_test(&executor).await;
@@ -366,7 +369,7 @@ mod accepted_work_shuttle {
                     ending
                         .await
                         .assured("the real registry ends or evicts its branch");
-                    releasing.await.assured("the occupied class is released");
+                    releasing.await.assured("the held permit is released");
                     ended
                         .await
                         .expect_err("the branch body ends and drops its completion guard");
@@ -376,19 +379,19 @@ mod accepted_work_shuttle {
                         .try_reserve(nervix_execution::MemoryClass::Relay, 1)
                         .assured("the probe's one-byte charge fits");
                     executor
-                        .run_cpu(nervix_execution::CpuClass::Data, probe, |_, _| ())
+                        .run_behind(nervix_execution::CpuSemaphore::DataPath, probe, |_, _| ())
                         .await
                         .assured("ending the branch withdraws its actual waiting job");
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
-                    assert_eq!(snapshot.data_cpu.running, 0);
-                    assert_eq!(snapshot.data_cpu.waiting, 0);
-                    // The branch may be withdrawn after admission but before a worker takes it.
-                    assert!((3..=4).contains(&snapshot.data_cpu.admitted));
-                    assert!((3..=4).contains(&snapshot.data_cpu.completed));
-                    assert!(snapshot.data_cpu.completed <= snapshot.data_cpu.admitted);
-                    assert!(snapshot.data_cpu.admitted - snapshot.data_cpu.completed <= 1);
+                    assert_eq!(snapshot.data_path.running, 0);
+                    assert_eq!(snapshot.data_path.waiting, 0);
+                    // The branch may be withdrawn after it was granted a permit but before it ran.
+                    assert!((3..=4).contains(&snapshot.data_path.admitted));
+                    assert!((3..=4).contains(&snapshot.data_path.completed));
+                    assert!(snapshot.data_path.completed <= snapshot.data_path.admitted);
+                    assert!(snapshot.data_path.admitted - snapshot.data_path.completed <= 1);
                 }
             });
         });

@@ -778,7 +778,6 @@ mod tests {
         assert_eq!(password.completed, 2);
         assert_eq!(snapshot.credentials_memory.granted, 2);
         assert_eq!(snapshot.credentials_memory.reserved_bytes, 0);
-        assert_eq!(snapshot.bulk_cpu.admitted, 0);
     }
 
     /// A node whose password permit is held holds a verification back and judges nothing while it

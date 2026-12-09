@@ -34,6 +34,29 @@ const CONTAINER_BYTES: usize = SECTION_COUNT * SECTION_BYTES;
 // Leave room for every chunk at the fixture's 100 ms maximum network latency.
 const TRANSFER_DEADLINE: Duration = Duration::from_secs(300);
 
+/// How many established bulk connections of `transport` have ended so far.
+fn closed_bulk_connections(transport: &Transport) -> u64 {
+    transport.snapshot().counters.connection_failures[PoolClass::Bulk.index()]
+        [ConnectionFailureReason::Closed.index()]
+}
+
+/// Wait, within one liveness probe's timeout, until a bulk connection of `transport` has ended
+/// since it counted `closed_before`: an opening that failed only because its connection was gone.
+async fn wait_for_closed_bulk_connection(transport: &Transport, closed_before: u64) {
+    let closed = nervix_primitives::time::timeout(transport.liveness().probe_timeout(), async {
+        while closed_bulk_connections(transport) == closed_before {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        closed.is_ok(),
+        "a repaired fetch failed while its bulk connection stayed open: {:?}",
+        transport.snapshot()
+    );
+}
+
 fn backup_transfer_config(seed: u64) -> SimulationConfig {
     let mut config = fault_config(seed);
     config.bounds.simulated_duration = Duration::from_secs(320);
@@ -827,17 +850,46 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                     turmoil::repair("client", "server");
                     wait_for_liveness_recovery(&client, &peer).await;
                     let mut offset = 0;
+                    // The partition dropped what the owner still had in flight on the bulk
+                    // connection the partitioned fetch used, and the simulated TCP never resends
+                    // it, so that connection can stay half-open after the repair until the client
+                    // next writes to it. Liveness recovers on the management pool, so the first
+                    // fetch after the repair can be the write that finds the bulk connection
+                    // ended: it fails with that connection, and the next opening dials afresh.
+                    let closed_before_repaired_fetch = closed_bulk_connections(&client);
                     for (index, section) in inventory.iter().enumerate() {
-                        let mut stream = client
-                            .request_stream(
-                                &peer,
-                                FetchCapturedSection {
-                                    path: section.path.clone(),
-                                    ..fetch(sections, coordination.clone())
-                                },
-                            )
-                            .await
-                            .assured("repaired fetch opens");
+                        let request = || FetchCapturedSection {
+                            path: section.path.clone(),
+                            ..fetch(sections, coordination.clone())
+                        };
+                        let opened = client.request_stream(&peer, request()).await;
+                        let mut stream = match opened {
+                            Ok(stream) => stream,
+                            Err(error)
+                                if index == 0
+                                    && matches!(
+                                        error.current_context(),
+                                        RequestError::Stream { .. }
+                                    ) =>
+                            {
+                                wait_for_closed_bulk_connection(
+                                    &client,
+                                    closed_before_repaired_fetch,
+                                )
+                                .await;
+                                trace.record(
+                                    "client",
+                                    "the first repaired fetch found the half-open bulk connection",
+                                );
+                                client
+                                    .request_stream(&peer, request())
+                                    .await
+                                    .assured("a repaired fetch opens on a fresh bulk connection")
+                            }
+                            Err(error) => {
+                                panic!("repaired fetch {index} failed to open: {error:?}")
+                            }
+                        };
                         assert_eq!(stream.content_length(), section.length);
                         let mut hash = blake3::Hasher::new();
                         let mut length = 0;

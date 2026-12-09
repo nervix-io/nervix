@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass};
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, InferencerTensorDimension,
     InferencerTensorSchema, OnnxRuntime, OnnxRuntimeDetection, PropertyText, UndetectedReason,
@@ -194,13 +194,15 @@ pub(crate) async fn probe_onnx_runtime(
     executor: &Executor,
 ) -> error_stack::Result<OnnxRuntimeDetection, OnnxRuntimeProbeError> {
     // ONNX Runtime allocates what the probe loads itself, which no transient budget can stand
-    // for, so the probe takes only the admission token onto the bulk workers.
+    // for, so the probe takes only the admission token. Loading a library and asking it for its
+    // providers uses little CPU and may never return, so the probe is a plain blocking call that
+    // holds no permit other work needs.
     let reservation = executor
         .reserve_admission(MemoryClass::Bulk)
         .await
         .change_context(OnnxRuntimeProbeError::Execution)?;
     executor
-        .run_cpu(CpuClass::Bulk, reservation, |_charge, cancellation| {
+        .run_blocking(reservation, |_charge, cancellation| {
             OnnxRuntimeProbe::run(cancellation)
         })
         .await

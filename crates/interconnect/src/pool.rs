@@ -16,7 +16,7 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass};
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{AsRefStr, EnumCount};
 
@@ -119,14 +119,6 @@ impl PoolClass {
             Self::Commands | Self::Replication => MemoryClass::Commands,
             Self::Relay => MemoryClass::Relay,
             Self::Bulk => MemoryClass::Bulk,
-        }
-    }
-
-    pub(crate) const fn cpu_class(self) -> CpuClass {
-        match self {
-            Self::Management | Self::Commands | Self::Replication => CpuClass::Control,
-            Self::Relay => CpuClass::Data,
-            Self::Bulk => CpuClass::Bulk,
         }
     }
 

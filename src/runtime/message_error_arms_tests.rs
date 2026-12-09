@@ -252,7 +252,7 @@ impl Route {
                     return false;
                 }
                 // The filler's queued job and the arm's.
-                if executor.snapshot().data_cpu.waiting >= 2 {
+                if executor.snapshot().data_path.waiting >= 2 {
                     return true;
                 }
                 nervix_primitives::task::yield_now().await;
@@ -646,7 +646,7 @@ async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_it
     );
     let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
     )
     .await;
     route
@@ -660,7 +660,7 @@ async fn a_drop_ends_an_arms_condition_waiting_for_a_data_worker_and_releases_it
         "the dropped arm sends nothing"
     );
     assert_eq!(route.reported(), []);
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
     route.stop().await;
 }
 
@@ -683,7 +683,7 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
     );
     let filled = crate::runtime::test_fixtures::FilledCpuPlace::fill(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
     )
     .await;
     route
@@ -701,6 +701,6 @@ async fn a_drop_ends_an_arms_send_and_releases_every_share_it_split_its_row_into
         "a later send of the dropped arm sends nothing"
     );
     assert_eq!(route.reported(), []);
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+    assert_eq!(executor.snapshot().data_path.waiting, 0);
     route.stop().await;
 }

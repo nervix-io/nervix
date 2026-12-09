@@ -9,7 +9,7 @@ use std::num::NonZeroU64;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, MemoryClass};
 use nervix_licensing_protocol::document::DocumentSigner;
 use nervix_models::Timestamp;
 use nervix_primitives::sync::Arc;
@@ -303,8 +303,8 @@ impl Proposer {
             .change_context(ConsensusError::ClusterIdentity)?;
         let expected = basis.clone();
         let pending = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Inline,
                 reservation,
                 move |_reservation, cancellation| {
                     cancellation

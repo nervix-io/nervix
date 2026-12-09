@@ -154,7 +154,7 @@ async fn accepted_work_deduplicator_retains_keys_without_reporting_worker_pressu
     let (acks, completed) = AckSet::root();
     accepted_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         node.hand(accepted_large_value_batch(acks)),
     )
     .await;
