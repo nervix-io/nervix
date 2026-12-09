@@ -363,7 +363,6 @@ Feature: Emitter publishing modes
       batch container: JSON record
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       """
     When these Plexus commands are executed on the leader node
       """
@@ -400,7 +399,6 @@ Feature: Emitter publishing modes
       batch container: JSONEachRow insert
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       """
     And the last command output contains
       """

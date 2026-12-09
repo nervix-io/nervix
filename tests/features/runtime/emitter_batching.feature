@@ -251,7 +251,6 @@ Feature: Emitter batching configuration
       batch container: binary-array insert
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       """
     When these Plexus commands are executed on the leader node
       """

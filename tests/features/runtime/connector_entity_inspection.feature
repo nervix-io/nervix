@@ -108,7 +108,6 @@ Feature: Every connector entity uses the shared inspection rows
       envelope: none
       batch: none
       flush: events=FLUSH IMMEDIATE
-      errors:
       """
     When these Plexus statements are executed on the leader node
       """
@@ -276,7 +275,6 @@ Feature: Every connector entity uses the shared inspection rows
       batch container: <container>
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       """
     When these Plexus statements are executed on the leader node
       """

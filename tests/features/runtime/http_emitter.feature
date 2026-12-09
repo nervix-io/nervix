@@ -59,7 +59,6 @@ Feature: HTTP REQUEST emitter
       batch container: JSON record
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       from: outgoing
       codec: event_codec
       body: codec
@@ -83,7 +82,6 @@ Feature: HTTP REQUEST emitter
       batch container: no body
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       from: outgoing
       codec: none
       body: without body
@@ -159,7 +157,6 @@ Feature: HTTP REQUEST emitter
       batch container: no body
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       from: outgoing
       codec: none
       body: without body

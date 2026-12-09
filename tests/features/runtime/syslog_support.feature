@@ -80,7 +80,6 @@ Feature: Syslog support
       batch container: SYSLOG record
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors:
       from: syslog_events
       codec: syslog_codec
       body: codec
