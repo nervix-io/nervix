@@ -242,6 +242,7 @@ const OPERATION: &[&str] = &["operation"];
 const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
 const SEMAPHORE: &[&str] = &["semaphore"];
+const HOLDER: &[&str] = &["holder"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -474,6 +475,20 @@ const SERIES: &[SeriesSpec] = &[
         labels: SEMAPHORE,
     },
     SeriesSpec {
+        name: "nervix_held_memory_bytes",
+        help: "Bytes this node's graphs hold, in motion and at rest, with every buffer that \
+               batches share counted once.",
+        kind: SeriesKind::Gauge,
+        labels: NO_LABELS,
+    },
+    SeriesSpec {
+        name: "nervix_held_memory_by_holder_bytes",
+        help: "Bytes the holders of one kind hold on this node now. A batch that two kinds hold \
+               counts in both, so the series need not add up to nervix_held_memory_bytes.",
+        kind: SeriesKind::Gauge,
+        labels: HOLDER,
+    },
+    SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
         help: "Total delay this node's reactor added to work that was already runnable.",
         kind: SeriesKind::Counter,
@@ -593,9 +608,11 @@ impl InterconnectionCollector {
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
+        let held = sources.inner.executor.held_memory().report();
         let mut families = Families::new();
         transport_families(&mut families, &transport);
         execution_families(&mut families, &executor);
+        held_memory_families(&mut families, &held);
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
@@ -856,6 +873,19 @@ struct MemoryClassSample {
 struct WorkerClassSample {
     class: &'static str,
     workers: WorkerClassSnapshot,
+}
+
+/// The node's held memory: the total, and one series for each kind of holder.
+fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemoryReport) {
+    let mut total = families.open("nervix_held_memory_bytes");
+    total.sample(&[], held.total_bytes.approx_into());
+    let mut lines = families.open("nervix_held_memory_by_holder_bytes");
+    for line in &held.lines {
+        lines.sample(
+            &[("holder", line.holder.as_str())],
+            line.bytes.approx_into(),
+        );
+    }
 }
 
 fn execution_families(families: &mut Families, executor: &nervix_execution::ExecutorSnapshot) {
@@ -1191,7 +1221,9 @@ mod tests {
     }
 
     fn idle_families() -> Vec<MetricFamily> {
-        let executor = Executor::default().snapshot();
+        let idle_executor = Executor::default();
+        let executor = idle_executor.snapshot();
+        let held = idle_executor.held_memory().report();
         let log = RaftLogRetention {
             purged_index: None,
             snapshot_index: None,
@@ -1213,6 +1245,7 @@ mod tests {
         let mut families = Families::new();
         transport_families(&mut families, &idle_transport());
         execution_families(&mut families, &executor);
+        held_memory_families(&mut families, &held);
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());

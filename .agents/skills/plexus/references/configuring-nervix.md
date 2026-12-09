@@ -41,7 +41,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | HTTP polling requests and client secrets, responses, failed polls, the response bound, and the `HTTP CLIENT` keys, redirects and proxy both directions share | `Ingestors` → `HTTP REQUEST`, then `Emitters` → `HTTP client transport` |
 | Client, ingestor and emitter heads, their connector/entity choice, and kind-preserving ALTER | `Plexus Overview` → `Statement catalog`, then `Connector Capabilities` and the entity's manual section |
 | Kafka domain offsets across explicit starts, reconnects, instance changes and restored backups | `Ingestors` → `Kafka`, and `Backup And Restore` |
-| Pulsar topic names, subscription ownership/TYPE/start position, received metadata, shared client authentication/TLS, receipt deadlines and delayed delivery | `Ingestors` → `Pulsar`, `Emitters` → `Pulsar`, then the `PULSAR TOPIC` mirror in `Connector Capabilities` |
+| Pulsar topic names, subscription ownership/TYPE/start position, received metadata, shared client authentication/TLS, receipt deadlines and delayed delivery, which broker answers reject a message, which show the entity as misconfigured and which retry | `Ingestors` → `Pulsar`, `Emitters` → `Pulsar`, then the `PULSAR TOPIC` mirror in `Connector Capabilities` |
 | Plexus entity modes, ordered options, typed metadata, generated client CONFIG key/type/confidentiality tables and directional differences | `Connector Capabilities`, then the entity's `Ingestors` or `Emitters` section |
 | MQTT shared-subscription support, session/QoS/mode pairings, client identities, keep-alive and recovery | `Ingestors` → `MQTT`, `Emitters` → `MQTT`, then `Connector Capabilities` → `MQTT TOPIC` |
 | Typed batches applications publish through client sessions, producer outcomes, and limits | `Ingestors` → `Client Ingestors`, and `Sessions` → `Producers` |
@@ -226,7 +226,9 @@ Client CONFIG keys follow the generated schema: lowercase, case-sensitive, prese
 
 For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind' = 'true'`
 on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
-also selects connect. The Boolean accepts those two values ignoring letter case. `ZEROMQ PULL`
+also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
+client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
+message, or a larger handshake frame, loses its connection before anything is reserved for it. `ZEROMQ PULL`
 and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
 transport headers or peer metadata. Messages with no frames are skipped, while additional frames
 are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
@@ -635,6 +637,13 @@ current connection, retry and deadline limits.
 - Both directions use the [Pulsar client reference](../../../../docs/src/ingestors.md#pulsar-client).
   Verify the topic's qualification, namespace, TLS scheme, credential pairing and secret redaction
   there. Check the generated capability mirror for options that belong to only one direction.
+- Nervix creates no Pulsar topic or subscription; a broker whose namespace allows it creates them.
+  `DESCRIBE` shows a Pulsar emitter or ingestor as `misconfigured:` when the broker refuses its
+  credential or role, when its topic or owned subscription does not exist where the broker creates
+  none, and when its `PROVISIONED` subscription does not exist: repair the access or provision the
+  entity first. A message above the topic's `maxMessageSize` or beyond its maximum delivery delay
+  goes to the emitter's error arms; every other answer, a `NotAllowedError` with another reason
+  included, is retried. The `External outcomes` rows of the generated capability mirror list them.
 - Every client ingestor is a `CLIENT PRODUCER INGESTOR` whose body is `FROM SCHEMA <schema> MODE
   ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d> ON QUIESCE
   SUSPEND` and nothing else: no external connector client, codec, `DECODE USING`, headers, or `NO ACK`. The
@@ -915,8 +924,9 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, then each node's
-  committed record: its detected properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
+  held memory as that node reports it when asked, then each node's committed record: its detected
+  properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read

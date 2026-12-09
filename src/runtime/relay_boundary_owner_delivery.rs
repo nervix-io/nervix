@@ -120,6 +120,9 @@ impl RelayBoundaryServices {
         branch: &RelayBranchChannels,
         producer_lifetime: Option<&CancellationToken>,
     ) -> OwnerDelivery {
+        // A batch on its way to the relay's owner on another node waits for that owner to take
+        // it, through every gate, encoding and attempt, until the delivery ends.
+        let _waiting = self.fanout.held_messages().wait_for_room(batch);
         let unit_gate = self.unit_dispatch_gate(unit);
         let dispatch_gate = self.fanout.dispatch_gate();
         let permits = async {
@@ -210,7 +213,7 @@ impl RelayBoundaryServices {
         };
         let encoding = batch.batch.encode_arrow_ipc(dispatcher.executor());
         let batch_ipc = match channel.while_producer_lives(encoding).await {
-            Some(Ok(bytes)) => bytes,
+            Some(Ok(bytes)) => bytes.held_as(&dispatcher.held_deliveries),
             Some(Err(error)) => {
                 for registration in remote_acks.registrations().iter().flatten() {
                     dispatcher.clear_pending_ack(registration);

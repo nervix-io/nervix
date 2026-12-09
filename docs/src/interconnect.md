@@ -603,6 +603,8 @@ sessions and the node's control-plane cadences, the domain clock's authority ret
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
+It also covers the held memory observation: the `describe_held_memory` request and the report
+that answers it, a node's total and its line for each kind of holder.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -652,8 +654,9 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 `node` expression scope and the `SHOW NODES` statement in the archived vocabulary, an emitter
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
-failure is a misconfiguration and how long remains before it gives up its oldest retried unit.
-Peers must match it exactly.
+failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
+and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -2315,8 +2318,10 @@ A replica catches the branch-keyed entities it replicates up in rounds, one repl
 entity, through two replication-class request kinds and, when a checkpoint advanced, a bulk stream.
 A state synchronization request names one placement and the revision the replica holds of it. The
 owner answers through the actual state handle published when that placement was installed: with
-the newer checkpoint's revision, length and BLAKE3 digest, or with nothing when it is current.
-The owner reads storage only when it holds no live state for the placement.
+the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
+nothing when the replica is current. An owner stores a revision before it announces or offers it,
+so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
+carries its length and digest in its header, and one stored whole is at most one chunk.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
@@ -2325,13 +2330,23 @@ The replica opens a Snapshot-subquota bulk stream for the described revision; th
 holds. Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
 receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
-round trips rather than 640. Each side admits the whole captured or received allocation against
-`restore_metadata`, up to a 256 MiB checkpoint transfer bound. The replica checks the stream's
-declared length, received length and digest before the checkpoint can reach its assignment-fenced
-installation and stable-storage acknowledgement.
+round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
+the transfer. The owner reads the described revision from its state store one chunk at a time, or
+slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
+flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
+waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
+only once the last one has arrived and the stream's declared length, received length and digest
+all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
+or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
+Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
+reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
+nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
+than a checkpoint it would have to decode refuses to prepare the move, naming itself and both
+sizes, before anything commits.
 An ingestor layout handoff captures each preceding unit once. Later projection requests carry
 that frozen cut's descriptors; the source verifies their scope, revision, length and digest before
-describing the target slice. Receivers fetch the slice through the same bounded bulk path.
+describing the target slice. It stores each projected slice once, before describing it, and serves
+every fetch of that slice from its store. Receivers fetch the slice through the same bulk path.
 
 Kafka start coordination uses a Commands request that waits for the coordinator's answer for as
 long as the coordinator lives. It carries the
@@ -2341,8 +2356,9 @@ connection before admitting any read, proposal or acknowledgement; runtime admis
 checks its live membership incarnation. The current local run is checked against its installed
 incarnation directly, including before membership is first published; remote runs use the
 membership publication. Candidate revisions belong to the offered body. Candidate
-and pending-seed bytes travel through the Snapshot bulk subquota under the existing transfer
-limit and memory admission. Instance zero selects and persists one canonical start before
+and pending-seed bytes travel through the Snapshot bulk subquota like any checkpoint: the proposer
+stores its candidate and the coordinator its pending seed before describing them, and each side
+holds one chunk at a time. Instance zero selects and persists one canonical start before
 answering another unit. A recipient persists and replicates its slice before acknowledging it.
 Pending seed descriptions carry the coordinator's conservative native revision and explicit-start
 generation. An unchanged slice remains readable across newer commits to the coordinator's own
@@ -3232,6 +3248,22 @@ key. Revision zero is a known baseline; absence means no progress was observed. 
 revision at each stage is the highest observed branch-local revision, not a common checkpoint.
 This request uses the ordinary bounded control-request transport and deadline. It neither requests
 publication nor changes replication progress or gossip.
+
+## Held Memory Observation
+
+`DESCRIBE CLUSTER` and `SHOW NODES` show every live node's held memory, the bytes its graphs hold
+with every shared buffer counted once and a line for each kind of holder. The node that answers the
+command reads its own figures from its executor and sends every other live node a
+`describe_held_memory` request at once, in the Commands class. The answer is the node's report as it
+read it on arrival: a total and its lines. Gossip never carries these figures. Like every typed
+request, it has no timer of its own: it ends with the peer's answer, or when the transport's
+liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
+`held-memory-wire` Bolero target checks the request and every answer through the production
+typed-request codec.
+
+The request and its report are part of the [wire contract](#wire-contract-and-payloads). A node of
+another wire contract is refused at join, so a cluster moves to this observation through a
+coordinated stop and start with every node on the same version, never a rolling restart.
 
 ## Cluster Parameter Observations
 

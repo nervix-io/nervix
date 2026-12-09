@@ -33,10 +33,12 @@ impl<'a> ForcedRuntimeStateRecoveryTransition<'a> {
 
 use super::*;
 
+/// A copy a transfer selected as this node's checkpoint of a placement, which the unit starting
+/// here decodes once, read from the store.
 #[derive(Debug)]
 pub(in crate::runtime) struct PreparedRuntimeStateSnapshot {
     pub(super) preparation: RuntimeStatePreparationIdentity,
-    pub(super) snapshot: PersistedRuntimeStateEntry,
+    pub(super) copy: CheckpointMetadata,
 }
 
 #[derive(Debug)]
@@ -69,7 +71,8 @@ pub(in crate::runtime) struct PreparedForcedRuntimeStateRecovery {
     pub(super) recovery: ForcedRuntimeStateRecoveryIdentity,
     pub(super) destination_incarnation: ClusterNodeIncarnation,
     pub(super) target_schedule_fingerprint: [u8; 32],
-    pub(super) checkpoints: Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>,
+    /// The copies this node's store holds for the recovery, never their payloads.
+    pub(super) checkpoints: Vec<(RuntimeStatePlacement, HeldCopy)>,
 }
 
 impl PreparedForcedRuntimeStateRecovery {
@@ -85,7 +88,7 @@ impl Runtime {
         &self,
         round: &ForcedOwnershipRecoveryRound,
         transition: &ForcedRuntimeStateRecoveryTransition<'_>,
-        checkpoints: Vec<(RuntimeStatePlacement, PersistedRuntimeStateEntry)>,
+        checkpoints: Vec<(RuntimeStatePlacement, HeldCopy)>,
     ) -> OwnershipHandoffResult<()> {
         let key = DomainNodeUnitRef::new(transition.entity.clone(), transition.unit);
         let store = self.inner.state_store.as_deref();
@@ -213,6 +216,14 @@ fn forced_recovery_round_order(round: &ForcedOwnershipRecoveryRound) -> (u64, u6
 }
 
 pub(super) struct ForcedRecoveryCheckpoint {
-    pub(super) snapshot: Option<PersistedRuntimeStateEntry>,
+    /// The surviving copy selected for the recovery, held in this node's store.
+    pub(super) copy: Option<HeldCopy>,
     pub(super) reset_cause: OwnershipStateResetCause,
+}
+
+/// One surviving copy a forced recovery may select: its description, and the node that holds it,
+/// or `None` for this node's own store.
+pub(super) struct RecoveryCandidate {
+    pub(super) source: Option<ClusterNodeName>,
+    pub(super) descriptor: nervix_interconnect::StateSnapshotEnvelope,
 }

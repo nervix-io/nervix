@@ -314,15 +314,24 @@ pub(super) struct RuntimeInputCollector {
     pending: Vec<RelayRecordBatch>,
     pending_bytes: u64,
     timer: BranchBufferTimer,
+    /// What the pending batches carry, in the node's line for route and collect buffers, until
+    /// the collector flushes them or is dropped with them.
+    held: nervix_execution::HeldBytes,
 }
 
 impl RuntimeInputCollector {
-    pub(super) fn new(policy: RuntimeInputCollectPolicy) -> Self {
+    /// A collector whose pending batches count in `held`, the node's line for route and collect
+    /// buffers.
+    pub(super) fn new(
+        policy: RuntimeInputCollectPolicy,
+        held: &nervix_execution::HeldLine,
+    ) -> Self {
         Self {
             policy,
             pending: Vec::new(),
             pending_bytes: 0,
             timer: BranchBufferTimer::default(),
+            held: held.hold_shared(0),
         }
     }
 
@@ -347,6 +356,14 @@ impl RuntimeInputCollector {
             .pending_bytes
             .checked_add(batch.estimated_bytes())
             .assured("both counts estimate bytes of batches this node already holds in memory");
+        // The relay that delivered the batch claimed its buffers; the collector's line counts
+        // what it carries for as long as the collector holds it.
+        self.held.resize(
+            self.held
+                .bytes()
+                .checked_add(batch.held_bytes())
+                .assured("the batches one collector holds in memory fit in u64"),
+        );
         self.pending.push(batch);
         self.policy.size_boundary_reached(self.pending_bytes)
     }
@@ -386,6 +403,7 @@ impl RuntimeInputCollector {
 
     pub(super) fn take_pending(&mut self) -> Vec<RelayRecordBatch> {
         self.pending_bytes = 0;
+        self.held.resize(0);
         self.timer.clear();
         std::mem::take(&mut self.pending)
     }

@@ -58,7 +58,8 @@ impl RestoreStagingMetrics {
             ),
             reclaimed_bytes: IntCounter::new(
                 "nervix_restore_staging_reclaimed_bytes_total",
-                "Restore checkpoint key and value bytes removed by completed maintenance sweeps.",
+                "Checkpoint key and value bytes removed by completed maintenance sweeps, \
+                 including chunk sets a newer checkpoint replaced since the previous sweep.",
             )
             .assured("fixed metric names and descriptions are valid"),
             sweeps: IntCounter::new(

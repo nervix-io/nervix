@@ -41,13 +41,25 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     /// The node that owns the state.
     fn node(&self) -> &ClusterNodeName;
 
-    /// The owner's checkpoint of `placement` when it holds one newer than `after_lsm`.
+    /// The owner's checkpoint of `placement` when it holds one newer than `after_lsm`, received
+    /// into this replica's store one chunk at a time.
     fn checkpoint_after(
         &self,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
+    ) -> impl Future<Output = error_stack::Result<Option<ReceivedCopy>, StateReplicationError>> + Send;
+
+    /// The owner's branch lifecycle `placement` places when it holds one newer than `after_lsm`,
+    /// received into one buffer charged to its exact length, since the replica decodes it at once.
+    fn lifecycle_after(
+        &self,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
     ) -> impl Future<
-        Output = error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError>,
+        Output = error_stack::Result<
+            Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
+            StateReplicationError,
+        >,
     > + Send;
 
     /// The first changes after `after` in the owner's catalog of the branch checkpoints of the
@@ -80,9 +92,22 @@ impl StateOwner for RemoteStateOwner {
         &self,
         placement: &RuntimeStatePlacement,
         after_lsm: Option<u64>,
-    ) -> error_stack::Result<Option<PersistedRuntimeStateEntry>, StateReplicationError> {
+    ) -> error_stack::Result<Option<ReceivedCopy>, StateReplicationError> {
         self.runtime
             .request_state_sync_with_deadline(&self.node, placement, after_lsm, None)
+            .await
+    }
+
+    async fn lifecycle_after(
+        &self,
+        placement: &RuntimeStatePlacement,
+        after_lsm: Option<u64>,
+    ) -> error_stack::Result<
+        Option<(PersistedRuntimeStateEntry, nervix_execution::Reservation)>,
+        StateReplicationError,
+    > {
+        self.runtime
+            .request_state_snapshot_with_deadline(&self.node, placement, after_lsm, None)
             .await
     }
 
@@ -217,14 +242,14 @@ impl Runtime {
     ) {
         let previous = lifecycle.latest();
         let after_lsm = previous.as_ref().map(|previous| previous.lsm());
-        let fetched = match owner.checkpoint_after(branch_lru, after_lsm).await {
+        let fetched = match owner.lifecycle_after(branch_lru, after_lsm).await {
             Ok(fetched) => fetched,
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch lifecycle state");
                 return;
             }
         };
-        let Some(snapshot) = fetched else {
+        let Some((snapshot, _charge)) = fetched else {
             let Some(announced) = announced else {
                 return;
             };
@@ -358,8 +383,8 @@ impl Runtime {
             }
             return StepOutcome::Settled(held);
         }
-        let snapshot = match owner.checkpoint_after(&placement, held.after_lsm()).await {
-            Ok(Some(snapshot)) => snapshot,
+        let received = match owner.checkpoint_after(&placement, held.after_lsm()).await {
+            Ok(Some(received)) => received,
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
@@ -367,7 +392,7 @@ impl Runtime {
             }
         };
         match self
-            .install_replica_branch_checkpoint(owner.node(), &placement, snapshot, lifecycle, held)
+            .install_replica_branch_checkpoint(owner.node(), &placement, received, lifecycle, held)
             .await
         {
             Ok(installed) => StepOutcome::Settled(installed),

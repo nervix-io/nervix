@@ -248,6 +248,7 @@ mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_http_payloads;
+mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -291,6 +292,7 @@ mod processor_state_inspection;
 mod pulsar_delivery;
 mod pulsar_emission;
 mod pulsar_metadata;
+mod pulsar_outcomes;
 mod pulsar_producers;
 mod pulsar_readiness;
 mod pulsar_subscription_types;
@@ -320,6 +322,7 @@ mod web_console_restore_faults;
 mod web_console_unreadable;
 mod websocket_lifecycle;
 mod worker_saturation;
+mod zeromq_peers;
 
 const SCENARIOS_PATH: &str = "tests/features";
 const TEST_LOG_DIR: &str = "tests/logs";
@@ -725,6 +728,12 @@ struct ScenarioWorld {
     /// The socket holding the ZeroMQ emission port without listening, so connections there are
     /// refused until a peer starts listening on it.
     zeromq_emit_refusal: Option<nervix_primitives::net::TcpSocket>,
+    /// A scripted peer's connection to the ZeroMQ ingest endpoint, which announced a frame it never
+    /// sends.
+    scripted_zeromq_pusher: Option<nervix_primitives::net::TcpStream>,
+    /// A scripted peer listening on the ZeroMQ emission endpoint, whose handshake announces more
+    /// than the emitter's client admits.
+    scripted_zeromq_listener: Option<zeromq_peers::ScriptedZeroMqListener>,
     /// The address this scenario's nodes bind a syslog listener to.
     syslog_ingest: NodeBoundSlot,
     syslog_emit_addr: String,
@@ -3443,6 +3452,14 @@ async fn given_otlp_receiver_answers_with(
             grpc_receiver(world, &name).script(answers.into_iter().map(OtlpAnswer::grpc_answer))
         }
     }
+}
+
+#[given(
+    expr = "OTLP gRPC receiver {string} answers its next log export with an oversized response"
+)]
+fn given_otlp_receiver_oversized_log_response(world: &mut ScenarioWorld, name: String) {
+    assert!(matches!(otlp_transport(world, &name), OtlpTransport::Grpc));
+    grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
 }
 
 #[then(expr = "OTLP receiver {string} eventually receives at least {int} export request(s)")]
@@ -7308,7 +7325,8 @@ impl IngestorLogicTransportFixture {
       CREATE ZEROMQ CLIENT logic_zeromq
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
 "#
             }
@@ -24865,7 +24883,8 @@ impl UnacknowledgedSourceFixture {
                 r#"
       CREATE ZEROMQ CLIENT unacknowledged_client CONFIG {
         'addr' = '{{zeromq_ingest_addr}}',
-        'bind' = 'true'
+        'bind' = 'true',
+        'max_message_size' = '16777216'
       };"#
             }
         }
@@ -32049,6 +32068,7 @@ async fn given_another_socket_binds_udp_on_the_syslog_ingest_port(world: &mut Sc
 }
 
 #[given(expr = "ZeroMQ emission endpoint {string} is observed")]
+#[when(expr = "ZeroMQ emission endpoint {string} is observed")]
 async fn given_zeromq_emission_endpoint_is_observed(world: &mut ScenarioWorld, addr: String) {
     let addr = expand_placeholders(world, &addr);
     observe_zeromq_emission_endpoint(world, addr).await;
@@ -42458,6 +42478,8 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 // A scenario that ended before a peer listened still holds its refused ZeroMQ
                 // emission port.
                 world.zeromq_emit_refusal = None;
+                world.scripted_zeromq_pusher = None;
+                world.scripted_zeromq_listener = None;
                 // The ZeroMQ and syslog ports the scenario drew for itself were bound by its nodes
                 // and its observers, and both are gone by now, so the holds on the addresses its
                 // nodes bound let go, and the ports go back to the pool the next scenario draws
