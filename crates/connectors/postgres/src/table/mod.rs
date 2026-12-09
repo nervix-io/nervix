@@ -1293,7 +1293,7 @@ impl RowEmitter for PostgresTableEmitter {
                         &inserts,
                         written,
                         &rows,
-                        &members,
+                        members,
                         &mut outcome,
                     )
                     .await;

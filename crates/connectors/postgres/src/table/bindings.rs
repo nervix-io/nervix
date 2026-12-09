@@ -81,6 +81,17 @@ enum ArrayShapeError {
     UnevenSublists,
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("mapped column {column} has an array shape Postgres cannot hold")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(outcome, reason = "the shape refusal names the column of one record")
+)]
+struct RefusedArray {
+    column: usize,
+    shape: ArrayShapeError,
+}
+
 /// A write packs independent one-dimensional driver parameters. For a list column, the first
 /// parameter holds its elements in row order and the next parameters describe each row's slice
 /// and strides. PostgreSQL builds the row's own array from that slice, including for nested
@@ -122,8 +133,18 @@ impl<'a> Bindings<'a> {
         let mut bytes = 0;
         for member in rows.members() {
             let batch = rows.carriers[member.carrier].batch;
-            if let Err(rejected) = bindings.slices(rows, batch, member, &mut slices) {
-                outcome.reject(rejected);
+            if let Err(refused) = bindings.slices(batch, member.row, &mut slices) {
+                let name = &rows.target_columns[refused.column];
+                outcome.reject(RejectedEmitterMember::invalid(
+                    rows.position(member),
+                    rows.occurred_at(member),
+                    format!(
+                        "{} VALUES column '{name}': {}",
+                        PostgresTableEmitter::KIND,
+                        refused.shape
+                    ),
+                    [FieldPath::new(format!("{POSTGRES}.{name}"))],
+                ));
                 continue;
             }
             for (column, slice) in bindings.columns.iter_mut().zip(slices.drain(..)) {
@@ -137,29 +158,17 @@ impl<'a> Bindings<'a> {
 
     fn slices(
         &self,
-        rows: &MappedEmitterRows<'a>,
         batch: &'a RecordBatch,
-        member: MappedEmitterMember,
+        row: usize,
         slices: &mut Vec<ColumnSlice<'a>>,
-    ) -> Result<(), RejectedEmitterMember<nervix_connector::EmitterRecordPosition>> {
+    ) -> Result<(), RefusedArray> {
         slices.clear();
         for (index, column) in self.columns.iter().enumerate() {
             let array = batch.column(index).as_ref();
-            let slice = match column.slice(array, member.row) {
-                Ok(slice) => slice,
-                Err(error) => {
-                    let name = &rows.target_columns[index];
-                    return Err(RejectedEmitterMember::invalid(
-                        rows.position(member),
-                        rows.occurred_at(member),
-                        format!(
-                            "{} VALUES column '{name}': {error}",
-                            PostgresTableEmitter::KIND
-                        ),
-                        [FieldPath::new(format!("{POSTGRES}.{name}"))],
-                    ));
-                }
-            };
+            let slice = column.slice(array, row).map_err(|shape| RefusedArray {
+                column: index,
+                shape,
+            })?;
             slices.push(slice);
         }
         Ok(())
