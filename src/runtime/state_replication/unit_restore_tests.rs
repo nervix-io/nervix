@@ -7,7 +7,7 @@
 //!   for its start keeps no room of it, which units a node prepares and from which snapshot, and
 //!   when what it prepared and never started is dropped.
 //! - **Depends on.** The runtime's domain rebuild, its state store and executor, and the sealed
-//!   container's encoder.
+//!   container's encoding and opening charge.
 //! - **Must not know.** How a snapshot travelled, placement decisions or connectors.
 
 #![cfg_attr(
@@ -606,6 +606,7 @@ mod shuttle_checks {
     use nervix_model_harness::shuttle::check_random_and_pct;
 
     use super::*;
+    use crate::runtime::materialized_snapshot::{ContainerOpening, RestoredRows};
 
     /// Two relays of two units each are prepared beside each other in a class that holds one unit.
     /// Each unit is prepared, whichever relay takes room first, and the class is free again before
@@ -613,21 +614,40 @@ mod shuttle_checks {
     fn relays_prepared_beside_each_other() {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
-            let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+            let revision = 7;
+            let sizing_executor = Executor::default();
+            let mut snapshots = Vec::new();
+            let mut state_read_bytes = 0;
+            for unit in [Unit::partition(0), Unit::partition(1)] {
+                nervix_primitives::task::consume_budget().await;
+                let payload = relay.container(unit, revision).await;
+                let opening = ContainerOpening::of_container(
+                    &sizing_executor,
+                    &relay.rows,
+                    &payload,
+                    RestoredRows::Relay,
+                )
+                .assured("the test unit declares its opening charge");
+                let share = opening.kept().assured("the test unit's share fits in u64");
+                state_read_bytes = state_read_bytes.max(share);
+                snapshots.push((unit, payload));
+            }
+
+            let executor = executor_with_state_read(state_read_bytes);
             let runtime = Runtime::with_executor(executor.clone());
             let mut placements = Vec::new();
             for domain in ["first", "second"] {
                 let mut units = Vec::new();
-                for unit in [Unit::partition(0), Unit::partition(1)] {
+                for (unit, payload) in &snapshots {
                     let placement = RuntimeStatePlacement {
                         domain: crate::runtime::domain(domain),
-                        ..relay.placement(unit)
+                        ..relay.placement(*unit)
                     };
                     runtime.inner.passive_runtime_state_snapshots.insert(
                         placement.clone(),
                         PersistedRuntimeStateEntry {
-                            lsm: 7,
-                            payload: relay.container(unit, 7).await,
+                            lsm: revision,
+                            payload: payload.clone(),
                         },
                     );
                     units.push(placement);
