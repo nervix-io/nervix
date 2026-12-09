@@ -39,9 +39,9 @@ use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, FieldPath, HttpApplicationHeaders, HttpMethod, HttpTarget,
-    MessageErrorClass, MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass,
-    Timestamp,
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, HttpApplicationHeaders,
+    HttpMethod, HttpTarget, MessageErrorClass, MessageErrorOperation, PropertyType,
+    RaisedMessageError, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken},
@@ -502,8 +502,48 @@ pub struct RowRequestDivision {
     pub parts: Vec<RowRequestPart>,
 }
 
+/// A request whose response Nervix could not read after the receiver may have accepted it. The
+/// host reports the error for each source row without sending this request again.
+#[derive(Debug)]
+pub struct UnavailableRowRequest {
+    pub id: EmitterRecordId,
+    error: RaisedMessageError<FailedErrorClass>,
+}
+
+impl UnavailableRowRequest {
+    pub fn new(id: EmitterRecordId, occurred_at: Timestamp, message: String) -> Self {
+        Self {
+            id,
+            error: RaisedMessageError {
+                reference: uuid::Uuid::now_v7(),
+                class: FailedErrorClass::Unavailable,
+                message,
+                operation: MessageErrorOperation::Publish,
+                operation_index: None,
+                fields: std::iter::empty().collect(),
+                occurred_at,
+                external_code: None,
+            },
+        }
+    }
+
+    pub fn into_error(self) -> RaisedMessageError<FailedErrorClass> {
+        self.error
+    }
+}
+
+/// How a row request emitter ended a write after settling the preceding requests.
+#[derive(Debug)]
+pub enum RowRequestWriteEnd {
+    /// The receiver refused a request of several records, which the emitter divided.
+    Divide(RowRequestDivision),
+    /// The receiver may have accepted the request, but its response was unreadable. Only this
+    /// exceptional path allocates the full error, keeping ordinary write outcomes small.
+    Unavailable(Box<UnavailableRowRequest>),
+}
+
 /// What one write of a row request emitter answered: its answer for each request it settled, and
-/// the request it divided, if it divided one.
+/// the request at which it ended, if it ended before the rest.
 ///
 /// A division ends the write. The requests handed over after the divided one stay unanswered, which
 /// says nothing about them: the host retains the parts in the divided request's place and sends
@@ -511,20 +551,20 @@ pub struct RowRequestDivision {
 /// division.
 pub struct RowRequestOutcome {
     answers: PerRecordOutcome<EmitterRecordId>,
-    division: Option<RowRequestDivision>,
+    end: Option<RowRequestWriteEnd>,
 }
 
 /// The named parts of a [`RowRequestOutcome`] consumed by the host.
 pub struct RowRequestOutcomeParts {
     pub answers: PerRecordOutcome<EmitterRecordId>,
-    pub division: Option<RowRequestDivision>,
+    pub end: Option<RowRequestWriteEnd>,
 }
 
 impl RowRequestOutcome {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             answers: PerRecordOutcome::with_capacity(capacity),
-            division: None,
+            end: None,
         }
     }
 
@@ -542,13 +582,18 @@ impl RowRequestOutcome {
 
     /// Divides the request `division` names and ends the write there.
     pub fn divide(&mut self, division: RowRequestDivision) {
-        self.division = Some(division);
+        self.end = Some(RowRequestWriteEnd::Divide(division));
+    }
+
+    /// Ends the write at an accepted export whose response could not be read.
+    pub fn unavailable(&mut self, request: UnavailableRowRequest) {
+        self.end = Some(RowRequestWriteEnd::Unavailable(Box::new(request)));
     }
 
     pub fn into_parts(self) -> RowRequestOutcomeParts {
         RowRequestOutcomeParts {
             answers: self.answers,
-            division: self.division,
+            end: self.end,
         }
     }
 }
@@ -556,10 +601,7 @@ impl RowRequestOutcome {
 /// The outcome of a write that divided no request.
 impl From<PerRecordOutcome<EmitterRecordId>> for RowRequestOutcome {
     fn from(answers: PerRecordOutcome<EmitterRecordId>) -> Self {
-        Self {
-            answers,
-            division: None,
-        }
+        Self { answers, end: None }
     }
 }
 

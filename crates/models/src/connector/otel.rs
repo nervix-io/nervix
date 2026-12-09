@@ -19,8 +19,8 @@ use strum::AsRefStr;
 
 use super::{
     bounds::{
-        BufferBound, DeadlineKey, DeclaredBounds, DeclaredBuffer, DeclaredWait, OmittedDeadline,
-        WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
+        DeclaredWait, OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_emitters,
@@ -241,12 +241,31 @@ const METRIC: OptionDeclaration = OptionDeclaration {
     ]),
 };
 
+/// The maximum decoded OTLP/gRPC Export response tonic holds, including after decompression.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "OTLP/gRPC requires a client receive-size bound and admits the 4 MiB gRPC default"
+    )
+)]
+pub const OTEL_GRPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "the export request of a publish without BATCH",
-        bound: BufferBound::Unbounded,
-    }],
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the export request of a publish without BATCH",
+            bound: BufferBound::Unbounded,
+        },
+        DeclaredBuffer {
+            holds: "a decoded OTLP/gRPC Export response, including after decompression",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(OTEL_GRPC_RESPONSE_BYTES),
+                overflow: BufferOverflow::FailExport,
+            },
+        },
+    ],
     waits: &[DeclaredWait {
         wait: "an export: name resolution, connection, TLS and the response",
         bound: WaitBound::Key {
@@ -254,7 +273,10 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
             omitted: OmittedDeadline::Required,
         },
     }],
-    driver_limits: &["gRPC responses above 4 MiB are refused."],
+    driver_limits: &[
+        "gRPC responses above 4 MiB fail the export without a collector status or automatic \
+         resend.",
+    ],
 };
 
 /// One status an OTLP receiver can answer an Export request with, and its declared outcome.

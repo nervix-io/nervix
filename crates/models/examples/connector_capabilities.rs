@@ -351,6 +351,9 @@ fn buffer_bound(bound: BufferBound) -> String {
         BufferOverflow::DropAndCount => "when full, drops and counts what does not fit",
         BufferOverflow::DropUncounted => "when full, drops what does not fit without counting it",
         BufferOverflow::FailPublish => "when full, fails the publish for the host to retry",
+        BufferOverflow::FailExport => {
+            "when exceeded, reports the export's records as unavailable without resending them"
+        }
         BufferOverflow::PeerDiscards => {
             "when full, its peer, told this capacity, discards what does not fit instead of \
              sending it"

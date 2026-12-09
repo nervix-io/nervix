@@ -132,6 +132,80 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       | 1            | http/protobuf | 400           |
       | 3            | http/protobuf | 400           |
 
+  @otel_export_retries @otel_oversized_reply
+  Scenario Outline: An oversized OTEL gRPC response reports uncertain delivery without repeating the export
+    Given OTLP receiver "collector" is running for "grpc"
+    And OTLP gRPC receiver "collector" answers its next log export with an oversized response
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64, body STRING );
+      CREATE SCHEMA export_failure (
+        seq I64,
+        error_class STRING,
+        operation STRING,
+        external_code STRING OPTIONAL
+      );
+      CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY export_failures SCHEMA export_failure UNPARAMETRIZED;
+      CREATE VHOST edge otel-oversized-reply-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
+        TO events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE OTEL CLIENT otel_main CONFIG {
+        'endpoint' = '{{otlp_receiver.collector}}',
+        'protocol' = 'grpc',
+        'timeout_ms' = 5000
+      };
+      CREATE OTEL LOGS EMITTER otlp_logs FROM events
+        TO otel_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
+          VALUES { 'time' = now(), 'body' = input.body }
+          BATCH MAX MESSAGES 1 MAX SIZE 1KiB
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON ANY ERROR SEND TO export_failures
+          SET seq = input.seq,
+              error_class = error.class,
+              operation = error.operation,
+              external_code = error.external_code
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION export_failures_subscription TO export_failures;
+      START;
+      """
+    And http payload is posted to host "otel-oversized-reply-{{test_id}}.example.com" path "/events"
+      """
+      [{"seq":1,"body":"oversized-reply-{{test_id}}"},{"seq":2,"body":"next-{{test_id}}"}]
+      """
+    Then OTLP receiver "collector" eventually receives at least 2 export requests
+    And OTLP receiver "collector" captured these log export requests
+      """
+      oversized-reply-{{test_id}}
+      next-{{test_id}}
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1 | "error_class":"unavailable" | "operation":"publish"
+      """
+    And the last relay subscription payload does not contain "external_code"
+    And OTLP receiver "collector" has captured exactly 2 export requests
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @otel_export_retries
   Scenario Outline: An OTEL <signal> Export request the receiver refuses routes its record with the status code it answered
     Given OTLP receiver "collector" is running for "<protocol>"

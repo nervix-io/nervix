@@ -1154,7 +1154,7 @@ pub(super) struct EmitterPreparedPayloads {
     records: PreparedPayloads<EncodedPayload>,
     client: PreparedPayloads<ClientPayload>,
     http: PreparedPayloads<PreparedHttpRequest>,
-    row_requests: PreparedPayloads<RowRequestBody>,
+    row_requests: RowRequestStore,
 }
 
 impl EmitterPreparedPayloads {
@@ -1163,7 +1163,7 @@ impl EmitterPreparedPayloads {
             records: PreparedPayloads::observed(&context.interactions),
             client: PreparedPayloads::observed(&context.interactions),
             http: PreparedPayloads::observed(&context.interactions),
-            row_requests: PreparedPayloads::observed(&context.interactions),
+            row_requests: RowRequestStore::observed(context),
         }
     }
 
@@ -1199,7 +1199,7 @@ pub(super) struct EmitterPublication<'a> {
     pub(super) payloads: &'a mut PreparedPayloads<EncodedPayload>,
     pub(super) client_payloads: &'a mut PreparedPayloads<ClientPayload>,
     pub(super) requests: &'a mut PreparedPayloads<PreparedHttpRequest>,
-    pub(super) row_requests: &'a mut PreparedPayloads<RowRequestBody>,
+    pub(super) row_requests: &'a mut RowRequestStore,
 }
 
 impl EmitterBatchBuffer {

@@ -279,6 +279,7 @@ impl EmitterConnector for MappedRequestEmitter {
             row_requests,
             ..
         } = publication;
+        row_requests.report_unavailable(context, batches).await?;
         for batch_index in 0..batches.len() {
             nervix_primitives::task::consume_budget().await;
             let mut projected = {
@@ -355,7 +356,10 @@ impl EmitterConnector for MappedRequestEmitter {
                 request_count,
                 outcome,
             );
-            let RowRequestAnswers { answers, divided } = row_requests.row_request_answers(
+            let RowRequestAnswers {
+                answers,
+                continue_writing,
+            } = row_requests.row_request_answers(
                 batches,
                 payloads,
                 outcome,
@@ -364,7 +368,8 @@ impl EmitterConnector for MappedRequestEmitter {
             answers
                 .apply(context, batches, DeliveredAcknowledgements::Host)
                 .await?;
-            if !divided {
+            row_requests.report_unavailable(context, batches).await?;
+            if !continue_writing {
                 return Ok(());
             }
         }
@@ -859,7 +864,7 @@ mod tests {
                     payloads: &mut PreparedPayloads::default(),
                     client_payloads: &mut PreparedPayloads::default(),
                     requests: &mut PreparedPayloads::default(),
-                    row_requests: &mut PreparedPayloads::default(),
+                    row_requests: &mut RowRequestStore::default(),
                 },
             )
             .await
@@ -1282,7 +1287,7 @@ mod tests {
         ]);
         let (first, first_completions) = acknowledged_batch(&[1, 2, 3]);
         let mut batches = vec![first];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let failed = connector
             .publish_batches(
@@ -1366,7 +1371,7 @@ mod tests {
         ]);
         let (batch, completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         connector
             .publish_batches(
@@ -1432,7 +1437,7 @@ mod tests {
         } = scripted_requests([RequestAnswer::DivideAt(2)]);
         let (batch, _completions) = acknowledged_batch(&[1, 2, 3, 4, 5]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let error = connector
             .publish_batches(
@@ -1468,7 +1473,7 @@ mod tests {
         let mut connector = MappedRequestEmitter::new(Box::new(publisher), value_projection());
         let (batch, _completions) = acknowledged_batch(&[1, 2]);
         let mut batches = vec![batch];
-        let mut row_requests = PreparedPayloads::default();
+        let mut row_requests = RowRequestStore::default();
 
         let error = connector
             .publish_batches(
