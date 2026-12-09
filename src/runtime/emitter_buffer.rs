@@ -266,9 +266,9 @@ pub(super) struct EmitterPublishBatch {
     ordering_groups: Option<OrderingGroups>,
     /// The envelope of every row, absent when the emitter writes none.
     envelopes: Option<RowEnvelopes>,
-    /// The request every row was admitted with, present only for an emitter that publishes through
-    /// an HTTP emitter.
-    http_requests: Option<AdmittedHttpRequests>,
+    /// Whether the rows are published without a body, as an emitter declared `WITHOUT BODY`
+    /// publishes them, so a delivered row carries no payload bytes.
+    without_body: bool,
     /// What the error arms read of every row once the row fails after the emitter's route ran,
     /// present only for an emitter whose arms read rows and whose rows need more than they hold
     /// themselves.
@@ -333,6 +333,57 @@ const BYTES_IN_MEMORY: &str =
 /// order, and a batch of some of its rows rebuilds from its own columns under its own schema.
 const DELIVERED_ROWS: &str =
     "delivered rows are distinct rows of their batch, read from its states one per row";
+
+/// The source records of one batch, kept while its route runs so that the envelope of each record
+/// the route keeps reads the original input, and then, where the emitter's error arms read rows,
+/// with the records it admitted until they complete, so that a later failure reports it as well.
+#[derive(Clone)]
+pub(in crate::runtime) struct SourceRecords {
+    batch: Arc<RuntimeRecordBatch>,
+    metadata: RecordMetadataColumns,
+}
+
+impl SourceRecords {
+    pub(in crate::runtime) fn of(batch: &RelayRecordBatch) -> Self {
+        Self {
+            batch: batch.batch.clone(),
+            metadata: batch.metadata.clone(),
+        }
+    }
+
+    /// Row `row`, without copying its values.
+    pub(in crate::runtime) fn row(
+        &self,
+        row: usize,
+    ) -> error_stack::Result<RuntimeRow, RuntimeSchemaError> {
+        let Some(metadata) = self.metadata.row(row) else {
+            return Err(Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row,
+                rows: self.metadata.len(),
+            }));
+        };
+        RuntimeRow::new(self.batch.clone(), row, metadata)
+    }
+
+    /// The logical Arrow bytes of the whole source batch, which these records keep alive however
+    /// few of its rows a caller reads.
+    pub(in crate::runtime) fn estimated_bytes(&self) -> u64 {
+        self.batch.estimated_bytes()
+    }
+
+    /// The rows `rows` names, in that order. Rows that are every row in order share this batch's
+    /// columns.
+    pub(in crate::runtime) fn selected(
+        &self,
+        rows: &[usize],
+    ) -> error_stack::Result<Arc<RuntimeRecordBatch>, RuntimeSchemaError> {
+        let row_count = self.batch.batch().num_rows();
+        if rows.len() == row_count && rows.iter().copied().eq(0..row_count) {
+            return Ok(self.batch.clone());
+        }
+        Ok(Arc::new(self.batch.take(rows)?))
+    }
+}
 
 /// The source rows a route built the published rows of one batch from, one for each published row
 /// in row order. They share the source batch's columns rather than copying them.
@@ -479,7 +530,7 @@ impl EmitterPublishBatch {
             headers: None,
             ordering_groups: None,
             envelopes: None,
-            http_requests: None,
+            without_body: false,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
@@ -510,7 +561,7 @@ impl EmitterPublishBatch {
             headers,
             ordering_groups: None,
             envelopes: None,
-            http_requests: None,
+            without_body: false,
             error_route_inputs: None,
             rows: vec![BufferedRow::Pending; row_count],
             holding: HoldingCounts::default(),
@@ -594,34 +645,10 @@ impl EmitterPublishBatch {
         self
     }
 
-    /// This batch with the request each of its rows was admitted with.
-    pub(super) fn with_http_requests(
-        mut self,
-        requests: AdmittedHttpRequests,
-    ) -> EmitterRuntimeResult<Self> {
-        let row_count = self.batch.batch.batch().num_rows();
-        let request_count = requests.request_count();
-        if request_count != row_count {
-            return Err(Report::new(EmitterRuntimeError::HttpRequestCountMismatch {
-                request_count,
-                row_count,
-            }));
-        }
-        self.http_requests = Some(requests);
-        Ok(self)
-    }
-
-    /// The request fields row `row` was admitted with.
-    pub(super) fn http_request(&self, row: usize) -> EmitterRuntimeResult<&HttpRequestFields> {
-        let requests = match &self.http_requests {
-            Some(requests) => requests,
-            None => {
-                return Err(Report::new(EmitterRuntimeError::MissingHttpRequest { row }));
-            }
-        };
-        requests
-            .request(row)
-            .ok_or_else(|| Report::new(EmitterRuntimeError::MissingHttpRequest { row }))
+    /// This batch with its rows published without a body.
+    pub(super) fn published_without_body(mut self) -> Self {
+        self.without_body = true;
+        self
     }
 
     /// This batch with what the error route of each of its rows reads once the row fails after the
@@ -752,10 +779,6 @@ impl EmitterPublishBatch {
             Some(envelopes) => envelopes.estimated_bytes(),
             None => 0,
         };
-        let request_bytes = match &self.http_requests {
-            Some(requests) => requests.estimated_bytes(),
-            None => 0,
-        };
         self.batch
             .estimated_bytes()
             .checked_add(header_bytes)
@@ -763,8 +786,6 @@ impl EmitterPublishBatch {
             .checked_add(group_bytes)
             .assured(BYTES_IN_MEMORY)
             .checked_add(envelope_bytes)
-            .assured(BYTES_IN_MEMORY)
-            .checked_add(request_bytes)
             .assured(BYTES_IN_MEMORY)
     }
 
@@ -824,13 +845,11 @@ impl EmitterPublishBatch {
     /// their records with the headers, ordering groups and envelopes they were published with,
     /// which is how the buffer measures the whole batch.
     ///
-    /// An HTTP request's method, target and headers are request metadata rather than payload, so
-    /// only the record a codec body encodes counts, and a request without a body carries none.
+    /// A row published without a body carries none: an HTTP request's head is request metadata
+    /// rather than payload.
     fn delivered_payload_bytes(&self, delivered: &[usize]) -> u64 {
-        if let Some(requests) = &self.http_requests {
-            return requests
-                .body_bytes(&self.batch, delivered)
-                .assured(DELIVERED_ROWS);
+        if self.without_body {
+            return 0;
         }
         if delivered.len() == self.rows.len() {
             return self.estimated_bytes();

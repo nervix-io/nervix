@@ -3626,9 +3626,12 @@ unresolved, until a scenario step releases it with a response of its own choice;
 own timeout or the receiver's stop ends it sooner, so a scenario can observe state that must hold
 while a request is unresolved without betting on how long a scripted delay lasts. A request for a
 target the scenario answered by target takes that answer instead of the next scripted response,
-which gives each request of independent branches or source relays its own outcome whatever order
-they arrive in. Answering the same target again replaces its answer, so an endpoint that kept
-failing one request can recover while the scenario watches the retries.
+and a request whose body contains a text the scenario answered by body text takes that answer
+next, so requests that share one target, as every request of an HTTP emitter does, can still be
+told apart by the record their body carries. Either gives each request of independent branches or
+source relays its own outcome whatever order they arrive in. Answering the same target or text
+again replaces its answer, so an endpoint that kept failing one request can recover while the
+scenario watches the retries.
 
 The receiver also records two facts about how its clients treat their answers, each read once the
 requests it concerns have arrived. It keeps the most requests that were ever awaiting a response at

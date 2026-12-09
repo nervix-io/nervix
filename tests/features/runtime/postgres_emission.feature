@@ -1,4 +1,140 @@
 Feature: Postgres emission
+  @postgres_native_arrays
+  Scenario Outline: Postgres stores native byte and float arrays and rejects only values it cannot hold
+    Given Postgres is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And Postgres table "native_arrays_{{test_id}}" exists with columns "tenant text, id text, chunks bytea[], ratios double precision[], count bigint, stamps timestamptz[], bytes_hex text GENERATED ALWAYS AS (encode(chunks[1], 'hex') || ':' || encode(chunks[2], 'hex')) STORED"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading (
+        tenant STRING, id STRING, chunks <chunk_type>, ratio STRING,
+        count STRING, stamps <stamp_type>
+      );
+      CREATE SCHEMA refusal (tenant STRING, id STRING, error_message STRING);
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (
+        tenant string, id string, chunks array, ratio string, count string, stamps array
+      );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading
+        ENCODE chunks AS BASE64, stamps AS RFC3339;
+      CREATE SCHEMA tenant_branch (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 32 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY refusals SCHEMA refusal PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge native-arrays-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_source FROM intake MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'native_arrays_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES {
+          "tenant" = input.tenant, "id" = input.id, "chunks" = input.chunks,
+          "ratios" = [input.ratio AS F64], "count" = input.count AS U64, "stamps" = input.stamps
+        }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON VALIDATION ERROR SEND TO refusals
+          SET tenant = input.tenant, id = input.id, error_message = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION errors TO refusals;
+      START;
+      """
+    When http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"alpha","id":"nan","chunks":["AP8=","3q2+7w=="],"ratio":"NaN","count":"9223372036854775807","stamps":[["2000-01-01T00:00:00.000001Z"],["1999-12-31T23:59:59.999999Z"]]}
+      """
+    And http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","id":"overflow","chunks":["AP8=","3q2+7w=="],"ratio":"1","count":"9223372036854775808","stamps":[["2000-01-01T00:00:00Z"]]}
+      """
+    And http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"alpha","id":"fine","chunks":["AP8=","3q2+7w=="],"ratio":"1","count":"1","stamps":[["2000-01-01T00:00:00.000000001Z"]]}
+      """
+    And http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","id":"infinity","chunks":["gAA=","YQ=="],"ratio":"inf","count":"7","stamps":[["2000-01-01T00:00:00Z"]]}
+      """
+    And http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"alpha","id":"finite","chunks":["YQ==",""],"ratio":"1.5","count":"5","stamps":[["2000-01-01T00:00:00Z"]]}
+      """
+    And http payload is posted to host "native-arrays-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","id":"uneven","chunks":["YQ==",""],"ratio":"2","count":"5","stamps":[["2000-01-01T00:00:00Z"],["2000-01-01T00:00:00Z","2000-01-02T00:00:00Z"]]}
+      """
+    Then the Postgres table "native_arrays_{{test_id}}" eventually holds exactly these rows of "tenant, id, bytes_hex, ratios, count, stamps"
+      """
+      alpha | nan | 00ff:deadbeef | {NaN} | 9223372036854775807 | {{"2000-01-01 00:00:00.000001+00"},{"1999-12-31 23:59:59.999999+00"}}
+      alpha | finite | 61: | {1.5} | 5 | {{"2000-01-01 00:00:00+00"}}
+      beta | infinity | 8000:61 | {Infinity} | 7 | {{"2000-01-01 00:00:00+00"}}
+      """
+    And within "20s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "id":"overflow" | "error_message":"POSTGRES VALUES key 'count' holds a U64 above the signed 64-bit maximum, which the store does not hold"
+      key={"tenant":"alpha"} | "id":"fine" | "error_message":"POSTGRES VALUES key 'stamps' holds a DATETIME finer than whole microseconds, which the store does not hold"
+      key={"tenant":"beta"} | "id":"uneven" | "error_message":"POSTGRES TABLE VALUES column 'stamps': Postgres arrays require equally long sublists at each level"
+      """
+
+    Examples:
+      | cluster_size | chunk_type | stamp_type         |
+      | 1            | VEC<BYTES> | VEC<VEC<DATETIME>> |
+      | 3            | VEC<BYTES> | VEC<VEC<DATETIME>> |
+
+  @postgres_native_arrays
+  Scenario Outline: A Postgres list mapping starts writing after its column becomes an array
+    Given Postgres is running
+    And a <cluster_size> node nervix cluster is started
+    And Postgres table "list_destination_{{test_id}}" exists with columns "seq bigint, items text"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (seq I64);
+      CREATE SCHEMA refusal (seq I64, detail STRING);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY refusals SCHEMA refusal UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
+      CREATE POSTGRES TABLE EMITTER list_sink FROM events TO db TABLE 'list_destination_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "seq" = input.seq, "items" = [input.seq, 10] }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON VALIDATION ERROR SEND TO refusals SET seq = input.seq, detail = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION errors TO refusals;
+      START;
+      """
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "seq I64"
+    And producer "events" submits batch "wrong column" with rows
+      | seq |
+      | 1   |
+    Then within "20s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "seq":1 | "detail":"POSTGRES TABLE VALUES column 'items' requires a Postgres array column"
+      """
+    And the Postgres table eventually contains exactly 0 rows
+    When Postgres changes column "items" of the table to type "bigint[]"
+    And producer "events" submits batch "array column" with rows
+      | seq |
+      | 2   |
+    Then batch "array column" completes
+    And the Postgres table "list_destination_{{test_id}}" eventually holds exactly these rows of "seq, items"
+      """
+      2 | {2,10}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @domain_execution_time
   Scenario Outline: Postgres emitter inserts mapped rows from a relay
     Given MQTT is running

@@ -2,11 +2,12 @@
 
 This chapter owns the cryptography Nervix runs: the boundary its own code takes cryptography from
 and the providers it builds by purpose; the algorithm policy, with the interconnect's fixed set
-and the outward TLS policy; digests, randomness, password credentials and signing; the register of
-non-security hashes; the inventory of cryptography outside AWS-LC in the product graph; the check
-and the `non_aws_lc_crypto` count that hold these rules; the steps the later FIPS 140-3 migration
-takes and what it will refuse; the FIPS module manifest and what a release and a deployment may
-claim about the validated module; and the guarantees, limits and evidence of all of it. The
+and the outward TLS policy; digests, randomness, password credentials, signing and symmetric
+encryption; the register of non-security hashes; the inventory of cryptography outside AWS-LC in
+the product graph; the check and the `non_aws_lc_crypto` count that hold these rules; the steps the
+later FIPS 140-3 migration takes and what it will refuse; the FIPS module manifest and what a
+release and a deployment may claim about the validated module; and the guarantees, limits and
+evidence of all of it. The
 Cryptography section of `AGENTS.md` states the rules every change follows, and this chapter
 defines them.
 
@@ -32,6 +33,12 @@ owns:
 - digests used for security, SHA-256 and SHA-512, and their constant-time comparison;
 - secure random values;
 - password derivation, PBKDF2-HMAC-SHA-512;
+- key derivation, NIST SP 800-108 counter mode with HMAC-SHA-256;
+- authenticated encryption, AES-256-GCM, with nonces that never repeat under one key and the
+  invocation and length limits of NIST SP 800-38D;
+- key wrapping, AES-256 KW of NIST SP 800-38F (RFC 3394), for 256-bit data keys;
+- keyed lookup tags, full-width HMAC-SHA-256;
+- fixed-width secrets, held in one heap cell, compared in constant time and cleared when dropped;
 - signing: ECDSA P-256/SHA-256 with its key ownership, ES256 JWS, and the Ed25519 signature NATS
   authentication needs;
 - the linked module's runtime status.
@@ -72,6 +79,11 @@ does.
 | Backend status | `nervix_crypto::provider::module_mode` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode`, independently of TLS algorithm selection. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier. |
+| Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
+| Authenticated encryption | `nervix_crypto::aead` uses AWS-LC's AES-256-GCM: a `Sealer` owns one key and numbers its 96-bit nonces deterministically, refusing a plaintext above the SP 800-38D length and the invocation after 2^32. |
+| Key wrapping | `nervix_crypto::key_wrap` uses AWS-LC's SP 800-38F AES-256 KW to wrap a 256-bit data key into 40 bytes and refuses a wrapped key that fails its integrity check. |
+| Keyed lookup tags | `nervix_crypto::mac` uses AWS-LC's HMAC-SHA-256 and returns the full 32-byte tag, verified in constant time. |
+| Secrets | `nervix_crypto::secret::SecretBytes` holds a fixed-width secret in one heap cell, compares it in constant time and clears it on drop; `Debug` names only its width. |
 | NATS user authentication | `nervix-crypto` prepares the Ed25519 signing key and signs the nonce with AWS-LC. The NATS connector owns seed and credentials decoding, public-key encoding and the driver callback. |
 | Other digests | BLAKE3, xxHash and MD5, for the non-security content checks, identities, fingerprints, sampling, sketches and expression functions in the [classification register](#classification-register). |
 
@@ -330,6 +342,32 @@ which wraps the existing `DocumentSigner`, exposes signing without key export, a
 working-set reservation; signing runs on the bounded control executor with cancellation checks.
 The maintained signer clears its owned private material. Raft persistence and replication carry
 the identity; public backup archives carry only its source UUID as display metadata.
+
+## Symmetric Encryption And Storage Keys
+
+The boundary's symmetric operations serve storage encryption, and the node's local key provider,
+`nervix-storage-keys`, is their first consumer. [Storage Keys](storage-keys.md) owns the operator's
+key document, the replacement rules, the derivation input and the metadata authority; this section
+owns how the boundary's operations behave.
+
+A `Sealer` is the one owner that seals under its key. Its nonce is a zero 32-bit field followed by
+a 64-bit big-endian invocation counter, the deterministic construction of SP 800-38D section
+8.2.1, so no nonce repeats while one sealer owns the key. It refuses the invocation after 2^32,
+the bound section 8.3 places on other constructions, and a plaintext longer than 2^39 - 256 bits.
+A key is sealed by one sealer only: a value sealed on several nodes, or across restarts, takes a
+key derived for it alone, such as the metadata authority's per-object header key derived from a
+fresh 128-bit object identity, so no GCM nonce space is shared across nodes or restored clones.
+Opening checks the full 128-bit tag; a value shorter than its tag, or one whose key, nonce,
+associated data or bytes differ, is refused with a typed error and leaves no plaintext.
+
+Key wrapping takes 256-bit keys only, so the wrapped form is always 40 bytes; `aws-lc-rs` clears
+its copy of the key-encryption key when each operation drops it, while the expanded AES key
+schedule it builds on the stack is not cleared. Derivation places
+the 32-bit counter before the caller's fixed input, as section 4.1 of SP 800-108r1 describes; the
+caller's encoding of that input keeps two different inputs from deriving the same key. A derived
+secret, an unwrapped key and every secret the provider reads are `SecretBytes`; buffers that held
+encoded secrets are cleared after decoding, which leaves the copies the operating system, a file
+cache, an environment block or a command line keep outside Nervix's control.
 
 ## Classification Register
 
@@ -729,6 +767,11 @@ The preparation guarantees:
   work, and a user created at a smaller cost is padded to the largest admitted cost.
 - The private-key owners Nervix holds clear their material when dropped and never print it, and a
   cluster signer signs without exporting its key.
+- A sealer never repeats a nonce under its key and refuses an invocation or plaintext beyond the
+  SP 800-38D limits; a key wrap, an AES-GCM opening and an HMAC verification refuse every altered
+  bit they cover.
+- No storage key, derived key or metadata secret is persisted: each comes from the operator's key
+  document whenever a node reads it ([Storage Keys](storage-keys.md#what-is-never-stored)).
 
 Its limits:
 
@@ -755,6 +798,8 @@ Its evidence:
 | Claim | Evidence |
 | --- | --- |
 | The boundary's digests, randomness, providers, signing and module status | `just test-crypto`, including the interconnect provider's exact approved members and order; `just test-signature-vectors` with the NIST CAVP P-256 vectors and the cross-build vectors both builds verify, and `just test-signature-vectors fips` on the FIPS module; the registered `crypto-*` properties through `just test-crypto-properties` |
+| AES-256-GCM, key wrapping, HMAC-SHA-256 and SP 800-108 derivation | `just test-crypto symmetric`: GCM test cases 13 to 16 of McGrew and Viega, RFC 3394 section 4.6, RFC 4231 cases 1 and 2, and NIST ACVP KDF-1.0 counter-mode HMAC-SHA2-256 cases 1283 and 1291; the `crypto-aes256-gcm`, `crypto-aes256-key-wrap` and `crypto-kbkdf-hmac` properties |
+| The storage key provider | `just test-storage-keys`, the `storage-keys-*` properties, the Shuttle check `just test-shuttle-package nervix-storage-keys` runs, and `tests/features/cluster/storage_keys.feature` on one and three nodes |
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |

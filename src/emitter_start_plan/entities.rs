@@ -41,9 +41,12 @@ macro_rules! single_client_emitter_plan {
 }
 
 single_client_emitter_plan! {
-    /// An HTTP emitter: the origin its client sends every request to.
+    /// An HTTP emitter: the head its statement fixes for every request, the method, the target on
+    /// its client's origin and the declared headers, and how many requests its client takes at once.
     HttpRequestEmitterPlan {
-        origin: HttpOrigin,
+        method: HttpMethod,
+        target: HttpTarget,
+        headers: Vec<HttpRequestHeader>,
         max_requests: Option<std::num::NonZeroU32>,
     }
 }

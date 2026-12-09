@@ -42,7 +42,7 @@ Feature: An installation a node began finishes when the request that began it en
       };
       CREATE HTTP REQUEST EMITTER published FROM state
         ATTACHED
-        TO stopping_api METHOD 'POST' PATH concat('/events/', input.tenant)
+        TO stopping_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -81,7 +81,7 @@ Feature: An installation a node began finishes when the request that began it en
       };
       CREATE HTTP REQUEST EMITTER published FROM events
         ATTACHED
-        TO pausing_api METHOD 'POST' PATH concat('/events/', input.id)
+        TO pausing_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;

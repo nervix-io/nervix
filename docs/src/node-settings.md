@@ -428,6 +428,7 @@ restarts. It changes neither the cluster's accepted Models nor an existing opera
 | Leader's Kafka partition watch | 1s |
 | Inferencer model inspection deadline | 30s |
 | Concurrent transaction recoveries / resource replications | 8 / 4 |
+| Storage key re-check / largest key document / most key document secrets | 10s / 16 MiB / 100,000 |
 | Session frame / transfer / string bytes | 4 MiB / 64 MiB / 64 MiB |
 | Session nesting / vector entries | 64 / 262,144 |
 | Per-session outbound queue memory | 128 MiB |
@@ -438,8 +439,10 @@ restarts. It changes neither the cluster's accepted Models nor an existing opera
 | Producer answer / consumer answer / consumer writer queues | 64 / 64 / 64 |
 
 The `--control-plane-*`, `--session-*`, `--client-link-*`,
-`--authentication-attempts-per-second` and `--interconnect-tls-reload-interval` options expose
-these capabilities; the generated server reference lists each option. The leader's partition
+`--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` and
+`--storage-keys-reload-interval`, `--storage-keys-max-document-bytes` and
+`--storage-keys-max-entries` options expose these capabilities; the generated server reference
+lists each option. [Storage Keys](storage-keys.md#bounds) describes the storage key capabilities. The leader's partition
 topology observer polls a domain's Kafka partition sources every
 `--control-plane-kafka-partition-watch-interval` and its other sources every
 `--partition-topology-poll-interval`. `--control-plane-model-inspection-timeout` bounds the
@@ -1473,9 +1476,10 @@ on defaults too. Typed reports retain the definition owner's cause without flatt
 server's command-line edge and printed under its own heading by `--help`. One group holds the
 node's identity, its tags, listen and advertised addresses, the session transport mode
 (`--grpc-mode`), TLS files, name resolution files, storage paths, the collector it exports its own
-traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`)
-and its initial administrator (`--default-user`, `--init-default-user-password`). Those are what a
-node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence` and
+traces to, how it bootstraps or joins the cluster (`--allow-bootstrap`, `--cluster-bootstrap-host`),
+its initial administrator (`--default-user`, `--init-default-user-password`) and its storage key
+document (`--storage-keys-file` or `--storage-keys`, [Storage Keys](storage-keys.md)). Those are
+what a node is provisioned with, not settings. A diagnostic build adds `--deadlock-evidence` and
 `--deadlock-active-only`, with `NERVIX_DEADLOCK_EVIDENCE` and `NERVIX_DEADLOCK_ACTIVE_ONLY`, under
 their own heading; they choose what the deadlock detector records and checks, and are not settings
 either. Every other group is the command-line form of one owner's class-typed group: each option is
@@ -1538,6 +1542,7 @@ describes, defaults included.
 | `--session-*` | node capability | session verification, queues and observations |
 | `--client-link-*` | node capability | producer and consumer forwarding |
 | `--authentication-attempts-per-second`, `--interconnect-tls-reload-interval` | node capability | authentication pacing and local TLS material refresh |
+| `--storage-keys-reload-interval`, `--storage-keys-max-document-bytes`, `--storage-keys-max-entries` | node capability | [storage key](storage-keys.md) re-checks and document bounds |
 
 Cluster-parameter options are optional seeds for the first bootstrap. An explicit command-line
 or environment value, including a value equal to the default, refuses the start of every node that
@@ -1934,8 +1939,8 @@ is the help output, whose names and defaults come from the declarations.
 
 Startup reports resolved settings with credentials and sensitive material redacted: the
 `starting nervix server` line at `info` names the Raft heartbeat and the election timeouts derived
-from it, the gossip interval, the clock-skew tolerance and the memory limit with where it came
-from. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
+from it, the gossip interval, the clock-skew tolerance, the memory limit with where it came
+from, and the storage key source as `file <path>`, `inline (redacted)` or `none`. Gossip exposes per-node prerequisites and the running committed revision. `DESCRIBE CLUSTER`
 shows each live node's prerequisites and the timings that differ from the leader's, and
 `nervix_cluster_timing_drift_nodes` counts those nodes. Committed parameters and capability
 records, once a node announces them, are reported beside the running values they govern, with the
