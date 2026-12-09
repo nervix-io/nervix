@@ -276,7 +276,7 @@ without adding a prerequisite or changing graph acceptance.
 | Server option | Default | Meaning |
 | --- | --- | --- |
 | `--interconnect-concurrent-handshakes` | 32 | Concurrent transport handshakes |
-| `--interconnect-incoming-queue-capacity` | 1,024 | General request and relay admission capacity |
+| `--interconnect-incoming-queue-capacity` | 1,024 | Relay admission capacity and the depth of a connection's incoming application queue |
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
@@ -337,8 +337,8 @@ size becomes known. The [stream slot layout](interconnect.md#traffic-and-resourc
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
 reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. Requests without a reserved kind
-also share `interconnect-incoming-queue-capacity`, and a refusal there is a typed capacity outcome.
+slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery
 wait for their peer for as long as the liveness below keeps the peer and its connection, and end

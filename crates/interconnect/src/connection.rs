@@ -1116,7 +1116,7 @@ impl TransportState {
                 next_connection: AtomicUsize::new(0),
                 connection_changed: Notify::new(),
                 handshake_permits: StdArc::new(Semaphore::new(options.max_concurrent_handshakes)),
-                requests: super::RequestState::new(&options, Arc::clone(&observations)),
+                requests: super::RequestState::new(Arc::clone(&observations)),
                 relay_owners: ArcSwap::from_pointee(RelayOwnersPublication::default()),
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
@@ -2049,23 +2049,6 @@ impl TransportState {
         result
     }
 
-    fn deliver_incoming(
-        &self,
-        peer_addr: SocketAddr,
-        peer_node_id: ClusterNodeName,
-        envelope: Envelope,
-        decoded: Option<Reservation>,
-    ) -> Result<(), Report<TransportError>> {
-        self.incoming_tx
-            .try_send(ReceivedEnvelope::new(
-                peer_addr,
-                peer_node_id,
-                envelope,
-                decoded,
-            ))
-            .map_err(|_| Report::new(TransportError::IncomingQueueFull))
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2074,7 +2057,11 @@ impl TransportState {
                       request"
         )
     )]
-    async fn deliver_terminal_incoming(
+    /// Hands one received envelope to the application, waiting for room in its incoming queue: the
+    /// application drains that queue without waiting on the transport, and the stream that carried
+    /// the envelope holds its sender back meanwhile. A queue the application closed, or a node that
+    /// stops admitting, is a definite refusal.
+    async fn deliver_incoming(
         &self,
         peer_addr: SocketAddr,
         peer_node_id: ClusterNodeName,
@@ -2526,14 +2513,23 @@ impl TransportState {
                 })
             };
             if ack.outcome.is_progress() {
-                self.deliver_incoming(
-                    peer.addr,
-                    peer.node_id,
-                    Envelope::Ack(ack),
-                    Some(reservation),
-                )?;
+                // A progress report waits for room in the application's queue until its sender
+                // resets the stream.
+                let delivered = until_reset(
+                    &mut respond,
+                    self.deliver_incoming(
+                        peer.addr,
+                        peer.node_id,
+                        Envelope::Ack(ack),
+                        Some(reservation),
+                    ),
+                )
+                .await?;
+                if delivered.is_none() {
+                    return Ok(());
+                }
             } else {
-                self.deliver_terminal_incoming(
+                self.deliver_incoming(
                     peer.addr,
                     peer.node_id,
                     Envelope::Ack(ack),
