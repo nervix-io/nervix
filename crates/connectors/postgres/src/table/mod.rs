@@ -847,10 +847,13 @@ impl PostgresTableEmitter {
                 return Err(self.undecided_lookup(failure));
             }
         };
-        let catalog = CatalogColumns::read(&row, 1).map_err(|error| {
-            let failure = Report::new(error).change_context(PostgresLookupError::Request);
-            self.undecided_lookup(failure)
-        })?;
+        let catalog = match CatalogColumns::read(&row, 1) {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                let failure = Report::new(error).change_context(PostgresLookupError::Request);
+                return Err(self.undecided_lookup(failure));
+            }
+        };
         TableLookup { exists, catalog }.column_types(&self.table, &self.columns)
     }
 
@@ -1516,6 +1519,10 @@ impl InsertStatement {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller iterates mapped column names or catalog type names")
+    )]
     fn text_array_bytes<'a>(texts: impl Iterator<Item = &'a str>) -> u64 {
         let mut bytes = ARRAY_HEADER_BYTES;
         for text in texts {

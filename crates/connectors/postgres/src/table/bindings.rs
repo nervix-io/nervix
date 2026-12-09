@@ -340,6 +340,10 @@ impl<'a> Column<'a> {
         Some(Self { values, array_rows })
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the projected list column's null bitmap")
+    )]
     fn slice(&self, array: &'a dyn Array, row: usize) -> Result<ColumnSlice<'a>, ArrayShapeError> {
         let Some(arrays) = &self.array_rows else {
             return Ok(ColumnSlice::Scalar { array, row });
@@ -435,6 +439,10 @@ impl<'a> Column<'a> {
 }
 
 impl ArrayRows {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the null bitmap of each nested list level")
+    )]
     fn read<'a>(
         &self,
         mut array: &'a dyn Array,
@@ -586,34 +594,59 @@ impl<'a> Values<'a> {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the physical type of the projected elements")
+    )]
     fn append(&mut self, array: &'a dyn Array, elements: Range<usize>) -> u64 {
+        let data_type = array.data_type();
         match self {
             Self::Bool(values) => {
                 append_fixed(values, array, elements, 1, |i| array.as_boolean().value(i))
             }
-            Self::Int2(values) => append_fixed(values, array, elements, size_of::<i16>(), |i| {
-                match array.data_type() {
-                    DataType::Int8 => i16::from(array.as_primitive::<Int8Type>().value(i)),
-                    DataType::UInt8 => i16::from(array.as_primitive::<UInt8Type>().value(i)),
-                    _ => array.as_primitive::<Int16Type>().value(i),
-                }
-            }),
-            Self::Int4(values) => append_fixed(values, array, elements, size_of::<i32>(), |i| {
-                match array.data_type() {
-                    DataType::UInt16 => i32::from(array.as_primitive::<UInt16Type>().value(i)),
-                    _ => array.as_primitive::<Int32Type>().value(i),
-                }
-            }),
-            Self::Int8(values) => append_fixed(values, array, elements, size_of::<i64>(), |i| {
-                match array.data_type() {
-                    DataType::UInt32 => i64::from(array.as_primitive::<UInt32Type>().value(i)),
-                    DataType::UInt64 => i64::try_from(array.as_primitive::<UInt64Type>().value(i))
-                        .assured(
-                            "the host rejects U64 values outside the declared signed 64-bit domain",
-                        ),
-                    _ => array.as_primitive::<Int64Type>().value(i),
-                }
-            }),
+            Self::Int2(values) => {
+                append_fixed(
+                    values,
+                    array,
+                    elements,
+                    size_of::<i16>(),
+                    |i| match data_type {
+                        DataType::Int8 => i16::from(array.as_primitive::<Int8Type>().value(i)),
+                        DataType::UInt8 => i16::from(array.as_primitive::<UInt8Type>().value(i)),
+                        _ => array.as_primitive::<Int16Type>().value(i),
+                    },
+                )
+            }
+            Self::Int4(values) => {
+                append_fixed(
+                    values,
+                    array,
+                    elements,
+                    size_of::<i32>(),
+                    |i| match data_type {
+                        DataType::UInt16 => i32::from(array.as_primitive::<UInt16Type>().value(i)),
+                        _ => array.as_primitive::<Int32Type>().value(i),
+                    },
+                )
+            }
+            Self::Int8(values) => {
+                append_fixed(
+                    values,
+                    array,
+                    elements,
+                    size_of::<i64>(),
+                    |i| match data_type {
+                        DataType::UInt32 => i64::from(array.as_primitive::<UInt32Type>().value(i)),
+                        DataType::UInt64 => {
+                            i64::try_from(array.as_primitive::<UInt64Type>().value(i)).assured(
+                                "the host rejects U64 values outside the declared signed 64-bit \
+                                 domain",
+                            )
+                        }
+                        _ => array.as_primitive::<Int64Type>().value(i),
+                    },
+                )
+            }
             Self::Float4(values) => append_fixed(values, array, elements, size_of::<f32>(), |i| {
                 array.as_primitive::<Float32Type>().value(i)
             }),
@@ -684,6 +717,10 @@ impl<'a> Values<'a> {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the caller reads one fixed-width Arrow value")
+)]
 fn append_fixed<T>(
     values: &mut Vec<Option<T>>,
     array: &dyn Array,
@@ -694,6 +731,12 @@ fn append_fixed<T>(
     append_values(values, array, elements, |i| (value(i), width))
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "Arrow supplies the null bitmap and the caller reads one non-null element"
+    )
+)]
 fn append_values<T>(
     values: &mut Vec<Option<T>>,
     array: &dyn Array,
