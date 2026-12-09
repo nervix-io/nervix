@@ -1,9 +1,10 @@
 Feature: HTTP REQUEST emitter inspection, errors and metrics
   DESCRIBE EMITTER reports why an HTTP request is still pending for as long as it stays pending,
   and message errors, runtime events and emitter status name the operation and the status of a
-  failure without an evaluated target, a header value or a body. The sent counters count each
-  delivered record once, however many attempts it took, and never a rejected one; payload bytes
-  count the codec body's record and never the request's method, target or headers.
+  failure without its target, a header value or a body. The sent counters count each delivered
+  record once, however many attempts it took, and never a rejected one; payload bytes count the
+  codec body's record and never the request's method, target or headers, which the statement fixes
+  for every request.
 
   @http_emitter_inspection @retained_task_handles
   Scenario Outline: HTTP REQUEST emitters with and without a body report a pending failure safely and count each delivered record once
@@ -31,7 +32,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE SCHEMA outbound_event (event_id STRING, token STRING SENSITIVE, payload STRING);
+      CREATE SCHEMA outbound_event (event_id STRING, payload STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_body (event_id STRING, payload STRING);
@@ -54,20 +55,24 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT encoded_client CONFIG {
-        'endpoint' = '{{http_receiver.encoded_api}}', 'timeout_ms' = 60000
+        'endpoint' = '{{http_receiver.encoded_api}}', 'timeout_ms' = 60000,
+        'secret.api_token' = 's3cr3t-token'
       };
       CREATE HTTP CLIENT empty_client CONFIG {
-        'endpoint' = '{{http_receiver.empty_api}}', 'timeout_ms' = 60000
+        'endpoint' = '{{http_receiver.empty_api}}', 'timeout_ms' = 60000,
+        'secret.api_token' = 's3cr3t-token'
       };
       CREATE HTTP REQUEST EMITTER encoded FROM outgoing
         TO encoded_client
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
+          HEADERS {
+            'authorization' = CLIENT SECRET 'secret.api_token',
+            'x-padding' = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+          }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        INVOKE write_header('Authorization', leak_sensitive(input.token)),
-               write_header('X-Padding', repeat('x', 200))
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET emitter = 'encoded',
@@ -80,11 +85,13 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       CREATE HTTP REQUEST EMITTER empty FROM outgoing
         TO empty_client
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
+          HEADERS {
+            'authorization' = CLIENT SECRET 'secret.api_token',
+            'x-padding' = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+          }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           WITHOUT BODY
-        INVOKE write_header('Authorization', leak_sensitive(input.token)),
-               write_header('X-Padding', repeat('x', 200))
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET emitter = 'empty',
@@ -97,18 +104,15 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
-    # The leading space makes record evt-0's token an invalid header value, so both emitters reject
-    # it before sending anything. Record evt-1 is refused with 404, and record evt-2 answers 503
-    # before its retry is held until the scenario releases it.
+    # Record evt-1 is refused with 404, and record evt-2 answers 503 before its retry is held until
+    # the scenario releases it. Every request sends the client secret's value as its Authorization.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
-      [{"event_id":"evt-0","token":" s3cr3t-token-0","payload":"zero"},{"event_id":"evt-1","token":"s3cr3t-token-1","payload":"one"},{"event_id":"evt-2","token":"s3cr3t-token-2","payload":"two"}]
+      [{"event_id":"evt-1","payload":"one"},{"event_id":"evt-2","payload":"two"}]
       """
     # Each error message is matched through its closing quote, so it holds nothing else.
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "emitter":"encoded" | "event_id":"evt-0" | "error_code":"validation" | "operation":"invoke" | "operation_index":0 | "error_message":"emitter 'encoded' cannot publish its HTTP request: header value is invalid"
-      "emitter":"empty" | "event_id":"evt-0" | "error_code":"validation" | "operation":"invoke" | "operation_index":0 | "error_message":"emitter 'empty' cannot publish its HTTP request: header value is invalid"
       "emitter":"encoded" | "event_id":"evt-1" | "error_code":"refused" | "operation":"publish" | "error_message":"HTTP endpoint answered with status 404"
       "emitter":"empty" | "event_id":"evt-1" | "error_code":"refused" | "operation":"publish" | "error_message":"HTTP endpoint answered with status 404"
       """
@@ -116,20 +120,20 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
     And HTTP receiver "empty_api" eventually receives at least 3 requests
     And HTTP receiver "encoded_api" request 2 is
       """
-      POST /events/evt-2
-      Authorization: s3cr3t-token-2
+      POST /events
+      Authorization: s3cr3t-token
 
       {"event_id":"evt-2","payload":"two"}
       """
     And HTTP receiver "encoded_api" request 3 repeats request 2
     And HTTP receiver "empty_api" request 2 is
       """
-      POST /events/evt-2
-      Authorization: s3cr3t-token-2
+      POST /events
+      Authorization: s3cr3t-token
       """
     And HTTP receiver "empty_api" request 3 repeats request 2
     # The retried request is held unresolved, so the failure that made it pending stays reported,
-    # naming its status and neither the explicitly leaked token nor the evaluated target.
+    # naming its status and neither the client secret it sends nor the record it carries.
     And within "30s" DESCRIBE EMITTER "encoded" on the leader node contains
       """
       transient error: HTTP endpoint answered with retryable status 503
@@ -281,7 +285,7 @@ Feature: HTTP REQUEST emitter inspection, errors and metrics
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
+        TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE
         ON GENERAL ERROR IGNORE;

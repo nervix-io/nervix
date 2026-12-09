@@ -24,6 +24,7 @@ benchmarks = ["dep:nervix-connector-fake"]
 # recorded and ends the process. A diagnostic artifact, never a release product.
 deloxide = [
   "nervix-tls/deloxide",
+  "nervix-storage-keys/deloxide",
   "dep:nervix-deadlock",
   "nervix-deadlock/deloxide",
   "nervix-primitives/deloxide",
@@ -47,6 +48,7 @@ deloxide-stress = [
 # Selects Loom's primitives for the whole graph, and runs the Loom models of the server's owners.
 loom = [
   "nervix-tls/loom",
+  "nervix-storage-keys/loom",
   "nervix-connector-fake?/loom",
   "nervix-interconnect/loom",
   "nervix-consensus/loom",
@@ -59,6 +61,7 @@ loom = [
 # I/O modules remain Tokio's real implementations, outside every model.
 shuttle = [
   "nervix-tls/shuttle",
+  "nervix-storage-keys/shuttle",
   "nervix-connector-fake?/shuttle",
   "dep:shuttle",
   "nervix-client-core/shuttle",
@@ -197,11 +200,13 @@ nervix-rate-limit = { workspace = true }
 nervix-recovery = { workspace = true }
 nervix-roto = { workspace = true }
 nervix-simd-kernels = { workspace = true }
+nervix-storage-keys = { workspace = true }
 nervix-tls = { workspace = true }
 nervix-vm = { workspace = true }
 nervix-wasm = { workspace = true }
 nix = { workspace = true, features = ["fs"] }
 nonzero_ext = { workspace = true }
+notify = { workspace = true }
 num-rational = { workspace = true }
 nvml-wrapper = { workspace = true }
 opentelemetry = { workspace = true }
@@ -417,6 +422,7 @@ members = [
   "crates/recovery",
   "crates/relay-channel",
   "crates/simd-kernels",
+  "crates/storage-keys",
   "crates/test-environment",
   "crates/nervix-cli",
   "examples/paced-simulation/rust",
@@ -700,6 +706,7 @@ nervix-recovery = { package = "nervix-recovery", path = "crates/recovery" }
 nervix-roto = { package = "nervix-roto", path = "crates/nervix-roto" }
 nervix-server = { package = "nervix-server", path = "." }
 nervix-simd-kernels = { package = "nervix-simd-kernels", path = "crates/simd-kernels" }
+nervix-storage-keys = { package = "nervix-storage-keys", path = "crates/storage-keys" }
 nervix-test-environment = { package = "nervix-test-environment", path = "crates/test-environment" }
 nervix-tls = { path = "crates/tls" }
 nervix-vm = { package = "nervix-vm", path = "crates/nervix-vm" }
@@ -709,6 +716,9 @@ nix = "0.30"
 # Compile-time checked non-zero literals, so a constant that must not be zero is rejected by the
 # compiler rather than by a runtime guard.
 nonzero_ext = "0.3"
+# File-change notifications (inotify, FSEvents, kqueue) that start a re-read of the storage key
+# document and its secret files.
+notify = "8"
 nvml-wrapper = "0.13.0"
 opendal = "0.58"
 # The Reqwest transport an Iceberg object-store operator carries in its context, built over the

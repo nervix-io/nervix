@@ -23,6 +23,8 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
@@ -39,8 +41,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING sent_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -68,19 +71,27 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/1
+      POST /events
+
+      {"tenant": "acme", "id": "1"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/globex/2
+      POST /events
+
+      {"tenant": "globex", "id": "2"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/3
+      POST /events
+
+      {"tenant": "acme", "id": "3"}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/globex/4
+      POST /events
+
+      {"tenant": "globex", "id": "4"}
       """
     And HTTP receiver "slow" has captured exactly 4 requests
     And within "10s" Kafka consumer group "stop_wire_group_{{test_id}}" next offset for topic "stop_wire_{{test_id}}" partition 0 is "at least 1"
@@ -396,7 +407,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -511,7 +522,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO stuck_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO stuck_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -566,6 +577,8 @@ Feature: A domain STOP lets the work already inside the domain finish
       CREATE SCHEMA event ( tenant STRING, id STRING );
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE JAQ JSON CODEC sent_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR ingestor
@@ -580,8 +593,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING sent_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -622,11 +636,15 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
     Then HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/acme/2
+      POST /events
+
+      {"tenant": "acme", "id": "2"}
       """
     And HTTP receiver "slow" captured one request that is
       """
-      POST /events/acme/1
+      POST /events
+
+      {"tenant": "acme", "id": "1"}
       """
     And HTTP receiver "slow" has captured exactly 2 requests
 
@@ -666,7 +684,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO slow_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -739,8 +757,9 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO slow_api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO slow_api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -779,13 +798,17 @@ Feature: A domain STOP lets the work already inside the domain finish
     Then endpoint request "admitted" answers HTTP 200 with "completed" cause "none"
     And HTTP receiver "slow" eventually captures one request that is
       """
-      POST /events/after
+      POST /events
+
+      {"id":"after"}
       """
     And HTTP receiver "slow" captured one request that is
       """
-      POST /events/before
+      POST /events
+
+      {"id":"before"}
       """
-    And HTTP receiver "slow" captured no request with request line "POST /events/during"
+    And HTTP receiver "slow" captured no request whose body contains "during"
 
     Examples:
       | cluster_size | request_node |
@@ -1033,7 +1056,7 @@ Feature: A domain STOP lets the work already inside the domain finish
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO down_api METHOD 'POST' PATH concat('/events/', input.tenant, '/', input.id)
+        TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;

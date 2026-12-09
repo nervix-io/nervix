@@ -22,9 +22,6 @@ Feature: Header models
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = 'pulsar://127.0.0.1:6650' };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000
-      };
       """
     When these Plexus statements fail with "emitter 'repeated' in domain '{{domain}}' writes header 'route' at INVOKE #1 and again at #3, but PULSAR TOPIC emitters keep one value per header name, so the later write would replace the earlier one on every record"
       """
@@ -36,16 +33,6 @@ Feature: Header models
         INVOKE write_header('route', 'a'),
                write_header('tenant', input.tenant),
                write_header('route', 'b')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      """
-    When these Plexus statements fail with "writes header 'x-route' at INVOKE #1 and again at #2, but HTTP REQUEST emitters keep one value per header name"
-      """
-      CREATE HTTP REQUEST EMITTER repeated FROM outgoing
-        TO api METHOD 'POST' PATH '/events'
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header('X-Route', 'a'),
-               write_header('x-route', 'b')
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus statements are executed on the leader node
@@ -123,15 +110,6 @@ Feature: Header models
           UNPARAMETRIZED
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
-      CREATE HTTP CLIENT api CONFIG {
-        'endpoint' = 'http://127.0.0.1:19080', 'timeout_ms' = 5000
-      };
-      CREATE HTTP REQUEST EMITTER requests FROM outgoing
-        TO api METHOD 'POST' PATH '/events'
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header('X-Tenant', input.tenant)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT pushes CONFIG {
         'addr' = 'tcp://127.0.0.1:63001', 'bind' = 'false',
         'max_message_size' = '16777216'
@@ -147,14 +125,6 @@ Feature: Header models
     Then the last command output contains
       """
       headers: repeats_by_name, lowercase names
-      """
-    When these Plexus statements are executed on the leader node
-      """
-      DESCRIBE EMITTER requests;
-      """
-    Then the last command output contains
-      """
-      headers: sorted_by_name, lowercase names
       """
     When these Plexus statements are executed on the leader node
       """

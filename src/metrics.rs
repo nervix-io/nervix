@@ -71,7 +71,7 @@ mod control_plane;
 mod interconnection;
 mod restore_staging;
 mod session;
-
+mod storage_keys;
 use command_execution::CommandExecutionMetrics;
 use connector::ConnectorInteractionMetrics;
 pub(crate) use connector::{
@@ -85,6 +85,7 @@ use interconnection::{InterconnectionCollector, InterconnectionCollectorHandle};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
+pub(crate) use storage_keys::StorageKeyObservations;
 
 /// Why withdrawing a label set discards its outcome. See [`PrometheusMetrics::remove`].
 const WITHDRAWN_SERIES_MAY_NOT_EXIST: &str =
@@ -1818,6 +1819,21 @@ impl RuntimeMetrics {
                 );
             }
         }
+    }
+
+    /// Install the families projecting the node's storage keys and its key-source checks.
+    pub(crate) fn install_storage_keys(
+        &self,
+        keys: nervix_storage_keys::StorageKeys,
+        observations: StorageKeyObservations,
+    ) {
+        self.series
+            .prometheus
+            .registry
+            .register(storage_keys::collector(keys, observations))
+            .assured(
+                "a node installs its storage key families once, before publishing its listeners",
+            );
     }
 
     pub(crate) fn install_control_plane_cadences(
@@ -5742,6 +5758,12 @@ fn instant_from_series_elapsed(series_started_at: Instant, elapsed_seconds: f64)
     series_started_at
         .checked_add(std::time::Duration::from_secs_f64(elapsed_seconds))
         .unwrap_or(series_started_at)
+}
+
+/// The wall clock as Unix seconds, or `None` when it cannot be expressed as Unix nanoseconds.
+fn current_wall_unix_seconds() -> Option<f64> {
+    let nanos: f64 = current_wall_unix_nanos()?.approx_into();
+    Some(nanos / 1_000_000_000.0)
 }
 
 /// The wall clock as Unix nanoseconds, or `None` when it cannot be expressed as one.

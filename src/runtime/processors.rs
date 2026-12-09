@@ -1297,8 +1297,6 @@ pub(super) enum PlannedGeneralError {
     OrderingGroupType { data_type: arrow_schema::DataType },
     #[error("ordering group expression referenced missing input row {row}")]
     OrderingGroupRow { row: usize },
-    #[error("failed to prepare the HTTP requests of the batch")]
-    HttpRequests,
     #[error("failed to evaluate the envelopes of the batch")]
     Envelope,
 }
@@ -1334,7 +1332,6 @@ impl PlannedGeneralError {
             | Self::OrderingGroupColumn
             | Self::OrderingGroupType { .. }
             | Self::OrderingGroupRow { .. }
-            | Self::HttpRequests
             | Self::Envelope => MessageErrorClass::INTERNAL,
         }
     }

@@ -320,6 +320,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -344,6 +345,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     cargo test --all-targets --features native --package nervix-primitives
@@ -465,6 +467,13 @@ test-entity-labels *args: build-deps build-plexus-format build-test-cli build-de
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/runtime/entity_labels.feature" {{ quote(args) }}
+
+# Exercise the storage key document on one and three nodes: derivation, replacement and reporting.
+test-storage-keys-scenarios *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/cluster/storage_keys.feature" {{ quote(args) }}
 
 # Exercise authenticated producer metadata without preparing unrelated host-language drivers.
 test-client-producer-metadata *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2001,7 +2010,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -2363,6 +2372,11 @@ test-models-arrow *args:
 test-otel-declarations:
     cargo test --package nervix-models --lib --features arrow connector::otel::
     cargo test --package nervix-plexus --lib emitter::
+
+# Run the storage key provider's owner tests: documents, replacement rules, derivation and the
+# metadata authority.
+test-storage-keys *args:
+    cargo test --package nervix-storage-keys --lib -- {{ args }}
 
 # Run the cryptography boundary's provider, signing, digest and randomness unit tests.
 test-crypto *args:
@@ -3030,6 +3044,7 @@ test-coverage-binaries: tests-deps
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -3078,6 +3093,7 @@ test-coverage-binaries: tests-deps
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     coverage --all-targets --features native --package nervix-primitives
@@ -4534,11 +4550,11 @@ clippy_shuttle_connector_packages_3 := [
     "nervix-connector-websockets",
 ]
 
-clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Every package `test-shuttle` explores, in two lanes: the runtime and server, and the connectors.
 # scripts/tests/test_shuttle_checks.py holds the two to an exact partition of shuttle_test_packages.
-clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 clippy_shuttle_test_packages_2 := [
     "nervix-connector",
@@ -4589,7 +4605,7 @@ clippy-lane-ordinary-foundation-2: *(clippy-target "ordinary-foundation-2" *clip
 [private]
 clippy-lane-ordinary-foundation-3: \
     *(clippy-target "ordinary-foundation-3" *clippy_foundation_packages_3 ["--all-features", "--all-targets"]) \
-    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
+    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
     (clippy-target "ordinary-foundation-3" "nervix-deadlock" ["--all-targets", "--features", "report-tool"])
 
 [private]

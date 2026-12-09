@@ -379,6 +379,10 @@ current connection, retry and deadline limits.
   complete member messages in one frame's JSON-array `MSG`.
   Check SQS `.fifo` queue and group-expression requirements against the
   [SQS emitter contract](../../../../docs/src/emitters.md#sqs), including branch-field scope.
+- For a Postgres list mapping, provision a PostgreSQL array column with the matching element
+  type, such as `bytea[]` for `VEC<BYTES>`. Check the array shape and precision rules in
+  [Emitters → Postgres](../../../../docs/src/emitters.md#postgres) before choosing column types
+  or writing an explicit conversion in `VALUES`.
 - Every MongoDB emitter maps integers that fit the BSON signed 64-bit range. A `U64` value above
   that range is rejected through the emitter's error arms instead of being written or used as an
   `ON CONFLICT` target, so map such a column to `STRING` when the full unsigned range must reach
