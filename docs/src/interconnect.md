@@ -603,6 +603,8 @@ sessions and the node's control-plane cadences, the domain clock's authority ret
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
+It also covers the held memory observation: the `describe_held_memory` request and the report
+that answers it, a node's total and its line for each kind of holder.
 
 The fingerprint also fences typed PBKDF2-HMAC-SHA-512 credentials in consensus commands and the persisted uniform verification-work count in snapshot metadata. Cost validation occurs during decoding before any authentication work is admitted.
 
@@ -3229,6 +3231,10 @@ request, it has no timer of its own: it ends with the peer's answer, or when the
 liveness gives up on the peer, and a node whose request fails shows why in place of figures. The
 `held-memory-wire` Bolero target checks the request and every answer through the production
 typed-request codec.
+
+The request and its report are part of the [wire contract](#wire-contract-and-payloads). A node of
+another wire contract is refused at join, so a cluster moves to this observation through a
+coordinated stop and start with every node on the same version, never a rolling restart.
 
 ## Cluster Parameter Observations
 
