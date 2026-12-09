@@ -280,8 +280,9 @@ impl ProcessorBranchFixture {
             relay_schemas.insert(input.clone(), schema.clone());
         }
         relay_schemas.insert(output.clone(), schema.clone());
-        let fanout = RelayBoundaryFanout::direct_with_capacity(
+        let fanout = RelayBoundaryFanout::direct(
             NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
+            runtime.executor().held_memory(),
         );
         let mut downstream =
             RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));

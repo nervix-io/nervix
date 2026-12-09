@@ -23,6 +23,7 @@ use super::{
     ingestor_route_draft::{
         AssignmentDraft, FlushDraft, InheritDraft, InheritedFieldDraft, InvocationDraft,
     },
+    ingestor_source_draft::RequestHeaderDraft,
     processor_draft::{StateDependencyDraft, StatePolicyDraft},
     processor_input_draft::InputDraft,
     processor_model_tests::error_arms,
@@ -73,8 +74,9 @@ fn destination(entity: &EmitterEntity) -> EmitterDestinationDraft {
     match entity {
         EmitterEntity::Client(_) | EmitterEntity::ZeroMq(_) | EmitterEntity::Syslog(_) => {}
         EmitterEntity::Http(HttpEmitter::Request(value)) => {
-            draft.method = expression(&value.method);
-            draft.path = expression(&value.path);
+            draft.method = value.method.clone();
+            draft.path = value.path.clone();
+            draft.request_headers = value.headers.iter().map(RequestHeaderDraft::from).collect();
         }
         EmitterEntity::Kafka(KafkaEmitter::Topic(value)) => draft.locator = value.topic.to_string(),
         EmitterEntity::Pulsar(PulsarEmitter::Topic(value)) => {
@@ -426,11 +428,11 @@ fn missing_and_changed_choices_keep_the_draft_editable() {
     );
     assert_eq!(draft.name, value.name.to_string());
     assert_eq!(
-        draft.destination.method,
-        expression(match value.connector.as_ref() {
+        &draft.destination.method,
+        match value.connector.as_ref() {
             EmitterEntity::Http(HttpEmitter::Request(value)) => &value.method,
             _ => unreachable!("the fixture selects HTTP"),
-        })
+        }
     );
 }
 

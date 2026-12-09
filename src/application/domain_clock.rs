@@ -618,14 +618,15 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
             reconciliation = DomainClockAuthorityReconciliation::Settled;
         }
         // A refused proposal changes nothing this loop observes, so a reassignment that did not
-        // commit is proposed again after the retry interval rather than at the next change.
-        let retry_after = nervix_primitives::expect_lint!(
-            nervix::hidden_tunable,
-            "the authority reconciliation retries after four fifths of a heartbeat until its \
-             repair task declares that cadence https://app.clickup.com/t/86bd7cnba",
-            service.inner.raft_timings.heartbeat_interval() * 4 / 5
+        // commit is proposed again after the node's declared authority retry interval rather than
+        // at the next change.
+        let retry = sleep(
+            service
+                .inner
+                .operational
+                .control_plane
+                .domain_clock_authority_retry_interval(),
         );
-        let retry = sleep(retry_after);
         tokio::pin!(retry);
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
@@ -1095,7 +1096,9 @@ mod tests {
     }
 
     /// A leader whose proposal Raft refuses, as it refuses a write before a newly elected leader's
-    /// quorum acknowledges it, proposes again without waiting for any other cluster change.
+    /// quorum acknowledges it, proposes again without waiting for any other cluster change. It
+    /// proposes again after its declared authority retry interval, however long the node's Raft
+    /// heartbeat is: here the heartbeat is longer than the whole wait for the retry.
     #[cfg(feature = "testing")]
     #[nervix_primitives::test]
     async fn leader_retries_an_authority_reassignment_its_leadership_refused() {
@@ -1103,15 +1106,20 @@ mod tests {
         use nervix_recovery::Discarded as _;
 
         use crate::application::test_fixtures::{
-            TestService, build_test_service_with_fault_injection,
+            TestService, TestServiceSettings, build_test_service_with_settings,
         };
 
         let fault_injection = crate::FaultInjection::default();
+        let settings = TestServiceSettings {
+            raft_timings: nervix_consensus::RaftTimings::resolve(Some(Duration::from_secs(20)))
+                .assured("twenty seconds is a valid Raft heartbeat"),
+            ..TestServiceSettings::default()
+        };
         let TestService {
             service,
             registry,
             path,
-        } = build_test_service_with_fault_injection(true, fault_injection.clone()).await;
+        } = build_test_service_with_settings(true, fault_injection.clone(), settings).await;
         let domain = DomainName::parse("default").assured("the test domain name is valid");
         let departed = ClusterNodeIdentity::new(
             ClusterNodeName::parse("departed").assured("the fixture node name is valid"),

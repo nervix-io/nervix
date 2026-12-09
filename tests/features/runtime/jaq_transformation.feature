@@ -339,7 +339,8 @@ Feature: JAQ transformation
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_ingest_addr}}',
-          'bind' = 'true'
+          'bind' = 'true',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PULL INGESTOR zeromq_notifications
         FROM zeromq_main MODE NO ACK

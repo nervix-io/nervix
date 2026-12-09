@@ -97,8 +97,8 @@ impl DatabaseEmitter {
                 sqlx::raw_sql(SqlxAssertSqlSafe(format!(
                     "DROP TABLE IF EXISTS {table};
                      DROP TABLE IF EXISTS {table}_writes;
-                     CREATE TABLE {table} (seq bigint, note text, tags jsonb, pair jsonb, raw \
-                     bytea{constraint});
+                     CREATE TABLE {table} (seq bigint, note text, tags bigint[][], pair bigint[], \
+                     raw bytea{constraint});
                      CREATE TABLE {table}_writes (id bigserial PRIMARY KEY, row_count bigint NOT \
                      NULL);
                      CREATE FUNCTION {table}_record_write() RETURNS trigger AS $$
@@ -343,7 +343,8 @@ impl DatabaseEmitter {
                     .postgres_client(false)
                     .expect("failed to connect to Postgres");
                 let stored = sqlx::query(SqlxAssertSqlSafe(format!(
-                    "SELECT seq, note, tags::text, pair::text, encode(raw, 'hex') FROM {table}"
+                    "SELECT seq, note, array_to_json(tags)::text, array_to_json(pair)::text, \
+                     encode(raw, 'hex') FROM {table}"
                 )))
                 .fetch_all(&client)
                 .await

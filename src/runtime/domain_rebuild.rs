@@ -169,10 +169,11 @@ impl Runtime {
             fanout.subscriptions().withdraw();
         }
 
+        let held = self.executor().held_memory();
         let fanout = if use_branch_collapse {
-            RelayBoundaryFanout::branch_collapse_with_capacity(capacity)
+            RelayBoundaryFanout::branch_collapse(capacity, held)
         } else {
-            RelayBoundaryFanout::direct_with_capacity(capacity)
+            RelayBoundaryFanout::direct(capacity, held)
         };
         fanout.subscriptions().declare(definition);
         self.inner

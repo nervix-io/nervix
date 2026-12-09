@@ -322,6 +322,14 @@ refusals and transport failures use the existing `events.subscribe` outcome coun
 stream admission is observed by the gauge, without claiming a decision was committed.
 
 
+## Storage Key Metrics
+
+`nervix_storage_keys_state`, `nervix_storage_keys_entries`, `nervix_storage_keys_generations`,
+`nervix_storage_keys_reload_failures_total` and
+`nervix_storage_keys_last_adoption_timestamp_seconds` report what a node's storage key source
+provides and how its checks went, with fixed label sets and no key name.
+[Storage Keys](storage-keys.md#what-a-node-reports) owns their meaning.
+
 ## Client Ingestors
 
 The six client-ingestor families describe the node that executes the ingestor and use `domain` and
@@ -423,9 +431,6 @@ Transport pools:
   differs, or a timing is outside the bound two nodes may hold apart
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
-- `nervix_interconnect_quota_failures_total`: requests refused because every place of the shared
-  admission queue was held, by `direction` and `operation`; a request of a reserved subquota waits
-  for a stream slot instead, so only `operation="shared"` counts refusals
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
   requests completed and the round trip they took, by `operation`. Divide the seconds by the count
   for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
@@ -470,6 +475,21 @@ blocking-thread ceiling. Connector interaction metrics describe the outcomes of 
 See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
 lifetimes when a broker stops answering.
 
+- `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
+  every Arrow buffer that batches share counted once: the batches in relays, route and collect
+  buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
+  the bytes it has not decoded yet), batches waiting for room in a relay
+  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
+  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
+  what they prepared from them, and generators' output. A buffer counts from the moment its batch
+  is made or reaches its first counted holder until the buffer is freed, so memory that work
+  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+- `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
+  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`). A
+  line counts the bytes a batch's columns carry, the visible part of each column and its
+  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
+  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
+  not add up to `nervix_held_memory_bytes`. No label names a branch.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:
@@ -559,7 +579,7 @@ Every node publishes its restore checkpoint maintenance after each sweep that co
 `nervix_restore_staging_limit_bytes` are gauges of the unpublished restored checkpoint key and
 value bytes, their key count and the allowance the node configured or derived from its database
 volume; `nervix_restore_staging_reclaimed_bytes_total` and `nervix_restore_staging_sweeps_total`
-count the bytes completed sweeps removed and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
+count the bytes completed sweeps removed, together with the chunk sets a newer checkpoint replaced since the previous sweep, and the sweeps themselves; and `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared
 checkpoint keyspaces. They read zero until the node's first sweep completes. Backups have no metric
 family of their own: their transfers appear in the interconnection series and their conversions in
 the `bulk` and `restore_metadata` memory classes. [Backup And

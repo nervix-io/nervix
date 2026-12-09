@@ -172,9 +172,26 @@ Feature: A change stops the parts it replaces without cutting what they hold
       """
       {"event_id":"r-3","tenant":"acme","content":"c-r-3"}
       """
-    And http payload is posted to node "{{dedup_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
+    # A retry holds the reingestor's input from before it stops the reingestor until its swap ends,
+    # so a row posted while this failing retry waits at its pause stays upstream, and once the retry
+    # fails it reaches the reingestor the retry put back.
+    Given the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" pauses while replacing reingestor "swap_regroup"
+    Then the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" reaches its replacement pause
+    When http payload is posted to node "{{dedup_owner}}" with host "http-{{test_id}}-swap-stops.example.com" path "/events"
       """
       {"event_id":"r-4","tenant":"beta","content":"c-r-4"}
+      """
+    And the entity swap in domain "{{domain}}" on node "{{dedup_owner}}" is released from its replacement pause
+    # The endpoint answers a post before its row reaches the reingestor. A row still upstream when
+    # the retry that replaces the reingestor takes that hold goes to the replacement and rests in
+    # the replacement's own one-hour flush, so the fault clears only once the reingestor has
+    # received every row.
+    Then node "{{dedup_owner}}" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      target_kind="REINGESTOR"
+      target="swap_regroup"
+      direction="received"
+      relay="swap_incoming"
       """
     When entity swaps in domain "{{domain}}" on node "{{dedup_owner}}" stop failing
     Then within "60s" the relay subscription receives payloads

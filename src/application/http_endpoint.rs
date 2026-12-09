@@ -15,6 +15,7 @@
 
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
 
+use arch_into::ArchInto as _;
 use error_stack::Report;
 use http_body_util::{Either, Empty, Full};
 use hyper::{
@@ -278,6 +279,10 @@ impl EndpointWebsocketConnection {
             connection: &self,
             shutdown: &shutdown,
             watch_pause: self.route.holds_frames_in_a_pause(),
+            held_frames: runtime
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Ingest),
         };
         if let Some(protocol) = self.route.signaling_protocol() {
             let session = WebsocketSignalingSession::new(protocol.clone());
@@ -355,6 +360,9 @@ struct EndpointSignalingDataEmitter<'a> {
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
     watch_pause: bool,
+    /// The node's line for ingest, resolved when the connection was upgraded: each frame counts in
+    /// it as a payload the endpoint holds before decoding.
+    held_frames: nervix_execution::HeldLine,
 }
 
 impl SignalingDataEmitter for EndpointSignalingDataEmitter<'_> {
@@ -397,6 +405,9 @@ impl EndpointSignalingDataEmitter<'_> {
         websocket: &mut WebsocketSessionSocket<'_, S>,
         phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
+        // The frame is a payload the endpoint holds before decoding, until it is answered.
+        let payload_bytes: u64 = frame.payload().len().arch_into();
+        let _held = self.held_frames.hold(payload_bytes);
         let received_at = websocket
             .take_deferred_arrival()
             .unwrap_or_else(Instant::now);

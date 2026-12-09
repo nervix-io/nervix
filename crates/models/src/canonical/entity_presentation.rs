@@ -665,8 +665,12 @@ impl EmitterEntity {
                     .optional_option("PLATFORM", entity.platform.as_deref().map(string_literal));
             }
             Self::Http(HttpEmitter::Request(entity)) => {
-                presentation.written_option("METHOD", expression_to_plexus(&entity.method)?);
-                presentation.written_option("PATH", expression_to_plexus(&entity.path)?);
+                presentation.written_option("METHOD", string_literal(&entity.method));
+                presentation.written_option("PATH", string_literal(&entity.path));
+                if !entity.headers.is_empty() {
+                    presentation
+                        .written_option("HEADERS", request_headers_to_plexus(&entity.headers));
+                }
             }
             Self::Kafka(KafkaEmitter::Topic(entity)) => {
                 presentation.external_locator(entity.topic.as_str())

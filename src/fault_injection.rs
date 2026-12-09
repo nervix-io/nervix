@@ -73,6 +73,7 @@ mod explicit_commit;
 mod forced_recovery;
 mod handoff_gate_link;
 mod health_links;
+mod health_rounds;
 mod ingestor_fault;
 pub(crate) use ingestor_fault::IngestorResumeFault;
 mod ingestor_quiesce_hold;
@@ -125,6 +126,7 @@ mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
 mod stop_delays;
+mod storage_keys;
 mod subscription_opening;
 mod subscription_response;
 #[cfg(test)]
@@ -367,6 +369,9 @@ struct FaultInjectionState {
     /// One-shot failures, consumed by the next HTTPS listener configuration a node installs.
     failed_https_listener_installations: DashMap<ClusterNodeName, (), RandomState>,
     consensus_probes: DashMap<ClusterNodeName, ConsensusProbeState, RandomState>,
+    /// Each started node's published storage key provider, which a scenario reads to compare what
+    /// nodes derive.
+    storage_keys: DashMap<ClusterNodeName, nervix_storage_keys::StorageKeys, RandomState>,
     /// Consensus storage failures armed as each named node builds its storage, before it answers
     /// any Raft traffic.
     startup_consensus_faults: DashMap<ClusterNodeName, StartupConsensusFault, RandomState>,
@@ -417,6 +422,12 @@ struct FaultInjectionState {
     /// for a node to stop counting a stopped peer live instead of assuming when its application
     /// health gives that peer up.
     published_live_targets: watch::Sender<live_targets::PublishedLiveTargets>,
+    /// The peers each node's health rounds do not hear of from gossip, as at the start of a run
+    /// whose gossip has not introduced them yet.
+    withheld_gossip_peers: DashMap<health_rounds::WithheldGossipPeer, (), RandomState>,
+    /// The next health round each node holds before it begins, until a scenario releases it.
+    /// Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
+    health_round_holds: DashMap<ClusterNodeName, Arc<TestPause>, RandomState>,
     /// Nodes whose relay memory a scenario fills, at once or just before their relay work reaches
     /// an armed point, and the memory each fill holds.
     relay_memory_fills: DashMap<ClusterNodeName, RelayMemoryFill, RandomState>,
@@ -682,6 +693,7 @@ impl Default for FaultInjection {
                 guest_save_interruptions: DashMap::default(),
                 failed_https_listener_installations: DashMap::default(),
                 consensus_probes: DashMap::default(),
+                storage_keys: DashMap::default(),
                 startup_consensus_faults: DashMap::default(),
                 node_database_flushes: DashMap::default(),
                 executions: DashMap::default(),
@@ -702,6 +714,8 @@ impl Default for FaultInjection {
                 lost_remote_acknowledgements: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
+                withheld_gossip_peers: DashMap::default(),
+                health_round_holds: DashMap::default(),
                 relay_memory_fills: DashMap::default(),
                 relay_memory_owners: DashMap::default(),
                 owner_relay_fanout_pauses: DashMap::default(),

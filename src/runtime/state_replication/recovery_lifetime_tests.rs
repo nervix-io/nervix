@@ -51,7 +51,7 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
         .forced_recovery_checkpoint(&current, &[], deadline)
         .await
         .expect("a recovery without live sources to wait for prepares within its budget");
-    assert!(recovered.snapshot.is_none());
+    assert!(recovered.copy.is_none());
     assert_eq!(
         recovered.reset_cause,
         OwnershipStateResetCause::MissingCheckpoint
@@ -60,7 +60,7 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
         .forced_recovery_checkpoint(&replaced, &[], deadline)
         .await
         .expect("a recovery without live sources to wait for prepares within its budget");
-    assert_eq!(stale.snapshot.map(|snapshot| snapshot.lsm), Some(9));
+    assert_eq!(stale.copy.map(|copy| copy.lsm()), Some(9));
 }
 
 /// A restore reads its entity's lifecycle without releasing it, so a failed attempt reads the same
@@ -68,7 +68,12 @@ async fn forced_recovery_never_selects_a_checkpoint_of_a_replaced_generation() {
 /// the restore read, and never the lifecycle the node holds.
 #[nervix_primitives::test]
 async fn a_restore_releases_only_the_transferred_lifecycle_it_read() {
-    let runtime = Runtime::default();
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(60))
+        .expect("runtime with persistence should open");
     let domain = domain("default");
     let processor = named::<ModelName>("open_windows");
     publish_state_identity(
@@ -87,9 +92,24 @@ async fn a_restore_releases_only_the_transferred_lifecycle_it_read() {
         )
         .expect("the processor's lifecycle is placed");
     let alpha = string_branch_key("tenant", "alpha");
-    let transfer = |lsm| PreparedRuntimeStateSnapshot {
-        preparation: RuntimeStatePreparationIdentity::ForcedRecovery,
-        snapshot: branch_lifecycle_snapshot(lsm, std::slice::from_ref(&alpha)),
+    // A transfer selects its copy in the store and leaves this node a record of it.
+    let transfer = |lsm| {
+        let snapshot = branch_lifecycle_snapshot(lsm, std::slice::from_ref(&alpha));
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the runtime has a store")
+            .persist_latest_snapshot(&placement, lsm, &snapshot.payload)
+            .expect("the transferred lifecycle is stored");
+        PreparedRuntimeStateSnapshot {
+            preparation: RuntimeStatePreparationIdentity::ForcedRecovery,
+            copy: CheckpointMetadata {
+                lsm,
+                length: u64::try_from(snapshot.payload.len()).expect("the length fits"),
+                digest: *blake3::hash(&snapshot.payload).as_bytes(),
+            },
+        }
     };
     let restorable = |runtime: &Runtime| {
         runtime

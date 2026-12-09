@@ -67,10 +67,11 @@ Feature: A RabbitMQ emitter can choose what to do when a write loses its broker 
       emitter="rabbit_out"
       outcome="succeeded"
       """
-    # The cut connection is already open and writes only alpha's records. The first publish fits
-    # in the forwarded prefix. The bulk publish is cut in its body and fits the broker limit on
-    # retry. Beta's records check that the same interleaved intake completes on the direct path.
-    Given the stallable endpoint "rabbitmq" cuts its connection after forwarding 512 bytes
+    # The cut connection is already open and writes only alpha's records. Forward far more than
+    # the first small publish and the channel's control frames, but less than the 900000-byte bulk
+    # body. The broker receives the first publish before the cut and cannot receive the full bulk
+    # publish. Beta's records check that the same interleaved intake completes on the direct path.
+    Given the stallable endpoint "rabbitmq" cuts its connection after forwarding 262144 bytes
     When endpoint request "records" is posted on node "node-1" host "rabbitmq-lost-{{test_id}}.example.com" path "/events"
       """
       [{"branch":"alpha","record":"alpha-first","message":"first"},

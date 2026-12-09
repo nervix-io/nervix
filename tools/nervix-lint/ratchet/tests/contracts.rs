@@ -148,6 +148,7 @@ fn branch_inversions_point_to_each_resolved_collection_declaration() {
             "Lookup<BranchIncarnation, u32>",
             "Lookup<Option<BranchKeyWrapper>, u32>",
             "Vec<(BranchTask, PayloadRow)>",
+            "Vec<(BranchTask, StoredPayload)>",
             "Vec<BranchTask>",
             "lifetime",
         ]

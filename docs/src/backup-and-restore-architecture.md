@@ -461,8 +461,9 @@ language releases, the cluster, the capture time, the scope, whether resource by
 and each domain's revision, Raft log entry and cut; the layout then fixes every section's place.
 The final archive is staged as one artifact under the node staging quota, which waits for room,
 while the fetched copies stay staged until assembly ends, so the coordinator briefly holds the
-captured sections and the archive together. One staged artifact may hold 64 GiB, and a node stages
-at most 128 GiB of artifacts at once, archives and snapshot transfers alike.
+captured sections and the archive together. A node stages at most 128 GiB of artifacts at once,
+archives and snapshot transfers alike, and one artifact may take all of it; an artifact larger
+than the whole quota is refused at once.
 
 A finished backup records its outcome in its command execution: the archive's size, digest, capture
 time, retention deadline, whether resources are included, its user count and each domain's
@@ -502,8 +503,8 @@ A restore streams its archive to the leader through the `RestoreBackup` call. Th
 the statement, which must be exactly one `RESTORE`, and the archive's declared size and BLAKE3
 digest; every later frame is a chunk. A follower answers with the leader before it reads a chunk,
 for a dry run too. The leader reserves the archive's whole declared size in node staging before it
-writes a byte, refusing rather than waiting when one archive would exceed 64 GiB or the node cannot
-hold it now, charges each chunk to bulk memory, and refuses a stream that carries more or fewer
+writes a byte, refusing rather than waiting when one archive would exceed the node's whole staging
+quota or the node cannot hold it now, charges each chunk to bulk memory, and refuses a stream that carries more or fewer
 bytes, or other bytes, than it declared. Staging runs inside the request, so a stream the client
 abandons drops its writer and returns its quota, and nothing is admitted. Once the whole archive
 arrived, the restore runs in a task of its own, and a client that disconnects no longer stops it.
@@ -1107,8 +1108,8 @@ They hold within these limits:
   so a placement that moves during the cut can be staged by neither node, or by both, and a section
   staged twice fails the archive's layout. A quiesced or stopped cut holds the lease, so its
   schedule cannot move.
-- **Memory.** One record section is at most 64 MiB, one archive 64 GiB, and a node stages at most
-  128 GiB of artifacts. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
+- **Memory.** One record section is at most 64 MiB, and a node stages at most 128 GiB of
+  artifacts, one archive included. Restore preparation is bounded by the `restore_metadata` class, 2 GiB per node
   by default; capture conversion charges to it as well. Individual materialized relays, keyspaces,
   windows, guest saves and native metadata records may exceed the 32 MiB bulk budget; the
   [Limits](./backup-and-restore.md#limits) table states each bound.
@@ -1123,10 +1124,11 @@ They hold within these limits:
 - **Kafka-fed windows.** A window fed by Kafka counts the rows it retained at the cut again after a
   restore or a restart, because the archived positions stand before them.
 - **Restored state on the move.** Replica catch-up and a planned ownership handoff carry each
-  checkpoint as a description followed by a bulk-pool fetch, admitted against `restore_metadata` on
-  both sides up to the 256 MiB checkpoint transfer bound, so a restored keyspace, window or guest
-  save larger than one replication message still reaches its replicas and new owners. A handoff
-  destination holds an entity's prepared checkpoints until activation, and the handoff's metadata
+  checkpoint as a description followed by a bulk-pool fetch of any size: the sender reads each
+  chunk from its store, and the receiver writes it to its own as it arrives, so a restored keyspace,
+  window or guest save larger than one replication message still reaches its replicas and new
+  owners. A handoff destination keeps an entity's prepared checkpoints in its store until
+  activation, and the handoff's metadata
   boundary admits a materialized relay's resident checkpoint entry against the bulk budget;
   [Cluster Interconnect](./interconnect.md) defines both transfers.
 - **Dry runs.** A dry run reports no skipped-state warnings, because they are derived from the schedule

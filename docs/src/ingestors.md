@@ -1655,14 +1655,14 @@ ingestors and `HTTP REQUEST` emitters, and each key means the same for both:
 
 | Key | Required | Value |
 | --- | --- | --- |
-| `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which each record's `PATH` names its target. |
+| `endpoint` | Yes | An `http` or `https` URL with a host. A poll is sent to it as written, its path and query included. An [HTTP emitter](emitters.md#http-request-configuration) requires an origin, a scheme, host and optional port with no user information, path beyond `/`, query or fragment, beneath which the emitter's `PATH` names the target of every request. |
 | `timeout_ms` | Yes | A positive whole number of milliseconds that bounds one request and the redirects it follows, as [Client Deadlines](#client-deadlines) defines. For a poll whose codec reads the body whole it covers name resolution, connection setup, TLS, the request and the whole response body; for one whose codec reads the body value by value, and for an emitted request, everything up to the complete final response headers. |
 | `idle_timeout_ms` | For value by value | A positive whole number of milliseconds that bounds each silence of an answer a polling ingestor reads value by value: how long the body may send nothing while Nervix waits for its next bytes, as [Client Deadlines](#client-deadlines) defines. Time Nervix spends not reading, while its graph takes the answer's messages, does not count. An `HTTP REQUEST` ingestor whose codec reads its answers value by value requires it, and `CREATE` and `ALTER` refuse one whose client leaves it out, naming the client and the codec, as in `client 'feed' does not set idle_timeout_ms`. Other ingestors and emitters do not read it. |
 | `follow_redirects` | No | `true` follows a redirect to the client's own origin; `false`, or leaving the key out, makes a redirect the response. See [HTTP client transport](emitters.md#http-client-transport). |
 | `proxy` | No | An `http` or `https` URL with a host, naming the proxy that every request of the client goes through. User information in it is sent to the proxy alone, as `Basic` proxy credentials. |
 | `tls_ca_file` | No | PEM certificate authorities that HTTPS trusts in addition to the Mozilla roots Nervix ships and the host's native roots, for polling and emitting alike. |
 | `tls_cert_file`, `tls_key_file` | Together | The PEM certificate chain and private key the client presents to authenticate over HTTPS. |
-| `secret.<name>` | No | A confidential string the operator names after the `secret.` prefix. A polling header sends it through `CLIENT SECRET 'secret.<name>'`; an emitter sends none of them. |
+| `secret.<name>` | No | A confidential string the operator names after the `secret.` prefix. A header of an `HTTP REQUEST` ingestor or emitter sends it through `CLIENT SECRET 'secret.<name>'`. |
 
 `CREATE HTTP CLIENT` refuses a configuration that cannot configure the client, and names the key: a
 key the client does not declare, a key written twice or not in lowercase, a missing `endpoint` or
@@ -1864,6 +1864,11 @@ ingestor starts. Until it exists, `DESCRIBE INGESTOR` reports
 topic becomes available. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
 [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
+`sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
+fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
+for a token again ten seconds later, so the client also signs in by itself once the endpoint admits
+it.
 The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
 exact driver codes for these setup problems.
 
@@ -2004,6 +2009,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
+| External outcomes | `AuthenticationError`: misconfigured<br>`AuthorizationError`: misconfigured<br>`TopicNotFound`: misconfigured<br>`SubscriptionNotFound`: misconfigured |
 | Buffers | messages each partition consumer receives ahead of the host: driver default, a receiver queue of 1000 messages; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: TCP, TLS and CONNECT: driver default, 10 s per address, one attempt<br>topic lookup and subscribe: driver default, 30 s, one attempt<br>partition topology observation, including resolution and connection: driver default, one operation timeout per connection or metadata lookup<br>an idle inherited group with no assigned partition topics: driver default, the batch timeout or one driver operation timeout; cancellation ends it earlier<br>an acknowledgement under ACK: driver default, 30 s operation timeout<br>close: unbounded |
 | Driver limits | Inbound frames have no size limit. |
@@ -2023,8 +2029,12 @@ Both ingestion and emission write a quoted, case-preserving `TOPIC` name. A loca
 A topic name is 1 to 1,024 UTF-8 bytes, without whitespace or control characters. A local name has
 no slash; a qualified name has exactly three nonempty levels after `persistent://` or
 `non-persistent://`: tenant, namespace and topic. `CREATE` and `ALTER` refuse other shapes.
-Provision the topic before starting the ingestor or emitter, and choose its subscription ownership
-separately as described below.
+Nervix creates no topic. A broker whose namespace creates topics creates one when a producer or a
+consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
+ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
+topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
+policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
+ownership separately as described below.
 
 #### Received message metadata
 
@@ -2072,13 +2082,18 @@ it as:
   retained backlog; `LATEST` starts after the messages present when the subscription is created.
   If a new `LATEST` subscription must see the first messages you send, wait for its consumer to
   join on Pulsar before publishing them. Dropping the ingestor or its domain removes its owned
-  subscription.
+  subscription. The broker creates the subscription when the ingestor first joins it, where its
+  namespace lets it, which is Pulsar's default. A broker whose namespace creates no subscriptions
+  answers that join with `SubscriptionNotFound`, which the ingestor names as its setup, as in
+  `misconfigured: PULSAR subscription 'readers' of topic 'persistent://public/default/orders' does
+  not exist`, until an operator creates the subscription.
 - `PROVISIONED`: an operator provisioned the subscription, and Nervix never creates or removes it.
-  Before an instance joins it, the instance checks that it exists. A missing subscription is the
-  ingestor's transient error, as in `PULSAR subscription 'readers' of topic
-  'persistent://public/default/orders' does not exist`, and the instance checks again on its
-  [retry cadence](#retry-cadence) until the operator provisions it. A missing subscription does not
-  keep the ingestor or its domain from starting.
+  The statement says the subscription must already exist, so before an instance joins it, the
+  instance checks that it does, without creating it. A missing subscription is the ingestor's
+  setup: `DESCRIBE INGESTOR` shows `misconfigured: PULSAR subscription 'readers' of topic
+  'persistent://public/default/orders' does not exist`, and the instance checks again at its retry
+  policy's maximum delay until the operator provisions it. A missing subscription does not keep
+  the ingestor or its domain from starting.
 
 `START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
 subscription. `START AT` is required for an owned subscription and is unavailable for a provisioned
@@ -2116,6 +2131,10 @@ transient error, as in `the PULSAR broker refused a consumer of subscription 're
 and the instance joins again on its [retry cadence](#retry-cadence) until the broker admits it. A
 refusal for a subscription another consumer holds,
 or for a topic the broker has not yet loaded, does not keep the ingestor or its domain from starting.
+A role the broker does not authorize for the topic is the ingestor's setup instead: its join or the
+lookup before it shows `misconfigured: the PULSAR broker refused a consumer of subscription 'readers'
+of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
+again at its retry policy's maximum delay until an operator grants the role.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the
@@ -2130,7 +2149,8 @@ not have creates the topic when the broker allows automatic topic creation, whic
 default. While a check holds its cursor, the broker refuses to create a subscription of that name
 as a conflict, so an operator's request that arrives in that moment fails with HTTP 409 and
 succeeds when repeated. A subscription that disappears between the check and the join is created
-by the join.
+by the join. A broker that refuses the check for the ingestor's setup, for a topic it does not have
+and creates none of or for a role it does not authorize, says so as it would to a join.
 
 Each instance's consumer registers under `<domain>~<ingestor>-<instance>`, with zero-based instance
 indices, so ingestors of the same name in different domains are told apart in the broker's
@@ -2210,9 +2230,12 @@ partitions it did not lose keep flowing.
 Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
 The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
 connection or subscription failure as the ingestor's transient error, and Nervix retries on its
-[retry cadence](#retry-cadence). A broker that rejects a credential can report `the PULSAR broker
-refused the connection with AuthenticationError: …`. A failed connection or TLS handshake reports
-the driver's cause. When Pulsar accepts the connection and subscription, the ingestor begins reading.
+[retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
+instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
+…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
+failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
+and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
+list the broker answers the ingestor takes as its setup's.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
@@ -3199,9 +3222,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | none |
 | Acknowledgement confirmation | none |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
-| Buffers | the frame a peer is sending: unbounded |
+| Buffers | the message a peer is sending, every frame of it with the driver's handle for each frame, per connection: set by max_message_size; when exceeded, closes only that peer's session<br>one message from each connected peer, across unlimited connections: unbounded |
 | Network waits | connecting, retried without limit: unbounded<br>the ZMTP handshake: unbounded<br>receiving the next message: unbounded |
-| Driver limits | The driver has no high-water mark, maximum message size or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
+| Driver limits | The driver has no high-water mark or heartbeat.<br>The driver retries a refused connection by itself, without limit and with no setting to turn it off: about 1.4 s after the first refusal, then at most about 5.4 s apart. Any other failure to connect ends the attempt. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [ZEROMQ PULL capability and mirror reference](connector-capabilities.md#zeromq-pull-ingest).
@@ -3226,6 +3249,21 @@ Each received message contributes only frame 0 as the payload. Additional multip
 discarded; a message with no frames is skipped. A present but empty first frame is still a payload
 and follows the configured codec and the routes' error arms. ZeroMQ supplies neither transport
 headers nor peer identity or a position to acknowledge.
+
+Every `ZEROMQ` client sets `max_message_size`, the largest message, in bytes, that its sockets
+admit from a peer. The key has no default, and `CREATE CLIENT` refuses a client without it, a
+value that is not a positive whole number, or a value above 9223372036854775807, the most one
+allocation can hold. A message counts the bytes of all of its frames, the discarded ones included,
+plus 32 bytes for each frame, the handle the driver keeps for it, so a peer cannot grow a message
+without bound by sending empty frames. Each frame of the opening handshake, a peer's `READY`
+command included, counts the same way on its own. A ZMTP frame begins with its length, and the
+socket checks that length before it reserves any room for the frame: a peer that announces a frame
+taking its message past `max_message_size` loses its connection, and nothing of that message
+reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
+A PUSH peer usually reconnects and sends the same message again, so a message above the limit
+never gets in until the client's `max_message_size` grows. Each connected peer holds at most one
+such message at a time, and the number of connected peers has no limit, as the **Buffers** row
+above declares.
 
 The ingestor reads no deadline key: a `ZEROMQ` client's `timeout_ms` and `connect_timeout_ms` bound
 only an emitter's waits. A connecting socket connects when the ingestor starts. The driver retries a

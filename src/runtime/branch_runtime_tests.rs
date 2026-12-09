@@ -442,6 +442,9 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
     let (stop, stop_rx) = watch::channel(None);
     let mut route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: ingestor.clone(),
@@ -593,6 +596,9 @@ async fn force_flush_releases_held_ingestor_route_buffers() {
     let (stop, stop_rx) = watch::channel(None);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: ingestor.clone(),
@@ -763,4 +769,34 @@ fn refusing_queued_hand_overs_releases_a_held_checkpoint() {
 
     lanes.reject_queued(&None, "branch generation expired before queued dispatch");
     assert!(lanes.take_released_checkpoint().is_some());
+}
+
+/// A hand-over queued behind its branch's dispatch in hand counts as waiting for room, and
+/// leaves the line once the lanes hand it on.
+#[test]
+fn a_queued_hand_over_counts_as_waiting_until_the_lanes_hand_it_on() {
+    let memory = nervix_execution::HeldMemory::new();
+    let waiting = || {
+        memory
+            .report()
+            .bytes_of(nervix_models::HeldMemoryHolder::WaitingForRoom)
+            .expect("a report lists every kind of holder")
+    };
+    let mut lanes =
+        BranchDispatchLanes::new(memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom));
+    let batch = crate::runtime::test_fixtures::input_batch();
+    let carried = batch.held_bytes();
+    let admitted = lanes.admit(batch);
+    assert_eq!(
+        waiting(),
+        0,
+        "a hand-over dispatched at once waits for nothing"
+    );
+    lanes.queue(None, admitted);
+    assert_eq!(waiting(), carried);
+    let next = lanes
+        .take_next(&None)
+        .expect("the queued hand-over is next for its branch");
+    drop(next);
+    assert_eq!(waiting(), 0);
 }
