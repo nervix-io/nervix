@@ -891,7 +891,11 @@ request deliberately skips them, and a skip supplies no evidence of its mode.
 [Property Testing And Fuzzing](./property-testing-and-fuzzing.md#commands-and-enforcement) owns
 that policy.
 
-Clock-progress retry cadence is a local control-plane capability, 200ms by default. Authority
-reassignment retries derive from four fifths of the resolved Raft heartbeat, also 200ms by default.
+Clock-progress retry cadence is a local control-plane capability, 200ms by default. A leader
+whose proposal to reassign a clock authority Raft refused, for example because it could not yet
+confirm its lease, proposes it again after its own local control-plane capability,
+`--control-plane-domain-clock-authority-retry-interval`, also 200ms by default. A refusal changes
+nothing the reconciliation observes, so this cadence alone brings the next attempt; any topology,
+domain or cluster change brings one sooner. The Raft heartbeat does not set it.
 These waits retain their existing cancellation, authority-fencing and progress-ordering owners;
 a cadence changes no logical deadline, attachment identity or delivery guarantee.
