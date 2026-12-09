@@ -129,9 +129,14 @@ impl RelayInteractionBenchmark {
             let broadcast = RelayBroadcast::with_capacity(capacity);
             let receiver = RelayRuntimeFanIn::new(broadcast.new_receiver());
             let input = match collect_policy {
-                Some(policy) => {
-                    RelayInteractionInput::collecting(relay, receiver, policy, domain_clock.clone())
-                }
+                Some(policy) => RelayInteractionInput::collecting(
+                    relay,
+                    receiver,
+                    policy,
+                    domain_clock.clone(),
+                    nervix_execution::HeldMemory::new()
+                        .line(nervix_models::HeldMemoryHolder::Buffers),
+                ),
                 None => RelayInteractionInput::immediate(relay, receiver),
             };
             inputs.push(input);

@@ -229,7 +229,7 @@ impl RelayProcessorNode {
             .map(|(relay, policy)| {
                 let mut collector = previous_collectors
                     .remove(&relay)
-                    .unwrap_or_else(|| RuntimeInputCollector::new(policy));
+                    .unwrap_or_else(|| RuntimeInputCollector::new(policy, &self.held_buffers));
                 collector.reconfigure(policy);
                 (relay, collector)
             })

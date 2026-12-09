@@ -81,6 +81,7 @@ use nervix_interconnect::{
     ConfirmOwnershipHandoffStateRequest as RemoteConfirmOwnershipHandoffStateRequest,
     ControlEnvelope, DataflowNodeStatusRequest as RemoteDataflowNodeStatusRequest,
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
+    DescribeHeldMemoryRequest as RemoteDescribeHeldMemoryRequest,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
     DescribeLookupResponse as RemoteDescribeLookupResponse,
@@ -169,6 +170,7 @@ mod entity_labels;
 mod error;
 mod failure_detection;
 mod gossip_supervision;
+mod held_memory;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
@@ -2012,6 +2014,14 @@ impl Application {
                         result: service.handle_describe_metrics_request(request).await,
                     }
                 }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        let held_memory_service = service.clone();
+        interconnect
+            .register_handler::<RemoteDescribeHeldMemoryRequest, _, _>(move |_context, _request| {
+                let answer = held_memory::describe_local_held_memory(&held_memory_service.inner.runtime);
+                async move { answer }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 

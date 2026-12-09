@@ -1144,7 +1144,10 @@ impl TransportState {
             expires_at: Instant::now()
                 .checked_add(grant_lifetime)
                 .assured("a validated relay delivery ceiling fits the monotonic clock"),
-            reservation,
+            // The room for the body, its decoded batch and the scratch to decode it is what the
+            // delivery holds on this node until the hand-off, so the node's line for deliveries
+            // shows this charge as it narrows to the body and the decoded batch.
+            reservation: reservation.held_as(&self.held_deliveries),
             admission: StdArc::clone(&record),
             _expiry: CancelOnDrop::new(expiry.clone()),
         };
