@@ -2,7 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Binding or connecting the PUSH socket on resume, the client's `connect_timeout_ms`
+//! - **Owns.** Binding or connecting the PUSH socket on resume, with the client's
+//!   `max_message_size` on every handshake frame its peers send, the client's `connect_timeout_ms`
 //!   and `timeout_ms` deadlines, per-record publication, and dropping the socket after a failed send.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for deadlines and cooperative scheduling, and the ZeroMQ driver.
@@ -49,6 +50,8 @@ use nervix_primitives::time::{Instant, timeout};
 use thiserror::Error;
 use zeromq::{PushSocket, Socket, SocketSend, ZmqError, ZmqMessage};
 
+use crate::message_size::ZeroMqMessageSize;
+
 const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
 /// What one ZeroMQ emitter publishes through: the entries its client configures its socket with.
@@ -82,6 +85,8 @@ pub struct ZeroMqPushEmitter {
     connect_timeout: ConfiguredDeadline,
     /// The client's `timeout_ms`, which bounds each send, where it sets one.
     send_timeout: Option<ConfiguredDeadline>,
+    /// The client's `max_message_size`, which holds every frame a peer sends in the handshake.
+    message_size: ZeroMqMessageSize,
 }
 
 impl ZeroMqPushEmitter {
@@ -93,12 +98,14 @@ impl ZeroMqPushEmitter {
         let send_timeout = Self::send_timeout(&config.config)?;
         let addr = Self::addr_from_config(&config.config)?;
         let bind = Self::bind_from_config(&config.config)?;
+        let message_size = Self::message_size_from_config(&config.config)?;
         Ok(Self {
             socket: None,
             addr,
             bind,
             connect_timeout,
             send_timeout,
+            message_size,
         })
     }
 
@@ -229,6 +236,19 @@ impl ZeroMqPushEmitter {
         Ok(bind.unwrap_or(false))
     }
 
+    /// The client's `max_message_size`. A PUSH socket reads nothing from a peer after the
+    /// handshake, so the size holds the `READY` command a peer sends in it: a peer that announces a
+    /// larger one loses its connection, or fails the connect, before anything is reserved for it.
+    fn message_size_from_config(
+        config: &[ClientConfigEntry],
+    ) -> EmitterStartResult<ZeroMqMessageSize> {
+        ZeroMqMessageSize::from_config(config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: ZEROMQ.keyword(),
+            },
+        )
+    }
+
     /// The failure of a bind or a connect the driver refused: the driver's error beneath the `step`
     /// that failed, beneath the emitter's start failure. The emitter shows the rendered chain of
     /// the step, which names the address and then the driver's cause.
@@ -286,7 +306,7 @@ impl EmitterLifecycle for ZeroMqPushEmitter {
         }
         nervix_connector::EmitterLifecycleStep::run(async move {
             if self.socket.is_none() {
-                let mut socket = PushSocket::new();
+                let mut socket = PushSocket::with_options(self.message_size.socket_options());
                 let opened = if self.bind {
                     Self::bind(&mut socket, &self.addr).await
                 } else {

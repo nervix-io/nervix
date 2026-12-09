@@ -36,7 +36,8 @@ Feature: Emitter metrics
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER emitter_metrics_node FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -394,7 +395,7 @@ Feature: Emitter metrics
         TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
-      CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false };
+      CREATE ZEROMQ CLIENT destination CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = false, 'max_message_size' = '16777216' };
       CREATE ZEROMQ PUSH EMITTER bad_answer FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
@@ -601,7 +602,8 @@ Feature: Emitter metrics
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT destination CONFIG {
-        'addr' = 'tcp://{{opening_peer}}', 'connect_timeout_ms' = 1000
+        'addr' = 'tcp://{{opening_peer}}', 'connect_timeout_ms' = 1000,
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER opening FROM events TO destination
         MODE NO ACK RETRY POLICY BACKOFF 1s MAX 1s ENCODE USING event_codec

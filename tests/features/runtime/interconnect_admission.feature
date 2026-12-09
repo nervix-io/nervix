@@ -20,7 +20,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge blocked-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -43,7 +44,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge runnable-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -110,7 +112,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge branches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT blocked_ingress ON edge PATH '/blocked';
@@ -185,7 +188,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge cancellation-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -261,7 +265,8 @@ Feature: Interconnect relay admission
       CREATE RELAY idle_events SCHEMA event PARAMETRIZED BY by_idle_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT active_ingress ON edge PATH '/active';
@@ -347,7 +352,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge shared-expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT active_ingress ON edge PATH '/active';
@@ -445,7 +451,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge turnover-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -523,7 +530,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge watermarks-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -592,7 +600,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge retention-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -727,7 +736,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge slow-owner-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';

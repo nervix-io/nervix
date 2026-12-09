@@ -121,7 +121,8 @@ Feature: Drain node
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT drain_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_emitter FROM stalled_output
         TO drain_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

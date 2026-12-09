@@ -63,7 +63,8 @@ Feature: An emitter's error route reads the source row its route built the recor
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT push_out CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000

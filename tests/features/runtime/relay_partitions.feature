@@ -126,7 +126,8 @@ Feature: Relay partitions
       CREATE ZEROMQ CLIENT partitioned_out
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}.example.com;

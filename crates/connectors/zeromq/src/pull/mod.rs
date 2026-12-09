@@ -2,8 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Binding or connecting the PULL socket on resume, reading the first frame as the
-//!   payload, and dropping the socket after a receive failure.
+//! - **Owns.** Binding or connecting the PULL socket on resume with the client's
+//!   `max_message_size` on every frame its peers send, reading the first frame as the payload, and
+//!   dropping the socket after a receive failure.
 //! - **Depends on.** The connector contract, typed client configuration, `error-stack`,
 //!   `nervix-primitives` for cooperative scheduling, and the ZeroMQ driver.
 //! - **Must not know.** Host retry cadence, runtime collectors, relays, branches, schedules,
@@ -32,6 +33,8 @@ use nervix_connector::{
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 use thiserror::Error;
 use zeromq::{PullSocket, Socket, SocketRecv, ZmqError, ZmqMessage};
+
+use crate::message_size::ZeroMqMessageSize;
 
 const ZEROMQ: ConnectorKind = ConnectorKind::ZeroMq;
 
@@ -76,10 +79,15 @@ impl ZeroMqPullIngestorPlan {
         Self { config }
     }
 
+    /// Opens the PULL socket. A peer that announces a frame taking its message past the client's
+    /// `max_message_size` loses its connection before anything is reserved for the frame, and the
+    /// socket keeps reading its other peers.
     async fn pull_socket(&self) -> ZeroMqPullIngestorResult<PullSocket> {
         let addr = Self::addr_from_config(&self.config)?;
         let bind = Self::binds(&self.config)?;
-        let mut socket = PullSocket::new();
+        let message_size = ZeroMqMessageSize::from_config(&self.config)
+            .change_context(ZeroMqPullIngestorError::ClientConfig)?;
+        let mut socket = PullSocket::with_options(message_size.socket_options());
         if bind {
             socket.bind(&addr).await.map_err(|source| {
                 Report::new(ZeroMqPullIngestorError::Bind {
@@ -261,6 +269,13 @@ impl BrokerIngestorConnector for ZeroMqPullIngestor {
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod announced_length_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -269,14 +284,33 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_connector_fake::FakeIngestorHost;
-    use nervix_primitives::{net::TcpListener, time::timeout};
+    use nervix_primitives::{net::TcpListener, select, time::timeout};
+    use zeromq::{PushSocket, SocketSend as _};
 
     use super::*;
+    use crate::scripted_peer::{AnnouncedFrame, ScriptedPeer, TERABYTE};
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
             key: key.to_string(),
             value: value.to_string(),
+        }
+    }
+
+    /// A loopback address no socket holds when it is returned, for a PULL socket to bind.
+    async fn free_loopback_address() -> SocketAddr {
+        let Ok(holder) = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await else {
+            panic!("loopback has no free ephemeral port");
+        };
+        holder
+            .local_addr()
+            .assured("a bound listener has an address")
+    }
+
+    fn one_message() -> IngestorBatchRequest {
+        IngestorBatchRequest {
+            max_messages: std::num::NonZeroUsize::MIN,
+            batch_timeout: None,
         }
     }
 
@@ -336,7 +370,11 @@ mod tests {
             Err(refusal) => refusal,
         };
         let addr = format!("tcp://{taken}");
-        let plan = ZeroMqPullIngestorPlan::new(vec![entry("addr", &addr), entry("bind", "true")]);
+        let plan = ZeroMqPullIngestorPlan::new(vec![
+            entry("addr", &addr),
+            entry("bind", "true"),
+            entry("max_message_size", "1024"),
+        ]);
         let host = FakeIngestorHost::default().host();
         let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
             .await
@@ -395,7 +433,10 @@ mod tests {
     async fn a_connect_the_driver_refuses_names_the_address_and_keeps_the_cause() {
         // The driver refuses an endpoint whose port it cannot read before it dials anything.
         let addr = "tcp://127.0.0.1:not-a-port".to_string();
-        let plan = ZeroMqPullIngestorPlan::new(vec![entry("addr", &addr)]);
+        let plan = ZeroMqPullIngestorPlan::new(vec![
+            entry("addr", &addr),
+            entry("max_message_size", "1024"),
+        ]);
 
         let error = match plan.pull_socket().await {
             Ok(_) => panic!("the PULL socket connected to {addr}"),
@@ -436,6 +477,7 @@ mod tests {
         let plan = ZeroMqPullIngestorPlan::new(vec![
             entry("addr", &format!("tcp://{taken}")),
             entry("bind", "true"),
+            entry("max_message_size", "1024"),
         ]);
         let host = FakeIngestorHost::default().host();
         let mut ingestor = timeout(BIND_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
@@ -466,5 +508,64 @@ mod tests {
             .close()
             .await
             .assured("the ingestor can close its socket");
+    }
+
+    /// A peer that announces a frame larger than the client's `max_message_size` loses its
+    /// connection before anything is reserved for the frame: a terabyte announced in a nine-byte
+    /// header would abort the process if it were reserved. The ingestor keeps reading its other
+    /// peers.
+    #[nervix_primitives::test]
+    async fn a_peer_announcing_more_than_max_message_size_loses_its_connection_and_other_peers_keep_arriving()
+     {
+        const BOUND: Duration = Duration::from_secs(60);
+        let address = free_loopback_address().await;
+        let plan = ZeroMqPullIngestorPlan::new(vec![
+            entry("addr", &format!("tcp://{address}")),
+            entry("bind", "true"),
+            entry("max_message_size", "1024"),
+        ]);
+        let host = FakeIngestorHost::default().host();
+        let mut ingestor = timeout(BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+            .await
+            .assured("opening a plan completes without waiting for the socket")
+            .assured("the plan is valid");
+        timeout(BOUND, ingestor.resume(&host))
+            .await
+            .assured("a loopback bind completes")
+            .assured("the free loopback port binds");
+        let mut hostile = ScriptedPeer::connect(address).await;
+        hostile.greet().await;
+        hostile.ready("PUSH").await;
+        hostile.announce(AnnouncedFrame::Message, TERABYTE).await;
+
+        // The socket decodes a peer's frames only while the ingestor reads.
+        let cancellation = IngestorReadCancellation::new();
+        let mut read = ingestor.next_batch(&host, one_message(), &cancellation);
+        select! {
+            _ = &mut read => panic!("a read completed before any peer sent a message"),
+            closed = hostile.closed_within(BOUND) => assert!(
+                closed,
+                "the socket keeps the connection of a peer that announced a terabyte"
+            ),
+        }
+        let mut well_behaved = PushSocket::new();
+        timeout(BOUND, well_behaved.connect(&format!("tcp://{address}")))
+            .await
+            .assured("a loopback connect completes")
+            .assured("a well-behaved peer connects");
+        well_behaved
+            .send(ZmqMessage::from("kept"))
+            .await
+            .assured("a well-behaved peer sends");
+
+        let batch = timeout(BOUND, read)
+            .await
+            .assured("the well-behaved peer's message arrives")
+            .assured("the read succeeds");
+        let IngestorBatch::Messages(messages) = batch else {
+            panic!("the read returns the well-behaved peer's message");
+        };
+        let payloads: Vec<&[u8]> = messages.iter().map(IngestorMessage::payload).collect();
+        assert_eq!(payloads, vec![b"kept".as_slice()]);
     }
 }
