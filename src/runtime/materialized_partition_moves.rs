@@ -20,7 +20,8 @@
     nervix::context(
         lifecycle,
         reason = "a row moves between units once per claim, and a unit's holdings change only \
-                  when a row it holds outside its partition is forgotten, expires or is evicted"
+                  when a row it holds outside its partition is forgotten, expires or is evicted, \
+                  or when a key's first batch parks or its parked batches are released"
     )
 )]
 
@@ -300,7 +301,8 @@ impl MaterializedPartitionMoves {
     }
 
     fn publish(&self) {
-        self.holdings.publish(self.claimant.claiming());
+        self.holdings
+            .publish(self.claimant.claiming(), self.claimant.waiting());
     }
 
     fn subject(&self, holder: Unit) -> PartitionClaimSubject {
@@ -339,31 +341,28 @@ impl MaterializedPartitionMoves {
         if !self.claimant.is_parked(&concrete) && !self.transition.may_lie_elsewhere(&key) {
             return RowAdmission::Apply(batch);
         }
+        // A key's first parked batch changes the keys the unit claims and the keys that wait for
+        // it; a further batch of a key that already waits changes neither, so it publishes nothing.
+        let first_wait = !self.claimant.is_parked(&concrete);
         match self.claimant.admit(concrete.clone(), batch) {
-            ClaimAdmission::Begin(batch) => RowAdmission::Apply(batch),
+            ClaimAdmission::Begin(batch) => return RowAdmission::Apply(batch),
             ClaimAdmission::Parked {
                 start: ClaimStart::Nothing,
-            } => RowAdmission::Parked,
+            } => {}
             ClaimAdmission::Parked {
                 start: ClaimStart::Locate,
-            } => {
-                self.spawn_locate(runtime, concrete);
-                RowAdmission::Parked
-            }
+            } => self.spawn_locate(runtime, concrete),
             ClaimAdmission::Parked {
                 start: ClaimStart::CatalogRead,
-            } => {
-                self.spawn_catalog_read(runtime);
-                RowAdmission::Parked
-            }
+            } => self.spawn_catalog_read(runtime),
             ClaimAdmission::Parked {
                 start: ClaimStart::Claim { holder },
-            } => {
-                self.spawn_claim(runtime, concrete, holder);
-                self.publish();
-                RowAdmission::Parked
-            }
+            } => self.spawn_claim(runtime, concrete, holder),
         }
+        if first_wait {
+            self.publish();
+        }
+        RowAdmission::Parked
     }
 
     fn spawn_locate(&self, runtime: &Runtime, key: BranchKey) {
@@ -1078,7 +1077,17 @@ mod tests {
                 &transition().parametrizer,
                 transition().epoch,
             );
-            holdings.iter().map(|unit| unit.pending).sum()
+            let mut pending = 0_u64;
+            for unit in &holdings {
+                let unit_pending = unit
+                    .counts
+                    .pending()
+                    .assured("a test unit holds a handful of keys");
+                pending = pending
+                    .checked_add(unit_pending)
+                    .assured("a test unit holds a handful of keys");
+            }
+            pending
         }
     }
 
