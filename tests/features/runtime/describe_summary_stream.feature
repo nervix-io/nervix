@@ -23,7 +23,7 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge describe-stream-{{test_id}}.example.com;
@@ -96,7 +96,7 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       """
       CREATE SCHEMA event ( tenant STRING, sequence I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE REORDERER held
@@ -141,7 +141,7 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       """
       CREATE SCHEMA event ( seq I64 );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
       """
