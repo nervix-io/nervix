@@ -151,57 +151,6 @@ pub(in crate::runtime) struct CompiledHttpRequestFields {
     positions: BTreeMap<VmSpan, usize>,
 }
 
-/// The source records of one batch, kept while its route runs so that the request fields of each
-/// record the route keeps read, and report, the original input, and then with the requests it
-/// admitted until they complete, so that a later rejection reports it as well.
-#[derive(Clone)]
-pub(in crate::runtime) struct SourceRecords {
-    batch: Arc<RuntimeRecordBatch>,
-    metadata: RecordMetadataColumns,
-}
-
-impl SourceRecords {
-    pub(in crate::runtime) fn of(batch: &RelayRecordBatch) -> Self {
-        Self {
-            batch: batch.batch.clone(),
-            metadata: batch.metadata.clone(),
-        }
-    }
-
-    /// Row `row`, without copying its values.
-    pub(in crate::runtime) fn row(
-        &self,
-        row: usize,
-    ) -> error_stack::Result<RuntimeRow, RuntimeSchemaError> {
-        let Some(metadata) = self.metadata.row(row) else {
-            return Err(Report::new(RuntimeSchemaError::RowOutOfBounds {
-                row,
-                rows: self.metadata.len(),
-            }));
-        };
-        RuntimeRow::new(self.batch.clone(), row, metadata)
-    }
-
-    /// The logical Arrow bytes of the whole source batch, which these records keep alive however
-    /// few of its rows a caller reads.
-    pub(in crate::runtime) fn estimated_bytes(&self) -> u64 {
-        self.batch.estimated_bytes()
-    }
-
-    /// The rows `rows` names, in that order. Rows that are every row in order share this batch's
-    /// columns.
-    pub(in crate::runtime) fn selected(
-        &self,
-        rows: &[usize],
-    ) -> error_stack::Result<Arc<RuntimeRecordBatch>, RuntimeSchemaError> {
-        let row_count = self.batch.batch().num_rows();
-        if rows.len() == row_count && rows.iter().copied().eq(0..row_count) {
-            return Ok(self.batch.clone());
-        }
-        Ok(Arc::new(self.batch.take(rows)?))
-    }
-}
-
 /// Where the request fields of the rows a batch publishes read `input` from, which is also the
 /// original source record the message error of each row reads.
 #[derive(Clone)]

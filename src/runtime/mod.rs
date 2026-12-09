@@ -482,7 +482,7 @@ use domain_rebuild::branch_relays_from_plans;
 use emitter_buffer::{
     DeliveredAcknowledgements, EmitterBatchBuffer, EmitterBufferedMessages, EmitterHeldMessages,
     EmitterPublication, EmitterPublishBatch, ErrorRouteInputs, PublishReport, RouteSourceRows,
-    RowToPack,
+    RowToPack, SourceRecords,
 };
 use emitter_client::{ClientConsumerConnector, ClientPayload};
 use emitter_connectors::EmitterConnectorStarter;
@@ -550,7 +550,7 @@ use force_flush::{
 use generator::{GeneratorTask, GeneratorTaskSpec};
 use http_request_fields::{
     AcceptedHttpRequests, AdmittedHttpRequests, CompiledHttpRequestFields, HttpRequestEvaluation,
-    HttpRequestFields, HttpRequestInput, HttpRequestSchemas, SourceRecords,
+    HttpRequestFields, HttpRequestInput, HttpRequestSchemas,
 };
 use inferencer_state::ReplicatedInferencerState;
 use ingest_decoding::{
