@@ -333,8 +333,12 @@ pub(super) struct WasmLiveInstance {
 impl WasmCompiledBranchProcessor {
     /// Instantiates and initializes one branch guest of this module, hands it `saved` when the
     /// branch has saved state, and reports a failure under the lifecycle stage it happened at.
+    ///
+    /// The guest's memory is charged to `executor` for as long as the guest lives, so the
+    /// instantiation, and every later call that grows the guest, waits until there is room.
     pub(super) async fn instantiate_branch(
         &self,
+        executor: &Executor,
         module: WasmBranchModule,
         limits: nervix_models::WasmProcessorLimits,
         init: WasmBranchInit,
@@ -350,6 +354,7 @@ impl WasmCompiledBranchProcessor {
         let instantiation = self
             .compiled
             .instantiate_branch(
+                executor,
                 limits,
                 init,
                 nervix_wasm::WasmExecutionContext::new(execution_now),
@@ -870,7 +875,14 @@ pub(super) async fn ensure_wasm_processor_instance(
         let init = module.branch_init(guest_input_relay, input_schema, output_schemas);
         let saved = replicated_state.restore_guest_state();
         let instantiation = compiled_module
-            .instantiate_branch(module, limits, init, execution_now, saved.restorable())
+            .instantiate_branch(
+                branch.runtime.executor(),
+                module,
+                limits,
+                init,
+                execution_now,
+                saved.restorable(),
+            )
             .await;
         let live = match instantiation {
             Ok(live) => live,

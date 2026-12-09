@@ -1077,7 +1077,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare all three required WASM limits immediately after `FILE`, in order: `MAX FUEL
   <positive_u64> MAX MEMORY <positive_byte_size> MAX TABLE ELEMENTS <u64>`. Fuel is reset per
   logical guest operation; memory caps each branch guest's Wasmtime linear memory, and table
-  elements cap its table's slots.
+  elements cap its table's slots. Every live guest's memory and table also count against its
+  node's state-read memory, where a guest waits for room; see
+  [Guest Memory On A Node](../../../docs/src/wasm-processor-guests.md#guest-memory-on-a-node).
   If you are checking a guest module for upload, use the required exports listed in
   [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#contract-summary).
 - Write the optional `ON REJECTED STATE PRESERVE|RESET` between the last `TO` clause and

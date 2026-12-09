@@ -1539,6 +1539,17 @@ test-wasm-state-reset *args: build-web-console wasm-processor-guests download-on
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/wasm_state_reset.feature "$@"
 
+# Hold every node's state-read memory full while WASM guests run on in-process one- and three-node
+# clusters: a new branch's guest waits for room and holds its input back while a running branch
+# keeps going, then continues and loses nothing once the memory is released.
+[positional-arguments]
+test-wasm-guest-memory *args: build-web-console wasm-processor-guests download-onnxruntime
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input tests/features/runtime/wasm_guest_memory.feature "$@"
+
 # Verify every processor/emitter acknowledgement clause through public CREATE and SHOW CREATE.
 [positional-arguments]
 test-acknowledgement-clauses *args: generate-test-onnx download-onnxruntime build-web-console wasm-processor-guests build-test-cli

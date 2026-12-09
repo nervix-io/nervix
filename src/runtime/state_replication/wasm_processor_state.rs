@@ -233,7 +233,7 @@ impl Runtime {
             };
             let saved = RestorableGuestState::of_snapshot(snapshot);
             compiled
-                .instantiate_branch(module, *limits, init, execution_now, saved)
+                .instantiate_branch(self.executor(), module, *limits, init, execution_now, saved)
                 .await
                 .change_context_lazy(restore)?;
         }
