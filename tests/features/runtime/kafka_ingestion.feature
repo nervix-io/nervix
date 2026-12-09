@@ -864,6 +864,80 @@ Feature: Kafka ingestion
       | 3            | 0             |
       | 3            | 1             |
 
+  # A header name is length-prefixed in a Kafka record, so it may hold a zero byte, and Kafka does
+  # not check that it is UTF-8. The names are written in hexadecimal: 74656e616e74006964 is
+  # tenant, a zero byte, then id; 74656e616e74 is tenant; 00726f757465 is a zero byte, then route;
+  # ff726f757465 is a byte that is not UTF-8, then route; 726f757465 is route.
+  Scenario Outline: Kafka reads a header name whole, zero bytes included, and skips a name that is not UTF-8
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "named_headers_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA tenant_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA tenant_event_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC tenant_event_codec
+        FROM WIRE SCHEMA tenant_event_wire
+        TO SCHEMA tenant_event;
+      CREATE SCHEMA named_header_event (
+        user_id I64,
+        first_tenant_id STRING OPTIONAL,
+        last_tenant_id STRING OPTIONAL,
+        tenant_ids I64,
+        tenant STRING OPTIONAL,
+        tenants I64,
+        zero_route STRING OPTIONAL,
+        route STRING OPTIONAL,
+        routes I64
+      );
+      CREATE RELAY named_header_events SCHEMA named_header_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR named_header_ingestor
+        FROM kafka_main TOPIC 'named_headers_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_named_headers_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING tenant_event_codec
+        TO named_header_events
+        INHERIT ALL
+        SET first_tenant_id = first(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            last_tenant_id = last(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            tenant_ids = count(read_headers(bytes_to_utf8(hex_decode('74656e616e74006964')))),
+            tenant = read_header('tenant'),
+            tenants = count(read_headers('tenant')),
+            zero_route = read_header(bytes_to_utf8(hex_decode('00726f757465'))),
+            route = read_header('route'),
+            routes = count(read_headers('route'))
+        UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION named_header_events_subscription TO named_header_events;
+      START;
+      """
+    And Kafka message with hex-named headers "74656e616e74006964=orders,74656e616e74=acme,74656e616e74006964=invoices,00726f757465=lead,ff726f757465=hidden,726f757465=primary" is published to topic "named_headers_{{test_id}}" partition 0
+      """
+      {"user_id":21}
+      """
+    And Kafka message with hex-named headers "" is published to topic "named_headers_{{test_id}}" partition 0
+      """
+      {"user_id":22}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "user_id":21 | "first_tenant_id":"orders" | "last_tenant_id":"invoices" | "tenant_ids":2 | "tenant":"acme" | "tenants":1 | "zero_route":"lead" | "route":"primary" | "routes":1
+      "user_id":22 | "tenant_ids":0 | "tenants":0 | "routes":0
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka ACK PARALLEL blocks downstream publish after immediate NoAck
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

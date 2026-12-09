@@ -1324,13 +1324,12 @@ retry carries only the documents it left unresolved. That includes a write whose
 deployment could not satisfy. The documents the server applied stay applied and are delivered, as
 [MongoDB](#mongodb) describes.
 
-Each emitter writes a `BYTES` value in its native binary form: the octets themselves in a ClickHouse
-`String`, the `bytea` hex format Postgres reads back as the same octets, the octets bound to a MySQL
-binary or blob column, and generic BSON binary data in MongoDB. An `ARRAY` or `VEC` value is a JSON
-array in ClickHouse's `JSONEachRow` and in the JSON text Postgres and MySQL bind for it, and a BSON
-array in MongoDB. A `BYTES` element of a ClickHouse array keeps its own octets, as a `BYTES` value
-outside an array does. Inside the JSON text Postgres and MySQL bind, a `BYTES` element is the padded
-base64 text every Nervix JSON value carries octets as.
+Each emitter writes a `BYTES` value in its native binary form. ClickHouse sends the octets in a
+`String`, Postgres binds a `bytea` parameter, MySQL binds the octets to a binary or blob column,
+and MongoDB sends generic BSON binary data. An `ARRAY` or `VEC` value is a native array in
+[Postgres](#postgres), a JSON array in ClickHouse's `JSONEachRow` and in the JSON text MySQL binds,
+and a BSON array in MongoDB. A `BYTES` element keeps its original octets in a ClickHouse array or
+a PostgreSQL `bytea[]`. Inside the JSON text MySQL binds, a `BYTES` element is padded base64 text.
 
 ## Dropping emitters
 
@@ -4056,16 +4055,18 @@ unnest(...)`. The [batching clause](#batching) is required: each insert carries 
 [Database writes](#database-writes) describes. The insert result acknowledges those records. An
 insert names only the mapped columns, so every other column of the row takes its table default.
 
-Before it first writes, the emitter reads its table: whether it exists and the declared type of every
-mapped column. A missing table or mapped column shows the emitter as misconfigured, naming it, such
-as `misconfigured: column 'events.action' does not exist`, and the emitter, which creates nothing,
-checks again at its `RETRY POLICY` maximum delay until the table and the column exist. It keeps the
-types it read. Every insert binds the types it casts to and reads the columns' types again within
-the same statement, storing its rows only while they still match, so a write is one statement and
-a column whose type an operator changes is written with its new type from the next insert on. An
-insert that finds a type changed stores nothing, and the emitter writes its rows again at once with
-the types the insert's answer named. An answer that the table, a mapped column or a type an insert
-names is gone makes the emitter read its table again before it writes more.
+When it opens, the emitter checks that the table and every mapped column exist and reads each
+mapped column's declared type. A missing table or column appears in `DESCRIBE EMITTER` as
+misconfigured with its name, for example `misconfigured: column 'events.action' does not exist`.
+Create the table and columns in Postgres. The emitter checks again at its `RETRY POLICY` maximum
+delay until they exist.
+
+The emitter keeps the types it read. Each insert checks those types within its own statement and
+writes its rows only if they still match. If the check finds a type has changed, the statement
+stores no rows. The emitter tries those rows again immediately using the types the statement
+returned. If PostgreSQL reports that the schema, table, a mapped column or a type named by the
+insert is gone, or reports a datatype mismatch (`42804`), the emitter verifies the table again
+before writing more.
 
 An insert is one statement, so an insert Postgres refuses stores none of its rows. When Postgres
 refuses one for its rows, the emitter writes them again one at a time on the same connection: each
@@ -4101,8 +4102,10 @@ Give every `ARRAY` or `VEC` mapping a PostgreSQL array column. For example, a `V
 to `bytea[]` and each element preserves its original octets. A nested list can have up to six
 dimensions. Its sublists must have equal lengths at each level. A null list, an empty outer list
 and a null scalar element each keep their own meaning. Null or empty *inner* lists cannot be
-represented, so they reject their rows. A list mapped to a JSON or text column also rejects its
-row and names that column. The same integer and timestamp limits apply to values at every depth.
+represented. An unrepresentable value follows the error arms for its row, with the mapped column
+named, and other rows can still be written. Mapping a list to a JSON or text column rejects the
+rows using that mapping and names the column. The same integer and timestamp limits apply at
+every depth.
 
 The insert casts its bound values using the column types reported by PostgreSQL. The database then
 applies the column's constraints and modifiers. For example, `varchar(n)` can reject longer text
@@ -4166,10 +4169,12 @@ because the clause writes no `WHERE`. Postgres refuses a `DO UPDATE` insert that
 conflict key twice, so such an insert is written again one record at a time, and the later record
 updates the earlier one.
 
-Postgres answers a refused statement with a SQLSTATE, and the emitter's declared SQLSTATE table,
-its External outcomes below, says what each one means. The emitter treats an insert as refused for
-its rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data exception, such as a
-value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
+PostgreSQL reports a refused statement with a five-character code called a SQLSTATE. Its first two
+characters give the error class. The
+[generated capability table](connector-capabilities.md#postgres-table-emit) lists the declared
+codes and classes under **External outcomes**. The emitter treats an insert as refused for its
+rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data exception, such as
+a value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
 `CHECK`, unique or foreign-key violation), and writes its rows again one at a time. A row Postgres
 still refuses on its own follows the error arms, named by its SQLSTATE only, such as
 `Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
