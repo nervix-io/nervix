@@ -234,13 +234,22 @@ pub(super) fn identity_decoded_bound(
     length.checked_mul(expansion.decoded).ok_or_else(too_large)
 }
 
-/// What decoding an identity section of `length` bytes takes on the bulk class while it decodes:
-/// the aligned copy of the section rkyv reads from, and the remote identities it decodes into.
+/// What decoding an identity section of `length` bytes takes on the bulk class: the aligned copy
+/// of the section rkyv reads from, and the remote identities it decodes into.
 pub(super) fn identity_decode_scratch(
     length: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
     identity_decoded_bound(length)?
         .checked_add(length)
+        .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
+}
+
+/// What opening an identity section takes while its decoded remote identities become branch keys:
+/// decode scratch plus one scalar text writer. Only one key converts at a time, and its canonical
+/// text is written into its final buffer, so this bound does not grow with the number of fields.
+pub(super) fn identity_open_scratch(length: u64) -> Result<u64, Report<MaterializedSnapshotError>> {
+    identity_decode_scratch(length)?
+        .checked_add(super::super::branch_key::KEY_CONVERSION_TRANSIENT_BYTES)
         .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
 }
 
@@ -516,7 +525,7 @@ impl MaterializedRecordLayout {
 /// section's decoding draws while it decodes, and what the opened rows keep of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct GroupOpening {
-    /// The aligned copy and the remote identities the identity section decodes into.
+    /// The aligned copy and remote identities, plus one key's temporary scalar text.
     pub(super) identity_scratch: u64,
     /// What the column section's decoding borrows beside what its batch keeps.
     pub(super) column_scratch: u64,
@@ -535,7 +544,7 @@ impl GroupOpening {
         let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
         let decoding = column_decoding(schema, columns)?;
         Ok(Self {
-            identity_scratch: identity_decode_scratch(identities)?,
+            identity_scratch: identity_open_scratch(identities)?,
             column_scratch: decoding.scratch,
             kept: identity_kept_bound(identities)?
                 .checked_add(decoding.kept)

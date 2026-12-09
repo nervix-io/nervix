@@ -4,17 +4,19 @@ use nervix_models::{
     SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
+use serde::{
+    Serialize, Serializer,
+    ser::{SerializeMap as _, SerializeSeq as _},
+};
 
 use super::*;
 use crate::{
     runtime_schema::{
-        JSON_ESCAPED_BYTE_MAX, RemoteFootprint, RuntimeValueTypeError, alignment_padding,
-        grown_text_capacity, inline_conversion_bound, json_string_length,
+        JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
+        RemoteFootprint, RuntimeValueTypeError, alignment_padding, grown_text_capacity,
+        inline_conversion_bound, json_string_length,
     },
-    std_collection_memory::{
-        btree_entry_share, btree_map_bytes, hash_set_bytes, hash_table_buckets,
-        shared_allocation_bytes,
-    },
+    std_collection_memory::{btree_entry_share, btree_map_bytes, shared_allocation_bytes},
 };
 
 /// A branch key: its typed fields, the canonical text they render to, and the fingerprint
@@ -33,8 +35,8 @@ struct InheritedBranchKeyInner {
     origin: InheritedPartitionOrigin,
 }
 
-/// What converting one remote key into a branch key takes at most: what the key keeps, and what
-/// the conversion holds beside it until the key is built.
+/// What converting one remote key into a branch key takes at most: what the key keeps, and the
+/// largest scalar writer's temporary text while it renders the canonical key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct KeyConversion {
     pub(crate) kept: u64,
@@ -47,19 +49,106 @@ fn field_name_bytes(length: usize) -> Option<u64> {
     u64::try_from(shared_allocation_bytes::<String>()?.checked_add(length)?).ok()
 }
 
-/// What the JSON object a key of `fields` fields renders its canonical text through holds at most:
-/// serde_json's ordered map, whose entries and the table that indexes them each hold their previous
-/// allocation beside the new one while they grow to the table's buckets; or, in a build without
-/// that order, its B-tree of the fields. Nothing when that does not fit a `u64`.
-fn json_object_bytes(fields: usize) -> Option<u64> {
-    type Entry = (usize, String, serde_json::Value);
-    let entries = hash_table_buckets(fields)?.checked_mul(std::mem::size_of::<Entry>())?;
-    let ordered = u64::try_from(entries)
-        .ok()?
-        .checked_add(hash_set_bytes::<usize>(fields)?)?
-        .checked_mul(2)?;
-    let sorted = btree_map_bytes::<String, serde_json::Value>(fields)?;
-    Some(ordered.max(sorted))
+/// The largest temporary scalar text while a key is rendered directly to its final buffer. A
+/// datetime's RFC 3339 writer can hold its 32-byte first buffer beside its 64-byte grown buffer;
+/// a duration's at most 39-byte literal grows from 32 to 64 bytes at most. Strings and lists are
+/// borrowed and written without a second representation.
+pub(in crate::runtime) const KEY_CONVERSION_TRANSIENT_BYTES: u64 =
+    REMOTE_DATETIME_WRITER_CAPACITY + REMOTE_DATETIME_TEXT_CAPACITY;
+
+/// Counts canonical JSON bytes without holding a copy of the text.
+#[derive(Default)]
+struct JsonLength(usize);
+
+impl std::io::Write for JsonLength {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| std::io::Error::other("branch key JSON length overflow"))?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Streams the same sorted JSON object that `serde_json::Map` builds from the key's ordered fields,
+/// without allocating a map or copies of all its field names and values.
+struct CanonicalKeyJson<'a>(&'a BTreeMap<FieldName, RuntimeValue>);
+
+impl Serialize for CanonicalKeyJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut object = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, value) in self.0 {
+            object.serialize_entry(name.as_str(), &CanonicalValueJson(value))?;
+        }
+        object.end()
+    }
+}
+
+/// Serializes the untagged JSON value of a key field without building `serde_json::Value` or a
+/// second list. `RuntimeValue`'s general Serialize form is tagged, so it cannot be used here.
+struct CanonicalValueJson<'a>(&'a RuntimeValue);
+
+impl Serialize for CanonicalValueJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            RuntimeValue::U8(value) => value.serialize(serializer),
+            RuntimeValue::I8(value) => value.serialize(serializer),
+            RuntimeValue::U16(value) => value.serialize(serializer),
+            RuntimeValue::I16(value) => value.serialize(serializer),
+            RuntimeValue::U32(value) => value.serialize(serializer),
+            RuntimeValue::I32(value) => value.serialize(serializer),
+            RuntimeValue::U64(value) => value.serialize(serializer),
+            RuntimeValue::I64(value) => value.serialize(serializer),
+            RuntimeValue::Bool(value) => value.serialize(serializer),
+            RuntimeValue::String(value) => value.serialize(serializer),
+            RuntimeValue::Datetime(value) => serializer.serialize_str(&value.to_rfc3339()),
+            RuntimeValue::Duration(value) => serializer.serialize_str(&value.to_string()),
+            RuntimeValue::F32(value) => {
+                serialize_canonical_float(f64::from(value.into_inner()), serializer)
+            }
+            RuntimeValue::F64(value) => serialize_canonical_float(value.into_inner(), serializer),
+            RuntimeValue::Array(values) | RuntimeValue::Vec(values) => {
+                let mut list = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    list.serialize_element(&CanonicalValueJson(value))?;
+                }
+                list.end()
+            }
+        }
+    }
+}
+
+fn serialize_canonical_float<S: Serializer>(value: f64, serializer: S) -> Result<S::Ok, S::Error> {
+    if let Some(number) = serde_json::Number::from_f64(value) {
+        number.serialize(serializer)
+    } else {
+        let word = if value.is_nan() {
+            "NaN"
+        } else if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        };
+        serializer.serialize_str(word)
+    }
+}
+
+fn canonical_key_json(
+    fields: &BTreeMap<FieldName, RuntimeValue>,
+) -> error_stack::Result<String, BranchKeyError> {
+    let json = CanonicalKeyJson(fields);
+    let mut length = JsonLength::default();
+    serde_json::to_writer(&mut length, &json)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))?;
+    let mut bytes = Vec::with_capacity(length.0);
+    serde_json::to_writer(&mut bytes, &json)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))?;
+    String::from_utf8(bytes)
+        .map_err(|error| Report::new(BranchKeyError::CanonicalText).attach_printable(error))
 }
 
 /// What a branch key converted from its remote form keeps at most for each part of that form, by
@@ -113,6 +202,8 @@ pub(crate) enum BranchKeyError {
     RemoteFieldValue { field: FieldName },
     #[error("branch key field '{field}' holds a non-finite float")]
     NonFiniteFloat { field: FieldName },
+    #[error("branch key canonical text cannot be written")]
+    CanonicalText,
 }
 
 /// Why a branch key is not a key of a declared branch schema. No variant carries a field
@@ -314,11 +405,7 @@ impl BranchKey {
                 }));
             }
         }
-        let mut object = serde_json::Map::new();
-        for (field, value) in &fields {
-            object.insert(field.as_str().to_string(), value.to_json_value());
-        }
-        let json = serde_json::Value::Object(object).to_string();
+        let json = canonical_key_json(&fields)?;
         let fingerprint = BranchKeyFingerprint::of_canonical_text(&json);
         let key = BranchKeyInner {
             fields,
@@ -495,10 +582,9 @@ impl BranchKey {
     /// What converting `remote` into a branch key ([`Self::from_remote_key`]) takes at most, from
     /// the remote key itself: what the key keeps, by the representation [`Self::retained_bytes`]
     /// measures, with its canonical text's capacity bounded by the length of the text it renders
-    /// to; and what the conversion holds beside that while it renders the text and lets go once the
-    /// key is built: the JSON object of the key's fields, the copies of their names and values it
-    /// holds, and the text's previous buffer while it grows. The unparametrized record's key takes
-    /// nothing. Nothing when that does not fit a `u64`.
+    /// to; and the most one scalar writer holds while the text is written directly into its
+    /// exactly sized buffer. The unparametrized record's key takes nothing. Nothing when that does
+    /// not fit a `u64`.
     pub(crate) fn conversion_bound(remote: &RemoteBranchKey) -> Option<KeyConversion> {
         let Some(fields) = remote.fields() else {
             return Some(KeyConversion::default());
@@ -519,7 +605,6 @@ impl BranchKey {
             fields.len().saturating_sub(1)
         );
         let mut text = u64::try_from(separators.checked_add(2)?).ok()?;
-        let mut copies = 0_u64;
         for field in fields {
             let value = RuntimeValue::conversion_from_remote(&field.value)?;
             kept = kept
@@ -530,15 +615,12 @@ impl BranchKey {
                 .checked_add(json_string_length(&field.name)?)?
                 .checked_add(1)?
                 .checked_add(value.json_text)?;
-            copies = copies
-                .checked_add(field.name.len().arch_into())?
-                .checked_add(value.json_heap)?;
         }
         kept = kept.checked_add(grown_text_capacity(text)?)?;
-        let transient = json_object_bytes(fields.len())?
-            .checked_add(copies)?
-            .checked_add(text)?;
-        Some(KeyConversion { kept, transient })
+        Some(KeyConversion {
+            kept,
+            transient: KEY_CONVERSION_TRANSIENT_BYTES,
+        })
     }
 
     #[inline]
@@ -916,6 +998,54 @@ mod tests {
             .assured("a present remote key decodes to a present branch key");
 
         assert_eq!(key.as_str(), r#"{"tenant":"acme"}"#);
+    }
+
+    #[test]
+    fn direct_canonical_writer_keeps_the_persisted_json_bytes() {
+        use meticulous::ResultExt as _;
+
+        let fields = [
+            ("z_text", RuntimeValue::String("\u{1}\"\\é".repeat(32))),
+            (
+                "b_list",
+                RuntimeValue::Vec(vec![
+                    RuntimeValue::String("north".to_string()),
+                    RuntimeValue::Array(vec![RuntimeValue::Bool(false), RuntimeValue::I64(-7)]),
+                ]),
+            ),
+            (
+                "c_datetime",
+                RuntimeValue::Datetime(
+                    chrono::DateTime::parse_from_rfc3339("2026-12-09T12:34:56.123456789+05:30")
+                        .assured("the datetime parses"),
+                ),
+            ),
+            (
+                "d_duration",
+                RuntimeValue::Duration(nervix_models::DurationValue::from_nanoseconds(i64::MIN)),
+            ),
+            (
+                "e_f32",
+                RuntimeValue::F32(ordered_float::OrderedFloat(-0.0)),
+            ),
+            (
+                "f_f64",
+                RuntimeValue::F64(ordered_float::OrderedFloat(-1.0e-300)),
+            ),
+        ];
+        let key = BranchKey::from_fields(fields.into_iter().map(|(name, value)| {
+            (
+                FieldName::parse(name).assured("a test field name is valid"),
+                value,
+            )
+        }))
+        .assured("the test fields make a key");
+
+        let mut legacy = serde_json::Map::new();
+        for (name, value) in &key.inner().fields {
+            legacy.insert(name.as_str().to_string(), value.to_json_value());
+        }
+        assert_eq!(key.as_str(), serde_json::Value::Object(legacy).to_string());
     }
 
     #[test]
