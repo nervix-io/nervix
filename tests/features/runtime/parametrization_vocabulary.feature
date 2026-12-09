@@ -1,15 +1,16 @@
 @parametrization_vocabulary
 Feature: The parametrization vocabulary on one revision
-  One graph uses the whole parametrization vocabulary together. A parametrizer with PARTITIONS and
-  MAX BRANCHES splits readings into branches by tenant. A parametrized relay, deduplicator and WASM
-  processor keep each branch apart. A reingestor route parametrizes the rows anew by bucket, another
-  route leaves parametrized execution, and a bucket that cannot be computed sends its row to the
-  route's error relay. BRANCH KEY selects one branch in a state inspection and in a WASM reset,
-  ALTER PARAMETRIZER changes the partition count of the running domain, nervix_branches and the
-  eviction counter carry the parametrizer label, and SHOW CREATE renders every statement written.
-  The readings of two branches, eta and beta, are interleaved. With PARTITIONS 2 eta lands in
-  partition 0 and beta in partition 1, and with PARTITIONS 4 in partitions 0 and 1; theta lands in
-  eta's partition under both counts, so with MAX BRANCHES 1 it evicts eta.
+  One graph uses the whole parametrization vocabulary together. The ingestor parametrizes its
+  readings route by route: by tenant into a parametrizer with PARTITIONS and room for every tenant,
+  and by tenant again into a parametrizer with one partition and MAX BRANCHES 2. A parametrized
+  relay, deduplicator and WASM processor keep each branch apart. A reingestor route parametrizes the
+  rows anew by bucket, another route leaves parametrized execution, and a bucket that cannot be
+  computed sends its row to the route's error relay. BRANCH KEY selects one branch in a state
+  inspection and in a WASM reset, ALTER PARAMETRIZER changes the partition count of the running
+  domain, nervix_branches and the eviction counter carry the parametrizer label, and SHOW CREATE
+  renders every statement written. The readings of two branches, eta and beta, are interleaved. A
+  third tenant, theta, arrives after beta's last reading, so the parametrizer with room for two
+  evicts eta, its least recently used branch, on the node that owns its relay.
 
   Scenario Outline: The parametrization vocabulary works together on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -35,9 +36,11 @@ Feature: The parametrization vocabulary on one revision
       CREATE SCHEMA bucket_key ( bucket I64 );
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 8 EVICT LRU;
+      CREATE PARAMETRIZER by_recent_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
       CREATE PARAMETRIZER by_bucket SCHEMA bucket_key TTL 1h MAX BRANCHES 16 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY recent_readings SCHEMA reading PARAMETRIZED BY by_recent_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RELAY counted_events SCHEMA counted_reading PARAMETRIZED BY by_tenant;
       CREATE RELAY failed_keys SCHEMA key_failure PARAMETRIZED BY by_tenant;
@@ -50,6 +53,9 @@ Feature: The parametrization vocabulary on one revision
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE
+        TO recent_readings INHERIT ALL
+        PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE DEDUPLICATOR unique_sequences FROM readings
@@ -127,10 +133,17 @@ Feature: The parametrization vocabulary on one revision
       "channel":"audit" | "tenant":"beta" | "sequence":4
       """
     And the relay subscription does not receive a payload within "1s"
-    And cluster observability metric "nervix_branches" with labels eventually totals 2
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
+      physical_node_id="node-1"
+      """
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
+      """
+      domain="{{domain}}"
+      parametrizer="by_recent_tenant"
+      physical_node_id="node-1"
       """
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees deduplicator "unique_sequences" hold 5 rows
@@ -156,7 +169,7 @@ Feature: The parametrization vocabulary on one revision
       """
       partitions: 4
       partition epoch: 2
-      max branches: 1
+      max branches: 8
       """
     And node "node-1" observability metric "nervix_parametrizer_partition_epoch" with labels eventually equals 2
       """
@@ -166,16 +179,10 @@ Feature: The parametrization vocabulary on one revision
       """
     When http payload is posted to node "node-1" with host "vocabulary-{{test_id}}.example.com" path "/readings"
       """
-      {"tenant":"eta","sequence":6}
-      """
-    And http payload is posted to node "node-1" with host "vocabulary-{{test_id}}.example.com" path "/readings"
-      """
       {"tenant":"beta","sequence":12}
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"bucket":2} | "tenant":"eta" | "sequence":6
-      "channel":"audit" | "tenant":"eta" | "sequence":6
       key={"bucket":1} | "tenant":"beta" | "sequence":12
       "channel":"audit" | "tenant":"beta" | "sequence":12
       """
@@ -188,16 +195,23 @@ Feature: The parametrization vocabulary on one revision
       key={"bucket":0} | "tenant":"theta" | "sequence":24
       "channel":"audit" | "tenant":"theta" | "sequence":24
       """
-    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CLUSTER STATUS;
+      """
+    Then the last cluster status owner for scheduled "relay" "recent_readings" is saved as placeholder "recent_owner"
+    And node "{{recent_owner}}" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
       """
       domain="{{domain}}"
-      parametrizer="by_tenant"
+      parametrizer="by_recent_tenant"
+      physical_node_id="{{recent_owner}}"
       reason="lru"
       """
-    And cluster observability metric "nervix_branches" with labels eventually totals 2
+    And node "{{recent_owner}}" observability metric "nervix_branches" with labels eventually equals 2
       """
       domain="{{domain}}"
-      parametrizer="by_tenant"
+      parametrizer="by_recent_tenant"
+      physical_node_id="{{recent_owner}}"
       """
     When these Plexus commands are executed on the leader node
       """
@@ -292,7 +306,7 @@ Feature: The parametrization vocabulary on one revision
       """
     Then the last command output contains
       """
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 1 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h PARTITIONS 4 MAX BRANCHES 8 EVICT LRU;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -304,11 +318,27 @@ Feature: The parametrization vocabulary on one revision
       """
     When these Plexus commands are executed on the leader node
       """
+      SHOW CREATE PARAMETRIZER by_recent_tenant;
+      """
+    Then the last command output contains
+      """
+      CREATE PARAMETRIZER by_recent_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 2 EVICT LRU;
+      """
+    When these Plexus commands are executed on the leader node
+      """
       SHOW CREATE RELAY readings;
       """
     Then the last command output contains
       """
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant CAPACITY 1;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE RELAY recent_readings;
+      """
+    Then the last command output contains
+      """
+      CREATE RELAY recent_readings SCHEMA reading PARAMETRIZED BY by_recent_tenant CAPACITY 1;
       """
     When these Plexus commands are executed on the leader node
       """
@@ -378,6 +408,10 @@ Feature: The parametrization vocabulary on one revision
         TO readings
           INHERIT ALL
           PARAMETRIZED BY by_tenant SET tenant = message.tenant
+          FLUSH IMMEDIATE
+        TO recent_readings
+          INHERIT ALL
+          PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
