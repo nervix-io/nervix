@@ -329,13 +329,22 @@ fn a_declared_boolean_is_checked_without_exposing_its_value() {
         .assured("ZeroMQ declares a configured client")
         .config;
     let address = entry("addr", "tcp://127.0.0.1:5555");
+    let max_message_size = entry("max_message_size", "16777216");
     for value in ["true", "false", "TRUE", "FALSE"] {
         schema
-            .validate(&[address.clone(), entry("bind", value)])
+            .validate(&[
+                address.clone(),
+                max_message_size.clone(),
+                entry("bind", value),
+            ])
             .assured("the declared boolean accepts the connector's boolean spellings");
     }
     let report = schema
-        .validate(&[address, entry("bind", "private-invalid-value")])
+        .validate(&[
+            address,
+            max_message_size,
+            entry("bind", "private-invalid-value"),
+        ])
         .expect_err("an arbitrary string is not a boolean");
     assert!(matches!(
         report.current_context(),
