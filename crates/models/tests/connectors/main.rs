@@ -884,7 +884,6 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             modes: &["ClientAck"],
         },
         EmitterEntityKind::Http(HttpEmitterEntity::Request) => EmitterDeclaration {
-            headers: Some(HeaderModel::lowercase(HeaderLayout::SortedByName)),
             body: EmitterBodyForm::CodecOrWithoutBody,
             ..request(EmitterBatchLegality::Unavailable {
                 reason: BatchUnavailability::OneRequestPerRecord,

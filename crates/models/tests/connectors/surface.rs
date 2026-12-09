@@ -263,9 +263,10 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
             options: &[],
             envelope: &[],
         },
-        EmitterEntityKind::Http(HttpEmitterEntity::Request) => {
-            unlocated(ConnectorKind::Http, &[("METHOD", true), ("PATH", true)])
-        }
+        EmitterEntityKind::Http(HttpEmitterEntity::Request) => unlocated(
+            ConnectorKind::Http,
+            &[("METHOD", true), ("PATH", true), ("HEADERS", false)],
+        ),
         EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => EmitterSurface {
             envelope: &[
                 EnvelopeClauseKind::Key,
@@ -763,6 +764,7 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "GIVE UP AFTER",
             "METHOD",
             "PATH",
+            "HEADERS",
             "error.external_code",
             "STALLED PEER timeout_ms"
         ]
