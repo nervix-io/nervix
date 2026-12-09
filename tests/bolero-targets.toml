@@ -86,6 +86,96 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces/corpus"
+domain_version = 1
+features = []
+id = "crypto-aes256-gcm"
+invariant = "AES-256-GCM opens exactly each bounded generated plaintext its sealer sealed under its own nonce and associated data, no sealer repeats a nonce, and any flipped sealed bit or changed associated data is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_gcm_opens_exactly_what_it_sealed_under_distinct_nonces"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_key_wrap_restores_the_complete_key_and_refuses_any_altered_bit/corpus"
+domain_version = 1
+features = []
+id = "crypto-aes256-key-wrap"
+invariant = "SP 800-38F AES-256 KW restores the complete 32-byte data key under its own key-encryption key, and any flipped bit of the 40-byte wrapped value is refused."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_key_wrap_restores_the_complete_key_and_refuses_any_altered_bit"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/crypto/src/__fuzz__/symmetric_tests__bolero_kbkdf_and_hmac_are_deterministic_and_bind_their_input/corpus"
+domain_version = 1
+features = []
+id = "crypto-kbkdf-hmac"
+invariant = "SP 800-108 counter-mode HMAC-SHA-256 derivation is deterministic, refuses an empty secret and derives equal keys exactly for equal fixed input; full-width HMAC-SHA-256 tags verify exactly the message they were computed over."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-crypto"
+random_iterations = 128
+source = "crates/crypto/src/symmetric_tests.rs"
+test = "symmetric_tests::bolero_kbkdf_and_hmac_are_deterministic_and_bind_their_input"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_selector_encoding_is_lossless_and_canonical/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-selector-encoding"
+invariant = "Every bounded generated valid selector's canonical encoding returns every component with its exact type and stays within the selector bound, and two selectors share an encoding exactly when they are equal."
+manifest = "Cargo.toml"
+max_input_bytes = 4096
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_selector_encoding_is_lossless_and_canonical"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_document_limits_refuse_exactly_beyond_their_bounds/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-document-limits"
+invariant = "A generated key document is refused as too large exactly when it exceeds the byte limit, otherwise as naming too many secrets exactly when its generations and metadata secret exceed the entry limit, and is otherwise accepted with every key."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_document_limits_refuse_exactly_beyond_their_bounds"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/storage-keys/src/__fuzz__/property_tests__bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class/corpus"
+domain_version = 1
+features = []
+id = "storage-keys-replacement-classes"
+invariant = "A replacement is refused whole exactly when it changes a held generation's bytes; otherwise each generation holds its read bytes, keeps its held bytes on invalid material, and is unavailable with the exact class of a missing, denied or never-valid secret."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-storage-keys"
+random_iterations = 256
+source = "crates/storage-keys/src/property_tests.rs"
+test = "property_tests::bolero_replacement_keeps_drops_or_refuses_each_generation_by_its_class"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "tools/nervix-lint/ratchet/src/__fuzz__/representations__bolero_lease_round_trip/corpus"
 domain_version = 1
 features = []

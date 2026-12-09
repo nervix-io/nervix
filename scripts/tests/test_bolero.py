@@ -284,6 +284,12 @@ class InventoryTests(unittest.TestCase):
             "typed-report", "typed-source-contract", "typed-site-union", "typed-source-syntax",
             "typed-non-aws-lc-crypto",
             "crypto-sha2-digests",
+            "crypto-aes256-gcm",
+            "crypto-aes256-key-wrap",
+            "crypto-kbkdf-hmac",
+            "storage-keys-selector-encoding",
+            "storage-keys-document-limits",
+            "storage-keys-replacement-classes",
             "nats-user-authentication",
             "nats-authentication-malformed",
             "nats-subject-grammar",
@@ -644,6 +650,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-licensing-protocol",
             "nervix-crypto",
             "nervix-crypto-policy",
+            "nervix-storage-keys",
         })
         for target in inventory.targets:
             self.assertTrue(target.source.is_file())
