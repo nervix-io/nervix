@@ -91,8 +91,9 @@ separate Python interpreters, so each supervisor retains ownership of its own ch
 `coverage-model-runner` appends both executions into one branch coverage file before exporting it.
 
 Only reports the artifact actually exports are inputs; running a focused coverage recipe does not
-register it in CI by itself. Focused Backup, Visual Create, client and runtime recipes export local
-ordinary reports for `coverage-patch`, using the same normalization as the workspace merge.
+register it in CI by itself. Focused Backup, Visual Create, client, runtime and listener recipes
+export local ordinary reports for `coverage-patch`, using the same normalization as the workspace
+merge.
 `just coverage-cli-process` includes transaction outcomes, clock restoration past the retry
 deadline, interrupted-clock cancellation, subscription endings and REPL reconnect output. Its
 public scenarios run the instrumented CLI and keep their one- and three-node topologies.

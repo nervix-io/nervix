@@ -1948,6 +1948,11 @@ ingestor starts. Until it exists, `DESCRIBE INGESTOR` reports
 topic becomes available. A refused login, denied access to the topic or
 consumer group, or an unknown partition also appears under `misconfigured`. Use
 [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to correct the client's credentials.
+A client that signs in with an OIDC token (`sasl.mechanism = 'OAUTHBEARER'` with
+`sasl.oauthbearer.method = 'oidc'`) treats a token request that its token endpoint refuses, or that
+fails before an answer, as a refused login, even when the refusal gives no reason. librdkafka asks
+for a token again ten seconds later, so the client also signs in by itself once the endpoint admits
+it.
 The [Kafka ingestor capability reference](connector-capabilities.md#kafka-topic-ingest) lists the
 exact driver codes for these setup problems.
 
@@ -3837,7 +3842,9 @@ Both endpoints use the node's [Listener Bounds](node-settings.md#listener-bounds
 admission, HTTP parsing, and TLS. The tables below give each endpoint's input bounds. If a
 WebSocket frame or assembled message is too large, or the socket runs out of idle time while
 waiting for input, Nervix ends that session without sending a WebSocket Close frame. Other
-sessions keep running.
+sessions keep running. An HTTP request never runs out of idle time while its endpoint prepares
+the answer, from its complete body until the graph's outcome or the end of a pause: its client is
+waiting for Nervix, and that wait ends only as the table's network waits declare.
 
 #### HTTP ENDPOINT
 

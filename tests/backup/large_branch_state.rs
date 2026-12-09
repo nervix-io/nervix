@@ -223,6 +223,7 @@ async fn post_acknowledged_payment(world: &ScenarioWorld, node: &str, host: &str
     let deadline = Instant::now() + PAYMENT_ACKNOWLEDGEMENT_WAIT;
     loop {
         nervix_primitives::task::consume_budget().await;
+        let sent_at = Instant::now();
         let response = client
             .post(&uri)
             .header(reqwest::header::HOST, host)
@@ -230,7 +231,11 @@ async fn post_acknowledged_payment(world: &ScenarioWorld, node: &str, host: &str
             .body(payload.to_owned())
             .send()
             .await
-            .unwrap_or_else(|error| panic!("the payment endpoint did not answer: {error}"));
+            .unwrap_or_else(|error| {
+                // reqwest's own text names only the request; the transport's cause lies beneath.
+                let error = error_stack::Report::new(error);
+                panic!("the payment endpoint did not answer: {error:#}")
+            });
         let status = response.status();
         let retry_delay = match response.headers().get(reqwest::header::RETRY_AFTER) {
             Some(value) => {
@@ -262,6 +267,12 @@ async fn post_acknowledged_payment(world: &ScenarioWorld, node: &str, host: &str
             reqwest::StatusCode::SERVICE_UNAVAILABLE,
             "the payment endpoint refused the payment for good: {outcome}"
         );
+        // How long an attempt waited before its 503 shows a slow acknowledgement, such as an
+        // expired ACK TIMEOUT, apart from a refusal that came at once.
+        crate::append_cucumber_log_line(&format!(
+            "payment answered {status} {outcome} after {:?} on node={node}; sending it again",
+            sent_at.elapsed()
+        ));
         assert!(
             Instant::now() < deadline,
             "the payment was not acknowledged within {PAYMENT_ACKNOWLEDGEMENT_WAIT:?}; the last \
