@@ -544,6 +544,8 @@ class InventoryTests(unittest.TestCase):
             "mqtt-publish-metadata",
             "mqtt-session-retirement-payments",
             "postgres-insert-measures",
+            "postgres-native-scalar-bindings",
+            "postgres-native-nested-bindings",
             "postgres-sqlstate-outcomes",
             "clickhouse-exception-outcomes",
             "mysql-insert-measures",
