@@ -722,9 +722,11 @@ runs against its permits.
 
 Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
-shared operation waits for a stream until its caller's own deadline. A burst of small bulk
-requests and a liveness request beside it are each encoded and decoded in the poll that handles
-them, taking no data-path permit, and every one is answered. Unread 2 MiB resource streams stop at one
+shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
+requests encodes one at a time, because each leases the peer's one shared bulk stream before it
+encodes: the other ten wait for that stream holding no copy, and a liveness request goes ahead in
+the same pass. These requests and their answers are small, so each is encoded and decoded in the
+poll that handles it, taking no data-path permit, and every one is answered. Unread 2 MiB resource streams stop at one
 bulk receive window each, which the stalled peer backs with one `bulk_window` reservation per
 stream. They keep their admission and the chunk their window refused for as long as the stalled
 peer lives, thirty simulated seconds included, and once it reads them they complete and return every

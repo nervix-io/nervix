@@ -313,12 +313,6 @@ const SERIES: &[SeriesSpec] = &[
         labels: CLASS_REASON,
     },
     SeriesSpec {
-        name: "nervix_interconnect_quota_failures_total",
-        help: "Interconnect requests refused because their reserved subquota was full.",
-        kind: SeriesKind::Counter,
-        labels: DIRECTION_OPERATION,
-    },
-    SeriesSpec {
         name: "nervix_interconnect_requests_total",
         help: "Typed interconnect requests this node completed, by reserved subquota.",
         kind: SeriesKind::Counter,
@@ -753,20 +747,6 @@ fn transport_families(families: &mut Families, transport: &TransportSnapshot) {
         }
     }
 
-    let mut quota_failures = families.open("nervix_interconnect_quota_failures_total");
-    for direction in ConnectionDirection::iter() {
-        for operation in RequestSubquota::iter() {
-            let count = counters.quota_failures[direction.index()][operation.index()];
-            quota_failures.sample(
-                &[
-                    ("direction", direction.as_ref()),
-                    ("operation", operation.as_ref()),
-                ],
-                count.approx_into(),
-            );
-        }
-    }
-
     let mut requests = families.open("nervix_interconnect_requests_total");
     for outcome in RequestOutcome::iter() {
         for operation in RequestSubquota::iter() {
@@ -1086,7 +1066,6 @@ mod tests {
                 connections_established: [0; PoolClass::COUNT],
                 connection_failures: [[0; ConnectionFailureReason::COUNT]; PoolClass::COUNT],
                 stream_resets: [[0; StreamResetReason::COUNT]; PoolClass::COUNT],
-                quota_failures: [[0; RequestSubquota::COUNT]; ConnectionDirection::COUNT],
                 requests: [[0; RequestSubquota::COUNT]; RequestOutcome::COUNT],
                 request_time: [Duration::ZERO; RequestSubquota::COUNT],
                 relay_outcomes: [0; RelayAdmissionOutcome::COUNT],

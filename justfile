@@ -649,6 +649,16 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/outward_tls_policy.feature {{ quote(args) }}
 
+# Sign Kafka ingestors and emitters in over TLS with the certificate authority alone, a SCRAM-SHA-512
+# password and an OIDC token, without preparing unrelated paced client drivers.
+test-kafka-sign-in *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
+        {{ quote(args) }}
+
 # Exercise the WASM engine settings and guest limits through their server owners: the command
 # line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
 test-wasm-engine-owners *args: build-deps
@@ -1720,6 +1730,11 @@ test-inspection-pages filter="application::observation::inspection_pages" *args:
 # Focused production listener owners, without running the full server unit suite.
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
+
+# Measure the same focused listener owners, for a patch confined to the public listeners, through
+# the configured compiler cache.
+coverage-listener-owners output *args: build-deps
+    cargo llvm-cov --no-clean --package nervix-server --features testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ args }}
 
 # Type-check one workspace package and all of its targets without building binaries. Extra
 # arguments are forwarded to Cargo, so a server check can add `--features testing`.

@@ -2145,9 +2145,12 @@ and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
-fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; and the
-claims it has in flight. Claimants read catalog pages from that publication and DESCRIBE PARAMETRIZER
-and the leader's retirement read the counts; neither reaches the owner's registry.
+fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
+claims it has in flight; and the keys whose input it parks. The last count changes when a key's
+first input parks and when its parked input is released, never for a further input of a key that
+already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
+publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
+the owner's registry.
 
 A claim moves one key's durable state from its holding unit to the unit the current count places
 it in. Its key is `(domain, entity, epoch, branch key)`.

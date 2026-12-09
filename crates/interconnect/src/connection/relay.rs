@@ -467,7 +467,7 @@ impl TransportState {
             RelayGrantDisposition::SendBody { grant_id } => grant_id,
             RelayGrantDisposition::BodyReceived => return Ok(()),
             RelayGrantDisposition::Admitted => {
-                self.deliver_terminal_incoming(
+                self.deliver_incoming(
                     management.connection.peer_addr,
                     node_id.clone(),
                     Envelope::Ack(admission.resolution(RemoteAckOutcome::Ack)),

@@ -599,7 +599,7 @@ resource quota above an admitted node's volume or of a node-unavailability timeo
 node's health-probe interval does not fit. Its listener bounds carry the gRPC listener's HTTP/2
 windows, send buffer and reset limits, the HTTP/1 header count and the WebSocket write buffer, and
 its operational capabilities carry the web console pacing the node announces to its console
-sessions.
+sessions and the node's control-plane cadences, the domain clock's authority retry among them.
 The subscription-interest visibility request includes the advertisement version, and its current
 wire fingerprint fences that request shape during connection setup. The fingerprint also covers
 the opening of a client consumer stream with the largest delivery chunk its serving node announces.
@@ -652,8 +652,9 @@ carries for a unit whose ingestor writes `RATE LIMIT`. The fingerprint also incl
 `node` expression scope and the `SHOW NODES` statement in the archived vocabulary, an emitter
 retry policy's optional `GIVE UP AFTER`, the client emitter description a forwarded consumer
 receives with that limit, and the dataflow node status that says whether an emitter's retried
-failure is a misconfiguration and how long remains before it gives up its oldest retried unit.
-Peers must match it exactly.
+failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
+and the partition-transition holdings answer with each unit's held, claiming, waiting and claimed
+key counts. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -783,13 +784,16 @@ replication slots. The bulk pool reserves two slots for resources, one for snaps
 other bulk work, which backup section fetches use. Commands and relay bodies use the shared capacity
 of their dedicated pools.
 
-A typed request of a reserved subquota has no node-wide count of its own: it waits for a stream
-slot of its subquota on its peer's connection, within its own deadline, and its bytes are charged to
-its class's memory budget as their size becomes known. Every peer brings its own connections, so a
-node's capacity for each subquota follows the peers it has. Requests of the shared subquota are also
-admitted against `--interconnect-incoming-queue-capacity`, 1,024 by default, separately for incoming
-and outgoing work across all peers; one that finds every place held is refused with a typed capacity
-outcome. Every admitted request is counted in flight by direction and subquota until it resolves.
+A typed request has no node-wide count that could refuse it, whatever its subquota. It waits for a
+stream slot of its class and subquota on its peer's connection, within its own deadline. A request
+of the shared subquota takes one of its class's shared slots. Its bytes are charged to its class's
+memory budget as their size becomes known. A request leases its stream before it encodes its payload
+and keeps it until its answer is decoded, so the slots bound the copies a request holds uncharged
+while an encoding or a decoding waits for room. Every peer brings its own connections, so a node's
+capacity for each subquota follows the peers it has, and a slow peer holds back only the requests
+sent to it. Nothing bounds how many callers wait for slots: each waiter holds only its own message,
+as a job waiting for a worker of the executor does. Every admitted request is counted in flight by
+direction and subquota until it resolves.
 
 These reserved slots mean that ordinary management traffic cannot consume the capacity required to
 resolve already-started relay work or determine whether a peer is healthy.
@@ -874,10 +878,8 @@ that must fit for independent operations to keep making progress.
 No stage of a request waits for room while it holds a charge of the same class. A typed request's
 caller gives the payload's charge back before the envelope's encoding copies the payload, and the
 answer envelope's charge back before the typed answer's decoding copies its payload. A request
-without a reserved kind holds a place of the incoming queue meanwhile, which bounds those copies.
-A request of a reserved kind holds no place, so it leases its stream before it encodes its payload
-and keeps the stream until its answer is decoded, and a peer connection's stream slots bound its
-copies. An encoding whose output outgrows its charge gives back what it holds and waits for the
+leases its stream before it encodes its payload and keeps the stream until its answer is decoded,
+so a peer connection's stream slots bound its copies. An encoding whose output outgrows its charge gives back what it holds and waits for the
 larger charge, holding nothing.
 
 Every request and answer body declares its length (`content-length`), and its receiver waits for
@@ -894,8 +896,8 @@ stream opens, and a budget or pool closed because the node stops answers 503; ne
 the input was malformed. A full class answers nothing, because every opening waits for its room.
 
 Stream slots are isolated per connection, and therefore per peer. Memory budgets are isolated per
-class, and they, the data-path semaphore and the shared admission queue serve every peer of the node. A slow or stalled
-peer therefore holds at most the stream slots of its own connections. Once it holds the 32 shared
+class, and they and the data-path semaphore serve every peer of the node. A slow or stalled peer
+therefore holds at most the stream slots of its own connections. Once it holds the 32 shared
 management streams of a connection, a further shared operation to that peer waits for a slot for
 as long as the peer lives, or until the deadline its caller named, while liveness, cancellation,
 and discovery still use the reserved streams of the same connection. Every connection to another
@@ -993,8 +995,11 @@ event (`RuntimeErrorEvent`) and a termination notice (`Terminate`). Each carries
 already established and nobody sends again, so a full class holds the frame back rather than losing
 it. The receiving node reads and decodes the frame under one charge, its body and the room its
 decoding takes, while it holds nothing else of the class, and the charge stays with the frame until
-the application takes it. The sender's reset ends the wait for room and the wait for a place alike
-and gives the charge back, so a frame waits no longer than the exchange that carries it.
+the application takes it. A frame that finds the application's incoming queue full waits for a
+place in it, and its stream holds the sender back meanwhile; the application drains that queue
+without waiting on the transport. Only a queue the application has closed refuses the frame. The
+sender's reset ends the wait for room and the wait for a place alike and gives the charge back, so
+a frame waits no longer than the exchange that carries it.
 
 The [stalled-peer simulation](./interconnect-simulation.md#stalled-peer-isolation) checks these
 bounds with exact values: a stalled peer and a healthy peer share one hub, and every observation of
@@ -1308,10 +1313,12 @@ alone repeats across restarts of a node, and the run is what keeps the registrat
 runs apart.
 
 The receiver returns every progress event and terminal outcome to the node the registration names,
-carrying the whole registration back with it. The sending node resolves an entry only when the
-registration names its current run. A receiver can still be resolving what an earlier run
-registered after that run ended: a record acknowledgement whose downstream work completes after the
-sending node restarted is the common case. Such an outcome is rejected and logged at `debug`. It
+carrying the whole registration back with it. At the sending node, a progress event and a terminal
+outcome each wait for a place in the application's incoming queue rather than being refused; a
+progress event's sender ends the wait by resetting its stream. The sending node resolves an entry
+only when the registration names its current run. A receiver can still be resolving what an earlier
+run registered after that run ended: a record acknowledgement whose downstream work completes after
+the sending node restarted is the common case. Such an outcome is rejected and logged at `debug`. It
 never resolves the admission or record acknowledgement the current run holds under the same number,
 so a success reported for an earlier run can never acknowledge a record, and so commit it at its
 ingestor, before its own delivery completed. The earlier run's entries ended with its process, and
@@ -1674,7 +1681,10 @@ Arrow batch reaches the receiver, reconnect to the same process or restart it, a
 reconciliation within this retention contract and an indeterminate result against a new process
 epoch. The three-node `relay_consumer_restart` Cucumber scenario restarts the node that runs a
 relay's consumer while the relay's owner holds a batch for it, and requires that batch and the
-batches of every other branch to arrive exactly once.
+batches of every other branch to arrive exactly once. A second scenario holds the restarted
+consumer's first health round, with the relay owner's node unknown to its gossip, until the
+consumer holds the owner's batch for admission, and requires that round to keep the owner's node
+live and the batch to arrive.
 
 Each attempt carries the channel and admission identities it was granted under. Once the receiver
 has delivered an attempt's terminal outcome, it retires that same attempt: it advances the channel
@@ -2794,9 +2804,15 @@ run or a later one, and otherwise at the endpoint the membership records for it.
 committed record names is **present** to this node from its first answer until its probes have
 failed for the whole node-unavailability interval, or a later run of the node answered. A member
 whose recorded run is present is live to this node whatever gossip says of it: it keeps an outbound
-target and its connections like a discovered peer. Any other member discovery gives no target has
-one for the probe alone, so a member that answers again is found whether or not discovery finds it
-first. That target stays as it is, with its connections, through every health round, so a probe
+target and its connections like a discovered peer. A member whose recorded run this node has not
+probed yet is live to it too, until the first probe of that run ends. A node that has just started,
+or whose member has just recorded another run, has no evidence that the run is gone, and its first
+health round can come before gossip introduces every member. Leaving such a member out would end
+every exchange it has open with this node as if it had left the cluster: a relay batch this node
+already took from it would be cancelled, and its sender, told nothing, would wait for the batch's
+outcome until its admission bound. Any other member discovery gives no target, a member not probed
+yet included, has one for the probe alone, so a member that answers again is found whether or not
+discovery finds it first. That target stays as it is, with its connections, through every health round, so a probe
 never waits for a connection that is being replaced under it. While it is not connected it is
 dialled on the reconnect ladder, and at once when the node's own gossip reaches this one or when it
 becomes live again. A probe is the one exchange besides discovery's own that does not require its

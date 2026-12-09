@@ -34,7 +34,7 @@ pub struct ListenerArgs {
     pub header_timeout: Option<HumanDuration>,
     #[arg(id = TlsTimeout::NAME, long = TlsTimeout::NAME, env = "NERVIX_LISTENER_TLS_TIMEOUT", help = super::settings::capability_help::<TlsTimeout>("Deadline of an HTTPS, console TLS or gRPC TLS handshake", HumanDuration(<TlsTimeout as SettingDefinition>::default_value(&()))))]
     pub tls_timeout: Option<HumanDuration>,
-    #[arg(id = IdleTimeout::NAME, long = IdleTimeout::NAME, env = "NERVIX_LISTENER_IDLE_TIMEOUT", help = super::settings::capability_help::<IdleTimeout>("How long accepted public I/O may make no read or write progress", HumanDuration(<IdleTimeout as SettingDefinition>::default_value(&()))))]
+    #[arg(id = IdleTimeout::NAME, long = IdleTimeout::NAME, env = "NERVIX_LISTENER_IDLE_TIMEOUT", help = super::settings::capability_help::<IdleTimeout>("How long accepted public I/O may make no read or write progress while the node owes no answer", HumanDuration(<IdleTimeout as SettingDefinition>::default_value(&()))))]
     pub idle_timeout: Option<HumanDuration>,
     #[arg(id = AcceptRetryDelay::NAME, long = AcceptRetryDelay::NAME, env = "NERVIX_LISTENER_ACCEPT_RETRY_DELAY", help = super::settings::capability_help::<AcceptRetryDelay>("Pause after a node-local accept failure, on public and interconnect listeners", HumanDuration(<AcceptRetryDelay as SettingDefinition>::default_value(&()))))]
     pub accept_retry_delay: Option<HumanDuration>,

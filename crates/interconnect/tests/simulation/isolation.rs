@@ -8,6 +8,12 @@
 //!   transport and executor snapshots, and Turmoil link holds.
 //! - **Must not know.** Runtime graphs, persistent stores, or connector behavior.
 
+use std::{
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::Poll,
+};
+
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
 use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
@@ -31,7 +37,7 @@ const HEALTHY: &str = "healthy";
 
 /// Shared management streams one connection leases, from the documented management partition.
 const MANAGEMENT_SHARED_STREAMS: usize = 32;
-/// Bulk requests the hub sends in one burst.
+/// Shared bulk requests one burst sends to a peer whose bulk connection has one shared stream.
 const BURST_REQUESTS: usize = 11;
 const STREAM_CHUNK_BYTES: usize = 16 * 1024;
 /// Twice the default bulk receive window, so an unread stream stops at its window with as much
@@ -200,6 +206,16 @@ fn live(names: &[&str]) -> BTreeSet<ClusterNodeName> {
     names.iter().map(|name| node(name)).collect()
 }
 
+/// Poll `future` exactly once, so the caller can observe what that first poll admitted.
+async fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
+    let mut future = Some(future);
+    poll_fn(|context| {
+        let future = future.take().assured("the poll function runs once");
+        Poll::Ready(future.poll(context))
+    })
+    .await
+}
+
 /// The ceilings every observation of one host is checked against.
 #[derive(Debug, Clone, Copy)]
 struct HostBounds {
@@ -207,15 +223,9 @@ struct HostBounds {
 }
 
 impl HostBounds {
-    /// The documented node-wide admissions of the shared queue in one direction: the incoming
-    /// queue. A request of a reserved kind waits for a stream slot of its kind instead, which the
-    /// lease bound below covers.
-    fn shared_admissions() -> usize {
-        TransportOptions::default().incoming_queue_capacity
-    }
-
-    /// No pool, stream partition, shared admission queue or memory budget exceeds its configured
-    /// bound, and no worker class runs more jobs than it has workers.
+    /// No pool, stream partition or memory budget exceeds its configured bound, no node serves more
+    /// requests than its inbound connections carry streams, and no worker class runs more jobs
+    /// than it has workers.
     fn check(self, host: &str, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self
@@ -240,13 +250,24 @@ impl HostBounds {
                 "{host} leased more {class:?} streams than its connections carry: {observation:?}"
             );
         }
-        for direction in [ConnectionDirection::Outbound, ConnectionDirection::Inbound] {
-            let pending = observation.pending(direction, RequestSubquota::Shared);
-            assert!(
-                pending <= Self::shared_admissions(),
-                "{host} admitted {pending} {direction:?} shared requests: {observation:?}"
-            );
-        }
+        // A sender's requests wait for its peer's streams, however many there are, so only what a
+        // node serves has a bound: every served request arrived on a stream of an inbound
+        // connection.
+        let inbound_streams = PoolClass::ALL
+            .into_iter()
+            .map(|class| {
+                observation
+                    .connections(ConnectionDirection::Inbound, class)
+                    .checked_mul(class.stream_slots_per_connection())
+                    .assured("fixture connection counts are small")
+            })
+            .sum::<usize>();
+        let served = observation.pending(ConnectionDirection::Inbound, RequestSubquota::Shared);
+        assert!(
+            served <= inbound_streams,
+            "{host} serves {served} shared requests on {inbound_streams} inbound streams: \
+             {observation:?}"
+        );
         let executor = &observation.executor;
         for (_, permits) in executor.semaphores() {
             assert!(
@@ -925,6 +946,34 @@ impl HubHost {
         }
     }
 
+    /// Poll `future` once per tick until `condition` holds of the hub, and return that reading:
+    /// the future is not polled again, so the reading stays what the poll that met it left.
+    async fn poll_until<F: Future>(
+        &self,
+        what: &str,
+        mut future: Pin<&mut F>,
+        condition: impl Fn(&Observation) -> bool,
+    ) -> Observation {
+        let waited = nervix_primitives::time::timeout(HOST_DEADLINE, async {
+            loop {
+                assert!(
+                    poll_once(future.as_mut()).await.is_pending(),
+                    "the future finished before the hub observed {what}"
+                );
+                let observation = self.observe();
+                if condition(&observation) {
+                    return observation;
+                }
+                nervix_primitives::time::sleep(POLL).await;
+            }
+        })
+        .await;
+        match waited {
+            Ok(observation) => observation,
+            Err(_) => panic!("the hub never observed {what}: {:?}", self.observe()),
+        }
+    }
+
     /// The same wait, also returning the simulated time the condition was first observed.
     async fn wait_until_at(
         &self,
@@ -1088,20 +1137,82 @@ impl HubHost {
             .record(HUB, "the healthy peer's pools served the hub and the peer");
     }
 
-    /// One burst of small bulk requests and a liveness request in the same pass are each encoded and
-    /// decoded in the poll that handles them, taking no data-path permit; every request is answered
-    /// and the bulk class drains.
+    /// A burst of shared bulk requests to one peer encodes one request at a time: each leases the
+    /// peer's one shared bulk stream before it encodes, so the rest wait for that stream holding
+    /// no copy and no charge, while a liveness request in the same pass goes ahead. The requests
+    /// and their answers are small, so each is encoded and decoded in the poll that handles it and
+    /// none takes a data-path permit; every request of the burst is answered once the class drains.
     async fn burst_bulk_requests(&mut self) {
         let before = self.observe();
-        self.transport
-            .request(&self.healthy.node, BulkProbe)
+        let in_flight_before =
+            before.pending(ConnectionDirection::Outbound, RequestSubquota::Shared);
+        let mut single = Box::pin(self.transport.request(&self.healthy.node, BulkProbe));
+        let one = self
+            .poll_until(
+                "the first bulk request encoding",
+                single.as_mut(),
+                |observation| {
+                    observation.executor.bulk_memory.reserved_bytes
+                        > before.executor.bulk_memory.reserved_bytes
+                },
+            )
+            .await;
+        let charge = one
+            .executor
+            .bulk_memory
+            .reserved_bytes
+            .checked_sub(before.executor.bulk_memory.reserved_bytes)
+            .assured("an admitted encode adds its charge");
+        single
             .await
             .assured("an uncontended bulk request completes");
 
         let requests =
             (0..BURST_REQUESTS).map(|_| self.transport.request(&self.healthy.node, BulkProbe));
-        let burst = join_all(requests);
-        let control = self.transport.request(&self.healthy.node, LivenessRequest);
+        let mut burst = Box::pin(join_all(requests));
+        let mut control = Box::pin(self.transport.request(&self.healthy.node, LivenessRequest));
+        let leased = self
+            .poll_until(
+                "one request of the burst encoding",
+                burst.as_mut(),
+                |observation| {
+                    observation.executor.bulk_memory.reserved_bytes
+                        > before.executor.bulk_memory.reserved_bytes
+                },
+            )
+            .await;
+        assert!(poll_once(control.as_mut()).await.is_pending());
+        let saturated = self.observe();
+        assert_eq!(
+            saturated.executor.bulk_memory.reserved_bytes,
+            before
+                .executor
+                .bulk_memory
+                .reserved_bytes
+                .checked_add(charge)
+                .assured("one charge is small"),
+            "only the request holding the stream holds an encoded copy: {leased:?} {saturated:?}"
+        );
+        assert_eq!(
+            saturated.pending(ConnectionDirection::Outbound, RequestSubquota::Shared),
+            in_flight_before
+                .checked_add(BURST_REQUESTS)
+                .assured("the burst is small"),
+            "every request of the burst is in flight while it waits: {saturated:?}"
+        );
+        assert_eq!(
+            saturated.executor.data_path.admitted, before.executor.data_path.admitted,
+            "neither the burst nor the liveness request waits for a data-path permit: \
+             {saturated:?}"
+        );
+        self.trace.record(
+            HUB,
+            format!(
+                "one bulk request encoding, {} waiting for the stream; liveness request sent",
+                BURST_REQUESTS - 1
+            ),
+        );
+
         let (results, liveness) = tokio::join!(burst, control);
         let liveness = liveness.assured("liveness runs beside a burst of bulk requests");
         assert_eq!(liveness.peer, *self.transport.node_id());

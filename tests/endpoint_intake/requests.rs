@@ -50,7 +50,12 @@ impl EndpointRequests {
                 .body(payload)
                 .send()
                 .await
-                .unwrap_or_else(|error| panic!("endpoint request failed: {error}"));
+                .unwrap_or_else(|error| {
+                    // reqwest's own text names only the request; the transport's cause lies
+                    // beneath.
+                    let error = error_stack::Report::new(error);
+                    panic!("endpoint request failed: {error:#}")
+                });
             let received_at = Instant::now();
             let status = response.status().as_u16();
             let retry_after = match response.headers().get(reqwest::header::RETRY_AFTER) {
