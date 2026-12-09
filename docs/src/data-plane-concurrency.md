@@ -1044,11 +1044,12 @@ room in a route's entry point, for an error relay while one of its routes' error
 required materialized state, and every one of those waits ends at the drop. A step that waits resolves none
 of the batch's acknowledgement shares before it ends, and a hand-over to an entry point reserves its
 place before it sends the batch, so the drop finds exactly what the batch still holds and releases
-it as done. It counts each message once while the batch is whole, and each route's share of a
-message once after the batch was split among its routes, as the route buffers count it. A drop that
-comes while the task still waits for its domain's routing releases what the task's relay delivered
-to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
-stream.
+it as done. The report counts each input message once if the drop releases any of its copies. This
+includes a message one route has handed on while another still holds its copy. With several routes,
+each route keeps the input positions until it hands the batch on and accounts for them in the node's
+held memory. A drop that comes while the task still waits for its domain's routing releases what the
+task's relay delivered to it. A stop and a force flush still wait for the batch in hand, which they
+order behind in the data stream.
 
 A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
 commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
