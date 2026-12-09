@@ -472,7 +472,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event UNPARAMETRIZED;
       CREATE RELAY first_buffered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY second_buffered SCHEMA event PARAMETRIZED BY by_tenant;
@@ -516,6 +516,10 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     And the last command output contains
       """
       reingestor 'regroup' discarded unprocessed messages (1)
+      """
+    And the typed drop report is
+      """
+      reingestor regroup: unprocessed_messages 1
       """
 
     Examples:

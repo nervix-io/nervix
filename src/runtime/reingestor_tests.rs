@@ -712,7 +712,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
     let mut output_buffers = ReingestorOutputBuffers::new(
         input.routes.len(),
         output_counters.clone(),
-        super::held_batches::HeldBatchLine::detached(nervix_models::HeldMemoryHolder::Buffers),
+        runtime.executor(),
     );
     let materialized_values = HashMap::default();
     let mut reingestor_drop = ReingestorDrop::never_requested();
@@ -941,6 +941,8 @@ struct BufferingReingestorSetup {
     route_arms: Option<FixtureRouteArms>,
     /// How a second route, to `audit_orders`, builds its rows, when the reingestor has one.
     audit_route: Option<&'static str>,
+    /// The second route's flush policy when it has a different policy from the first.
+    audit_flush: Option<FlushPolicy>,
 }
 
 /// The error arms a [`BufferingReingestor`]'s route writes after its flush, and the settings
@@ -1017,6 +1019,7 @@ impl Default for BufferingReingestorSetup {
             route: "INHERIT ALL",
             route_arms: None,
             audit_route: None,
+            audit_flush: None,
         }
     }
 }
@@ -1040,6 +1043,7 @@ impl BufferingReingestor {
             route,
             route_arms,
             audit_route,
+            audit_flush,
         } = setup;
         let domain = domain("default");
         let input_relay = named::<RelayName>("orders");
@@ -1096,7 +1100,7 @@ impl BufferingReingestor {
         let mut routes = vec![nervix_models::ProcessorOutput {
             relay: output_relay.clone(),
             construction: construction(route),
-            flush_policy: None,
+            flush_policy: Some(flush.clone()),
             error_arms: route_error_arms,
             parametrization: None,
         }];
@@ -1104,7 +1108,7 @@ impl BufferingReingestor {
             routes.push(nervix_models::ProcessorOutput {
                 relay: audit_relay.clone(),
                 construction: construction(audit_route),
-                flush_policy: None,
+                flush_policy: Some(audit_flush.unwrap_or(flush)),
                 error_arms: nervix_models::ErrorArms::NONE,
                 parametrization: None,
             });
@@ -1124,7 +1128,6 @@ impl BufferingReingestor {
                 name: reingestor.clone(),
                 from: ProcessorInputs::single(input_relay.clone()),
                 output_routes: ProcessorOutputs::new(routes)
-                    .with_flush_policy(flush)
                     .with_parametrization(RouteParametrization::Unparametrized),
                 mode: AckMode::Attached,
                 filter_where: filter_where.map(expression),
@@ -1585,6 +1588,77 @@ async fn a_drop_ends_a_batch_waiting_for_required_state_and_releases_each_messag
     );
 }
 
+#[nervix_primitives::test]
+async fn a_drop_counts_every_message_buffered_for_one_reingestor_route() {
+    let reingestor = BufferingReingestor::start();
+    let completion = reingestor.deliver_rows(&[7, 7]).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
+        .await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(dropped.released, released_messages(2));
+    assert_heard_done(completion).await;
+    dropped.assert_nothing_handed_on();
+}
+
+#[nervix_primitives::test]
+async fn a_drop_counts_each_message_buffered_for_two_reingestor_routes_once() {
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        audit_route: Some("INHERIT ALL"),
+        ..BufferingReingestorSetup::default()
+    });
+    let first = reingestor.deliver_rows(&[7, 7]).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 2)
+        .await;
+    let second = reingestor.deliver(7).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 4)
+        .await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(3),
+        "equal rows in and across input batches are different messages"
+    );
+    assert_heard_done(first).await;
+    assert_heard_done(second).await;
+    dropped.assert_nothing_handed_on();
+}
+
+#[nervix_primitives::test]
+async fn a_drop_counts_a_reingestor_message_one_route_handed_on_and_one_still_buffers() {
+    let mut reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        audit_route: Some("INHERIT ALL"),
+        audit_flush: Some(FlushPolicy::Immediate),
+        ..BufferingReingestorSetup::default()
+    });
+    let completion = reingestor.deliver(7).await;
+    let handed_on = timeout(Duration::from_secs(10), reingestor.audit_rx.recv())
+        .await
+        .expect("the immediate route hands its batch on within the test deadline")
+        .expect("the immediate route sends a batch");
+    assert_eq!(user_ids(&handed_on), vec![RuntimeValue::U32(7)]);
+    let payload_bytes = handed_on.held_bytes();
+    handed_on.ack_success();
+    drop(handed_on);
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
+        .await;
+    let memory = reingestor.runtime.executor().held_memory().clone();
+    let holder = nervix_models::HeldMemoryHolder::Buffers;
+    let position_bytes: u64 = std::mem::size_of::<usize>().arch_into();
+    assert_eq!(
+        memory.report().bytes_of(holder),
+        Some(payload_bytes + position_bytes),
+        "the pending route's batch and its message position both count as buffered memory"
+    );
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(dropped.released, released_messages(1));
+    assert_eq!(memory.report().bytes_of(holder), Some(0));
+    assert_heard_done(completion).await;
+    dropped.assert_nothing_handed_on();
+}
+
 /// A drop of a reingestor whose force flush waits for room in its route's full entry point is
 /// answered at once: the flush's batch is released as done and counted once, and the entry
 /// point receives nothing more.
@@ -1600,7 +1674,7 @@ async fn a_drop_ends_a_flush_waiting_for_room_in_the_entry_point_and_releases_it
         .try_send(reingestor.input_batch(0, AckSet::empty()))
         .expect("the empty entry point takes one batch");
     let completion = reingestor.deliver(1).await;
-    wait_until_one_output_is_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters)
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
         .await;
     reingestor.runtime.force_flush_domain(&reingestor.domain);
     // The task stops waiting for its flush deadline to flush, and waits for room instead.
@@ -1774,6 +1848,7 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
             plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
             vm: offloaded_vm_settings(),
         }),
+        audit_route: Some("INHERIT ALL"),
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
@@ -1786,8 +1861,8 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
     assert_eq!(
         dropped.released,
         released_messages(4),
-        "the task answers the drop with the two failed messages and the two the route built, each \
-         once, while the class stays full"
+        "the drop counts each input message once when one route rejects it and another builds \
+         output for it"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
@@ -1814,8 +1889,8 @@ async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_
             max_batch_size: "1B".to_string(),
         },
         entry_point_capacity: 1,
-        // Each message takes one route, so each route's output carries messages of its own.
-        route: "INHERIT ALL WHERE input.user_id < (3 AS U32)",
+        // Both routes carry user 3. The other messages still belong to only one route each.
+        route: "INHERIT ALL WHERE input.user_id <= (3 AS U32)",
         audit_route: Some("INHERIT ALL WHERE input.user_id >= (3 AS U32)"),
         ..BufferingReingestorSetup::default()
     });
@@ -1840,8 +1915,7 @@ async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_
     assert_eq!(
         dropped.released,
         released_messages(4),
-        "the task answers the drop with each route's two messages, each once, while the entry \
-         point stays full"
+        "the drop counts user 3 once across the two routes while the entry point stays full"
     );
     assert_heard_done(completion).await;
     let blocking = dropped
@@ -1869,7 +1943,7 @@ async fn a_drop_ends_a_due_flush_waiting_for_room_in_the_entry_point_and_release
         .try_send(reingestor.input_batch(0, AckSet::empty()))
         .expect("the empty entry point takes one batch");
     let completion = reingestor.deliver(1).await;
-    wait_until_one_output_is_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters)
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
         .await;
     // Logical time moves a minute on, past the route's 10s flush deadline, and holds still
     // there.
@@ -1958,7 +2032,7 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
         .await
         .expect("first input should broadcast");
     first_acks.ack_success();
-    wait_until_one_output_is_buffered(&clock_lifecycle, &output_counters).await;
+    wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
         output_rx.recv().now_or_never().is_none(),
         "long-cadence reingestor output must remain buffered"
@@ -2030,7 +2104,7 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
         .await
         .expect("second input should broadcast");
     second_acks.ack_success();
-    wait_until_one_output_is_buffered(&clock_lifecycle, &output_counters).await;
+    wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
         output_rx.recv().now_or_never().is_none(),
         "shutdown output must remain buffered until the reingestor stops"
@@ -2079,16 +2153,15 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
     );
 }
 
-/// Waits until the reingestor holds one admitted output batch and waits for that batch's flush
-/// deadline. Its loop waits on the logical clock only after a processed input entered an output
-/// buffer, so the clock's one waiter shows the reingestor finished producing that output, which
-/// a window of silence cannot show.
-async fn wait_until_one_output_is_buffered(
+/// Waits until the reingestor holds the expected output batches and waits for their flush
+/// deadlines. Each buffered route registers a wait on the logical clock.
+async fn wait_until_outputs_are_buffered(
     clock: &DomainClockLifecycle,
     counters: &NodeQuiesceCounters,
+    expected_batches: usize,
 ) {
     timeout(Duration::from_secs(10), async {
-        while clock.notification_receivers() != 1 {
+        while clock.notification_receivers() == 0 || counters.admitted_work() < expected_batches {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -2097,8 +2170,8 @@ async fn wait_until_one_output_is_buffered(
     .expect("the reingestor buffers its output and waits for that output's flush deadline");
     assert_eq!(
         counters.admitted_work(),
-        1,
-        "the reingestor must hold exactly the buffered output batch"
+        expected_batches,
+        "the reingestor holds exactly the expected output batches"
     );
 }
 
@@ -2109,7 +2182,7 @@ async fn wait_until_one_output_is_buffered(
 async fn a_reingestor_task_stopped_on_its_own_drains_its_input_and_flushes_its_output() {
     let reingestor = BufferingReingestor::start();
     let first = reingestor.deliver(1).await;
-    wait_until_one_output_is_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters)
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
         .await;
     let second = reingestor.deliver(2).await;
 
