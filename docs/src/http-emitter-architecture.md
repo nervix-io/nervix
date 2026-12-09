@@ -30,6 +30,14 @@ not read a Model or reparse Plexus. The server composes the HTTP connector with 
 These conversions and their installation boundary are described in
 [Execution Plans](./execution-plans.md).
 
+The HTTP crate is an engine in this path. Its `HTTP REQUEST` emitter sends the prepared request and
+classifies the answer; its sibling `HTTP REQUEST` ingestor polls through a Reqwest client. Both use
+the crate's declared-header and client-transport rules. The server owns the `HTTP ENDPOINT`
+ingestor separately, because accepting an inbound request is host intake. Neither HTTP connector
+entity chooses graph routes, schedules a retry, or holds an upstream acknowledgement. Those are
+host duties, as the [shared connector contract](./connector-contract.md#ownership-and-dependency-direction)
+specifies.
+
 The emitter has one request/response mode, with an explicit retry policy and exactly one body choice:
 
 ```plexus,ignore
@@ -179,9 +187,10 @@ row-map payload. The HTTP connector receives the request head once, in the typed
 composition root converts when it opens: the validated method, the normalized target, the declared
 headers, and the cluster's header limits at that moment. When it opens, it renders each client
 secret from its client's resolved configuration, marks that field sensitive so that no rendering of
-a request prints it, and holds the fields to those limits. For each request the host hands it only
-the body: the exact codec bytes or none. It owns HTTP connection and TLS handling, the declared
-proxy and its tunnel, the redirects its client follows, transport-generated fields, response
+a request prints it, and holds the fields to those limits. For each request the host hands it the
+host-assigned request identity and admission time with the exact codec bytes or no body. It owns
+HTTP connection and TLS handling, the declared proxy and its tunnel, the redirects its client
+follows, transport-generated fields, response
 parsing, `Retry-After` interpretation, and per-request outcomes. The redirect rule and the required
 `timeout_ms` come from the client transport the HTTP connector's polling ingestor reads too, and
 the declared proxy from the shared `HttpClientConfig`, so one `HTTP CLIENT` means the same
