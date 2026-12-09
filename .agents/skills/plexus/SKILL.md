@@ -93,6 +93,12 @@ and the entity's generated capability reference before interpreting delivery.
 For connector calls waiting on a node, read
 [Node Settings → Execution Capabilities](../../../docs/src/node-settings.md#execution-capabilities)
 before interpreting the blocking capacity in `DESCRIBE CLUSTER`.
+`DESCRIBE CLUSTER` and `SHOW NODES` show each live node's `held memory`: the total its graphs hold
+and a line per kind of holder, read from that node when the command asks it; the lines overlap where
+holders share a batch and need not add up to the total. Read
+[Reading DESCRIBE CLUSTER During A Roll](../../../docs/src/sizing.md#reading-describe-cluster-during-a-roll)
+and [Metrics And Observability](../../../docs/src/metrics-and-observability.md) before judging how
+full a node is from them.
 
 For applications submitting Plexus, use [Client Libraries](../../../docs/src/client-libraries.md)
 to select the host guide; Python programs follow [Python Client Library](../../../docs/src/client-library-python.md),

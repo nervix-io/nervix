@@ -34,6 +34,14 @@ pub(super) struct RelayHeldMessages {
     /// Opened only while destroying this relay's dependent consumers. Its contents are the
     /// queued copies the consumers returned during that destruction.
     departures: ArcSwapOption<OrdSet<RelayMessageSpan>>,
+    /// The node's line for what relays hold, resolved when the relay was bound. Each batch this
+    /// relay holds counts in it for as long as its hold lives.
+    held: nervix_execution::HeldLine,
+    /// The node's line for batches that wait for room in a relay, or for a relay's owner on
+    /// another node to take them.
+    waiting: nervix_execution::HeldLine,
+    /// The node's total, which every batch this relay takes counts in through its buffers' claim.
+    pool: crate::runtime_schema::HeldArrowPool,
 }
 
 #[derive(Debug)]
@@ -41,32 +49,67 @@ pub(super) struct RelayMessageHold {
     owner: Arc<RelayHeldMessages>,
     ticket: u64,
     span: RelayMessageSpan,
+    /// The batch's bytes in the node's line for what relays hold, from its admission until the
+    /// relay's last share of it, in the owner's buffer, its hand-off or a reader's queue, is gone.
+    /// The total counts the batch's buffers through their claim.
+    _held: nervix_execution::HeldBytes,
 }
 
 impl RelayHeldMessages {
-    pub(super) fn new() -> Self {
+    /// The message ranges of a relay bound on a node whose held memory is `memory`.
+    pub(super) fn new(memory: &nervix_execution::HeldMemory) -> Self {
         Self {
             origin: uuid::Uuid::now_v7().into_bytes(),
             next: AtomicU64::new(0),
             live: ArcSwapOption::from(Some(StdArc::new(OrdMap::new()))),
             departures: ArcSwapOption::empty(),
+            held: memory.line(nervix_models::HeldMemoryHolder::Relays),
+            waiting: memory.line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+            pool: crate::runtime_schema::HeldArrowPool::new(memory.clone()),
         }
     }
 
-    pub(super) fn admit_local(owner: &Arc<Self>, rows: u64) -> Option<Arc<RelayMessageHold>> {
+    /// Count `batch` as waiting for this relay to take it, until the returned guard is dropped:
+    /// in the node's line for what waits, and through its buffers in the total.
+    pub(super) fn wait_for_room(&self, batch: &RelayRecordBatch) -> nervix_execution::HeldBytes {
+        batch.claim_shared(&self.pool);
+        self.waiting.hold_shared(batch.held_bytes())
+    }
+
+    /// Count `batch`'s buffers in the node's total as the relay takes it, unless a holder before
+    /// the relay claimed them already. Whatever made the batch, the relay's content is in the
+    /// total.
+    pub(super) fn claim(&self, batch: &mut RelayRecordBatch) {
+        batch.claim_once(&self.pool);
+    }
+
+    /// As [`Self::claim`], for a batch the relay is about to copy into its buffer: the copy shares
+    /// the buffers claimed here.
+    pub(super) fn claim_borrowed(&self, batch: &RelayRecordBatch) {
+        batch.claim_shared(&self.pool);
+    }
+
+    /// Admit a batch this node's owner of the relay takes, of `rows` messages carrying `bytes`.
+    pub(super) fn admit_local(
+        owner: &Arc<Self>,
+        rows: u64,
+        bytes: u64,
+    ) -> Option<Arc<RelayMessageHold>> {
         let first = owner.reserve(rows);
         let span = RelayMessagePosition::new(owner.origin, first)
             .span(rows)
             .verified("the relay reserved the entire range");
-        Self::publish(owner, first, span)
+        Self::publish(owner, first, span, bytes)
     }
 
+    /// Admit a batch the relay's owner on another node routed here, carrying `bytes`.
     pub(super) fn admit_routed(
         owner: &Arc<Self>,
         span: RelayMessageSpan,
+        bytes: u64,
     ) -> Option<Arc<RelayMessageHold>> {
         let ticket = owner.reserve(1);
-        Self::publish(owner, ticket, span)
+        Self::publish(owner, ticket, span, bytes)
     }
 
     /// Reserves local entry positions and, for originating batches, their message identities.
@@ -82,6 +125,7 @@ impl RelayHeldMessages {
         owner: &Arc<Self>,
         ticket: u64,
         span: RelayMessageSpan,
+        bytes: u64,
     ) -> Option<Arc<RelayMessageHold>> {
         let previous = owner.live.rcu(|current| {
             let ranges = current.as_ref()?;
@@ -92,6 +136,7 @@ impl RelayHeldMessages {
             owner: owner.clone(),
             ticket,
             span,
+            _held: owner.held.hold_shared(bytes),
         }))
     }
 

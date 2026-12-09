@@ -1,0 +1,219 @@
+# The AWS-LC FIPS module the FIPS builds of Nervix embed, and what a release may claim about it.
+#
+# This file names the module (the crate, its checksum and the AWS-LC source it bundles), the CMVP
+# certificates and security advisories that decide whether a validated-module claim holds, the
+# images the claim is for, the porting rule, the operator's obligations, the dated recheck of the
+# certificates and advisories, written confirmations for host operating systems, and the
+# assumptions a claim rests on where only AWS, the certificate holder, or atsec, the lab, could
+# settle a question. The FIPS Module Claims section of docs/src/cryptography.md explains every field.
+#
+# `just validate-fips-module` holds it to the repository: Cargo.lock must select exactly this crate
+# version and checksum. `just fips-module-release <date>` decides each image's claim, and
+# `just fips-module-deployment <date> <image> <host>` classifies one deployment. A change of pin,
+# certificate, advisory, recheck or answer is recorded here in the same change.
+
+[module]
+assumptions = ["crate-build"]
+build = "aws-lc-fips-sys's own CMake build of its unmodified bundled source with FIPS=1: the build type follows the Cargo profile, every symbol takes the crate's prefix, BUILD_TESTING and BUILD_TOOL are off, and the image builder compiles it with clang 23, cross-compiling linux/arm64 on linux/amd64. It is not the security policy's section 11.1 method."
+crate = "aws-lc-fips-sys"
+crate_checksum = "b744eed18cd75d814effdf2aba2880f912abe0fe1c327b361341d31aba9a7005"
+crate_version = "0.14.4"
+# Switches of the crate's build script that change the compiled module or link another in its place:
+# a size-optimized module, no assembly, no CPU Jitter entropy source (the module's validated one), a
+# sanitizer, unprefixed symbols and a system-installed module.
+forbidden_build_settings = [
+  "AWS_LC_FIPS_SYS_NO_ASM",
+  "AWS_LC_FIPS_SYS_NO_JITTER_ENTROPY",
+  "AWS_LC_FIPS_SYS_NO_PREFIX",
+  "AWS_LC_FIPS_SYS_SANITIZER",
+  "AWS_LC_FIPS_SYS_SMALL",
+  "AWS_LC_FIPS_SYS_SYSTEM_DIR",
+]
+linkage = "static"
+name = "AWS-LC FIPS"
+# Without it the build script links an AWS-LC FIPS installation it finds through OPENSSL_DIR or
+# pkg-config instead of building the pinned source.
+required_build_settings = { AWS_LC_FIPS_SYS_USE_SYSTEM = "0" }
+source_branch = "fips-2025-09-12-lts"
+source_commit = "b67630c7c8d83d418f036233679525f432f5a9fd"
+source_repository = "https://github.com/aws/aws-lc"
+symbol_prefix = "aws_lc_fips_0_14_4_"
+version_string = "AWS-LC FIPS 4.2.0"
+
+# The certificate for the statically linked module. #5595 covers the same module built as a shared
+# library, which Nervix does not link.
+[[certificate]]
+caveat = "When operated in approved mode. When installed, initialized and configured as specified in Section 11.1 of the Security Policy. No assurance of minimum security of SSPs (e.g., keys, bit strings) that are externally loaded, or of SSPs established with externally loaded SSPs."
+lab = "atsec information security corporation"
+level = 1
+linkage = "static"
+module = "AWS-LC 4 Cryptographic Module (static)"
+number = 5596
+security_policy = "https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf"
+standard = "FIPS 140-3"
+status = "active"
+sunset = 2031-11-18
+url = "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596"
+validated = 2026-11-19
+
+# Security policy section 11.1: the source archive must have "no additions, deletions, or
+# alterations".
+[[certificate.version]]
+affected_by = ["CVE-2026-134056"]
+source_archive_sha256 = "33b5443d2213bfca45071b300daeb45decf13e3b46f726890b48d6267968f049"
+source_commit = "1276fc7d9cd0f509000294e9657914c3a23e65d2"
+version_string = "AWS-LC FIPS 4.0.0"
+
+# Security policy section 2.2: each tested with and without processor algorithm acceleration.
+# Vendor-affirmed environments: none.
+[[certificate.environment]]
+architecture = "x86_64"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
+platform = "c6i.metal"
+processor = "Intel(R) Xeon(R) Platinum 8375C"
+
+[[certificate.environment]]
+architecture = "aarch64"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
+platform = "r8g.metal-24xl"
+processor = "AWS Graviton4"
+
+[[certificate.environment]]
+architecture = "x86_64"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
+platform = "c7a.metal"
+processor = "AMD EPYC 4th Generation"
+
+# Every aws/aws-lc advisory that names an AWS-LC-FIPS version, and how it stands for the pinned
+# module. The other advisories name only non-FIPS AWS-LC releases.
+[[advisory]]
+affects = "AWS-LC-FIPS 4.x from 4.0.0 before 4.2.0, 3.x from 3.0.0 before 3.6.0 and 2.x from 2.0.0 before 2.0.18; AWS-LC before 5.7.0"
+aliases = ["GHSA-h63c-583w-4qfw", "ALAS2023-2026-3559"]
+fix_commit = "7ee1ee18d2a0dda1ebecac0b7aea1c82d243fe23"
+id = "CVE-2026-134056"
+module = "fixed"
+note = "The fix, \"[FIPS 2025] Fix EVP_DecryptUpdate output handling (#3462)\", changes crypto/fipsmodule/cipher/cipher.c inside the module boundary. It is 8 commits behind the pinned source, and the certified 4.0.0 source is 35 commits behind it."
+published = 2026-11-23
+summary = "Out-of-bounds write in padded block cipher decryption"
+url = "https://github.com/aws/aws-lc/security/advisories/GHSA-h63c-583w-4qfw"
+
+[[advisory]]
+affects = "AWS-LC before 1.71.0; AWS-LC-FIPS 3.0.0, fixed in 3.3.0"
+aliases = ["GHSA-q87m-xr7j-vrww"]
+id = "CVE-2026-4428"
+module = "not-affected"
+note = "AWS names no AWS-LC-FIPS 4.x version."
+published = 2026-03-19
+summary = "CRL Distribution Point scope check logic error"
+url = "https://github.com/aws/aws-lc/security/advisories/GHSA-q87m-xr7j-vrww"
+
+[[advisory]]
+affects = "AWS-LC from 1.21.0 before 1.69.0; AWS-LC-FIPS from 3.0.0 before 3.2.0"
+aliases = ["GHSA-frmv-5gcm-jwxh"]
+id = "CVE-2026-3337"
+module = "not-affected"
+note = "AWS names no AWS-LC-FIPS 4.x version."
+published = 2026-03-02
+summary = "Timing side-channel in AES-CCM tag verification"
+url = "https://github.com/aws/aws-lc/security/advisories/GHSA-frmv-5gcm-jwxh"
+
+# Decision 4 on FIPS Release 03 (2026-12-08): go best effort rather than wait for AWS or atsec.
+# When one of them answers, set status to "confirmed" or "refuted" with answered_by, answered_on
+# and reference.
+[[assumption]]
+against = "Security policy section 11.1 builds natively on Amazon Linux 2023 with its gcc toolchain and cmake3 -DFIPS=1 -DCMAKE_BUILD_TYPE=RelWithDebInfo, and FIPS 140-3 Management Manual 7.9.2 lets a user recompile a validated module only by the security policy's methods \"without modification\"."
+basis = "AWS presents the crate as the way to embed the module: aws-lc-fips-sys \"provides bindings to the latest version of the AWS-LC-FIPS module that has completed FIPS validation testing by an accredited lab\" (the aws-lc-rs and aws-lc-fips-sys READMEs)."
+id = "crate-build"
+statement = "A module that aws-lc-fips-sys builds from its unmodified bundled source with FIPS=1 and its own build options, compiled by clang 23 with linux/arm64 cross-compiled on linux/amd64, is the validated module installed as the certificate's caveat requires."
+status = "assumed"
+tracking = "https://app.clickup.com/t/86bd96097"
+
+[recheck]
+by = "FIPS Release 03 (https://app.clickup.com/t/86bd901jb)"
+date = 2026-12-08
+findings = """\
+#5596 and #5595 are Active with a sunset of 2031-11-18; each validation history holds only its \
+Initial entry of 2026-11-19, so no certificate lists a fixed AWS-LC FIPS 4.x source. The \
+modules-in-process list (updated 2026-12-08) shows AWS-LC 5 Cryptographic Module (static) in Review \
+since 2026-10-29 and (dynamic) since 2026-10-28. aws/aws-lc's security advisories name AWS-LC-FIPS \
+versions in CVE-2026-134056 (4.x before 4.2.0, fixed in the pinned source), CVE-2026-4428 and \
+CVE-2026-3337 (3.x only); ALAS2023-2026-3559 of 2026-12-04 announces CVE-2026-134056 for Amazon \
+Linux. aws-lc-fips-sys 0.14.4 is the latest release. No AWS-LC distribution is both covered by a \
+certificate and free of CVE-2026-134056."""
+max_age_days = 7
+sources = [
+  "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596",
+  "https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5595",
+  "https://csrc.nist.gov/Projects/cryptographic-module-validation-program/modules-in-process/Modules-In-Process-List",
+  "https://github.com/aws/aws-lc/security/advisories",
+  "https://alas.aws.amazon.com/AL2023/ALAS2023-2026-3559.html",
+  "https://crates.io/crates/aws-lc-fips-sys",
+]
+
+[port]
+basis = "A user may port a Level 1 software module, which \"will remain compliant with the FIPS 140-3 validation on any general-purpose platform/processor that supports the specified operating system listed on the validation entry, or another compatible operating system\"."
+caveat = "The CMVP makes no statement as to the correct operation of the module or the security strengths of the generated keys when ported and executed in an OE not listed on the validation certificate."
+rule = "FIPS 140-3 Management Manual 7.9.2"
+
+[operator]
+obligations = [
+  "Run the FIPS image by its digest, unmodified: a rebuilt or altered image is not the image the evidence identifies.",
+  "Use none of ptrace, gdb, strace, ftrace, systemtap or userspace live patching in the operational environment: the security policy (section 6.2) says their use means the module runs in a non-validated operational environment.",
+]
+
+# The images a claim is for, as the repository builds them today. No build enables the FIPS module
+# yet (FIPS Release 04), and the images move to Amazon Linux 2023 with FIPS Release 17, which
+# updates these targets in the same change.
+[[target]]
+accelerator = "none"
+description = "Nervix CPU image for linux/amd64"
+dockerfile = "Dockerfile.debian"
+fips_build = false
+id = "cpu-linux-amd64"
+os = "Debian 13"
+os_id = "debian"
+os_version_id = "13"
+platform = "linux/amd64"
+stage = "cpu"
+
+[[target]]
+accelerator = "none"
+description = "Nervix CPU image for linux/arm64"
+dockerfile = "Dockerfile.debian"
+fips_build = false
+id = "cpu-linux-arm64"
+os = "Debian 13"
+os_id = "debian"
+os_version_id = "13"
+platform = "linux/arm64"
+stage = "cpu"
+
+[[target]]
+accelerator = "cuda"
+description = "Nervix CUDA image for linux/amd64, on the host's NVIDIA driver"
+dockerfile = "Dockerfile.debian"
+fips_build = false
+id = "cuda-linux-amd64"
+os = "Debian 13"
+os_id = "debian"
+os_version_id = "13"
+platform = "linux/amd64"
+stage = "cuda"
+
+# Written confirmations from AWS or atsec that an Amazon Linux 2023 container on a host running
+# another operating system counts as Amazon Linux 2023 (Decision 3 on FIPS Release 03). None is
+# recorded. Each takes the form:
+#
+# [[host_os_confirmation]]
+# confirmed_by = "AWS"
+# confirmed_on = 2027-01-15
+# os_id = "ubuntu"
+# os_version_ids = ["24.04"]
+# reference = "the message or document"
+# scope = "what it confirms, in its own words"

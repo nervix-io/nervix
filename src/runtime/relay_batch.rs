@@ -40,6 +40,10 @@ pub(crate) struct RelayRecordBatch {
     /// Lives across the owner buffer, dispatch and runtime consumer queues. The consumer drops
     /// its share of this hold when it takes the batch.
     pub(super) relay_hold: Option<Arc<RelayMessageHold>>,
+    /// Whether the batch's buffers and watermark columns count in the node's total already,
+    /// through the claim of the holder that took them first. A batch built anew, or from rows of
+    /// other batches, starts unclaimed; a copy or a slice shares the buffers, and so the claim.
+    pub(super) claimed: bool,
 }
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -180,6 +184,7 @@ impl RelayRecordBatch {
             metadata: self.metadata.slice(offset, length),
             acks: self.acks[offset..end].to_vec(),
             relay_hold: None,
+            claimed: self.claimed,
         })
     }
     /// The Arrow rows the batch carries.
@@ -303,6 +308,7 @@ impl RelayRecordBatch {
             metadata,
             acks,
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -345,6 +351,7 @@ impl RelayRecordBatch {
             metadata,
             acks,
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -377,6 +384,7 @@ impl RelayRecordBatch {
             metadata,
             acks,
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -462,6 +470,7 @@ impl RelayRecordBatch {
             metadata,
             acks: select(acks, rows),
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -552,6 +561,7 @@ impl RelayRecordBatch {
             metadata,
             acks: reorder_owned_values(acks, row_order),
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -682,6 +692,7 @@ impl RelayRecordBatch {
             metadata,
             acks,
             relay_hold: None,
+            claimed: false,
         })
     }
 
@@ -693,6 +704,7 @@ impl RelayRecordBatch {
             metadata: self.metadata.clone(),
             acks: vec![AckSet::empty(); self.acks.len()],
             relay_hold: None,
+            claimed: self.claimed,
         }
     }
 
@@ -704,6 +716,7 @@ impl RelayRecordBatch {
             metadata: self.metadata.clone(),
             acks: self.acks.iter().map(AckSet::attached).collect::<Vec<_>>(),
             relay_hold: None,
+            claimed: self.claimed,
         }
     }
 
@@ -719,6 +732,7 @@ impl RelayRecordBatch {
                 .map(|acks| acks.attached_for_receivers(receivers))
                 .collect::<Vec<_>>(),
             relay_hold: self.relay_hold.clone(),
+            claimed: self.claimed,
         }
     }
 
@@ -751,6 +765,41 @@ impl RelayRecordBatch {
 
     pub(super) fn estimated_bytes(&self) -> u64 {
         self.batch.estimated_bytes()
+    }
+
+    /// The bytes this batch carries, as a holder's line of the node's held memory counts them: its
+    /// columns and its watermark columns.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.batch
+            .held_bytes()
+            .checked_add(self.metadata.payload_bytes())
+            .assured("one batch in memory fits in u64")
+    }
+
+    /// Count this batch's buffers and its watermark columns once in the node's held memory, until
+    /// they are freed. The holder that makes the batch claims it; one that shares or slices it
+    /// later needs no claim.
+    pub(crate) fn claim(&mut self, pool: &crate::runtime_schema::HeldArrowPool) {
+        self.batch.claim(pool);
+        self.metadata.claim(pool);
+        self.claimed = true;
+    }
+
+    /// Claim the batch unless a holder before this one did.
+    pub(crate) fn claim_once(&mut self, pool: &crate::runtime_schema::HeldArrowPool) {
+        if !self.claimed {
+            self.claim(pool);
+        }
+    }
+
+    /// Claim a batch this holder only borrows, unless a holder before it did. Its buffers count
+    /// in the total all the same; the copy a later holder takes claims them again, which counts
+    /// nothing twice.
+    pub(crate) fn claim_shared(&self, pool: &crate::runtime_schema::HeldArrowPool) {
+        if !self.claimed {
+            self.batch.claim(pool);
+            self.metadata.claim(pool);
+        }
     }
 
     /// The logical Arrow bytes of `rows`, distinct rows of this batch in row order: the whole
@@ -874,6 +923,7 @@ pub(super) fn build_stream_record_batch_preserving_acks(
         metadata: RecordMetadataColumns::from_rows(metadata),
         acks,
         relay_hold: None,
+        claimed: false,
     })
 }
 

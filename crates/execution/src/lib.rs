@@ -9,7 +9,9 @@
 //!   bounded units, and the incremental writer that fails at its budget boundary instead of
 //!   growing past it. It is the only entry point for variable-size encoding, decoding, validation,
 //!   hashing, compilation, program execution, snapshot construction, synchronous filesystem or
-//!   database work and admitted connector control I/O. It also declares the caller-driven native
+//!   database work and admitted connector control I/O. It also owns the node's total of the memory
+//!   its graphs hold, with a line for each kind of holder, which holders report to through handles
+//!   they resolve when they are bound. It also declares the caller-driven native
 //!   runtime profile, validating its threads and stacks against the same CPU, semaphore and
 //!   connector capacities before constructing a runtime. Work that consumes CPU and cannot yield,
 //!   password hashing and connector driver calls run behind semaphores of their own because they
@@ -86,6 +88,7 @@ mod cooperative;
 mod cpu_semaphore;
 mod executor;
 mod growing;
+mod held;
 mod limits;
 mod memory;
 mod runtime_capacity;
@@ -118,6 +121,7 @@ pub use crate::{
         ExecutorSnapshot, INLINE_JOB_BYTES,
     },
     growing::Attempt,
+    held::{HeldBytes, HeldClaim, HeldLine, HeldMemory},
     limits::{
         CpuPermitCounts, ExecutionConfig, ExecutionConfigError, MemoryBudgets, MemoryClass,
         OperationLimits,

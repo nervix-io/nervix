@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::{
     AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
     CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuSemaphore,
-    CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError,
+    CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError, HeldMemory,
     MemoryBudgetSnapshot, MemoryClass, OperationLimits, Reservation, blocking,
     cpu_semaphore::CpuPermits, limits::ValidatedConfig, memory::MemoryBudget,
 };
@@ -130,6 +130,8 @@ struct ExecutorInner {
     restore_metadata_memory: MemoryBudget,
     credentials_memory: MemoryBudget,
     intake_memory: MemoryBudget,
+    /// What the node's graphs hold, which no class bounds.
+    held: HeldMemory,
 }
 
 /// A blocking resource registered before it can outlive the task that created it.
@@ -304,9 +306,16 @@ impl Executor {
                     validated.budgets.credentials,
                 ),
                 limits: validated.limits,
+                held: HeldMemory::new(),
             }),
             waits: None,
         }
+    }
+
+    /// The node's total of the memory its graphs hold, and its line for each kind of holder. A
+    /// holder resolves its line here when it is bound.
+    pub fn held_memory(&self) -> &HeldMemory {
+        &self.inner.held
     }
 
     /// The per-operation maxima every decoder and writer bounds itself by.

@@ -2851,6 +2851,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         .clone()]),
         acks: vec![AckSet::empty()],
         relay_hold: None,
+        claimed: false,
     };
 
     let granted_before = executor.snapshot().relay_memory.granted;
