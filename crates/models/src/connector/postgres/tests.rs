@@ -10,8 +10,6 @@
     nervix::layer(harness, reason = "qualifies the Postgres declaration boundary")
 )]
 
-use std::num::NonZeroU32;
-
 use meticulous::OptionExt as _;
 
 use super::*;
@@ -112,76 +110,6 @@ fn a_conflict_clause_names_its_columns_and_leaves_one_to_update() {
         ),
     ] {
         assert_eq!(action.validate(&values), Err(error), "{action:?}");
-    }
-}
-
-#[test]
-fn every_plexus_type_has_its_declared_text_binding() {
-    let length = NonZeroU32::new(2).assured("two is positive");
-    for (ty, encoding) in [
-        (ParseAsType::Bool, PostgresValueEncoding::BooleanText),
-        (ParseAsType::U8, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::I8, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::U16, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::I16, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::U32, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::I32, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::U64, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::I64, PostgresValueEncoding::DecimalInteger),
-        (ParseAsType::F32, PostgresValueEncoding::DecimalFloat),
-        (ParseAsType::F64, PostgresValueEncoding::DecimalFloat),
-        (ParseAsType::String, PostgresValueEncoding::Text),
-        (ParseAsType::Bytes, PostgresValueEncoding::ByteaHex),
-        (ParseAsType::Datetime, PostgresValueEncoding::TimestampText),
-        (
-            ParseAsType::Array {
-                element: Box::new(ParseAsType::Bytes),
-                len: length,
-            },
-            PostgresValueEncoding::JsonText,
-        ),
-        (
-            ParseAsType::Vec {
-                element: Box::new(ParseAsType::F32),
-            },
-            PostgresValueEncoding::JsonText,
-        ),
-        (ParseAsType::Duration, PostgresValueEncoding::Rejected),
-        (
-            ParseAsType::Vec {
-                element: Box::new(ParseAsType::Duration),
-            },
-            PostgresValueEncoding::Rejected,
-        ),
-        (
-            ParseAsType::Array {
-                element: Box::new(ParseAsType::Vec {
-                    element: Box::new(ParseAsType::Duration),
-                }),
-                len: length,
-            },
-            PostgresValueEncoding::Rejected,
-        ),
-    ] {
-        assert_eq!(PostgresValueEncoding::for_type(&ty), encoding, "{ty}");
-    }
-}
-
-#[test]
-fn every_binding_names_how_postgres_reads_it_back() {
-    for (encoding, text) in [
-        (PostgresValueEncoding::BooleanText, "true or false"),
-        (PostgresValueEncoding::DecimalInteger, "full U64 range"),
-        (
-            PostgresValueEncoding::DecimalFloat,
-            "non-finite value binds NULL",
-        ),
-        (PostgresValueEncoding::Text, "UTF-8"),
-        (PostgresValueEncoding::ByteaHex, "bytea hex"),
-        (PostgresValueEncoding::TimestampText, "RFC 3339"),
-        (PostgresValueEncoding::JsonText, "padded base64"),
-    ] {
-        assert!(encoding.to_string().contains(text), "{encoding:?}");
     }
 }
 
@@ -329,7 +257,7 @@ fn the_statement_deadline_is_optional_and_accepts_only_positive_whole_millisecon
         );
     }
     assert_eq!(
-        POSTGRES_BOUNDS.waits[1].bound,
+        POSTGRES_BOUNDS.waits[2].bound,
         WaitBound::Key {
             key: DeadlineKey::Timeout,
             omitted: OmittedDeadline::Unbounded
@@ -393,9 +321,9 @@ fn a_pool_checkout_is_bounded_by_its_key_with_the_default_the_schema_declares() 
         declared.deadline_keys(),
         vec![DeadlineKey::Timeout, DeadlineKey::PoolAcquireTimeout]
     );
-    let bounds: Vec<WaitBound> = declared.waits.iter().map(|wait| wait.bound).collect();
+    assert_eq!(declared.waits[0].bound, WaitBound::Unbounded);
     assert_eq!(
-        bounds[0],
+        declared.waits[1].bound,
         WaitBound::Key {
             key: DeadlineKey::PoolAcquireTimeout,
             omitted: OmittedDeadline::Default(Duration::from_secs(30)),

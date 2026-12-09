@@ -407,7 +407,7 @@ fn install_wasm_processor_task(
             NodeRef::new(ModelKind::WasmProcessor, processor.clone()),
             Unit::SINGLE,
         ),
-        ScheduledNodeTask { commands, task },
+        scheduled_unit_without_reads(commands, task),
     );
 }
 
@@ -591,7 +591,7 @@ fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
             schema: schema.name,
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::Direct(partitions.count()),
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         },
     )));
     nodes
@@ -634,7 +634,7 @@ async fn aborting_a_partitioned_reset_cleans_up_running_units_after_a_missing_un
                 NodeRef::new(ModelKind::WasmProcessor, processor.clone()),
                 Unit::partition(1),
             ),
-            ScheduledNodeTask { commands, task },
+            scheduled_unit_without_reads(commands, task),
         );
     let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
     let scope = WasmStateResetScope::AllBranches;
@@ -780,6 +780,7 @@ fn emitting_nodes() -> Vec<NodeSchedule> {
                                 max_backoff: "30s".to_string(),
                             },
                             give_up_after: None,
+                            lost_in_flight: None,
                         },
                     },
                     client: named("emitter"),

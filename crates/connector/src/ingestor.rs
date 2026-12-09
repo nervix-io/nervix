@@ -33,6 +33,7 @@ use std::{
 };
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
@@ -45,8 +46,9 @@ use nervix_tls::OutwardTlsPolicy;
 use thiserror::Error;
 
 use crate::{
-    DomainOffsets, EntityVerification, HostServiceError, IngestMessageHeaders, IngestMetadataRow,
-    ParsedRetryPolicy, RetainedIngestHeaders, RetainedIngestMetadata, SessionRetirement,
+    ArrivingIngestMetadata, DomainOffsets, EntityVerification, HostServiceError,
+    IngestMessageHeaders, IngestMetadataRow, ParsedRetryPolicy, RetainedIngestHeaders,
+    RetainedIngestMetadata, SessionRetirement,
 };
 
 /// The acknowledgement behavior an ingestor transport supports for the selected plan.
@@ -481,6 +483,62 @@ pub struct IngestorPollMessage {
     pub metadata: RetainedIngestMetadata,
 }
 
+/// The one message of a paced poll whose payload is still arriving when the poll returns: its
+/// transport headers, the values of the metadata fields its entity declares, in declared order,
+/// and the payload's body, which the host reads to its end.
+pub struct ArrivingPollMessage {
+    pub headers: RetainedIngestHeaders,
+    pub metadata: ArrivingIngestMetadata,
+    pub body: Box<dyn IngestorPollBody>,
+}
+
+/// The body of a payload that arrives after its poll returned, read by the host as it arrives.
+#[async_trait]
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the host reads a polled payload's body for as long as it arrives"
+    )
+)]
+pub trait IngestorPollBody: Send {
+    /// The next bytes of the payload, or `None` once it ended.
+    ///
+    /// The wait for them is bounded by the deadline the entity declares for a silent peer, and
+    /// only the time spent awaiting this counts: time the host spends between two calls, such as
+    /// while its graph applies backpressure, never does. Dropping the future loses no bytes, so
+    /// the host may stop awaiting it and call it again later. A failure ends the body: the
+    /// transfer broke or its peer fell silent, and the bytes that had not arrived are lost.
+    async fn next_bytes(&mut self) -> IngestorResult<Option<Bytes>>;
+}
+
+/// What one paced poll answered.
+pub enum IngestorPollAnswer {
+    /// Messages read whole, in the order the transport returned them.
+    Messages(Vec<IngestorPollMessage>),
+    /// One message whose payload is still arriving, for a codec that reads it as it arrives.
+    Arriving(ArrivingPollMessage),
+}
+
+impl IngestorPollAnswer {
+    /// Whether the poll answered nothing to take in.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Messages(messages) => messages.is_empty(),
+            Self::Arriving(_) => false,
+        }
+    }
+
+    /// Whether the answer is still arriving, so the poll's outcome is known only once the host
+    /// read it.
+    pub fn arrives(&self) -> bool {
+        match self {
+            Self::Messages(_) => false,
+            Self::Arriving(_) => true,
+        }
+    }
+}
+
 /// The result of one host-scheduled ingestor poll.
 ///
 /// `undecodable` holds, for each message of the external response the connector could not decode
@@ -491,7 +549,7 @@ pub struct IngestorPollMessage {
 /// `dropped_header_values` counts header values the connector skipped because they were not
 /// valid UTF-8, without discarding their message or treating the header as a record failure.
 pub struct IngestorPoll {
-    pub messages: Vec<IngestorPollMessage>,
+    pub answer: IngestorPollAnswer,
     pub undecodable: Vec<Report<IngestorError>>,
     pub dropped_header_values: usize,
     pub observed_at: Timestamp,
@@ -707,6 +765,11 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_read(&self, outcome: IngestorReadOutcome);
     /// Counts raw transport payloads before decoding or graph admission, never internal replay.
     fn record_read_payloads(&self, payloads: usize, bytes: u64);
+    /// Counts `bytes` of raw payloads the loop holds before decoding in its node's held memory,
+    /// for as long as the returned guard lives. A host that reports to no node counts nothing.
+    fn hold_read_payloads(&self, _bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        None
+    }
     /// Takes in a batch whose positions nothing downstream acknowledges.
     async fn intake_unacknowledged(
         &mut self,
@@ -802,6 +865,11 @@ impl IngestorLoopHost {
 
     pub fn record_read_payloads(&self, payloads: usize, bytes: u64) {
         self.services.record_read_payloads(payloads, bytes);
+    }
+
+    /// Counts `bytes` of raw payloads the loop holds before decoding, until the guard is dropped.
+    pub fn hold_read_payloads(&self, bytes: u64) -> Option<nervix_execution::HeldBytes> {
+        self.services.hold_read_payloads(bytes)
     }
     pub fn new(services: impl IngestorLoopServices) -> Self {
         Self {

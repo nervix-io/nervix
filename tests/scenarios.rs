@@ -106,7 +106,8 @@ use nervix_server::{
     runtime::revision_index_inspection::{StoredRevisionIndex, read_stored_revision_index},
 };
 use nervix_test_environment::{
-    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs, workspace_root,
+    ContainerMode, DependencyEnvironment, TestParallelism, TestParallelismArgs,
+    counting_redis::CountingRedis, workspace_root,
 };
 use nervix_wasm::{
     WasmAckSidecar, WasmAckToken, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow,
@@ -204,7 +205,7 @@ use crate::common::{
     },
     server_process_cluster::ServerProcessCluster,
     sqs_answer_hold::SqsAnswerHold,
-    sqs_answer_script::{SqsAnswerScript, SqsRefusal},
+    sqs_answer_script::{SqsAnswerScript, SqsRefusal, SqsRequestRefusal},
     stallable_tcp_proxy::StallableTcpProxy,
     status_request::{STATUS_DIAGNOSTIC_BUDGET, STATUS_REQUEST_TIMEOUT, StatusRequestError},
     suite_watchdog::{
@@ -221,6 +222,7 @@ mod cli_outcomes;
 mod cli_reference_completion;
 mod cli_repl;
 mod clickhouse_connections;
+mod clickhouse_rules;
 mod client_consumers;
 mod client_foreign_execution;
 mod client_producers;
@@ -245,6 +247,7 @@ mod engine_settings;
 mod entity_label_descriptions;
 mod entity_swap_failure;
 mod generated_http_payloads;
+mod held_memory;
 mod http_transport;
 mod iceberg_delivery;
 mod inferencer_describe;
@@ -258,8 +261,10 @@ mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
 mod listener_bounds;
+mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
+mod mongodb_lookup_log;
 mod mongodb_pool;
 mod mqtt_fixtures;
 mod mqtt_properties;
@@ -267,6 +272,7 @@ mod mqtt_publish_properties;
 mod mqtt_sessions;
 mod mqtt_subscription_refusal;
 mod mysql_isolation;
+mod mysql_rules;
 mod nats_authentication;
 mod nats_delivery;
 mod nats_stream_consumers;
@@ -302,7 +308,9 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod store_encodings;
 mod subscription_restoration;
+mod unit_stops;
 mod waiting_operations;
 mod wasm_state_inspection;
 mod web_console_command_retry;
@@ -706,6 +714,8 @@ struct ScenarioWorld {
     /// Independent MySQL sessions holding the table locks of this scenario's pool contention.
     mysql_table_locks: BTreeMap<String, mysql_isolation::HeldTableLock>,
     mongodb_collection: Option<PreparedMongoDbCollection>,
+    /// The lookups of the scenario's collection, followed from its start marker on.
+    mongodb_lookup_log: Option<mongodb_lookup_log::Collector>,
     mongodb_pool: Option<mongodb_pool::Fixture>,
     domain: String,
     test_id: String,
@@ -829,6 +839,8 @@ struct ScenarioWorld {
     tcp_forwarders: Option<TcpForwarders>,
     /// The addresses a scenario holds where no connection completes, for as long as it runs.
     unaccepted_addresses: Vec<UnacceptedAddress>,
+    /// A Redis endpoint that makes its command connections stay busy for a known time.
+    counting_redis: Option<CountingRedis>,
     /// The HTTP receivers a scenario started, by the name its steps give them.
     http_receivers: BTreeMap<String, HttpReceiver>,
     /// The forward HTTP proxies a scenario started, by the name its steps give them.
@@ -1436,6 +1448,52 @@ async fn given_kafka_is_running(world: &mut ScenarioWorld) {
     refresh_dependency_configuration(world);
 }
 
+/// Starts the token server whose tokens the broker's OAUTHBEARER listener accepts, and names its
+/// token endpoint `{{kafka_token_url}}`, its token endpoint that refuses without a reason
+/// `{{kafka_unexplained_token_url}}`, and the scope of an accepted token `{{kafka_token_scope}}`.
+#[given("the Kafka token server is running")]
+async fn given_the_kafka_token_server_is_running(world: &mut ScenarioWorld) {
+    initialize_scenario_identity(world);
+    world
+        .dependencies
+        .start_kafka_token_server(&world.test_id)
+        .await
+        .expect("the Kafka token server's containers should start");
+    refresh_dependency_configuration(world);
+}
+
+/// Gives a user a SCRAM-SHA-512 credential on the suite's broker, as an operator does before a
+/// client signs in as that user on `{{kafka_scram_addr}}`.
+#[given(expr = "Kafka SCRAM user {string} exists with password {string}")]
+async fn given_kafka_scram_user_exists(world: &mut ScenarioWorld, user: String, password: String) {
+    let user = expand_placeholders(world, &user);
+    let password = expand_placeholders(world, &password);
+    world
+        .dependencies
+        .create_kafka_scram_user(&user, &password)
+        .await
+        .expect("the Kafka broker should give the user a SCRAM credential");
+}
+
+/// Registers a client with the token server, as an operator registers a confidential client, so
+/// that its token endpoints issue it a token for its secret and refuse any other secret. Admitted
+/// while a client already runs, it lets that client sign in at its next token request.
+#[given(expr = "the Kafka token server admits client {string} with secret {string}")]
+#[when(expr = "the Kafka token server admits client {string} with secret {string}")]
+async fn given_the_kafka_token_server_admits_client(
+    world: &mut ScenarioWorld,
+    client: String,
+    secret: String,
+) {
+    let client = expand_placeholders(world, &client);
+    let secret = expand_placeholders(world, &secret);
+    world
+        .dependencies
+        .admit_kafka_token_client(&client, &secret)
+        .await
+        .expect("the Kafka token server should admit the client");
+}
+
 #[given("Pulsar is running")]
 async fn given_pulsar_is_running(world: &mut ScenarioWorld) {
     initialize_scenario_identity(world);
@@ -1554,38 +1612,58 @@ async fn given_stallable_mqtt_endpoint(world: &mut ScenarioWorld) {
 /// `{{nats_controlled_addr}}`.
 #[given("a NATS endpoint the scenario controls is configured")]
 async fn given_controlled_nats_endpoint(world: &mut ScenarioWorld) {
-    let endpoint = world
-        .dependencies
-        .endpoints()
-        .get(NATS_ADDR)
-        .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
-    let mut endpoint_url = url::Url::parse(endpoint)
-        .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
-    // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
-    let server_ip = match endpoint_url.host() {
-        Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
-        Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
-        Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
-            panic!("NATS endpoint '{endpoint}' does not name the server by its IP address: {error}")
-        }),
-        None => panic!("NATS endpoint '{endpoint}' has no host"),
-    };
-    let server_port = endpoint_url
-        .port()
-        .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
-    let controlled = NatsEndpoint::start(std::net::SocketAddr::new(server_ip, server_port))
+    world.configure_controlled_nats_endpoint(None).await;
+}
+
+/// The receive window is small enough that the padded burst cannot finish its local write while
+/// the endpoint holds a publish. This is used only by the connection-loss scenario.
+#[given("a NATS endpoint with a 16KiB receive window the scenario controls is configured")]
+async fn given_bounded_controlled_nats_endpoint(world: &mut ScenarioWorld) {
+    world
+        .configure_controlled_nats_endpoint(Some(16 * 1024))
+        .await;
+}
+
+impl ScenarioWorld {
+    async fn configure_controlled_nats_endpoint(&mut self, receive_window: Option<u32>) {
+        let endpoint = self
+            .dependencies
+            .endpoints()
+            .get(NATS_ADDR)
+            .unwrap_or_else(|error| panic!("NATS endpoint is unavailable: {error}"));
+        let mut endpoint_url = url::Url::parse(endpoint)
+            .unwrap_or_else(|error| panic!("failed to parse NATS endpoint '{endpoint}': {error}"));
+        // `nats` is not a special URL scheme, so the URL keeps its host as opaque text.
+        let server_ip = match endpoint_url.host() {
+            Some(url::Host::Ipv4(address)) => std::net::IpAddr::V4(address),
+            Some(url::Host::Ipv6(address)) => std::net::IpAddr::V6(address),
+            Some(url::Host::Domain(host)) => host.parse().unwrap_or_else(|error| {
+                panic!(
+                    "NATS endpoint '{endpoint}' does not name the server by its IP address: \
+                     {error}"
+                )
+            }),
+            None => panic!("NATS endpoint '{endpoint}' has no host"),
+        };
+        let server_port = endpoint_url
+            .port()
+            .unwrap_or_else(|| panic!("NATS endpoint '{endpoint}' has no explicit port"));
+        let controlled = NatsEndpoint::start(
+            std::net::SocketAddr::new(server_ip, server_port),
+            receive_window,
+        )
         .await
         .unwrap_or_else(|error| panic!("failed to start the controlled NATS endpoint: {error}"));
-    endpoint_url
-        .set_host(Some("127.0.0.1"))
-        .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
-    endpoint_url
-        .set_port(Some(controlled.local_port()))
-        .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
-    world
-        .placeholders
-        .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
-    world.nats_endpoint = Some(controlled);
+        endpoint_url
+            .set_host(Some("127.0.0.1"))
+            .unwrap_or_else(|_| panic!("failed to replace host in NATS endpoint '{endpoint}'"));
+        endpoint_url
+            .set_port(Some(controlled.local_port()))
+            .unwrap_or_else(|()| panic!("failed to replace port in NATS endpoint '{endpoint}'"));
+        self.placeholders
+            .insert("nats_controlled_addr".to_string(), endpoint_url.to_string());
+        self.nats_endpoint = Some(controlled);
+    }
 }
 
 fn controlled_nats_endpoint(world: &ScenarioWorld) -> &NatsEndpoint {
@@ -2436,7 +2514,19 @@ async fn when_http_receiver_releases_held_responses(
         Ok(response) => response,
         Err(error) => panic!("invalid HTTP receiver response: {error}"),
     };
-    http_receiver(world, &name).release_held_responses(response);
+    http_receiver(world, &name).set_held_response(Some(response));
+}
+
+/// Lets every response body the receiver writes in parts go on past its `hold body` steps, those it
+/// reaches later included.
+#[when(expr = "HTTP receiver {string} continues its held bodies")]
+fn when_http_receiver_continues_held_bodies(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).continue_held_bodies();
+}
+
+#[given(expr = "HTTP receiver {string} holds scripted responses again")]
+fn given_http_receiver_holds_responses_again(world: &mut ScenarioWorld, name: String) {
+    http_receiver(world, &name).set_held_response(None);
 }
 
 #[then(expr = "HTTP receiver {string} eventually receives at least {int} request(s)")]
@@ -2451,6 +2541,40 @@ async fn then_http_receiver_eventually_receives_requests(
         .await
     {
         panic!("HTTP receiver '{name}': {error}");
+    }
+}
+
+/// Waits until the receiver holds at least `expected` requests besides those for one exact target,
+/// such as the lookups a client makes before it writes, which the scenario answers by their target
+/// and does not count.
+#[then(
+    expr = "HTTP receiver {string} eventually receives at least {int} request(s) besides those \
+            for {string}"
+)]
+async fn then_http_receiver_eventually_receives_requests_besides(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    target: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let receiver = http_receiver(world, &name);
+    let deadline = Instant::now() + HTTP_RECEIVER_WAIT;
+    loop {
+        let counted = receiver
+            .captured()
+            .iter()
+            .filter(|request| request.target != target)
+            .count();
+        if counted >= expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "HTTP receiver '{name}' received {counted} requests besides those for {target:?} \
+             within {HTTP_RECEIVER_WAIT:?}, expected at least {expected}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -2952,6 +3076,37 @@ async fn then_http_receiver_has_captured_exactly(
         captured.len(),
         expected,
         "HTTP receiver '{name}' captured another number of requests:\n{listing}"
+    );
+}
+
+/// Asserts how many requests the receiver holds when the step runs, leaving out the requests for
+/// one exact target, such as the lookups a client makes before it writes, which the scenario answers
+/// by their target and does not count.
+#[then(
+    expr = "HTTP receiver {string} has captured exactly {int} request(s) besides those for \
+            {string}"
+)]
+async fn then_http_receiver_has_captured_exactly_besides(
+    world: &mut ScenarioWorld,
+    name: String,
+    expected: usize,
+    target: String,
+) {
+    let target = expand_placeholders(world, &target);
+    let captured = http_receiver(world, &name).captured();
+    let mut counted = 0;
+    let mut listing = String::new();
+    for request in &captured {
+        if request.target == target {
+            continue;
+        }
+        counted += 1;
+        listing.push_str(&format!("{request}\n---\n"));
+    }
+    assert_eq!(
+        counted, expected,
+        "HTTP receiver '{name}' captured another number of requests besides those for \
+         {target:?}:\n{listing}"
     );
 }
 
@@ -7892,7 +8047,7 @@ fn build_ingestor_logic_commands(
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS PARAMETRIZER by_logic_ingestor
         SCHEMA tenant_branch
-        TTL 5m;
+        TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY logic_notifications SCHEMA {} PARAMETRIZED BY by_logic_ingestor;
       {}
       CREATE {} INGESTOR logic_ingestor
@@ -9988,7 +10143,7 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
     let branch_schema = if parametrized {
         format!(
             "CREATE SCHEMA tenant_branch ( tenant STRING );\nCREATE PARAMETRIZER by_tenant SCHEMA \
-             tenant_branch TTL 5m PARTITIONS {partitions};"
+             tenant_branch TTL 5m PARTITIONS {partitions} MAX BRANCHES 1024 EVICT LRU;"
         )
     } else {
         String::new()
@@ -10129,6 +10284,63 @@ async fn configure_wasm_state_reset_graph(world: &mut ScenarioWorld, graph: Wasm
             nervix_primitives::time::sleep(Duration::from_millis(100)).await;
         }
     }
+}
+
+/// The WASM processor of the scenario's domain named `processor`.
+fn wasm_processor_ref(world: &ScenarioWorld, processor: &str) -> nervix_models::DomainNodeRef {
+    let domain = nervix_models::DomainName::try_from(world.domain.as_str())
+        .assured("the scenario domain is an identifier-shaped name");
+    let processor =
+        nervix_models::ModelName::try_from(expand_placeholders(world, processor).as_str())
+            .assured("the scenario WASM processor is an identifier-shaped name");
+    nervix_models::DomainNodeRef::node_in(
+        domain,
+        nervix_models::ModelKind::WasmProcessor,
+        processor,
+    )
+}
+
+/// The next preparation of a coordinated state reset of the WASM processor stops after it stopped
+/// a selected branch and before it builds that branch's fresh guest, wherever its unit runs.
+#[when(expr = "the next reset preparation of WASM processor {string} is held")]
+async fn when_wasm_state_reset_preparation_is_held(world: &mut ScenarioWorld, processor: String) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .pause_wasm_state_reset_preparation(processor);
+}
+
+/// A reset reaches its preparation only once the leader admitted it and engaged its gate, which
+/// takes a consensus write and a gate round on every live node.
+#[then(expr = "within {string} the reset preparation of WASM processor {string} reaches its hold")]
+async fn then_wasm_state_reset_preparation_reaches_its_hold(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let processor = wasm_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_wasm_state_reset_preparation(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the reset preparation of {processor:?} did not reach its hold within {duration:?}")
+    });
+}
+
+#[when(expr = "the held reset preparation of WASM processor {string} is released")]
+async fn when_held_wasm_state_reset_preparation_is_released(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = wasm_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .release_wasm_state_reset_preparation(&processor);
 }
 
 #[when("runtime state replica installations fail on every node")]
@@ -10643,18 +10855,37 @@ async fn given_sqs_answer_script(world: &mut ScenarioWorld) {
     world.sqs_answer_script = Some(script);
 }
 
-/// From now on the answer script answers every request naming the SQS action `action` as an access
-/// the service denies.
-#[when(expr = "the SQS answer script denies access to every {string} request")]
-fn when_the_sqs_answer_script_denies_access_to_every_request(
+/// Refuses every request for the chosen action. An empty query code sends only the JSON type.
+#[when(
+    expr = "the SQS answer script refuses every {string} request with status {int}, JSON error \
+            {string} and query code {string}"
+)]
+fn when_the_sqs_answer_script_refuses_every_request(
     world: &mut ScenarioWorld,
     action: String,
+    status: u16,
+    error_type: String,
+    query_code: String,
 ) {
+    let status = http::StatusCode::from_u16(status)
+        .assured("the SQS refusal examples name valid HTTP statuses");
+    let query_code = if query_code.is_empty() {
+        None
+    } else {
+        Some(query_code)
+    };
     world
         .sqs_answer_script
         .as_ref()
-        .expect("an answer script in front of the SQS service must be configured first")
-        .deny_access_to(action);
+        .verified("the preceding Given step started the SQS answer script")
+        .refuse_requests_for(
+            action,
+            SqsRequestRefusal {
+                status,
+                error_type,
+                query_code,
+            },
+        );
 }
 
 /// From now on the answer script refuses every message whose body carries `text` with the error
@@ -11466,6 +11697,89 @@ async fn given_node_has_resource_directory_containing(
     world
         .placeholders
         .insert(placeholder, resource_dir.display().to_string());
+}
+
+/// An empty fixture directory under `node_id`'s base directory, named by `placeholder`, which the
+/// scenario's commands read as `{{placeholder}}`.
+fn fresh_resource_directory(
+    world: &mut ScenarioWorld,
+    node_id: &str,
+    placeholder: &str,
+) -> PathBuf {
+    let base_dir = world
+        .cluster()
+        .node_base_dir(node_id)
+        .expect("node base dir should exist");
+    let resource_dir = base_dir.join("fixtures").join(placeholder);
+    if resource_dir.exists() {
+        std::fs::remove_dir_all(&resource_dir).expect("old fixture directory should be removed");
+    }
+    std::fs::create_dir_all(&resource_dir).expect("fixture directory should be created");
+    world
+        .placeholders
+        .insert(placeholder.to_string(), resource_dir.display().to_string());
+    resource_dir
+}
+
+/// Writes one file of values in `format`: the docstring as it is for `JSON`, so a value may span
+/// lines, and for `CBOR` each JSON value of the docstring encoded as one item of a CBOR sequence.
+#[given(
+    expr = "node {string} has resource directory {string} with {word} file {string} holding these \
+            values"
+)]
+async fn given_node_has_resource_file_of_values(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    format: String,
+    file: String,
+    #[step] step: &Step,
+) {
+    // The docstring starts after the line of its opening delimiter, whose line end it keeps.
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let contents = match format.as_str() {
+        "JSON" => text.as_bytes().to_vec(),
+        "CBOR" => {
+            let mut encoded = Vec::new();
+            for value in serde_json::Deserializer::from_str(text).into_iter::<serde_json::Value>() {
+                let value = value.expect("fixture values must be JSON");
+                ciborium::into_writer(&value, &mut encoded)
+                    .expect("every JSON fixture value encodes as a CBOR item");
+            }
+            encoded
+        }
+        other => panic!("a lookup fixture is written as JSON or CBOR, not {other}"),
+    };
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
+}
+
+/// Writes the docstring's lines to one file, with every `marker` written as `kibibytes` KiB of
+/// padding, for a line longer than a reader's buffer.
+#[given(
+    expr = "node {string} has resource directory {string} with file {string} holding these lines, \
+            {string} written as {int} KiB of padding"
+)]
+async fn given_node_has_resource_file_with_padded_lines(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    placeholder: String,
+    file: String,
+    marker: String,
+    kibibytes: usize,
+    #[step] step: &Step,
+) {
+    let padding_bytes = kibibytes
+        .checked_mul(1024)
+        .expect("the padding fits the target pointer width");
+    let padding = "x".repeat(padding_bytes);
+    let text = docstring(step);
+    let text = text.strip_prefix('\n').unwrap_or(text);
+    let mut contents = text.replace(&marker, &padding);
+    contents.push('\n');
+    let resource_dir = fresh_resource_directory(world, &node_id, &placeholder);
+    std::fs::write(resource_dir.join(file), contents).expect("fixture file should be written");
 }
 
 #[given(expr = "resource directory {string} additionally contains")]
@@ -13988,6 +14302,70 @@ async fn query_application_progress(
     {
         Ok(answer) => Ok(answer),
         Err(error) => Err(format!("{error:#}")),
+    }
+}
+
+/// A failed application keeps reporting its failure until its committed runtime revision has
+/// prepared again. Wait for that revision to become ready on every node before sending records
+/// intended to exercise the replacement layout.
+#[then(
+    expr = "within {string} every node finishes the failed runtime installation reported by node \
+            {string}"
+)]
+async fn then_every_node_finishes_failed_runtime_installation(
+    world: &mut ScenarioWorld,
+    duration: String,
+    reporting_node: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the scenario declares a valid wait");
+    let reporting_node = expand_placeholders(world, &reporting_node);
+    let nodes = world.cluster().node_ids();
+    let deadline = PhaseDeadline::after(duration);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let reference = query_application_progress(world, &reporting_node, &reporting_node).await;
+        let target_revision = match &reference {
+            Ok(answer)
+                if answer.runtime_failure.is_none()
+                    && answer.runtime_prepared.is_some()
+                    && answer.runtime_prepared == answer.runtime_ready =>
+            {
+                answer.runtime_ready
+            }
+            Ok(_) | Err(_) => None,
+        };
+        let mut waiting = Vec::new();
+        if let Some(target_revision) = target_revision {
+            for node in &nodes {
+                let answer = query_application_progress(world, node, node).await;
+                match answer {
+                    Ok(progress)
+                        if progress.runtime_failure.is_none()
+                            && progress.runtime_prepared == progress.runtime_ready
+                            && progress
+                                .runtime_ready
+                                .is_some_and(|ready| ready >= target_revision) =>
+                    {
+                        continue;
+                    }
+                    Ok(progress) => waiting.push(format!("{node}: {progress:?}")),
+                    Err(error) => waiting.push(format!("{node}: {error}")),
+                }
+            }
+        } else {
+            waiting.push(format!(
+                "{reporting_node}: failed revision has not become ready: {reference:?}"
+            ));
+        }
+        if waiting.is_empty() {
+            return;
+        }
+        assert!(
+            !deadline.has_passed(),
+            "not every node finished the failed runtime installation within {duration:?}: \
+             {waiting:?}"
+        );
+        deadline.pause(Duration::from_millis(100)).await;
     }
 }
 
@@ -16637,6 +17015,92 @@ async fn then_node_omits_peer_from_live_interconnect_targets(
     });
 }
 
+#[then(expr = "node {string} lists node {string} among its live interconnect targets")]
+async fn then_node_lists_peer_among_live_interconnect_targets(
+    world: &mut ScenarioWorld,
+    observer: String,
+    peer: String,
+) {
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    let listed = world.fault_injection.last_published_live_targets_list(
+        &crate::common::cluster::node_name(&observer),
+        &crate::common::cluster::node_name(&peer),
+    );
+    match listed {
+        Some(true) => {}
+        Some(false) => panic!(
+            "node '{observer}' left '{peer}' out of the live interconnect targets it last \
+             published"
+        ),
+        None => panic!("node '{observer}' has published no live interconnect targets"),
+    }
+}
+
+/// A restarted node's first health round can run before its gossip has heard from every member.
+/// This holds a node's rounds to that view of `peer` for as long as the scenario runs.
+#[given(expr = "the health rounds of node {string} do not hear of node {string} from gossip")]
+async fn given_health_rounds_do_not_hear_of_peer_from_gossip(
+    world: &mut ScenarioWorld,
+    observer: String,
+    peer: String,
+) {
+    let observer = expand_placeholders(world, &observer);
+    let peer = expand_placeholders(world, &peer);
+    world.fault_injection.withhold_gossip_peer(
+        crate::common::cluster::node_name(&observer),
+        crate::common::cluster::node_name(&peer),
+    );
+}
+
+/// Arm it while the node is stopped, so the first round of its next run is the one held.
+#[given(expr = "the next health round of node {string} is held")]
+async fn given_next_health_round_is_held(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .fault_injection
+        .hold_health_round(crate::common::cluster::node_name(&node));
+}
+
+#[then(expr = "the held health round of node {string} is reached")]
+async fn then_held_health_round_is_reached(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_held_health_round(&crate::common::cluster::node_name(&node)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("node '{node}' did not begin its held health round within 30s"));
+}
+
+#[when(expr = "the held health round of node {string} is released")]
+async fn when_held_health_round_is_released(world: &mut ScenarioWorld, node: String) {
+    let node = expand_placeholders(world, &node);
+    world
+        .fault_injection
+        .release_health_round(&crate::common::cluster::node_name(&node));
+}
+
+#[then(expr = "the released health round of node {string} publishes its live interconnect targets")]
+async fn then_released_health_round_publishes_live_targets(
+    world: &mut ScenarioWorld,
+    node: String,
+) {
+    let node = expand_placeholders(world, &node);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(30),
+        world
+            .fault_injection
+            .wait_for_released_health_round_publication(&crate::common::cluster::node_name(&node)),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("node '{node}' published no live interconnect targets within 30s of its release")
+    });
+}
+
 #[then(expr = "within {string} the ownership handoff release on node {string} shows {string}")]
 async fn then_ownership_handoff_release_is_observed(
     world: &mut ScenarioWorld,
@@ -16700,6 +17164,21 @@ async fn when_graceful_drain_pause_is_released(world: &mut ScenarioWorld, node_i
         .release_graceful_drain_pause(&crate::common::cluster::node_name(&node_id));
 }
 
+/// Holds the ingestor in an entity hold, the quiesce a planned change of it engages, from its
+/// host's next turn on: its first turn when it has not started yet. Until the hold is released, the
+/// ingestor's `ON QUIESCE` decides what its intake does.
+#[given(expr = "ingestor {string} is held in an entity hold")]
+fn given_ingestor_is_held_in_an_entity_hold(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.hold_ingestor(ingestor);
+}
+
+#[when(expr = "the entity hold of ingestor {string} is released")]
+fn when_the_entity_hold_of_ingestor_is_released(world: &mut ScenarioWorld, ingestor: String) {
+    let ingestor = world.ingestor_dispatch_ref(&ingestor);
+    world.fault_injection.release_ingestor_hold(&ingestor);
+}
+
 #[given(expr = "ingestor {string} pauses inside dispatch")]
 async fn given_ingestor_dispatch_pause(world: &mut ScenarioWorld, ingestor: String) {
     let ingestor = world.ingestor_dispatch_ref(&ingestor);
@@ -16728,6 +17207,40 @@ async fn when_ingestor_dispatch_pause_is_released(world: &mut ScenarioWorld, ing
     world
         .fault_injection
         .release_ingestor_dispatch_pause(&ingestor);
+}
+
+/// The codec a scenario's decoding hold names, as its compiled codec names itself.
+fn scenario_codec_name(world: &ScenarioWorld, codec: &str) -> nervix_models::ModelName {
+    let codec = expand_placeholders(world, codec);
+    nervix_models::ModelName::try_from(codec.as_str())
+        .assured("the scenario codec is an identifier-shaped name")
+}
+
+#[given(expr = "the decoding through codec {string} holds before value {int}")]
+#[when(expr = "the decoding through codec {string} holds before value {int}")]
+async fn given_payload_decoding_hold(world: &mut ScenarioWorld, codec: String, value: usize) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.hold_payload_decoding(codec, value);
+}
+
+#[then(expr = "the decoding through codec {string} reaches its hold")]
+async fn then_payload_decoding_hold_is_reached(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
+    let reached = nervix_primitives::time::timeout(
+        Duration::from_secs(20),
+        world.fault_injection.wait_for_payload_decoding_hold(&codec),
+    )
+    .await;
+    assert!(
+        reached.is_ok(),
+        "the scenario's decoding did not reach its armed hold within twenty seconds"
+    );
+}
+
+#[when(expr = "the decoding through codec {string} leaves its hold")]
+async fn when_payload_decoding_hold_is_released(world: &mut ScenarioWorld, codec: String) {
+    let codec = scenario_codec_name(world, &codec);
+    world.fault_injection.release_payload_decoding_hold(&codec);
 }
 
 #[given(
@@ -18400,6 +18913,32 @@ async fn then_kafka_topic_does_not_exist(world: &mut ScenarioWorld, topic: Strin
     );
 }
 
+#[then(expr = "within {string} Kafka topic {string} exists")]
+async fn then_within_duration_kafka_topic_exists(
+    world: &mut ScenarioWorld,
+    duration: String,
+    topic: String,
+) {
+    let topic = expand_placeholders(world, &topic);
+    let budget = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let deadline = Instant::now() + budget;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        if world
+            .cluster()
+            .kafka_topic_exists(&topic)
+            .expect("failed to read Kafka topic metadata")
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Kafka topic '{topic}' did not appear within {budget:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
 /// The consumer group names a step's docstring lists, one per line.
 fn kafka_consumer_group_names(world: &ScenarioWorld, step: &Step) -> BTreeSet<String> {
     let mut groups = BTreeSet::new();
@@ -19046,6 +19585,29 @@ fn jaq_native_payload_fixture(fixture: &str) -> (Vec<u8>, &'static str) {
                 ciborium::into_writer(&value, &mut encoded)
                     .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
             }
+            (encoded, "application/cbor")
+        }
+        "cbor_notification_sequence_with_truncated_third_item" => {
+            let mut encoded = Vec::new();
+            for (user_id, payload) in [(41, "first"), (42, "second")] {
+                let value = serde_json::json!({"user_id": user_id, "payload": payload});
+                ciborium::into_writer(&value, &mut encoded)
+                    .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
+            }
+            // A map announcing two entries that holds only its first key: the third item ends
+            // before it is complete, so it is malformed however the payload is read.
+            let mut third = Vec::new();
+            ciborium::into_writer(
+                &serde_json::json!({"user_id": 43, "payload": "third"}),
+                &mut third,
+            )
+            .unwrap_or_else(|error| panic!("failed to encode CBOR fixture: {error}"));
+            let truncated_at = third
+                .windows(b"user_id".len())
+                .position(|window| window == b"user_id")
+                .unwrap_or_else(|| panic!("the third CBOR item holds its first key"))
+                + b"user_id".len();
+            encoded.extend_from_slice(&third[..truncated_at]);
             (encoded, "application/cbor")
         }
         "xml_declared_notification_batch" => (
@@ -23749,6 +24311,40 @@ async fn when_held_window_processor_branch_restore_is_released(
     world
         .fault_injection
         .release_processor_branch_restore(&processor);
+}
+
+#[given(expr = "the next input drain during the restore of window processor {string} is observed")]
+fn given_window_processor_restore_input_drain_is_observed(
+    world: &mut ScenarioWorld,
+    processor: String,
+) {
+    let processor = window_processor_ref(world, &processor);
+    world
+        .fault_injection
+        .observe_processor_restore_input_drain(processor);
+}
+
+#[then(
+    expr = "within {string} the handover reaches queued input while window processor {string} is \
+            restoring"
+)]
+async fn then_restoring_window_processor_receives_drained_input(
+    world: &mut ScenarioWorld,
+    duration: String,
+    processor: String,
+) {
+    let duration = parse_duration_text(&duration).assured("the step declares a valid duration");
+    let processor = window_processor_ref(world, &processor);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_processor_restore_input_drain(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the handover of {processor:?} did not reach queued input within {duration:?}")
+    });
 }
 
 /// The window processor's next claim of a moved key stops once the key's holder released it and
@@ -31207,6 +31803,34 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
 
 /// The user is the scenario's own, so no other scenario's access changes. Every command it sends
 /// runs, but the server answers each publish with a `NOPERM` error.
+#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
+async fn given_redis_with_delayed_publishes(
+    world: &mut ScenarioWorld,
+    name: String,
+    delay: String,
+) {
+    assert!(world.counting_redis.is_none(), "the endpoint starts once");
+    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
+    let server = CountingRedis::start_with_publish_delay(delay).await;
+    world.placeholders.insert(name, server.url());
+    world.counting_redis = Some(server);
+}
+
+#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
+async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+    let server = world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the delayed Redis endpoint");
+    let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
+    assert_eq!(observed, count, "Redis answers every publish exactly once");
+    assert_eq!(
+        server.counts().accepted,
+        1,
+        "both emitters share one live connection"
+    );
+}
+
 #[given(expr = "a Redis user that may publish to no channel connects at placeholder {string}")]
 async fn given_redis_user_without_channels(world: &mut ScenarioWorld, placeholder: String) {
     initialize_scenario_identity(world);
@@ -31751,6 +32375,14 @@ async fn given_syslog_udp_endpoint_has_fixture_dns(world: &mut ScenarioWorld) {
     );
 }
 
+/// The statement that creates `table` with the columns every ClickHouse scenario table has.
+fn clickhouse_scenario_table(table: &str) -> String {
+    format!(
+        "CREATE TABLE {table} (clickhouse_user_id UInt32, clickhouse_now String, \
+         clickhouse_action String) ENGINE = Memory"
+    )
+}
+
 #[given(expr = "ClickHouse table {string} exists")]
 async fn given_clickhouse_table_exists(world: &mut ScenarioWorld, table: String) {
     let table = expand_placeholders(world, &table);
@@ -31762,10 +32394,7 @@ async fn given_clickhouse_table_exists(world: &mut ScenarioWorld, table: String)
     .expect("failed to drop ClickHouse table");
     clickhouse_post(
         world.dependencies.endpoints(),
-        &format!(
-            "CREATE TABLE {table} (clickhouse_user_id UInt32, clickhouse_now String, \
-             clickhouse_action String) ENGINE = Memory"
-        ),
+        &clickhouse_scenario_table(&table),
     )
     .await
     .expect("failed to create ClickHouse table");
@@ -32042,18 +32671,26 @@ async fn prepare_mysql_table_schema(
     conn.query_drop(format!("DROP TABLE IF EXISTS `{table}`"))
         .await
         .expect("failed to drop MySQL table");
-    conn.query_drop(format!(
-        "CREATE TABLE `{table}` (mysql_user_id integer{}, mysql_now text, mysql_action text)",
-        if primary_key { " PRIMARY KEY" } else { "" }
-    ))
-    .await
-    .expect("failed to create MySQL table");
+    conn.query_drop(mysql_table_definition(&table, primary_key))
+        .await
+        .expect("failed to create MySQL table");
     drop(conn);
     pool.disconnect()
         .await
         .expect("failed to disconnect MySQL pool");
     world.mysql_table = Some(table);
     world.mysql_tls = tls;
+}
+
+/// The statement that creates a scenario's MySQL table `table`, in the database of the address it
+/// runs on: an integer user id, which is the primary key when `primary_key` asks for one, and the
+/// mapped instant and action as text.
+fn mysql_table_definition(table: &str, primary_key: bool) -> String {
+    let key = if primary_key { " PRIMARY KEY" } else { "" };
+    format!(
+        "CREATE TABLE `{}` (mysql_user_id integer{key}, mysql_now text, mysql_action text)",
+        table.replace('`', "``")
+    )
 }
 
 #[given(expr = "MongoDB collection {string} exists")]
@@ -32151,25 +32788,32 @@ async fn given_mongodb_collection_recording_insert_command_sizes_exists(
     collection: String,
 ) {
     let prepared = prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+    assert!(
+        prepared.name.starts_with("batch_mongodb_"),
+        "the profiled collection {} must belong to the batch_mongodb_ family the filter names",
+        prepared.name
+    );
     let client = prepared.client(world.dependencies.endpoints()).await;
+    // The filter profiles and logs only the commands naming a collection of this fixture's
+    // `batch_mongodb_` family, where `slowms: 0` would log every command of every scenario
+    // sharing this server; every scenario using it sets the same filter. The collector still
+    // follows the log from the marker on, since connection lines of other scenarios also fill
+    // the 1,024 lines `getLog` returns.
     client
         .database("nervix")
         .run_command(mongodb_doc! {
             "profile": 2,
-            "slowms": 0,
-            "sampleRate": 1.0,
+            "filter": {
+                "$or": [
+                    { "ns": { "$regex": "^nervix\\.batch_mongodb_" } },
+                    { "command.filter.name": { "$regex": "^batch_mongodb_" } },
+                ],
+            },
         })
         .await
         .expect("failed to enable MongoDB command profiling");
-    client
-        .database("nervix")
-        .run_command(mongodb_doc! {
-            "find": &prepared.name,
-            "limit": 1,
-            "comment": &prepared.name,
-        })
-        .await
-        .assured("the profiler records a marker before the writer starts");
+    world.mongodb_lookup_log =
+        Some(mongodb_lookup_log::Collector::start(client, prepared.name.clone()).await);
 }
 
 #[given(expr = "MongoDB TLS collection {string} exists")]
@@ -32957,6 +33601,44 @@ async fn given_nats_jetstream_stream_exists(
     subject: String,
 ) {
     provision_nats_jetstream_stream(world, &stream, &subject).await;
+}
+
+/// The stream exists before the scenario's graph publishes to it, and refuses a message larger
+/// than `maximum` bytes.
+#[given(
+    expr = "NATS JetStream stream {string} exists for subject {string} and takes messages of at \
+            most {int} bytes"
+)]
+async fn given_nats_jetstream_stream_with_message_maximum_exists(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+    maximum: i32,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .provision_nats_stream_with_message_maximum(&stream, &subject, maximum)
+        .await
+        .expect("failed to provision NATS JetStream stream with a maximum message size");
+}
+
+/// An operator repairs a stream's setup while the scenario's graph already publishes to the subject
+/// it adds.
+#[when(expr = "NATS JetStream stream {string} is changed to capture subject {string} too")]
+async fn when_nats_jetstream_stream_captures_another_subject(
+    world: &mut ScenarioWorld,
+    stream: String,
+    subject: String,
+) {
+    let stream = expand_placeholders(world, &stream);
+    let subject = expand_placeholders(world, &subject);
+    world
+        .cluster()
+        .extend_nats_stream_subjects(&stream, &subject)
+        .await
+        .expect("failed to change the subjects of a NATS JetStream stream");
 }
 
 /// An operator provisions the stream while the scenario's graph already publishes to its subject.
@@ -39080,49 +39762,13 @@ async fn then_mongodb_recorded_exactly_collection_lookups(
     world: &mut ScenarioWorld,
     expected: u64,
 ) {
-    let prepared = world
-        .mongodb_collection
-        .as_ref()
-        .assured("the scenario prepared a collection and enabled its profiler");
-    let client = prepared.client(world.dependencies.endpoints()).await;
     // MongoDB 8.2 logs these metadata commands in its slow-query log. Its system.profile
     // collection records the inserts, but does not contain the collection lookups.
-    let result = client
-        .database("admin")
-        .run_command(mongodb_doc! { "getLog": "global" })
-        .await
-        .assured("the fixture administrator can read the profiling log");
-    let lines = result
-        .get_array("log")
-        .assured("getLog returns its retained entries");
-    let collection = prepared.name.as_str();
-    let mut marked = false;
-    let mut lookups = 0;
-    for line in lines {
-        let Some(line) = line.as_str() else {
-            continue;
-        };
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let command = &entry["attr"]["command"];
-        if command["find"].as_str() == Some(collection)
-            && command["comment"].as_str() == Some(collection)
-        {
-            marked = true;
-        }
-        if marked
-            && command["listCollections"].as_u64() == Some(1)
-            && command["filter"]["name"].as_str() == Some(collection)
-        {
-            lookups += 1;
-        }
-    }
-    assert!(
-        marked,
-        "the profiling log lost the start marker for {collection}"
-    );
-    assert_eq!(lookups, expected, "lookups of collection {}", prepared.name);
+    let log = world
+        .mongodb_lookup_log
+        .as_ref()
+        .assured("the scenario prepared a collection and follows its lookups");
+    assert_eq!(log.lookups().await, expected, "lookups of the collection");
 }
 
 #[then(expr = "within {string} the Iceberg table {string} contains a row")]

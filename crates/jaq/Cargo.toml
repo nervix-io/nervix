@@ -9,12 +9,15 @@ version.workspace = true
 workspace = true
 
 [dependencies]
+arch-into = { workspace = true }
 bytes = { workspace = true }
 error-stack = { workspace = true }
+hifijson = { workspace = true }
 jaq-core = { workspace = true }
 jaq-fmts = { workspace = true }
 jaq-json = { workspace = true, features = ["serde"] }
 jaq-std = { workspace = true }
+meticulous = { workspace = true }
 nervix-models = { workspace = true }
 serde = { workspace = true }
 # JAQ emits object members in declaration order, which is part of its public JSON output contract.
@@ -25,4 +28,3 @@ thiserror = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 ciborium = { workspace = true }
-meticulous = { workspace = true }

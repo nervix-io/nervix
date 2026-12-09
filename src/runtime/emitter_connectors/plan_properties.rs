@@ -204,6 +204,7 @@ fn bolero_clickhouse_table_emitter_plan() {
             expression: nervix_plexus::parse_expression("input.id")
                 .expect("input.id is a valid expression"),
         }],
+        None,
     )
     .expect("one mapped column lowers");
     bolero::check!()
@@ -215,6 +216,7 @@ fn bolero_clickhouse_table_emitter_plan() {
             let table = generator.clickhouse_table_name();
             let batch = generator.batch_policy();
             let opened = ClickHouseTableEmitterPlan {
+                max_requests: None,
                 client: EmitterClientSpec {
                     name: named("warehouse"),
                     config: ResolvedClientConfig {
@@ -287,6 +289,7 @@ fn bolero_postgres_conflict_plan() {
             column: "value".to_string(),
             expression: crate::runtime::test_fixtures::expression("input.value"),
         }],
+        None,
     )
     .assured("the Postgres values mapping has one column");
 
@@ -395,6 +398,7 @@ fn bolero_mysql_conflict_plan() {
             column: "value".to_string(),
             expression: crate::runtime::test_fixtures::expression("input.value"),
         }],
+        None,
     )
     .assured("the fixed MySQL value mapping lowers");
     let pool = ClientPoolBounds::new(0, NonZeroU32::MIN)
@@ -431,6 +435,7 @@ fn bolero_mysql_conflict_plan() {
                 };
                 let MySqlTableEmitterConfig {
                     table,
+                    columns,
                     conflict_action,
                     batch,
                 } = plan.connector_config();
@@ -440,6 +445,7 @@ fn bolero_mysql_conflict_plan() {
                     MySqlAction::DoUpdate => Declared::DoUpdate,
                 };
                 assert_eq!(table, plan.table);
+                assert_eq!(columns, plan.mapping.columns);
                 assert_eq!(batch, plan.batch);
                 assert_eq!(read_back, plan.conflict_action);
             }
@@ -564,6 +570,7 @@ fn otel_mapping(values: &[(&str, &str)], attributes: &[(&str, &str)]) -> MappedV
         &named("output"),
         &crate::emitter_start_plan::EmitterPlanLabel::new(nervix_models::ConnectorKind::Otel),
         &mappings,
+        None,
     )
     .assured("each fixture is a valid mapping of the emitter's input")
 }

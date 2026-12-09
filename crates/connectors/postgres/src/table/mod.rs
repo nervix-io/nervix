@@ -48,8 +48,8 @@ use chrono::DateTime;
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigError, ConfiguredDeadline, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
+    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
+    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError,
     MappedEmitterMember, MappedEmitterRows, MeasuredRequest, MissingExternalEntity,
     PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease, RejectedEmitterMember,
@@ -61,7 +61,7 @@ use nervix_models::{
     EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, POSTGRES_MESSAGE_SIZE_MAXIMUM,
     POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName, Timestamp,
 };
-use nervix_primitives::time::Instant;
+use nervix_primitives::{sync::OwnedSemaphorePermit, time::Instant};
 use sqlx::{
     AssertSqlSafe, Row as _,
     pool::PoolConnection,
@@ -106,6 +106,7 @@ const ELEMENT_LENGTH_BYTES: u64 = 4;
 /// The node's shared Postgres pool for one named client.
 pub struct PostgresPool {
     connections: sqlx::postgres::PgPool,
+    places: ClientPlaces,
     /// The deadline each checkout keeps, which one that runs out of it names.
     checkout: ConfiguredDeadline,
     statement: Option<PostgresStatementDeadline>,
@@ -114,6 +115,8 @@ pub struct PostgresPool {
 /// One connection borrowed from the shared pool, returned to it when this is dropped.
 pub struct PostgresConnection {
     connection: PoolConnection<Postgres>,
+    // Return the driver connection before another borrower receives this place.
+    _place: OwnedSemaphorePermit,
     statement: Option<PostgresStatementDeadline>,
 }
 
@@ -588,6 +591,7 @@ impl PostgresPool {
         match opened {
             Ok(connections) => Ok(Self {
                 connections,
+                places: ClientPlaces::new(bounds.maximum()),
                 checkout: policy.checkout,
                 statement,
             }),
@@ -608,10 +612,12 @@ impl PostgresPool {
 
     /// Borrow one connection, which returns to the pool when the borrow is dropped.
     pub async fn connection(&self) -> EmitterWriteResult<PostgresConnection> {
+        let place = self.places.acquire().await;
         let acquired = self.connections.acquire().await;
         match acquired {
             Ok(connection) => Ok(PostgresConnection {
                 connection,
+                _place: place,
                 statement: self.statement,
             }),
             Err(source) => {
@@ -1713,10 +1719,10 @@ impl<'a> MappedTextColumn<'a> {
             Self::I32(values) => values.value(row).to_string(),
             Self::U64(values) => values.value(row).to_string(),
             Self::I64(values) => values.value(row).to_string(),
-            // A float binds in the shortest form that reads back as the same value, and a value
-            // no decimal form represents binds as NULL rather than as a word Postgres rejects.
-            Self::F32(values) => return float_text(f64::from(values.value(row))),
-            Self::F64(values) => return float_text(values.value(row)),
+            // A float binds in the shortest form that reads back as the same value, and a
+            // non-finite one as the word a Postgres float column reads it from.
+            Self::F32(values) => float_text(f64::from(values.value(row))),
+            Self::F64(values) => float_text(values.value(row)),
             Self::String(values) => values.value(row).to_string(),
             Self::Bytes(values) => format!("\\x{}", faster_hex::hex_string(values.value(row))),
             Self::Datetime(values) => DateTime::from_timestamp_nanos(values.value(row))
@@ -1810,10 +1816,20 @@ impl<'a> MappedTextColumn<'a> {
     }
 }
 
-/// The decimal text of a float, or nothing for a value no decimal form represents.
-fn float_text(value: f64) -> Option<String> {
-    let number = serde_json::Number::from_f64(value)?;
-    Some(number.to_string())
+/// The text a Postgres float column reads `value` from: the shortest decimal text that reads back
+/// as the same value, or `NaN`, `Infinity` or `-Infinity`, the words Postgres spells a non-finite
+/// float with.
+fn float_text(value: f64) -> String {
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        if value.is_nan() {
+            return "NaN".to_owned();
+        }
+        if value.is_sign_negative() {
+            return "-Infinity".to_owned();
+        }
+        return "Infinity".to_owned();
+    };
+    number.to_string()
 }
 
 impl nervix_connector::EmitterConnector for PostgresTableEmitter {

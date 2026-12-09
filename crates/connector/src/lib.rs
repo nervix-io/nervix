@@ -49,6 +49,7 @@
 mod backoff_hint;
 mod client_config;
 mod client_deadline;
+mod client_places;
 mod confirmation_window;
 mod connector_events;
 mod domain_offsets;
@@ -78,6 +79,9 @@ pub use client_config::{
     optional_client_config_value, read_tls_file, render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
+pub use client_places::{
+    ClientCapacityWait, ClientPlaces, ClientPlacesUsed, measure_client_capacity_wait,
+};
 pub use confirmation_window::{
     BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
     ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,
@@ -113,21 +117,22 @@ pub use external_entity::{
 pub use host_service::HostServiceError;
 pub use http_client::{DeclaredProxy, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{
-    IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure, IngestMetadataRow,
-    IngestMetadataValues, IngestRowHeaders, IngestTransportPosition, NoIngestHeaders,
-    NoIngestMetadata, RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
+    ArrivingIngestMetadata, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestTransportPosition,
+    NoIngestHeaders, NoIngestMetadata, RetainedIngestHeaders, RetainedIngestMetadata,
+    RetainedIngestMetadataValue,
 };
 pub use ingestor::{
-    BrokerIngestorConnector, IngestorAckPolicy, IngestorAcknowledgementOutcome,
-    IngestorAcknowledgementSupport, IngestorBatch, IngestorBatchAcknowledgement,
-    IngestorBatchAcknowledgementServices, IngestorBatchRequest, IngestorCapabilities,
-    IngestorConnector, IngestorError, IngestorHost, IngestorHostServices, IngestorIntakeError,
-    IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost, IngestorLoopServices,
-    IngestorMessage, IngestorPlan, IngestorPoll, IngestorPollMessage, IngestorReadAheadOverflow,
-    IngestorReadBudget, IngestorReadCancellation, IngestorReadHold, IngestorReadOutcome,
-    IngestorResult, IngestorResume, IngestorResumeOutcome, IngestorSettlement,
-    IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
-    PacedIngestorConnector,
+    ArrivingPollMessage, BrokerIngestorConnector, IngestorAckPolicy,
+    IngestorAcknowledgementOutcome, IngestorAcknowledgementSupport, IngestorBatch,
+    IngestorBatchAcknowledgement, IngestorBatchAcknowledgementServices, IngestorBatchRequest,
+    IngestorCapabilities, IngestorConnector, IngestorError, IngestorHost, IngestorHostServices,
+    IngestorIntakeError, IngestorIntakeMessage, IngestorIntakeResult, IngestorLoopHost,
+    IngestorLoopServices, IngestorMessage, IngestorPlan, IngestorPoll, IngestorPollAnswer,
+    IngestorPollBody, IngestorPollMessage, IngestorReadAheadOverflow, IngestorReadBudget,
+    IngestorReadCancellation, IngestorReadHold, IngestorReadOutcome, IngestorResult,
+    IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
+    IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector,
 };
 pub use nervix_tls::OutwardTlsPolicy;
 pub use partition_inspector::PartitionInspectorHost;

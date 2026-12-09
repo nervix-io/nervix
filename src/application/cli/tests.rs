@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 252] = [
+const SETTING_NAMES: [&str; 253] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -59,6 +59,7 @@ const SETTING_NAMES: [&str; 252] = [
     "runtime-relay-memory-recheck",
     "runtime-checkpoint-announcement-retry",
     "runtime-replica-confirmation-recheck",
+    "runtime-stop-report-after",
     "runtime-catch-up-concurrency",
     "runtime-catch-up-pages",
     "runtime-retained-removals",
@@ -223,7 +224,6 @@ const SETTING_NAMES: [&str; 252] = [
     "listener-tcp-keepalive-time",
     "listener-tcp-keepalive-interval",
     "listener-tcp-keepalive-retries",
-    "payload-unfold-limit",
     "forced-recovery-budget",
     "ownership-handoff-poll-interval",
     "entity-gate-poll-interval",
@@ -266,6 +266,7 @@ const SETTING_NAMES: [&str; 252] = [
     "control-plane-entity-gate-engagement-retry-interval",
     "control-plane-transaction-application-retry-interval",
     "control-plane-domain-clock-progress-retry-interval",
+    "control-plane-domain-clock-authority-retry-interval",
     "control-plane-backup-retry-interval",
     "control-plane-restore-admission-wait",
     "control-plane-restore-admission-retry-interval",

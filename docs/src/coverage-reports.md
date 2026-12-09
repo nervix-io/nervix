@@ -57,6 +57,7 @@ the downloaded artifact:
 | `coverage-full-runner` | The full workspace union's selection, validation and attribution |
 | `coverage-paced-simulation-python` | Paced Python drivers' deterministic open policy |
 | `coverage-release-evidence` | Required revision/check evidence accounting |
+| `coverage-fips-module` | The FIPS module manifest's repository check and the release and deployment claims it decides |
 | `coverage-operator-deployment` | Kubernetes deployment identity, public readiness observations, failure cleanup and image-publication gating |
 | `coverage-kache-ci` | The shared compiler cache's remote publication contract and build-runner diagnostic tooling |
 | `coverage-chaos-binding` | The external Python binding client's deterministic outcome, effect, settlement, evidence and offline wheel-installation controls; its counters join the ordinary Python report, while the external product processes remain uninstrumented |
@@ -91,8 +92,9 @@ separate Python interpreters, so each supervisor retains ownership of its own ch
 `coverage-model-runner` appends both executions into one branch coverage file before exporting it.
 
 Only reports the artifact actually exports are inputs; running a focused coverage recipe does not
-register it in CI by itself. Focused Backup, Visual Create, client and runtime recipes export local
-ordinary reports for `coverage-patch`, using the same normalization as the workspace merge.
+register it in CI by itself. Focused Backup, Visual Create, client, runtime and listener recipes
+export local ordinary reports for `coverage-patch`, using the same normalization as the workspace
+merge.
 `just coverage-cli-process` includes transaction outcomes, clock restoration past the retry
 deadline, interrupted-clock cancellation, subscription endings and REPL reconnect output. Its
 public scenarios run the instrumented CLI and keep their one- and three-node topologies.

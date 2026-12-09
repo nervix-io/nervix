@@ -27,7 +27,7 @@ Feature: Relay junction
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss10 SCHEMA notification_projection PARAMETRIZED BY by_source_one;
@@ -122,7 +122,7 @@ Feature: Relay junction
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_one SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_source_one;
         CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_source_one;
@@ -211,7 +211,7 @@ Feature: Relay junction
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_state_source SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_state_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY state_notifications
         SCHEMA notification PARAMETRIZED BY by_state_source
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -308,7 +308,7 @@ Feature: Relay junction
         extra STRING
       );
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_join_streams SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_join_streams SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_join_streams;
         CREATE RELAY ss2 SCHEMA wide_notification PARAMETRIZED BY by_join_streams;
         CREATE RELAY ss10 SCHEMA notification PARAMETRIZED BY by_join_streams;
@@ -353,7 +353,7 @@ Feature: Relay junction
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_default_state SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_default_state SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY default_preferences
         SCHEMA preference PARAMETRIZED BY by_default_state
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -426,7 +426,7 @@ Feature: Relay junction
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_optional_default SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_optional_default SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY optional_preferences
         SCHEMA preference PARAMETRIZED BY by_optional_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;

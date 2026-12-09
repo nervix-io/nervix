@@ -1,8 +1,9 @@
 # Capacity Planning For Parametrized Graphs
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
-processing through bounded [relay capacity](relay.md#capacity), and it bounds branch population
-through branch `TTL` and optional `MAX BRANCHES <n> EVICT LRU`. The capacity-planning contract
+processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
+EVICT LRU` clause limits the live branch population of each parametrizer partition, and `TTL`
+determines when an idle branch expires. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -262,7 +263,9 @@ The claim does not itself resize executor pools or memory budgets.
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
-  branches per partition.
+  branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
+  they start empty. Use the declared maximum to plan placement and the live branch metric to see
+  how much of that population is present.
 - Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
@@ -322,6 +325,12 @@ defaults.
 
 ## What To Watch
 
+- `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
+  number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
+  by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
+  The lines overlap where holders share a batch and need not add up to the total.
+  `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
+  command asks that node.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

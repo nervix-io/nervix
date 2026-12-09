@@ -50,10 +50,11 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and branch contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
+| Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
 | MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
-| MySQL table path parts, exact value bindings, duplicate-key actions, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
+| MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
 | Execution-unit colocation, spreading preferences, path-gated rules, and named domain-wide placement | `Placement Policies` and `Control Plane` |
@@ -282,7 +283,9 @@ current connection, retry and deadline limits.
   JAQ-backed codec uses `WITH JAQ TRANSFORMATIONS` and declares `ON INGESTION`, `ON EMITTING`, or
   both in that order; `ON EMITTING BATCH` may follow `ON EMITTING` and yields exactly one value per
   batch. Every `ON INGESTION` output is an object that fits the internal schema, and a payload that
-  unfolds into several messages is decoded, acknowledged, and redelivered as a whole.
+  unfolds into several messages is acknowledged and redelivered as a whole; a `JAQ JSON` or
+  `JAQ CBOR` payload's messages move on while the rest of it is read, and a failure ends it there,
+  keeping the messages before it.
 - Every codec using the SYSLOG wire schema uses a `SYSLOG CODEC` head and only the exact fixed fields
   documented in `Common` → `Syslog`; keep the format separate from the `SYSLOG CLIENT` transport,
   use only `MODE NO ACK` on a `SYSLOG LISTENER` ingestor and a `SYSLOG COLLECTOR` emitter,
@@ -407,7 +410,9 @@ current connection, retry and deadline limits.
 - Every agent-generated UDF includes Roto `test` blocks. Those tests run during `CREATE UDF` and
   must pass before the declaration is persisted.
 - Every flush-based route has a flush policy and every failure the user wants handled has an error
-  arm on its route. Treat `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
+  arm on its route. For key failures, check the [Reingestor](../../../../docs/src/processors.md#reingestor)
+  and [expression error](../../../../docs/src/filter-map-functions.md#errors) contracts. Treat
+  `FLUSH EACH` as a branch-local domain-logical duration and `FLUSH
   IMMEDIATE` as a branch-local physical 100 µs minimum; start either only when its route buffer
   changes from empty to non-empty.
 - Treat an emitter's `FLUSH EACH` and the Iceberg `COMMIT EACH` as domain-logical, and its publish
@@ -469,9 +474,11 @@ current connection, retry and deadline limits.
   it. `CREATE KAFKA CLIENT` refuses `auto.offset.reset`, and `OFFSET BY DOMAIN` takes no `START AT`:
   in an unpaced domain a plain `START` reads what a partition retains and `START AT NOW` skips it.
 - For Kafka's reserved client keys and offline configuration checks, follow `Ingestors` → `Kafka`
-  and `Connector Capabilities` → `KAFKA client`. Provision both input and output topics explicitly:
-  consumers disable auto-creation, while a producer's metadata request can let the broker create
-  an output topic under its own policy. Offline validation establishes no broker availability.
+  and `Connector Capabilities` → `KAFKA client`. A client may set `allow.auto.create.topics`;
+  otherwise librdkafka defaults it to `false` for consumers and `true` for producers. A broker
+  may create a missing topic when its policy and the client setting permit it; otherwise provision
+  the topic. Nervix sends no topic-creation request. Offline validation establishes no broker
+  availability.
 - Every Kafka client writes each librdkafka property under the Apache Kafka Java client's name,
   such as `bootstrap.servers`, `linger.ms`, `acks`, `retries`, `compression.type` and
   `delivery.timeout.ms`, and writes no `topic.` prefixed key other than librdkafka's own
@@ -597,6 +604,9 @@ current connection, retry and deadline limits.
   names. The stream keeps unread messages only as long as its own retention and limits allow, so
   check them before relying on `SUSPEND` across a long pause. Read `Ingestors` → `NATS` for
   redelivery, `MaxRequestBatch`, `MaxRequestExpires` and `AckWait`.
+- A `NATS SUBJECT` emitter writes one `ON LOST IN FLIGHT` action after its `MODE NO ACK` retry
+  policy. Choose `RESEND`, `ASSUME DELIVERED` or `FAIL` for an uncertain Core NATS write; a
+  `NATS STREAM` emitter refuses the clause. Read `Emitters` → `NATS` for the precise outcomes.
 - For NATS routing by the actual delivery, use the metadata fields declared in `Ingestors` →
   `NATS`; a wildcard subscription's subject is concrete, and a stream's reply is its acknowledgement
   subject. `NATS SUBJECT` emitters can write `REPLY TO`; read `Emitters` → `NATS` for its value
@@ -604,9 +614,11 @@ current connection, retry and deadline limits.
   and a client with `tls_ca_file` trusts only that file, not the platform's roots.
 - A `NATS STREAM` emitter publishes to an operator-provisioned `STREAM '<stream>'` and a literal
   `SUBJECT '<subject>'` that stream captures. Use `MODE ACK SEQUENTIAL` or `MODE ACK PARALLEL MAX
-  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter opens, and
-  a missing one keeps the emitter unavailable, holding its records, until an operator provisions
-  it; a subject the named stream does not capture is rejected per record. `MESSAGE ID <expression>`
+  <n>` with an `ACK TIMEOUT` and retry policy. The stream is looked up when the emitter connects,
+  and a missing stream, a subject the named stream does not capture, and a login, subject or lookup
+  the server refuses make the emitter misconfigured, holding its records until an operator repairs
+  the setup; a message above the stream's maximum message size or the server's `max_payload` is
+  rejected per record as `destination_limit`. `MESSAGE ID <expression>`
   writes `Nats-Msg-Id` so a retry after a lost PubAck can be deduplicated by JetStream within the
   stream's duplicate window. The emitter's own `Nats-Expected-Stream`, and under `MESSAGE ID` its
   `Nats-Msg-Id`, replace a written header spelled exactly that way. Read `Emitters` → `NATS` for the
@@ -655,7 +667,10 @@ current connection, retry and deadline limits.
   read through `CLIENT SECRET`, never in a `HEADERS` literal. A status outside `2xx`, a redirect the
   client does not follow, or a body above `MAX BODY SIZE` (`16MiB` when left out) fails the poll as
   the ingestor's transient error, and the failed instant is not polled again; `204` delivers
-  nothing. A `gzip`, `deflate` or `br` response arrives decompressed and without its
+  nothing. A `JAQ JSON` or `JAQ CBOR` codec with an `ON INGESTION` program reads each answer value
+  by value as it arrives instead: `MAX BODY SIZE` then limits one value, a larger one is a decode
+  rejection, the client must set `idle_timeout_ms` for the answer's silences, and `payload.bytes`
+  is refused. A `gzip`, `deflate` or `br` response arrives decompressed and without its
   `content-encoding` and `content-length` headers. Read `Ingestors` → `HTTP REQUEST` for the
   request, responses, failures and the shared client keys, and `Emitters` → `HTTP client transport`
   for redirects, proxies and the common TLS trust policy used by polling and emitting.
@@ -900,8 +915,9 @@ Choose checks relevant to the configured graph:
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
   before using a backup's source UUID to interpret recovery or cloning.
 - `DESCRIBE CLUSTER;` lists the prerequisites every live node brings and the nodes whose Raft
-  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, then each node's
-  committed record: its detected properties and its tags. Read
+  heartbeat, gossip interval or clock-skew tolerance differs from the leader's, each live node's
+  held memory as that node reports it when asked, then each node's committed record: its detected
+  properties and its tags. Read
   [The Node Record](../../../../docs/src/node-settings.md#the-node-record) for what each property
   means and how tags are given. A node refused as it
   joins, or by its startup checks, names the setting and both values; read

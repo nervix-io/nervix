@@ -61,7 +61,7 @@ typed code, its existing stable code spelling through `code()`, the operation sp
 message. Registry validation adds the owning model and route while retaining the VM report.
 Runtime plan binding likewise adds its operation above the original VM report: a
 `RuntimeVmCompileError` names the program and its node, such as a filter, a FILTER-MAP route, an
-output branch construction or a generator output, and its caller names the domain above that. A
+route parametrization or a generator output, and its caller names the domain above that. A
 lowering, `LOOKUP_HASH_MAP` or materialized-state binding failure stays beneath the same program
 context instead of being rendered into its text. Roto UDF setup
 returns `UdfError` reports; its injected calls return VM runtime reports, retaining an underlying
@@ -125,7 +125,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_transforming_route` | Transforming routes, which begin empty and may `INHERIT` | read and write `output` |
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
-| `lower_branch_construction` | `PARAMETRIZED BY ... SET` | read and write `branch` |
+| `lower_parametrization` | `PARAMETRIZED BY ... SET` | read and write `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |
@@ -458,9 +458,8 @@ and invocation argument.
    the step that failed, and hands back the acknowledgements of every message of the batch with
    it; the report is rendered only when the error policy reports the failure.
 
-A branch construction program keeps the same split: a row whose branch `SET` recorded an error keeps
-that `SideError` as its own typed outcome, which its route's error handling formats only if it
-reports the row, while a `RuntimeError` fails the whole batch.
+A parametrization program keeps the same split. A row whose key assignment failed keeps its
+`SideError` as a typed outcome for its route. A `RuntimeError` fails the whole batch.
 
 ## Implementation Map
 
@@ -495,7 +494,7 @@ All paths are relative to the repository root.
 | `crates/nervix-vm/benches/` | The Criterion harness, workload shapes, and allocation probe |
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
-| `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and branch constructions before a node binds them |
+| `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and parametrizations before a node binds them |
 | `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
@@ -1444,10 +1443,10 @@ When the processor is applied, `processor/sketch.rs` requires these declarations
 
 - `MAX STATE SIZE`
 - duration `WIDTH` and `STEP`
-- for a parametrized window, `MAX BRANCHES` on its parametrizer
 
 It rejects a route when `1024 + reservations * (maximum panes + 1)` bytes exceed that size. The
-extra pane is the merged sketch built at emission.
+extra pane is the merged sketch built at emission. The parametrizer's required `MAX BRANCHES`
+bounds how many live windows a partition can hold.
 
 At run time, `check_admission` charges a branch before any state changes. The charge covers:
 
@@ -1519,7 +1518,7 @@ How each ending treats the window:
 | Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
 | Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows' acknowledgement shares stay parked, so they do not hold the cut open; the cut captures them as window state. |
-| A task aborted after its shutdown grace period | Loses the changes made after its last publication. |
+| A task an enforced stop or a forced exit ends | Loses the changes made after its last publication. |
 
 Snapshot transfer between nodes follows the bulk transfer rules of the [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer). The save and its forced

@@ -21,7 +21,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -117,6 +117,16 @@ Feature: Kafka ingestion
   @ingestor_group_programs
   Scenario Outline: Kafka NO ACK executes ingestor programs once for a collected ingest group
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    # Close the group on the sixteenth row, allowing delays between one-message polls.
+    And node-1 starts with runtime-ingest-group-max-rows = 16
+    And node-1 starts with runtime-ingest-group-idle-flush = 30s
+    And node-1 starts with runtime-unacknowledged-poll-batch = 1
+    And node-2 starts with runtime-ingest-group-max-rows = 16
+    And node-2 starts with runtime-ingest-group-idle-flush = 30s
+    And node-2 starts with runtime-unacknowledged-poll-batch = 1
+    And node-3 starts with runtime-ingest-group-max-rows = 16
+    And node-3 starts with runtime-ingest-group-idle-flush = 30s
+    And node-3 starts with runtime-unacknowledged-poll-batch = 1
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -253,7 +263,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA nested_event_wire
         TO SCHEMA nested_event;
       CREATE SCHEMA nested_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_nested_tenant SCHEMA nested_tenant TTL 5m;
+      CREATE PARAMETRIZER by_nested_tenant SCHEMA nested_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY nested_events SCHEMA nested_event PARAMETRIZED BY by_nested_tenant;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -463,7 +473,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -614,9 +624,9 @@ Feature: Kafka ingestion
   # forty-five-second default can spend most of that wait on just one rebalance. Heartbeats every
   # second keep these live members present. LeaveGroup still has its independent five-second wait.
   # Held heartbeats also lapse that six-second session, after which a consumer closes without a
-  # LeaveGroup. DROP returns only once every instance has stopped, and instances that overrun their
-  # stop grace can take that long. The worker observation therefore runs while DROP is retiring the
-  # consumers, not after it returns.
+  # LeaveGroup. DROP returns only once every instance has stopped, which an instance that waits on its
+  # consumer's close can take that long to do. The worker observation therefore runs while DROP is
+  # retiring the consumers, not after it returns.
   @kafka_consumer_retirement
   Scenario Outline: A Kafka ingestor dropped on <cluster_size> nodes retires its consumers on the connector workers while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_{{test_id}}"
@@ -719,7 +729,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA event_wire
         TO SCHEMA event;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY events SCHEMA routed_event PARAMETRIZED BY by_tenant;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -886,7 +896,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -943,7 +953,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1001,7 +1011,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1059,7 +1069,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1115,7 +1125,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1173,7 +1183,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {
@@ -1234,7 +1244,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
@@ -1305,7 +1315,7 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
@@ -1421,13 +1431,13 @@ Feature: Kafka ingestion
       | 3            | DOMAIN                                                              |
 
   @kafka_owned_broker_state
-  Scenario Outline: CREATE KAFKA CLIENT refuses a Kafka CONFIG that lets a consumer create topics
+  Scenario Outline: CREATE KAFKA CLIENT accepts a Kafka CONFIG that lets a consumer ask its broker to create topics
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus statements
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
-    When these Plexus statements fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+    When these Plexus statements are executed on the leader node
       """
       CREATE KAFKA CLIENT kafka_main
       CONFIG {
@@ -1435,14 +1445,6 @@ Feature: Kafka ingestion
         'allow.auto.create.topics' = 'true'
       };
       """
-    And these Plexus statements are executed on the leader node
-      """
-      CREATE KAFKA CLIENT kafka_main
-      CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}'
-      };
-      """
-
     Examples:
       | cluster_size |
       | 1            |

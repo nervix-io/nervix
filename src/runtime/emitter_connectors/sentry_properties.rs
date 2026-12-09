@@ -220,6 +220,7 @@ fn bolero_the_plan_a_sentry_connector_opens_with_reads_back_as_its_declaration()
                         max_backoff: "1s".to_owned(),
                     },
                     give_up_after: None,
+                    lost_in_flight: None,
                 },
             };
             let expected = Declared {

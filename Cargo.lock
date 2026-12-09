@@ -2235,7 +2235,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 [[package]]
 name = "clickhouse"
 version = "0.15.3"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84#e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84"
 dependencies = [
  "bnum 0.13.0",
  "bstr",
@@ -2267,7 +2267,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-macros"
 version = "0.3.0"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84#e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2278,7 +2278,7 @@ dependencies = [
 [[package]]
 name = "clickhouse-types"
 version = "0.1.4"
-source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=b31185dfac025735ffc312954b96ed4f421fd7d9#b31185dfac025735ffc312954b96ed4f421fd7d9"
+source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84#e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84"
 dependencies = [
  "bytes",
  "thiserror 2.0.21",
@@ -5466,8 +5466,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jaq-core"
 version = "3.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "723ad9253808e95daa2d10ad5b258ac4e65c07003e223e08d1d8734c2942d606"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "dyn-clone",
  "once_cell",
@@ -5477,8 +5476,7 @@ dependencies = [
 [[package]]
 name = "jaq-fmts"
 version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "abe3b8669aa003e5d7a4ac187d411c4d50ae08aa08595ce3705f7298b70a0f3e"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -5499,8 +5497,7 @@ dependencies = [
 [[package]]
 name = "jaq-json"
 version = "2.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4be2f53207ffb1313a2d2ad819cfa8bfaa7936cb85a110eda10fd5da822cec94"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "bstr",
  "bytes",
@@ -5519,8 +5516,7 @@ dependencies = [
 [[package]]
 name = "jaq-std"
 version = "3.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56b378d4f7587d332111a92608348db6d6b9b8f7cb5ee1d2bd162ec715d7c5bf"
+source = "git+https://github.com/nervix-io/jaq.git?rev=6459f05f7d47458739e3090dd9d82c13024a72ab#6459f05f7d47458739e3090dd9d82c13024a72ab"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -7109,6 +7105,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bolero",
+ "bytes",
  "error-stack",
  "h2",
  "http",
@@ -7151,6 +7148,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "bolero",
  "bytes",
  "clickhouse",
  "error-stack",
@@ -7945,10 +7943,12 @@ dependencies = [
 name = "nervix-jaq"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "bolero",
  "bytes",
  "ciborium",
  "error-stack",
+ "hifijson",
  "jaq-core",
  "jaq-fmts",
  "jaq-json",
@@ -8543,12 +8543,14 @@ dependencies = [
  "arch-into",
  "blake3",
  "clap",
+ "combine",
  "error-stack",
  "hickory-proto 0.26.3",
  "memchr",
  "meticulous",
  "nervix-primitives",
  "nervix-recovery",
+ "redis",
  "reqwest 0.13.5",
  "serde_json",
  "sqlx",
@@ -10750,7 +10752,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10767,7 +10769,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#7b78befb11bd7396d9bbe44dd271eb38e7bb177d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
 dependencies = [
  "aws-lc-sys",
  "cmake",

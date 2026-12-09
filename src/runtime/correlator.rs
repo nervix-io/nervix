@@ -1440,6 +1440,11 @@ pub(super) async fn handle_correlator_timeout_action(
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
+                held: super::held_batches::HeldBatchLine::of(
+                    branch.runtime.executor(),
+                    nervix_models::HeldMemoryHolder::Buffers,
+                )
+                .buffer(),
             };
             let output_schema = match branch.relay_schema(relay) {
                 Ok(schema) => schema,

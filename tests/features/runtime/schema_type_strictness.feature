@@ -1,14 +1,14 @@
 Feature: Schema type strictness
   Scenario Outline: Parametrization values must exactly match branch schema field types
     Given a <cluster_size> node nervix cluster is started
-    When these Plexus commands fail with "branch SET compile failed: SET field 'tenant' has expression type Utf8, expected declared output type UInt32"
+    When these Plexus commands fail with "parametrization compile failed"
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA notification ( tenant STRING );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA tenant_branch ( tenant U32 );
-      CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
@@ -20,6 +20,10 @@ Feature: Schema type strictness
         SET tenant = message.tenant
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
+      """
+    Then the last command error contains
+      """
+      SET field 'tenant' has expression type Utf8, expected declared output type UInt32
       """
 
     Examples:

@@ -38,6 +38,8 @@ pub struct DataPlaneArgs {
     pub checkpoint_announcement_retry: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, long = nervix_models::RuntimeReplicaConfirmationRecheck::NAME, env = "NERVIX_RUNTIME_REPLICA_CONFIRMATION_RECHECK", help = super::settings::capability_help::<nervix_models::RuntimeReplicaConfirmationRecheck>("Delay before a WASM checkpoint or reset checks its replica assignment again", HumanDuration(<nervix_models::RuntimeReplicaConfirmationRecheck as nervix_models::SettingDefinition>::default_value(&()))))]
     pub replica_confirmation_recheck: Option<HumanDuration>,
+    #[arg(id = nervix_models::RuntimeStopReportAfter::NAME, long = nervix_models::RuntimeStopReportAfter::NAME, env = "NERVIX_RUNTIME_STOP_REPORT_AFTER", help = super::settings::capability_help::<nervix_models::RuntimeStopReportAfter>("How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop", HumanDuration(<nervix_models::RuntimeStopReportAfter as nervix_models::SettingDefinition>::default_value(&()))))]
+    pub stop_report_after: Option<HumanDuration>,
     #[arg(id = nervix_models::RuntimeCatchUpConcurrency::NAME, long = nervix_models::RuntimeCatchUpConcurrency::NAME, env = "NERVIX_RUNTIME_CATCH_UP_CONCURRENCY", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpConcurrency>("Checkpoint fetches admitted in one catch-up round", <nervix_models::RuntimeCatchUpConcurrency as nervix_models::SettingDefinition>::default_value(&())))]
     pub catch_up_concurrency: Option<u64>,
     #[arg(id = nervix_models::RuntimeCatchUpPages::NAME, long = nervix_models::RuntimeCatchUpPages::NAME, env = "NERVIX_RUNTIME_CATCH_UP_PAGES", help = super::settings::capability_help::<nervix_models::RuntimeCatchUpPages>("Catalog pages visited in one catch-up round", <nervix_models::RuntimeCatchUpPages as nervix_models::SettingDefinition>::default_value(&())))]
@@ -84,6 +86,7 @@ impl DataPlaneArgs {
             relay_memory_recheck: self.relay_memory_recheck.map(|value| value.0),
             checkpoint_announcement_retry: self.checkpoint_announcement_retry.map(|value| value.0),
             replica_confirmation_recheck: self.replica_confirmation_recheck.map(|value| value.0),
+            stop_report_after: self.stop_report_after.map(|value| value.0),
             catch_up_concurrency: self.catch_up_concurrency,
             catch_up_pages: self.catch_up_pages,
             retained_removals: self.retained_removals,
@@ -119,6 +122,7 @@ impl DataPlaneArgs {
             replica_confirmation_recheck: Some(HumanDuration(
                 settings.replica_confirmation_recheck(),
             )),
+            stop_report_after: Some(HumanDuration(settings.stop_report_after())),
             catch_up_concurrency: Some(settings.catch_up_concurrency()),
             catch_up_pages: Some(settings.catch_up_pages()),
             retained_removals: Some(settings.retained_removals()),
@@ -191,6 +195,10 @@ impl DataPlaneArgs {
         command_line.optional(
             nervix_models::RuntimeReplicaConfirmationRecheck::NAME,
             self.replica_confirmation_recheck,
+        );
+        command_line.optional(
+            nervix_models::RuntimeStopReportAfter::NAME,
+            self.stop_report_after,
         );
         command_line.optional(
             nervix_models::RuntimeCatchUpConcurrency::NAME,

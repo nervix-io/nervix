@@ -28,6 +28,7 @@ use nervix_primitives::time::timeout;
 
 use super::*;
 use crate::{
+    runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY,
     runtime_ack::AckSet,
     runtime_schema::{RuntimeRecordMetadata, RuntimeValue, test_runtime_row},
 };
@@ -426,21 +427,25 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         7,
         ProcessorBranchSlot::Live(branch),
     );
-    let (commands, mut requests) = mpsc::channel(1);
+    let (commands, held_commands) = mpsc::channel(1);
+    let (reads, mut requests) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
     let task = nervix_primitives::task::spawn(async move {
-        while let Some(command) = requests.recv().await {
+        // The unit holds its commands as a production unit does; an inspection sends it none.
+        let _held_commands = held_commands;
+        while let Some(read) = requests.recv().await {
             nervix_primitives::task::consume_budget().await;
-            let ProcessorNodeCommand::SelectStateBranches {
+            let ProcessorUnitRead::SelectStateBranches {
                 selection,
                 response,
-            } = command
-            else {
-                panic!("an inspection asks its unit only for the branches it reads");
-            };
+            } = read;
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
-    ScheduledNodeTask { commands, task }
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
 }
 
 /// A unit whose restore is pending refuses its owner page as unrestored without asking any branch
@@ -509,10 +514,10 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
         .node_tasks
         .remove(&unit)
         .assured("the restoring unit is installed");
-    drop(restoring.commands);
+    drop(restoring.reads);
     timeout(ANSWERS_WITHIN, restoring.task)
         .await
-        .assured("the unit ends once nothing can send it a command")
+        .assured("the unit ends once nothing can read it")
         .assured("the unit task ends without a panic");
     let asked = timeout(ANSWERS_WITHIN, branch_commands.recv())
         .await
@@ -743,10 +748,10 @@ impl HoldingReorderer {
             .node_tasks
             .remove(&NodeUnitRef::new(self.processor.clone(), Unit::SINGLE))
             .assured("the test installed the unit");
-        drop(unit.commands);
+        drop(unit.reads);
         timeout(ANSWERS_WITHIN, unit.task)
             .await
-            .assured("the unit ends once nothing can send it a command")
+            .assured("the unit ends once nothing can read it")
             .assured("the unit task ends without a panic");
         timeout(ANSWERS_WITHIN, self.answering)
             .await

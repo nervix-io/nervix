@@ -243,6 +243,7 @@ unverified:
 | Process-wide one-time state: the SIMD instruction level, the checked interconnect and maintained JWS providers in `nervix-crypto`, the production licensing trust bundle, the ONNX Runtime environment, and the test and benchmark schema and certificate fixtures | Initialized once per process and read by every later model execution in it; ONNX Runtime allows a process one environment, so every node and model inspection in it shares the first | Detection, installation, parsing, environment creation and fixture construction |
 | The browser console: its executor installation, and the `futures` channel, `select!` and abort handles its tasks use on the browser's event loop | The browser target runs in no execution mode and has no native capability, so the console takes those families from the `futures` crate, which a native build takes from Tokio | Everything the console runs |
 | The VM benchmarks' allocation probe | A global allocator counts allocations made on every thread | Nothing; the benchmark claims nothing about synchronization |
+| The server's test allocator | A global allocator runs on every thread of a test binary, inside and outside model executions, and keeps each thread's live bytes and their high-water mark in the standard library's thread-local storage | Nothing a check claims; only allocation tests read the high-water mark |
 | The application unit-test fixtures | Test databases and node ports must differ across every unit test the process runs in parallel, so their identities outlive each test | Nothing a check claims; no model builds the fixtures |
 | The records of the relay gate and fan-out, relay branch presence, entity gate, emitter record-write, durability barrier, WASM checkpoint, ingestor host-loop, stream-slot, retained-archive and client ingestor Shuttle checks | A record changes in the same scheduling step as the operation it records, so recording adds no scheduling point | Nothing the owner does: records observe and never synchronize, and the owners' own primitives are modeled |
 | The Turmoil runner's real-time bound and the scenario driver's attempt deadline | A run's bound must expire even when a host blocks the scheduler thread and simulated time stops advancing, and the driver kills an attempt process that outlived its bound; both read the operating system's monotonic clock | Nothing a scenario claims: they decide only when a run fails, never how a simulated request proceeds |
@@ -555,8 +556,8 @@ included. Client batch decoding, statement constants, subscription predicates, s
 HTTP endpoint body and the frames of a request one node sends another wait exactly as the unfolding
 of a payload an ingestor handed over, relay and subscription carriage, the answer of an interconnect
 request whose handler already ran, checkpoints and state captures, compilation for a committed
-change, lifecycle steps and the consensus storage worker's jobs, which `submit_storage` admits in
-order. The caller's own limit bounds the wait (a statement's deadline, a request's lifetime, a
+change, lifecycle steps and the consensus store's jobs, which its single ordered lane,
+`OrderedConsensusIo`, admits in order. The caller's own limit bounds the wait (a statement's deadline, a request's lifetime, a
 source's quiesce, shutdown), and dropping the future gives up its turn. A wait ends in a refusal
 only once the executor admits no more work. VM execution still owns its class and charge decisions.
 

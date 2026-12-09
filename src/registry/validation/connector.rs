@@ -267,14 +267,33 @@ pub(in crate::registry) fn validate_emitter_client(
     let client = client.configured_client().verified(
         "the caller resolved this Model as a client, and every client Model is configured",
     );
+    let context = || RegistryError::EmitterClientConfig {
+        domain: domain.clone(),
+        emitter: identifier.clone(),
+        kind: emitter.connector.kind(),
+        client: client.name.clone(),
+    };
     client
         .validate_side(ClientConfigSide::Emitter)
-        .change_context_lazy(|| RegistryError::EmitterClientConfig {
-            domain: domain.clone(),
-            emitter: identifier.clone(),
-            kind: emitter.connector.kind(),
-            client: client.name.clone(),
-        })
+        .change_context_lazy(context)?;
+    // Whether a write over the client's transport can break partway decides whether the emitter
+    // must say what happens to the messages it wrote, and is judged on the complete result of
+    // every change, a SET CLIENT or a client replaced in the same transaction included.
+    let kind = emitter.connector.kind();
+    let publishing = emitter.connector.publishing();
+    let chosen = |key: &str| -> Option<String> {
+        let value = client.literal_value(key)?;
+        Some(value.to_string())
+    };
+    match kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &chosen,
+    ) {
+        Ok(()) => Ok(()),
+        Err(refusal) => Err(Report::new(refusal).change_context(context())),
+    }
 }
 
 pub(in crate::registry) fn validate_emitter_publishing_contract(
@@ -314,6 +333,27 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
                 identifier.clone(),
             ),
             issue: ConnectorDeclarationIssue::Publishing(unmet),
+        }));
+    }
+
+    // The client's transport is judged where the emitter binds its client; here the entity and the
+    // publishing mode alone decide whether the clause is refused, or required over every transport.
+    let kind = emitter.connector.kind();
+    let publishing = emitter.connector.publishing();
+    let unwritten = |_: &str| -> Option<String> { None };
+    if let Err(refusal) = kind.capabilities().lost_in_flight.check(
+        kind,
+        publishing.kind(),
+        publishing.retry_policy().lost_in_flight,
+        &unwritten,
+    ) {
+        return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
+            domain: domain.clone(),
+            node: nervix_models::NodeRef::new(
+                nervix_models::ModelKind::Emitter,
+                identifier.clone(),
+            ),
+            issue: ConnectorDeclarationIssue::LostInFlight(refusal),
         }));
     }
 
@@ -589,11 +629,16 @@ pub(in crate::registry) fn validate_direct_value_mappings(
                     key: mapping.mapping.column.clone(),
                 })
             })?;
-        if expected.declares_rejected(&field.data_type) {
-            return Err(invalid(ConnectorDeclarationIssue::RejectedDuration {
+        if let nervix_models::MappedValueTypes::Columns(encodings) = types
+            && let Some(position) = nervix_models::StoreScalar::innermost_of(&field.data_type)
+            && let nervix_models::StoreEncoding::Rejected { reason } = encodings.at(position)
+        {
+            return Err(invalid(ConnectorDeclarationIssue::RejectedType {
                 section: mapping.section,
                 key: mapping.mapping.column.clone(),
+                position,
                 entity: emitter.connector.kind(),
+                reason,
             }));
         }
         if !expected.admits(&field.data_type) {
@@ -1686,6 +1731,7 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
         refuse_undeclared_payload_reads(
             domain,
             identifier,
+            models,
             input,
             IngestorPayloadReadSite::RateLimit(position),
             &program.inner,
@@ -1749,22 +1795,47 @@ fn measure_schema() -> CreateSchema {
     }
 }
 
+/// Refuses a read of a payload fact the input's entity does not declare, or one its codec
+/// withholds because it decodes each payload value by value as it arrives.
 fn refuse_undeclared_payload_reads(
     domain: &DomainName,
     identifier: &ModelName,
+    models: &ModelIndex,
     input: &IngestorInput,
     site: IngestorPayloadReadSite,
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = input.entity_kind();
+    let declared = kind.capabilities().payload;
     for (namespace, field) in collect_program_field_refs(program) {
-        if namespace == "payload" && kind.capabilities().payload.position(&field).is_none() {
+        if namespace != "payload" {
+            continue;
+        }
+        let Some(fact) = declared.field(&field) else {
             return Err(Report::new(RegistryError::UndeclaredIngestorPayload {
                 domain: domain.clone(),
                 ingestor: identifier.clone(),
                 field: FieldName::parse(&field)
                     .assured("lowered field references carry valid field names"),
                 kind,
+                site,
+            }));
+        };
+        // A client ingestor names no codec. A codec this domain does not hold is refused where the
+        // ingestor's references are resolved.
+        let Some(codec) = input.codec() else {
+            continue;
+        };
+        let Some(codec_model) = models.configured::<CreateCodec>(ModelName::from(codec)) else {
+            continue;
+        };
+        if !declared.offers_with(fact, codec_model.wire_format.decodes_value_by_value()) {
+            return Err(Report::new(RegistryError::WithheldIngestorPayload {
+                domain: domain.clone(),
+                ingestor: identifier.clone(),
+                field: FieldName::parse(&field)
+                    .assured("lowered field references carry valid field names"),
+                codec: codec.clone(),
                 site,
             }));
         }
@@ -1866,6 +1937,7 @@ pub(in crate::registry) fn validate_ingestor_filter_where_for_internal_schemas(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         input,
         IngestorPayloadReadSite::FilterWhere,
         &parsed.inner,
@@ -1943,6 +2015,7 @@ pub(in crate::registry) fn effective_ingestor_output_filter_map_schema(
     refuse_undeclared_payload_reads(
         domain,
         identifier,
+        models,
         &ingestor.input,
         IngestorPayloadReadSite::Route(output.relay.clone()),
         &parsed.inner,
@@ -2316,6 +2389,10 @@ mod tests;
 #[cfg(test)]
 #[path = "connector_pulsar_tests.rs"]
 mod pulsar_tests;
+
+#[cfg(test)]
+#[path = "connector_lost_in_flight_tests.rs"]
+mod lost_in_flight_tests;
 
 #[cfg(test)]
 #[path = "connector_syslog_tests.rs"]

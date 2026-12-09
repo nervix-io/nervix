@@ -686,9 +686,14 @@ resubmitting an outcome that might already have produced output.
 | Runner-lag observer | A tick polled beside the whole run on the runner task, which logs every stall of that task of one second or more | `tests/common/runner_lag.rs`, wrapped around the run in `tests/scenarios.rs` |
 | gRPC receivers | Tasks on the binary's runtime, one listener, one task per connection and one per call, owned by the scenario that started them | The gRPC receiver fixture, `tests/common/grpc_receiver.rs` |
 | Broker observers | One task on the binary's runtime per observer, which reads the broker's client and hands each message to the step over a bounded channel and is aborted when the scenario drops the observer. A core NATS observer has no task of its own, because its client already buffers what the server delivers | The cluster fixture, `tests/common/cluster.rs`, the delivery owner, `tests/common/broker_observer.rs`, and the NATS observer, `tests/common/nats_observer.rs` |
-| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold or end that dependency's connections for its own clients alone. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
+| Dependency endpoints | One listener task and one task per forwarded connection on the binary's runtime, for each endpoint a scenario stands in front of a dependency the run shares, so it can stall, hold, cut partway or end that dependency's connections for its own clients alone, and hold a client while a dependency that restarts refuses connections. A stallable or silent endpoint listens on a port drawn from the port pool, so it is never handed a port another scenario's peers may still dial, and records each connection it accepts with the client's address, when it accepted it and when it stopped forwarding or holding it, which a step counting its connections reports when it fails. Dropping the endpoint, at cleanup, ends its listener and every connection it forwards, and gives a stallable or silent endpoint's port back | The stallable and silent endpoints, `tests/common/stallable_tcp_proxy.rs`, the controlled NATS endpoint, `tests/common/nats_endpoint.rs`, which reads what a client sends one NATS operation at a time so it can stop after a number of publishes, and the Iceberg catalog gate, `tests/common/iceberg_catalog_gate.rs`, which serves HTTP/1.1 and holds each commit to one table until the scenario refuses or passes it |
 | Client probes | A child process per probe of another language, or one blocking task for the in-process probe of the shared Rust binding, owned by the scenario that started it | The client probe fixture, `tests/common/client_conformance.rs` |
 | Snapshot receive probe | One authenticated interconnect transport, using placements from a validated public backup archive. Its listener port comes from the shared scenario pool. An owner-ending channel wakes its cleanup task on normal completion, panic or cancellation; that task shuts down the transport before releasing its temporary credentials and port reservation. A failed bind also returns its reservation. Normal completion awaits cleanup. A scoped reservation holds all but 4096 bytes of the node's Bulk capacity and releases on every exit. Earlier reservation releases cannot enlarge the allowance. Whole-reservation nonblocking attempts share one 60-second fixture deadline and preserve the last typed refusal; they never retain a partial grant while earlier work finishes. Requests retain the snapshot protocol's own deadline, and complete checkpoint bytes and digest are compared before and after a capacity refusal | `tests/common/cluster/snapshot_receive.rs`, driven by `tests/backup/snapshot_receive.rs` |
+
+The controlled NATS endpoint can set a small receive window before it accepts a connection for a
+loss-during-write scenario. Its held publish then backs up the client's real TCP socket while the
+scenario replaces the connection. Other scenarios keep the ordinary listener and socket window;
+the fixture never changes the broker or another scenario's clients.
 
 An armed command pause belongs to its node and stage. A request to another node cannot consume its
 observation, and a `NotLeader` or `TransactionDetached` reply before admission cannot satisfy a
@@ -1527,6 +1532,14 @@ responding-node pair while other probes remain healthy. It can also hold one nod
 that node reports a runtime revision prepared, wait until the hold is reached, and release it after
 asserting command completion. These are per-scenario injected conditions; their waits have harness
 bounds and do not shorten the product's completion deadline.
+
+A scenario can also keep one node's health rounds from hearing of a peer through gossip, as at the
+start of a run whose gossip has not introduced that peer yet; the rounds still probe the peer as a
+member. It can hold a node's next health round before the round begins, armed while the node is
+stopped so the first round of its next run is the one held, wait for the hold, release it, wait for
+the live set the node publishes afterwards, and read whether that set lists a peer. Holding the
+first round orders what the restarted node does before it publishes against that publication, as
+the relay consumer restart scenario does with a batch it takes for admission.
 
 An injected hold is the opposite case: a product deadline races it. The scenario holds a controlled
 operation at a gate for a workload duration, and the node keeps its own deadline running while the
@@ -3497,6 +3510,33 @@ commits with `GROUP_AUTHORIZATION_FAILED`, which a consumer does not retry; a sc
 refuse only the next commit. The scenario publishes to it, observes its topics and reads a consumer
 group's committed offset through clients of its own, so no refusal reaches the shared broker.
 
+The shared Kafka broker also signs clients in on two TLS listeners, each presenting the scenario
+certificate authority's certificate for `localhost`: `{{kafka_scram_addr}}` with SCRAM-SHA-512 and
+`{{kafka_oauth_addr}}` with OAUTHBEARER. A scenario gives a user of its own a SCRAM credential through
+Kafka's `kafka-configs.sh` in the broker's container, as an operator does, before a client signs in
+as that user; the broker keeps the credential in its metadata. The OAUTHBEARER listener verifies a
+token's signature against a key set the broker is given when it starts, and accepts only a token
+issued for its expected audience. The broker therefore needs no token server to start or to verify,
+and a Kafka scenario that signs in with no token starts none.
+
+A scenario that signs in with a token starts the token server: a mock OAuth 2.0 authorization
+server, `ghcr.io/navikt/mock-oauth2-server`, behind an HTTPS front at `{{kafka_token_url}}` that
+presents the same certificate. The mock signs every token with a fixed test key, which protects
+nothing outside the suite's own containers, and issues a token to any client that asks. The front
+therefore authenticates each request to the token endpoint as RFC 6749 `client_secret_basic`
+against the clients scenarios admitted with their secrets, so a wrong client secret is refused
+before a token is issued. A client asks for the scope `{{kafka_token_scope}}` to get a token for the
+broker's audience; a token for any other audience is refused by the broker. Startup reads the
+issuer's key set before any token is issued, which gives the fixed key to the issuer the broker
+trusts, and then checks through the front that the issuer serves that key, so a mismatch fails
+the startup instead of every token scenario.
+
+The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`, for the same
+admitted clients. It issues an admitted client the same token, and refuses any other client with
+an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
+its client only after it has started against that endpoint, to show that a client reports a
+refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting
 the output failure. Their bounded subscription assertions therefore exercise replay and
@@ -4931,6 +4971,7 @@ tasks, most of them on a paused clock, stand-in executable images and stand-in c
 | A declared long-running scenario is admitted ahead of ordinary first attempts and behind retries, runs beside the bulk instead of after it, and the suite summary names every undeclared attempt of two minutes, finished or still running | `a_declared_long_scenario_is_admitted_before_queued_ordinary_first_attempts`, `a_retry_runs_before_a_declared_long_first_attempt`, `a_declared_long_scenario_queued_last_runs_beside_the_bulk_instead_of_after_it`, `long_running_is_declared_by_a_tag_of_the_scenario_its_rule_or_its_feature`, `an_undeclared_attempt_of_two_minutes_names_its_scenario_long_running`, `the_suite_summary_names_every_undeclared_attempt_of_two_minutes_finished_or_running` |
 | The port pool is bounded and gives ports back | `a_draw_that_keeps_landing_on_reserved_ports_ends_at_the_draw_limit`, `an_exhausted_draw_gives_back_the_ports_it_had_reserved`, `a_draw_the_operating_system_refuses_is_reported_as_its_own_failure`, `ports_drawn_from_the_operating_system_are_distinct_and_reserved`, `a_released_port_can_be_drawn_again` |
 | A stallable or silent endpoint listens only on a port the pool holds for it until it stops, and records each connection it accepted with its client's address, when it accepted it and when it stopped forwarding or holding it | `an_endpoint_listens_on_a_port_the_pool_holds_for_it_until_it_stops`, `an_endpoint_records_each_connections_peer_and_when_it_ended`, `an_endpoint_records_when_it_accepted_each_connection_in_order` |
+| A stallable endpoint's armed cut forwards exactly the client bytes it allows, ends the dependency's stream after them, resets the client that wrote past it and fires once; an endpoint that waits for its dependency holds a client it accepted while the dependency refused connections and forwards it once the dependency listens | `an_armed_cut_forwards_its_bytes_then_resets_one_connection`, `a_waiting_proxy_holds_a_client_until_its_dependency_listens` |
 | An address a node binds keeps its drawn port off every ephemeral pick and out of its node's way, moves off a port another socket took at its first use and only then, names what held that port, and gives back every port it drew | `a_held_port_is_no_ephemeral_pick`, `a_node_listener_binds_beside_the_hold_on_any_loopback_address_and_after_a_restart`, `naming_a_free_address_binds_its_port_once_and_keeps_it`, `naming_moves_an_address_off_a_port_another_listener_took`, `naming_moves_a_syslog_address_off_a_port_a_udp_socket_took`, `a_zeromq_address_keeps_a_port_only_a_udp_socket_holds`, `a_refusal_other_than_a_taken_port_fails_and_leaves_the_address_unnamed`, `an_address_whose_every_port_is_taken_ends_at_the_draw_limit`, `release_gives_back_every_port_the_address_drew`, `the_listing_names_a_listener_on_the_port_and_its_process`, `a_socket_table_row_reads_its_address_state_owner_and_inode` |
 | An HTTP receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_receiver_captures_requests_and_answers_its_script_in_order`, `a_lost_response_is_captured_and_the_connection_closes_without_an_answer`, `chunked_bodies_interim_responses_and_raw_bytes_are_served_as_scripted`, `held_responses_and_stalled_bodies_end_within_the_stop_budget`, `requests_awaiting_a_response_are_counted_until_their_final_head_begins`, `a_client_that_leaves_an_unfinished_response_abandons_it`, `a_wait_for_a_request_line_ends_once_that_request_is_captured`, `requests_beyond_the_receiver_bounds_are_faults_not_captures`, `a_tls_receiver_offering_http2_captures_and_answers_requests_over_http2`, `a_tls_receiver_accepts_the_client_certificate_it_issued_and_refuses_others`, `a_tls_receiver_is_refused_by_a_client_that_dials_a_name_its_certificate_lacks`, `every_documented_script_form_parses_and_unknown_forms_are_refused` |
 | A gRPC receiver answers as scripted, records what it cannot capture, and stops within its budget | `the_grpc_receiver_captures_calls_and_answers_its_script_in_order`, `a_lost_grpc_answer_is_captured_and_its_connection_closes_without_one`, `held_grpc_calls_end_when_the_client_resets_them_or_the_receiver_stops`, `a_request_that_is_not_one_bounded_message_is_a_fault_not_a_capture` |

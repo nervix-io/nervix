@@ -3,8 +3,7 @@
 A Nervix node sizes itself from two inputs: how many CPUs it has and how much memory it may use.
 It detects both when it starts, and either can be overridden. Every CPU-class and database worker
 count, thread count, memory budget, client credit, operation limit and memory-pressure watermark the
-node is not given explicitly derives from them, while the three storage worker pools keep fixed
-sizes, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
+node is not given explicitly derives from them, and the node refuses to start when its memory cannot hold what it derived. Its other node settings have fixed defaults, while cluster parameters hold one value for
 the whole cluster and prerequisites must agree between the nodes that run together.
 
 This chapter is the operator's view of those settings. [Node Settings](node-settings.md) owns their
@@ -310,7 +309,6 @@ without a restart.
 
 | Parameter | Default | Bounds | What the cluster accepts |
 | --- | --- | --- | --- |
-| `PAYLOAD_UNFOLD_LIMIT` | `65536` | 1 to 4,294,967,295 | The most records a codec unfolds from one ingested payload |
 | `MAX_BATCH_MESSAGES` | `65536` | 1 to 4,294,967,295 | The most records one declared emitter batch may contain |
 | `CLIENT_BATCH_ROWS` | `65536` | 1 to 4,294,967,295 | The most rows one client payload batch may contain |
 | `CLIENT_PRODUCER_SESSION_BYTES` | `32MiB` | At least 1 byte | The outstanding producer payload bytes one session may reserve |
@@ -452,6 +450,7 @@ leader: node-1
 timing drift: node-3
 node: node-3
   incarnation: 1763747012882043911
+  held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0
   capabilities: awaiting this incarnation; retained node-3#1763746870315562047
   raft-heartbeat-interval: 400ms, the leader's 250ms
   record: revision 41 (incarnation 1763746870315562047)
@@ -465,6 +464,7 @@ node=node-3 cluster parameters running=not installed
 | Line | What it tells you |
 | --- | --- |
 | `timing drift: node-3` | The nodes whose Raft heartbeat, gossip interval or clock-skew tolerance differs from the leader's; `none` when none does, or `unknown, no leader record is published` |
+| `held memory: total=0 ingest=0 buffers=0 relays=0 waiting_for_room=0 deliveries=0 emitters=0 generators=0` | What the node's graphs hold, in bytes, read from the node when the command asked it: the total, with every buffer that batches share counted once, and what the holders of each kind hold now. A batch that two kinds hold counts in both lines, so the lines need not add up to the total. `held memory: not available: <reason>` when the node did not answer. The same figures are `nervix_held_memory_bytes` and `nervix_held_memory_by_holder_bytes` |
 | `capabilities: committed node-3#1763747012882043911 cpu-count=8 memory-bytes=8589934592 database-volume-bytes=107374182400` | The claim committed for the node's current run: its CPU count, memory and database volume, followed on the same line by its receive bounds, engine, connector host and runtime capabilities, its shutdown timeout and task grace period, listener bounds and operational capabilities. The lines after it give its interconnect, membership, DNS, database and consensus capacities |
 | `capabilities: awaiting this incarnation; retained node-3#1763746870315562047` | The node has restarted and its new claim has not committed yet; the retained claim is its previous run's |
 | `capabilities: awaiting committed claim` | The node has no committed claim at all, as when it joins for the first time |

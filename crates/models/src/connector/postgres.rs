@@ -38,8 +38,9 @@ use crate::{
     EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
     EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
     EmitterValueMapping, EmitterValueMappings, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
-    ExternalResponseCode, LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, ParseAsType, PayloadSizeLimit,
+    ExternalResponseCode, JSON_TEXT_ELEMENTS, LocatorDeclaration, LocatorName, OptionChoice,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, ScalarEncoding,
+    StoreEncoding, StoreEncodings, StoreScalar,
 };
 
 configured_client!(Postgres: pooled, config CLIENT_CONFIG, CreateClientPostgres => PostgresConfigEntry);
@@ -237,68 +238,59 @@ pub const POSTGRES_MESSAGE_SIZE_MAXIMUM: PayloadSizeLimit =
         None => panic!("1,073,741,822 bytes fit in a 64-bit byte count"),
     };
 
-/// How an insert binds a mapped value: as text inside the one text array its column binds, which
-/// the statement then casts to the column's declared type.
-///
-/// Every current Plexus scalar and recursively typed `ARRAY` or `VEC` has one; nullability is
-/// separate, and a null binds as a NULL element. A `DURATION`, alone or as a list element, is
-/// declared rejected, because no PostgreSQL column holds it losslessly. The registry refuses at
-/// `CREATE` a mapping whose inferred type is outside [`crate::MappedValueType::Column`] or one it
-/// declares rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub enum PostgresValueEncoding {
-    #[strum(serialize = "text true or false")]
-    BooleanText,
-    #[strum(serialize = "decimal integer text, through the full U64 range")]
-    DecimalInteger,
-    #[strum(
-        serialize = "the shortest decimal text that reads back as the same F64, an F32 widened \
-                     first; a non-finite value binds NULL"
-    )]
-    DecimalFloat,
-    #[strum(serialize = "UTF-8 text")]
-    Text,
-    #[strum(serialize = "bytea hex text: \\x, then two hex digits per octet")]
-    ByteaHex,
-    #[strum(serialize = "RFC 3339 timestamp text at UTC offset +00:00")]
-    TimestampText,
-    #[strum(serialize = "rejected: no PostgreSQL column holds a DURATION losslessly")]
-    Rejected,
-    #[strum(
-        serialize = "recursive JSON text; bytes use padded base64 and non-finite floats use null"
-    )]
-    JsonText,
-}
-
-impl PostgresValueEncoding {
-    /// The binding of a declared type; every current Plexus type has one, a declared rejection
-    /// for a `DURATION` and a list of them at any depth.
-    pub fn for_type(ty: &ParseAsType) -> Self {
-        match ty {
-            ParseAsType::Bool => Self::BooleanText,
-            ParseAsType::U8
-            | ParseAsType::I8
-            | ParseAsType::U16
-            | ParseAsType::I16
-            | ParseAsType::U32
-            | ParseAsType::I32
-            | ParseAsType::U64
-            | ParseAsType::I64 => Self::DecimalInteger,
-            ParseAsType::F32 | ParseAsType::F64 => Self::DecimalFloat,
-            ParseAsType::String => Self::Text,
-            ParseAsType::Bytes => Self::ByteaHex,
-            ParseAsType::Datetime => Self::TimestampText,
-            ParseAsType::Duration => Self::Rejected,
-            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
-                if ty.holds_duration() {
-                    Self::Rejected
-                } else {
-                    Self::JsonText
-                }
-            }
-        }
-    }
-}
+/// How an insert binds each mapped value: as text inside the one text array its column binds,
+/// which the statement then casts to the column's declared type. A list binds as recursive JSON
+/// text, which holds no NaN or infinity. No PostgreSQL column holds a `DURATION` losslessly.
+pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const INTEGER: StoreEncoding = E::exact("decimal integer text, through the full U64 range");
+    const DURATION: StoreEncoding = E::Rejected {
+        reason: "no PostgreSQL column holds a DURATION losslessly",
+    };
+    StoreEncodings::new(
+        [
+            ScalarEncoding::new(S::Bool, E::exact("text true or false")),
+            ScalarEncoding::new(S::U8, INTEGER),
+            ScalarEncoding::new(S::I8, INTEGER),
+            ScalarEncoding::new(S::U16, INTEGER),
+            ScalarEncoding::new(S::I16, INTEGER),
+            ScalarEncoding::new(S::U32, INTEGER),
+            ScalarEncoding::new(S::I32, INTEGER),
+            ScalarEncoding::new(S::U64, INTEGER),
+            ScalarEncoding::new(S::I64, INTEGER),
+            ScalarEncoding::new(
+                S::F32,
+                E::exact(
+                    "the shortest decimal text that reads back as the same value, widened to F64 \
+                     first; NaN, Infinity or -Infinity for a non-finite value",
+                ),
+            ),
+            ScalarEncoding::new(
+                S::F64,
+                E::exact(
+                    "the shortest decimal text that reads back as the same value; NaN, Infinity \
+                     or -Infinity for a non-finite value",
+                ),
+            ),
+            ScalarEncoding::new(S::String, E::exact("UTF-8 text")),
+            ScalarEncoding::new(
+                S::Bytes,
+                E::exact("bytea hex text: \\x, then two hex digits per octet"),
+            ),
+            ScalarEncoding::new(
+                S::Datetime,
+                E::exact(
+                    "RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; \
+                     the column keeps its own precision",
+                ),
+            ),
+            ScalarEncoding::new(S::Duration, DURATION),
+        ],
+        "recursive JSON text",
+        JSON_TEXT_ELEMENTS,
+    )
+};
 
 /// What the connector of a POSTGRES TABLE holds and how long it waits.
 const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -311,8 +303,12 @@ const POSTGRES_BOUNDS: DeclaredBounds = DeclaredBounds {
     }],
     waits: &[
         DeclaredWait {
-            wait: "a pool checkout: the wait for the pool, name resolution, connection, TLS, \
-                   authentication and the borrow test",
+            wait: "room in the client pool",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "name resolution, connection, TLS, authentication and the borrow test after a \
+                   pool place is granted",
             bound: WaitBound::Key {
                 key: DeadlineKey::PoolAcquireTimeout,
                 omitted: OmittedDeadline::Default(DEFAULT_POOL_ACQUIRE_TIMEOUT),
@@ -432,6 +428,8 @@ pub const POSTGRES_SQLSTATE_CODES: ExternalCodeDeclaration = ExternalCodeDeclara
 };
 
 impl EmitterDeclaration for PostgresTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&POSTGRES_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -444,6 +442,7 @@ impl EmitterDeclaration for PostgresTableEmitter {
         },
         requires_batch_transformation: false,
         publishing_modes: PostgresTablePublishingMode::KINDS,
+        lost_in_flight: crate::LostInFlightDeclaration::Refused,
         locator: Some(LocatorDeclaration {
             keywords: "TABLE",
             name: LocatorName::External(PostgresTableName::DECLARATION),
@@ -485,7 +484,7 @@ impl EmitterEntityBody for PostgresTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {

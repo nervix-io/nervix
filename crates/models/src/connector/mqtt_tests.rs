@@ -393,6 +393,7 @@ fn unconfirmed_publication() -> MqttTopicPublishingMode {
         retry_policy: crate::EmitterRetryPolicy {
             pacing: retry_policy(),
             give_up_after: None,
+            lost_in_flight: None,
         },
     }
 }
@@ -405,6 +406,7 @@ fn confirmed_publications() -> [MqttTopicPublishingMode; 2] {
             retry_policy: crate::EmitterRetryPolicy {
                 pacing: retry_policy(),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
         MqttTopicPublishingMode::Ack {
@@ -415,6 +417,7 @@ fn confirmed_publications() -> [MqttTopicPublishingMode; 2] {
             retry_policy: crate::EmitterRetryPolicy {
                 pacing: retry_policy(),
                 give_up_after: None,
+                lost_in_flight: None,
             },
         },
     ]

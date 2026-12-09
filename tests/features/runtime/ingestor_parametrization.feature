@@ -73,7 +73,7 @@ Feature: Ingestor parametrization
         TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA bucket_branch (bucket I64);
-      CREATE PARAMETRIZER by_bucket SCHEMA bucket_branch TTL 5m;
+      CREATE PARAMETRIZER by_bucket SCHEMA bucket_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_bucket;
       CREATE RELAY branch_failures SCHEMA branch_failure UNPARAMETRIZED;
       CREATE VHOST edge ingestor-branch-error-{{test_id}}.example.com;
@@ -107,8 +107,8 @@ Feature: Ingestor parametrization
       """
       "id":"kept-1" | "amount":10
       "id":"kept-3" | "amount":9
-      "failed_id":"failed-2" | "error_code":"evaluation" | "operation":"set" | "error_message":"branch SET failed with division_by_zero: integer division by zero at | "captured_amount":4
-      "failed_id":"failed-4" | "error_code":"evaluation" | "operation":"set" | "error_message":"branch SET failed with division_by_zero: integer division by zero at | "captured_amount":1
+      "failed_id":"failed-2" | "error_code":"evaluation" | "operation":"parametrization" | "error_message":"parametrization failed with division_by_zero: integer division by zero at | "captured_amount":4
+      "failed_id":"failed-4" | "error_code":"evaluation" | "operation":"parametrization" | "error_message":"parametrization failed with division_by_zero: integer division by zero at | "captured_amount":1
       """
     And the relay subscription does not receive a payload within "3s"
 

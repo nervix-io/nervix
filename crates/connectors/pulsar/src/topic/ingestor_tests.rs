@@ -8,7 +8,7 @@
 //! test says otherwise: a later one, such as a reconnection, is accepted and never answered, as a
 //! broker the client cannot reach would leave it.
 
-use std::time::Duration;
+use std::{borrow::Cow, time::Duration};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -27,7 +27,7 @@ use nervix_primitives::{
     time::{Instant, sleep, timeout},
 };
 use pulsar::{
-    Error as PulsarError, Pulsar, SubType as PulsarSubType, TokioExecutor,
+    Error as PulsarError, SubType as PulsarSubType,
     error::{
         ConnectionError as PulsarConnectionError, ConsumerError as PulsarConsumerError,
         ServiceDiscoveryError as PulsarServiceDiscoveryError,
@@ -47,7 +47,7 @@ use pulsar::{
 use tokio_util::codec::Framed;
 
 use super::{
-    DURABLE_SUBSCRIPTION_EXISTS, PulsarAckReceipts, PulsarClientConnection, PulsarRefusal,
+    DURABLE_SUBSCRIPTION_EXISTS, PulsarAckReceipts, PulsarIngestorSubscription, PulsarRefusal,
     PulsarServerError, PulsarSubscriptionRemoval, PulsarTopicIngestor, PulsarTopicIngestorError,
     PulsarTopicIngestorPlan, PulsarTopicIngestorPosition, PulsarTopicIngestorSettings,
     PulsarUnresolvedRequest,
@@ -709,9 +709,7 @@ fn message_id(entry_id: u64) -> MessageIdData {
     }
 }
 
-/// The handle a test opens, resumes and reads its ingestor with. An instance takes nothing from
-/// it: only connecting a plan reads the node's outward TLS policy, and these tests build their
-/// plans around a client of their own.
+/// The handle a test opens, resumes and reads its ingestor with.
 fn host() -> IngestorHost {
     FakeIngestorHost::default().host()
 }
@@ -733,36 +731,32 @@ async fn open_with(
         PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
-    )
-    .await;
-    PulsarTopicIngestor::open(plan, host, 0)
+    );
+    let mut ingestor =
+        PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 0, Some(OPERATION_TIMEOUT))
+            .assured("the loopback address is valid");
+    ingestor
+        .resume(host)
         .await
-        .expect("the loopback broker serves the subscription")
+        .assured("the loopback broker serves the subscription");
+    ingestor
 }
 
-/// The plan of an ingestor on `broker` whose subscription `ownership` says who owns, through a client
-/// whose operation timeout is short enough for a test to outlast.
-async fn plan(
+/// The plan of an ingestor reading a subscription on the loopback broker.
+fn plan(
     broker: &LoopbackBroker,
     ack_receipts: PulsarAckReceipts,
     ownership: PulsarSubscriptionOwnership,
 ) -> PulsarTopicIngestorPlan {
-    let client = Pulsar::builder(broker.service_url.clone(), TokioExecutor)
-        .with_operation_retry_options(PulsarClientConnection::operation_retry_options(Some(
-            OPERATION_TIMEOUT,
-        )))
-        .build()
-        .await
-        .expect("the loopback broker serves the client's handshake");
-    PulsarTopicIngestorPlan {
-        assigned_topics: None,
+    let topic = topic();
+    PulsarTopicIngestorPlan::new(PulsarTopicIngestorSettings {
         assignment: None,
-        client,
-        topic: TOPIC.to_string(),
+        config: Cow::Owned(broker.config()),
+        topic: &topic,
         subscription: subscription(ownership),
         consumer_name: "orders".to_string(),
         ack_receipts,
-    }
+    })
 }
 
 /// The subscription every test ingestor reads through, owned as `ownership` says.
@@ -787,7 +781,7 @@ fn removal_settings<'a>(
 ) -> PulsarTopicIngestorSettings<'a> {
     PulsarTopicIngestorSettings {
         assignment: None,
-        config,
+        config: Cow::Borrowed(config),
         topic,
         subscription: subscription(PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
@@ -804,7 +798,7 @@ async fn remove_within(
     budget: Duration,
 ) -> Result<(), error_stack::Report<PulsarTopicIngestorError>> {
     let tls_policy = OutwardTlsPolicy::default();
-    let connecting = PulsarTopicIngestorPlan::connect_removal_within(settings, budget, &tls_policy);
+    let connecting = PulsarSubscriptionRemoval::connect_within(settings, budget, &tls_policy);
     PulsarSubscriptionRemoval::remove_each(vec![connecting])
         .await
         .into_iter()
@@ -822,7 +816,7 @@ async fn remove_each_within(
     let connecting = removals
         .iter()
         .map(|(config, budget)| {
-            PulsarTopicIngestorPlan::connect_removal_within(
+            PulsarSubscriptionRemoval::connect_within(
                 removal_settings(config, &topic),
                 *budget,
                 &tls_policy,
@@ -1342,7 +1336,7 @@ fn holds_pulsar_failure(
 }
 
 #[nervix_primitives::test]
-async fn an_instance_joins_its_owned_subscription_at_open_under_its_indexed_consumer_name() {
+async fn an_instance_joins_its_owned_subscription_on_resume_under_its_indexed_consumer_name() {
     let mut broker = LoopbackBroker::start(0, AckAnswer::Confirm).await;
     let plan = plan(
         &broker,
@@ -1350,17 +1344,24 @@ async fn an_instance_joins_its_owned_subscription_at_open_under_its_indexed_cons
         PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
-    )
-    .await;
+    );
 
-    let mut ingestor = PulsarTopicIngestor::open(plan, &host(), 1)
+    let host = host();
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 1)
         .await
-        .expect("the loopback broker serves the subscription");
+        .expect("the ingestor opens from its configuration");
 
     assert!(
-        !ingestor.needs_resume(),
-        "an owned subscription is joined at open"
+        ingestor.needs_resume(),
+        "the host resumes the ingestor to join its owned subscription"
     );
+    assert!(matches!(
+        ingestor
+            .resume(&host)
+            .await
+            .expect("the broker accepts the join"),
+        IngestorResume::Ready
+    ));
     assert_eq!(
         broker.next_subscription_command().await,
         SubscriptionCommand::Subscribe {
@@ -1386,13 +1387,17 @@ async fn an_instance_joins_as_the_declared_type() {
             PulsarSubscriptionOwnership::Ingestor {
                 start_at: nervix_models::IngestStartPosition::Earliest,
             },
-        )
-        .await;
-        plan.subscription.kind = kind;
+        );
+        plan.subscription.subscription.kind = kind;
 
-        let _ingestor = PulsarTopicIngestor::open(plan, &host(), 0)
+        let host = host();
+        let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
             .await
-            .expect("the loopback broker serves the subscription");
+            .expect("the ingestor opens from its configuration");
+        ingestor
+            .resume(&host)
+            .await
+            .expect("the broker accepts the join");
 
         assert_eq!(
             broker.next_subscription_command().await,
@@ -1411,7 +1416,7 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
     let broker = LoopbackBroker::start_with(
         1,
         AckAnswer::Confirm,
-        SubscriptionAnswers::refusing(PulsarServerError::ConsumerBusy, HELD, 2),
+        SubscriptionAnswers::refusing(PulsarServerError::ConsumerBusy, HELD, 1),
     )
     .await;
     let mut plan = plan(
@@ -1420,9 +1425,8 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
         PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
-    )
-    .await;
-    plan.subscription.kind = PulsarSubscriptionType::Exclusive;
+    );
+    plan.subscription.subscription.kind = PulsarSubscriptionType::Exclusive;
     let host = host();
 
     let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
@@ -1430,13 +1434,13 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
         .expect("a held subscription does not keep the ingestor from starting");
     assert!(
         ingestor.needs_resume(),
-        "the refused join is left to resume"
+        "the first join takes place on resume"
     );
 
     let refused = ingestor
         .resume(&host)
         .await
-        .expect_err("the broker still refuses the join");
+        .expect_err("the broker refuses the first join");
     let PulsarTopicIngestorError::SubscriptionRefused {
         subscription,
         topic,
@@ -1465,7 +1469,7 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
 }
 
 #[nervix_primitives::test]
-async fn a_join_the_broker_refuses_for_what_is_declared_keeps_the_ingestor_from_starting() {
+async fn an_unauthorized_join_is_reported_on_resume_and_can_be_retried() {
     const DENIED: &str = "Client is not authorized to subscribe";
     let broker = LoopbackBroker::start_with(
         0,
@@ -1479,19 +1483,30 @@ async fn a_join_the_broker_refuses_for_what_is_declared_keeps_the_ingestor_from_
         PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
-    )
-    .await;
+    );
 
-    let Err(failure) = PulsarTopicIngestor::open(plan, &host(), 0).await else {
-        panic!("an unauthorized join fails the open");
-    };
+    let host = host();
+    let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
+        .await
+        .expect("the broker's authorization decision belongs to resume");
+    let failure = ingestor
+        .resume(&host)
+        .await
+        .expect_err("the broker denies the join");
 
     let PulsarTopicIngestorError::SubscriptionRefused { refusal, .. } = pulsar_failure(&failure)
     else {
-        panic!("the open reports the broker's refusal: {failure:?}");
+        panic!("resume reports the broker's refusal: {failure:?}");
     };
     assert_eq!(refusal.error, Some(PulsarServerError::AuthorizationError));
     assert_eq!(refusal.reason.as_deref(), Some(DENIED));
+    assert!(matches!(
+        ingestor
+            .resume(&host)
+            .await
+            .expect("the broker accepts the next join"),
+        IngestorResume::Ready
+    ));
 }
 
 #[test]
@@ -1562,19 +1577,16 @@ async fn a_join_failure_the_broker_did_not_answer_keeps_the_driver_error_beneath
         PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
-    )
-    .await;
+    );
 
-    let failure = plan.join_failure(PulsarError::Connection(PulsarConnectionError::Disconnected));
+    let failure = plan
+        .subscription
+        .join_failure(PulsarError::Connection(PulsarConnectionError::Disconnected));
 
     let PulsarTopicIngestorError::Subscribe { topic } = failure.current_context() else {
         panic!("a join the broker did not refuse fails as a subscribe: {failure:?}");
     };
     assert_eq!(topic, TOPIC);
-    assert!(
-        !failure.current_context().holds_only_for_now(),
-        "only a refusal the broker answered can pass on a later join"
-    );
     assert!(
         matches!(
             failure.downcast_ref::<PulsarError>(),
@@ -1592,8 +1604,7 @@ async fn a_provisioned_subscription_is_verified_then_joined_on_resume() {
         &broker,
         PulsarAckReceipts::Awaited,
         PulsarSubscriptionOwnership::Provisioned,
-    )
-    .await;
+    );
     let host = host();
     let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
@@ -1636,8 +1647,7 @@ async fn a_missing_provisioned_subscription_is_reported_and_never_created() {
         &broker,
         PulsarAckReceipts::Awaited,
         PulsarSubscriptionOwnership::Provisioned,
-    )
-    .await;
+    );
     let host = host();
     let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
@@ -1702,8 +1712,7 @@ async fn a_probe_refused_for_another_reason_does_not_say_the_subscription_exists
         &broker,
         PulsarAckReceipts::Awaited,
         PulsarSubscriptionOwnership::Provisioned,
-    )
-    .await;
+    );
     let host = host();
     let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
@@ -1736,16 +1745,23 @@ async fn a_probe_refused_for_another_reason_does_not_say_the_subscription_exists
     assert!(ingestor.needs_resume());
 }
 
-/// Composing an ingestor connects its plan through the handle of its host, and every instance then
-/// opens its consumer through the client that plan connected.
+/// The socket holds any incoming handshake unanswered until the test ends.
 #[nervix_primitives::test]
-async fn a_plan_connects_through_the_handle_of_the_host_that_composes_it() {
-    let mut broker = LoopbackBroker::start(0, AckAnswer::Confirm).await;
-    let config = broker.config();
+async fn an_ingestor_opens_while_the_broker_cannot_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .assured("the loopback listener can bind");
+    let address = listener
+        .local_addr()
+        .assured("the listener has a local address");
+    let config = vec![ClientConfigEntry {
+        key: "addr".to_string(),
+        value: format!("pulsar://{address}"),
+    }];
     let topic = topic();
     let settings = PulsarTopicIngestorSettings {
         assignment: None,
-        config: &config,
+        config: Cow::Owned(config),
         topic: &topic,
         subscription: subscription(PulsarSubscriptionOwnership::Ingestor {
             start_at: nervix_models::IngestStartPosition::Earliest,
@@ -1755,24 +1771,14 @@ async fn a_plan_connects_through_the_handle_of_the_host_that_composes_it() {
     };
     let host = host();
 
-    let plan = PulsarTopicIngestorPlan::connect(settings, &host)
-        .await
-        .expect("the loopback broker serves the client's handshake");
+    let plan = PulsarTopicIngestorPlan::new(settings);
     let mut ingestor = PulsarTopicIngestor::open(plan, &host, 0)
         .await
-        .expect("the loopback broker serves the subscription");
+        .assured("opening prepares the client's local configuration");
 
     assert!(
-        !ingestor.needs_resume(),
-        "an owned subscription is joined at open"
-    );
-    assert_eq!(
-        broker.next_subscription_command().await,
-        SubscriptionCommand::Subscribe {
-            durable: true,
-            consumer_name: Some("orders-0".to_string()),
-            subscription_type: PulsarSubType::Shared,
-        }
+        ingestor.needs_resume(),
+        "the host still needs to drive the broker connection"
     );
 }
 
@@ -2045,7 +2051,7 @@ fn only_a_refusal_for_a_durable_subscription_says_the_subscription_exists() {
     ];
     for error in &found {
         assert!(
-            PulsarTopicIngestorPlan::refused_for_a_durable_subscription(error),
+            PulsarIngestorSubscription::refused_for_a_durable_subscription(error),
             "{error}"
         );
     }
@@ -2063,7 +2069,7 @@ fn only_a_refusal_for_a_durable_subscription_says_the_subscription_exists() {
     ];
     for error in &not_found {
         assert!(
-            !PulsarTopicIngestorPlan::refused_for_a_durable_subscription(error),
+            !PulsarIngestorSubscription::refused_for_a_durable_subscription(error),
             "{error}"
         );
     }

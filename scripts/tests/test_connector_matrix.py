@@ -16,7 +16,7 @@ def declarations():
     return {
         "ingest": [{
             "events": [],
-            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "instancing": "per_partition",
+            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "client": "KAFKA", "instancing": "per_partition",
             "locator": "TOPIC 'orders' (kafka_topic)", "options": [],
             "modes": ["NO ACK", "ACK SEQUENTIAL ACK TIMEOUT 5s"],
             "quiesce": ["SUSPEND"], "metadata": ["metadata.offset: I64 OPTIONAL"],
@@ -45,7 +45,7 @@ def declarations():
         }],
         "emit": [{
             "events": [],
-            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client",
+            "entity": "KAFKA TOPIC", "connector": "KAFKA", "reference": "KAFKA client", "client": "KAFKA",
             "locator": "TOPIC orders (topic)", "options": [],
             "modes": ["NO_ACK RETRY POLICY BACKOFF 1s MAX 30s"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
@@ -54,12 +54,14 @@ def declarations():
             "instancing": "INSTANCES <count> | INSTANCES PER PARTITION",
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
-            "envelope": [], "properties": [], "value_contract": None,
+            "envelope": [], "properties": [], "value_contract": None, "store_encodings": None,
             "answers": {"class": "classified",
                         "meaning": "the outcomes the entity declares classify the answers they name"},
             "external_code": {"space": "librdkafka error name",
                               "form": "upper-case words joined by underscores",
-                              "example": "MSG_SIZE_TOO_LARGE", "outcomes": []},
+                              "example": "MSG_SIZE_TOO_LARGE"},
+            "external_outcomes": [],
+            "lost_in_flight": None,
             "bounds": {
                 "buffers": [],
                 "waits": [{"wait": "produce request", "bound": "`timeout_ms`; unbounded when omitted"}],
@@ -87,6 +89,24 @@ def reasons():
 
 
 class ConnectorMatrixTests(unittest.TestCase):
+    def test_lost_in_flight_follows_the_compiled_declaration(self):
+        refused = "| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |"
+        self.assertEqual(matrix.render_matrix(declarations(), reasons()).count(refused), 1)
+
+        partial = declarations()
+        partial["emit"][0]["lost_in_flight"] = {
+            "unit": "the frames of one write", "modes": ["NO ACK"],
+            "transports": {"key": "protocol", "choices": ["tcp", "tls"]},
+            "actions": ["RESEND", "ASSUME DELIVERED", "FAIL"],
+        }
+        rendered = matrix.render_matrix(partial, reasons())
+        self.assertIn(
+            "| ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is "
+            "`tcp` or `tls`, refused elsewhere; the transfer unit is the frames of one write; "
+            "actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |",
+            rendered,
+        )
+
     def test_external_outcomes_follow_the_compiled_declaration(self):
         outcomes = [
             {"answer": "403", "outcome": "misconfigured"},
@@ -96,8 +116,16 @@ class ConnectorMatrixTests(unittest.TestCase):
         self.assertNotIn("External outcomes", matrix.render_matrix(declarations(), reasons()))
 
         emitter = declarations()
-        emitter["emit"][0]["external_code"]["outcomes"] = outcomes
+        emitter["emit"][0]["external_outcomes"] = outcomes
         self.assertEqual(matrix.render_matrix(emitter, reasons()).count(rendered), 1)
+
+        # An emitter whose outside system answers with no code still states its outcomes.
+        codeless = declarations()
+        codeless["emit"][0]["external_code"] = None
+        codeless["emit"][0]["external_outcomes"] = outcomes
+        notes = reasons()
+        notes["KAFKA TOPIC"]["external_code"] = "The broker answers with no code of its own."
+        self.assertEqual(matrix.render_matrix(codeless, notes).count(rendered), 1)
 
         ingestor = declarations()
         ingestor["ingest"][0]["external_outcomes"] = outcomes
@@ -114,6 +142,19 @@ class ConnectorMatrixTests(unittest.TestCase):
         notes = reasons()
         notes["KAFKA TOPIC"]["external_code"] = "The peer answers nothing, so no answer carries a code."
         self.assertEqual(matrix.render_matrix(surface, notes).count(rendered), 2)
+
+    def test_an_entity_whose_answers_judge_whole_operations_states_it_after_its_outcomes(self):
+        meaning = ("every answer judges a whole operation, never a single record: no answer rejects "
+                   "a record, and an answer no declared outcome names is transient")
+        rendered = (f"| External outcomes | `403`: misconfigured<br>`503`: transient<br>"
+                    f"whole_operation: {meaning} |")
+        surface = declarations()
+        surface["emit"][0]["answers"] = {"class": "whole_operation", "meaning": meaning}
+        surface["emit"][0]["external_outcomes"] = [
+            {"answer": "403", "outcome": "misconfigured"},
+            {"answer": "503", "outcome": "transient"},
+        ]
+        self.assertEqual(matrix.render_matrix(surface, reasons()).count(rendered), 1)
 
     def test_the_host_policy_follows_the_declaration(self):
         surface = declarations()
@@ -202,18 +243,23 @@ class ConnectorMatrixTests(unittest.TestCase):
             {**key, "name": "retries", "readers": "emitters"},
             {**key, "name": "timeout_ms", "readers": "emitters"},
         ]
-        text = matrix.render_matrix(surface, reasons())
+        # An entity of the same connector that references an endpoint reads none of the client's keys.
+        surface["ingest"].append({**surface["ingest"][0], "entity": "KAFKA LISTENER",
+                                  "reference": "Kafka endpoint", "client": None})
+        notes = {**reasons(), "KAFKA LISTENER": {"mirror": reasons()["KAFKA TOPIC"]["mirror"]}}
+        text = matrix.render_matrix(surface, notes)
         self.assertIn("Only its `KAFKA TOPIC` ingestors read `max_message_size`. "
                       "Only its `KAFKA TOPIC` emitters read `framing`, `retries` and `timeout_ms`. "
                       "Every entity that references the client reads its other keys.", text)
         self.assertNotIn("`protocol`.", text)
+        self.assertNotIn("`KAFKA LISTENER` ingestors", text)
 
         surface["clients"][0]["keys"] = [{**key, "readers": "every"}]
-        self.assertNotIn("Only its", matrix.render_matrix(surface, reasons()))
+        self.assertNotIn("Only its", matrix.render_matrix(surface, notes))
 
     def test_a_key_for_a_side_without_entities_is_refused(self):
         surface = declarations()
-        surface["emit"][0]["connector"] = "PULSAR"
+        surface["emit"][0]["client"] = None
         surface["clients"][0]["keys"][0]["readers"] = "emitters"
         with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` is read only by emitters, "
                                                 "but no KAFKA emitter references the client"):
@@ -222,6 +268,21 @@ class ConnectorMatrixTests(unittest.TestCase):
         surface["clients"][0]["keys"][0]["readers"] = "everyone"
         with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` declares unknown readers 'everyone'"):
             matrix.render_matrix(surface, reasons())
+
+    def test_a_row_store_states_what_it_holds_at_the_top_level_and_in_a_list(self):
+        surface = declarations()
+        text = matrix.render_matrix(surface, reasons())
+        self.assertNotIn("VALUES held", text)
+        surface["emit"][0]["store_encodings"] = {
+            "top_level": ["`F64`: double; finite values; NaN and infinities are refused"],
+            "list": "recursive JSON text",
+            "elements": ["`DURATION`: refused when the statement is created: no JSON value holds it"],
+        }
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| VALUES held at the top level | `F64`: double; finite values; NaN and "
+                      "infinities are refused |", text)
+        self.assertIn("| VALUES held in a list (recursive JSON text) | `DURATION`: refused when "
+                      "the statement is created: no JSON value holds it |", text)
 
     def test_declared_frame_limits_replace_the_absent_protocol_maximum(self):
         surface = declarations()

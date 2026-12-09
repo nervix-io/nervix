@@ -105,7 +105,10 @@ all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
-otherwise. Each generator enumerates only its own partition's materialized rows.
+otherwise. A remote read waits for the owner for as long as the owner lives: an owner whose workers
+are busy costs the message latency, never the message
+([Liveness And Deadlines](interconnect.md#liveness-and-deadlines)). Each generator enumerates
+only its own partition's materialized rows.
 
 `SHOW CLUSTER STATUS` and `DESCRIBE` report each partition's owner and replicas. Processor metrics
 include `partition`. Failover and drain transfer unit-qualified state; a sibling unit keeps its
@@ -505,10 +508,9 @@ shows how a generator, window and inferencer use these fields.
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
 fail, is refused before it changes the window: the refusal is logged and the row is not
-acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. A parametrized sketch
-also requires its parametrizer to declare `MAX BRANCHES ... EVICT LRU`. That bounds live
-sketch state in each partition to `MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one
-state.
+acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. The parametrizer's
+required `MAX BRANCHES` bounds live sketch state in each partition to
+`MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.
@@ -1092,6 +1094,11 @@ CREATE REINGESTOR repartition_events
 Creation and alteration reject a matching name and identify the parametrization and both relays.
 The destination's `SET` expressions run for each row the route accepts, including when the input
 and destination share a key schema or their keys have equal values.
+
+If a row's key expression fails, the route's [error arms](#message-errors) receive an `EVALUATION`
+error with operation `parametrization`. An error relay uses the input relay's parametrizer. The arm
+can read the original row and the finalized route output. Other rows continue, and each row's
+acknowledgement follows the outcome of its own deliveries.
 
 A message passes its input's `FROM ... WHERE` and then the reingestor's `FILTER WHERE` before any
 route constructs it. State lookup uses the incoming branch. The reingestor resolves the outgoing

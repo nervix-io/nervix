@@ -140,7 +140,7 @@ fn set_only_route_contexts_offer_only_set() {
     for rejected in ["INHERIT", "INVOKE", "WHERE"] {
         assert!(
             !suggestions.contains(&rejected.to_string()),
-            "{rejected} is rejected by branch construction and must not be offered, got \
+            "{rejected} is rejected by parametrization and must not be offered, got \
              {suggestions:?}"
         );
     }
@@ -654,7 +654,7 @@ fn parses_alter_parametrizer_set_partitions_statement() {
 }
 
 #[test]
-fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() {
+fn create_parametrizer_requires_the_limit_before_creation_labels() {
     let input = "CREATE PARAMETRIZER b SCHEMA s TTL 1s ";
     let suggestions = suggest_statement(input, input.len());
     assert!(
@@ -663,6 +663,10 @@ fn create_parametrizer_tail_suggestions_offer_partitions_before_eviction_only() 
     );
     assert!(
         suggestions.contains(&"MAX BRANCHES".to_string()),
+        "{suggestions:?}"
+    );
+    assert!(
+        !suggestions.contains(&"LABELS".to_string()),
         "{suggestions:?}"
     );
     assert!(!suggestions.contains(&"SET".to_string()), "{suggestions:?}");

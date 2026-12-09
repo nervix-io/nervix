@@ -19,7 +19,7 @@ Feature: NATS ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
@@ -81,7 +81,7 @@ Feature: NATS ingestion
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_nats_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
@@ -322,7 +322,7 @@ Feature: NATS ingestion
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
@@ -355,7 +355,8 @@ Feature: NATS ingestion
       | 3            | 1             |
 
   # Nervix creates no stream: an ingestor whose stream an operator has not provisioned reports the
-  # stream by name and keeps reporting it while it retries.
+  # stream by name as misconfigured, and keeps reporting it while it retries at its retry policy's
+  # MAX.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose stream does not exist reports the stream by name
     Given NATS is running
@@ -386,7 +387,11 @@ Feature: NATS ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS stream 'absent_{{test_id}}' does not exist
+      misconfigured: NATS stream 'absent_{{test_id}}' does not exist
+      """
+    And the last command output contains
+      """
+      reconnect backoff: 1s
       """
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
@@ -396,7 +401,7 @@ Feature: NATS ingestion
       | 3            |
 
   # Nervix creates no consumer either: an ingestor whose consumer an operator has not provisioned on
-  # an existing stream reports the consumer and its stream by name.
+  # an existing stream reports the consumer by name as misconfigured.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose consumer does not exist reports the consumer by name
     Given NATS is running
@@ -428,7 +433,7 @@ Feature: NATS ingestion
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
       """
-      transient error: NATS consumer 'missing_{{test_id}}' of stream 'unconsumed_{{test_id}}' does not exist
+      misconfigured: NATS consumer 'missing_{{test_id}}' does not exist
       """
     And NATS JetStream stream "unconsumed_{{test_id}}" holds no consumer "missing_{{test_id}}"
 
@@ -686,7 +691,7 @@ Feature: NATS ingestion
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
-        ENCODE USING notification_codec
+        ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
           FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;

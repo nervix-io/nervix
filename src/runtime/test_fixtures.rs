@@ -53,6 +53,21 @@ use crate::{
     },
 };
 
+/// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
+/// a test of the unit's lifecycle commands alone.
+pub(super) fn scheduled_unit_without_reads(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
+    let (reads, _unread) =
+        mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    ScheduledNodeTask {
+        commands,
+        reads,
+        task,
+    }
+}
+
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
@@ -354,7 +369,7 @@ pub(super) fn parametrizer_model(schema: &str, relay: &str, _fields: &[&str]) ->
             schema: named(schema),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         }),
     }
 }
@@ -897,6 +912,10 @@ pub(super) fn validate_wasm_test_output_groups(
                 pending: Vec::new(),
                 flush_timer: BranchBufferTimer::default(),
                 compiled_program: None,
+                held: super::held_batches::HeldBatchLine::detached(
+                    nervix_models::HeldMemoryHolder::Buffers,
+                )
+                .buffer(),
             })
             .collect(),
     };
@@ -1160,7 +1179,7 @@ impl EntrypointTestDomain<'_> {
                         schema: named("entrypoint_branch"),
                         ttl: "5m".to_string(),
                         partitions: nervix_models::ParametrizerPartitions::ONE,
-                        eviction: None,
+                        max_branches: nonzero_ext::nonzero!(1024u64),
                     }),
                     fingerprint,
                 ));
@@ -1512,6 +1531,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         ),
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
+        lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
         domain,
@@ -1839,5 +1859,33 @@ impl FilledCpuPlace {
                 nervix_primitives::task::yield_now().await;
             }
         }
+    }
+}
+
+/// Relays a test builds on its own, whose content counts in held memory no node shows.
+impl super::relay_boundary::RelayConsumerFanout {
+    /// A fan-out of `capacity` owner places.
+    #[cfg(any(feature = "shuttle", feature = "loom"))]
+    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::new(capacity, &super::relay_boundary::test_held_memory())
+    }
+}
+
+impl super::relay_boundary::BranchCollapseNode {
+    /// A branch-collapsing node of `capacity` owner places.
+    pub(super) fn with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::new(capacity, &super::relay_boundary::test_held_memory())
+    }
+}
+
+impl super::RelayBoundaryFanout {
+    /// A direct fan-out of `capacity` owner places.
+    pub(super) fn direct_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::direct(capacity, &super::relay_boundary::test_held_memory())
+    }
+
+    /// A branch-collapsing fan-out of `capacity` owner places.
+    pub(super) fn branch_collapse_with_capacity(capacity: NonZeroUsize) -> Self {
+        Self::branch_collapse(capacity, &super::relay_boundary::test_held_memory())
     }
 }

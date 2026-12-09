@@ -70,7 +70,8 @@ NATS authentication retains the maintained NKey codec's typed refusal beneath th
 length, encoding, user-kind or checksum context, including the original base32 decoding source.
 User-kind validation precedes the checksum, preserving the refusal when both are invalid.
 Credentials parsing retains the driver's typed missing/incomplete-section cause. Neither chain
-renders the JWT or seed. Signing, filesystem admission and retryable no-work refusals keep their
+renders the JWT or seed. Signing, the credentials file's memory admission and blocking read, and
+retryable no-work refusals keep their
 existing owners and outcomes; the [Connector Contract](connector-contract.md) owns preparation.
 
 NATS stream metadata is decoded where a program requests it. A malformed acknowledgement
@@ -363,7 +364,7 @@ A failure of one row or one record is a typed value in its batch's outcome too. 
 returns the row errors of a batch beside its result, each a `SideError` with its reason and
 expression span. An emitter answers a write with the records it delivered, the records it rejected,
 each with a structured message error, and at most one infrastructure failure of the attempt, which
-is a report; a record in neither list stays unresolved. Branch construction keeps the outcome of
+is a report; a record in neither list stays unresolved. Parametrization keeps the outcome of
 each row. None of these builds a report or formats a message per row: the typed value becomes a
 structured message error only where a route's policy reports it, and hot paths do not allocate a
 formatted diagnostic when the variant already names the failure. An ingestor poll and a decode are
@@ -536,7 +537,7 @@ generation as committed. Successful replies build no failure context.
 | Vocabulary Models and the execution-graph description | Alterations the stored Model refuses; invalid placement members, inferencer tensor schemas, and upload identities; values canonical Plexus cannot spell; and execution-graph encoding or decoding | Refuse the command and keep the stored Model unchanged, or report which statement or graph could not be rendered or decoded. |
 | Plexus language and formatter | Source text the lexer or parser rejects, with the stage that rejected it, the rejected text, and every diagnostic's message and byte span; statements the formatter cannot render, and formatted output that does not reparse to the statements it came from | Report the stage and underline each diagnostic in the text that was submitted, or leave a file unchanged and report the formatter defect. |
 | Arrow record and batch layer | Schema, field, column, row, and batch construction or decoding failures | Reject a malformed batch or a field operation without inventing a replacement value. |
-| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool, a job that panicked on its worker (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or busy workers are never a failure: the executor's pools are backpressure, so every charge waits for room and every job waits for a worker in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_cpu_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its place and room too: its executor handle tells the task while the restore waits, and the task answers its commands as unrestored meanwhile instead of waiting with it ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A panic is the job's own defect. The executor catches it at that callback, reports `JobPanicked` to its caller, completes its service accounting and continues draining its admitted successors. |
+| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool, a job that panicked on its worker (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or busy workers are never a failure: the executor's pools are backpressure, so every charge waits for room and every job waits for a worker in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_cpu_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its place and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A panic is the job's own defect. The executor catches it at that callback, reports `JobPanicked` to its caller, completes its service accounting and continues draining its admitted successors. |
 | Expression VM frontend and runtime bridge | Invalid expression scopes, types, sensitivity, compiled program inputs, and evaluation failures | Refuse a model during validation, or classify an affected row or batch during execution. [VM Functions](./vm-functions.md) owns execution detail. |
 | Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: the task retries it after a backoff, holds its input, and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
@@ -699,7 +700,7 @@ error with the `evaluation` class, and only a failure of the batch as a whole is
 which.
 
 Binding a lowered program on a node returns a `RuntimeVmCompileError` report that names the
-program and its node: a filter, a FILTER-MAP route, an output branch construction, a WASM output
+program and its node: a filter, a FILTER-MAP route, route parametrization, a WASM output
 construction or its refused `INVOKE`, and a generator output. The lowering, `LOOKUP_HASH_MAP`,
 materialized-state binding or VM compile failure stays beneath it. The binding names no domain;
 its caller adds that context above it, as the processor plan, the entrypoint binding, and an
@@ -814,8 +815,10 @@ under the same name.
 
 An endpoint that decodes a payload but cannot dispatch or flush its ingest group uses the same
 rendered report chain in its runtime event and log. An unfolding admission refusal, which only a
-stopping node or an unfolding larger than its whole memory class leaves, logs its report chain
-while preserving the endpoint's refusal outcome.
+stopping node leaves, logs its report chain while preserving the endpoint's refusal outcome. A value
+larger than its whole memory class is the codec's refusal of the payload at that value,
+`CodecError::ValueExceedsMemory` above the `AdmissionError::ExceedsBudget` that names the class and
+both sizes.
 
 In endpoint `MODE ACK`, the public HTTP or WebSocket reply exposes exactly the shared client
 submission outcome's class and cause labels. A codec or local route refusal is HTTP 400 with
@@ -935,8 +938,8 @@ causes of its own connection error, where `DnsLookupError::find_in` recovers it.
 emitter, RabbitMQ, Syslog, WebSocket, Redis, MQTT, ClickHouse, SQS and the native session client keep
 it beneath their own failure, as the paragraphs below describe. HTTP polling and Prometheus keep the
 Reqwest error and its causes beneath their own failure, so their diagnostics name the lookup failure
-as well, though no scenario asserts it. Sentry, OTEL and Iceberg report their failed request, export
-or catalog call without it, so their diagnostics do not name the lookup failure.
+as well, though no scenario asserts it. Iceberg keeps the failed lookup beneath its catalog or
+object-store error and shows the host and reason in `DESCRIBE EMITTER`.
 
 During cluster startup, a node that has recovered Raft peer endpoints logs a failed lookup of its
 configured bootstrap host at `warn` and continues with the recovered seeds. A node without recovered
@@ -974,10 +977,12 @@ the entity declares no such event. The typed event identity stays beneath the co
 context; this refuses construction and answers for no record. Successfully recording a declared
 event changes no publish, intake or acknowledgement outcome.
 
-An Iceberg object-store failure retains its OpenDAL cause beneath the external Iceberg error.
-When the storage client sets `timeout_ms`, that error also names the configured millisecond bound
-as configuration context. The host reports the failed commit and its declared reconnect backoff; one
-storage failure consumes one host attempt. Catalog requests keep their separate failure path.
+An Iceberg object-store failure names the operation, such as opening a writer or finishing a
+write. The typed `IcebergEmitterError::ObjectStore` stays in the Iceberg driver's source chain
+with the original OpenDAL error beneath it. When the storage client sets `timeout_ms`, the error
+also names the configured millisecond bound. A data-file write failure names the step beneath the
+failed commit and keeps the storage detail, such as the service's HTTP status. The host uses the
+declared backoff. One storage failure consumes one host attempt.
 
 The connector helper errors for OTEL, Syslog, WebSocket signaling, Postgres, MySQL and ClickHouse
 carry `error_stack::Report` from the failing operation. A caller adds context at a connector or
@@ -1473,16 +1478,15 @@ failure of its own, so a Kafka finish has no `EmitterFinishError::Flush`.
 
 A Kafka ingestor classifies an unknown topic from a subscription or topic metadata as
 `KafkaTopicIngestorError::MissingTopic`, retaining the driver's typed `KafkaError` as an attachment.
-`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until the operator provisions it.
+`DESCRIBE INGESTOR` shows the named topic as `misconfigured` until it becomes available.
 Authentication and authorization refusals from the driver also show as `misconfigured`.
 Partition watches recognize `MissingTopic` as an empty topology. A Kafka client's attempt to set
-a host-owned key, such as
-`allow.auto.create.topics` or `delivery.report.only.error`, is
+a host-owned key, such as `delivery.report.only.error`, is
 `ClientConfigSchemaError::Reserved` beneath the registry's client context, naming the domain,
 client and owned key without its configured value. The emitter, ingestor and both inspectors
-enforce `allow.auto.create.topics=false` after pass-through configuration. A key librdkafka reads
-as another name for a property the
-client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
+pass the client's `allow.auto.create.topics` setting to librdkafka, or leave its producer or
+consumer default in place when the client omits it. A key librdkafka reads as another name for a
+property the client accepts under one name, such as `metadata.broker.list` for `bootstrap.servers`, is
 `ClientConfigSchemaError::DriverAlias`, naming the key and the accepted name. A key written under
 librdkafka's `topic.` prefix is `ClientConfigSchemaError::DriverPrefix`, naming the key and the
 prefix. Both refusals sit beneath the same client context and carry no configured value.
@@ -1569,10 +1573,16 @@ The outcomes the SQS entities declare decide what it means: a record rejection
 fails that record alone, through `RejectedEmitterMember::external` or, for `MessageTooLong`,
 `over_destination_limit`; a misconfiguration ends the step beneath `EmitterWriteError::Misconfigured`
 or `IngestorError::Misconfigured`, and an answer naming a queue the service does not have makes the
-instance look its queue up again before its next request, a lookup that names the queue; anything
-else is the step's transient failure. None of the failures to reach the service is a record rejection, and none
-acknowledges input. An ingestor read the host cancelled still waits for its receive in flight, and a
-service that has not answered it within 10 seconds of the cancellation ends the read with
+instance look its queue up again before its next request, a lookup that names the queue. The SQS
+outcome declarations recognize both the query-compatible KMS code, such as
+`KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
+the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
+invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
+and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
+None of the failures to reach the service is a record rejection, and none acknowledges input. An
+ingestor read the host cancelled still waits for its receive in flight. A service that has not
+answered it within 10 seconds of the cancellation ends the read with
 `SqsQueueIngestorError::CancelledReceiveUnanswered`, which names that budget, beneath `IngestorError::Read`.
 
 An SQS batch send keeps typed reasons for entries that failed, results that were duplicated or named
@@ -1686,15 +1696,21 @@ A NATS ingestor whose client loses its connection to the server reports
 received, and each reconnect that fails reports `NatsSubjectIngestorError::Connect` beneath
 `IngestorError::Resume`; the ingestor host shows the deepest cause as the ingestor's transient error.
 The driver's `ConnectError` remains beneath `Connect`, so a peer that closes before its initial
-INFO message is reported as `expected INFO, got nothing`. The driver's ordered header decoder
+INFO message is reported as `expected INFO, got nothing`. A login the server refuses is
+`NatsAnswer::LoginRefused` beneath `Connect` in place of the driver's error, and a subscription it
+refuses ends the read with the server's notice as `NatsAnswer::Refused` beneath
+`NatsSubjectIngestorError::Subscribe`; both are beneath `IngestorError::Misconfigured`. The driver's ordered header decoder
 keeps invalid UTF-8, header-name, header-value and checked-offset conversion failures as typed
 causes under `io::Error`; these remain transport failures, separate from projected delivery-field
-failures. A NATS STREAM ingestor reports the
-server's answer that its stream or consumer does not exist as
-`NatsStreamIngestorError::MissingStream` or `MissingConsumer` beneath `IngestorError::Resume`,
-naming the stream and the consumer, and a consumer it cannot read as declared as `PushConsumer` or
-`AcknowledgementPolicy`; a lookup that learned nothing keeps the driver's `ConsumerInfoError`
-beneath `VerifyConsumer`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
+failures. A NATS STREAM ingestor's consumer lookup is its verification: the server's answer that its stream
+or consumer does not exist is `EntityVerificationError::Missing` naming it, a lookup the server
+refuses is `Refused` with the server's `NatsAnswer` notice beneath it, and one that learned nothing
+keeps the driver's `ConsumerInfoError` beneath `Unavailable`, each beneath
+`NatsStreamIngestorError::VerifyConsumer`; a consumer it cannot read as declared is `PushConsumer` or
+`AcknowledgementPolicy`. All but `Unavailable` are beneath `IngestorError::Misconfigured`, the rest
+beneath `IngestorError::Resume`. A pull request, an acknowledgement or an inbox subscription the
+server refuses with a notice ends the step with the `NatsAnswer` beneath
+`NatsStreamIngestorError::Refused`, beneath `IngestorError::Misconfigured`. A pull request the server refuses is `PullRefused` with a `NatsPullRefusal`
 holding the server's status and the description it gave, if any, beneath `IngestorError::Read`, and a lost connection is `ConnectionLost`.
 An acknowledgement or a negative acknowledgement the server does not answer keeps the client's
 `RequestError` beneath `Acknowledge` or `NegativelyAcknowledge`, and one without a connection to
@@ -1702,15 +1718,27 @@ send it on is `Disconnected`. A pull release that reaches the client's `timeout_
 `DeadlineElapsed` beneath `NatsStreamIngestorError::Release`, reported through
 `IngestorError::Suspend` or `IngestorError::Close`. Those lifecycle reports also preserve a lost
 connection or the driver's typed inbox-drain or flush failure. A
-NATS STREAM opening reports `EmitterOpenError::MissingExternalEntity` with the stream name if its
-lookup finds no stream; its public emitter status uses that typed error's value-free display text
-to name the missing stream. Other lookup failures keep the driver's typed cause beneath `Initialize`.
-A stream publish whose subject the named stream does not capture is a per-record `refused` rejection.
-Other NATS JetStream publish failures keep the driver's `PublishError` beneath `EmitterWriteError::Publish` when the
-client does not take a record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the
-connector's description of the failure for the emitter's transient error. A message above the
-server's `max_payload` becomes a record rejection with class `refused` and operation `publish`, and a
-missed `ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+NATS STREAM emitter's `verify_entity` reports `EntityVerificationError::Missing` with the stream
+name if its lookup finds no stream, `Refused` with the server's `NatsAnswer` notice beneath it if the
+server refuses the lookup, and `Unavailable` with the driver's typed cause beneath it otherwise; its
+public emitter status uses the verification's value-free display text. A publish no stream answers,
+and a `PubAck` with JetStream error code 10060, keep the driver's `PublishError` beneath
+`NatsStreamPublishError::NotTaken`, which names the stream and the subject, beneath
+`EmitterWriteError::Misconfigured`, with the code attached where the answer carried one; a publish
+the server refuses keeps its `NatsAnswer` beneath `NatsStreamPublishError::Refused`. Either makes the
+emitter look its stream up again before it publishes more. Other NATS JetStream publish failures keep
+the driver's `PublishError` beneath `EmitterWriteError::Publish` when the client does not take a
+record within `ACK TIMEOUT` and when a record's `PubAck` fails, each with the connector's
+description of the failure for the emitter's transient error. A message above the server's
+`max_payload`, or a `PubAck` with JetStream error code 10054, becomes a record rejection with class
+`destination_limit` and operation `publish`, the latter carrying its code, and a missed
+`ACK TIMEOUT` is the confirmation window's `ConfirmationWindowError`.
+
+A NATS server's refusal is the typed `NatsAnswer`: `LoginRefused` for a refused login, which every
+NATS entity's resume keeps beneath its connection failure as a misconfiguration, and `Refused` with
+the server's notice for a refused publish or subscription, which the declared outcomes match by its
+text because the driver gives it no code. A Core NATS write the server refused fails as
+`EmitterWriteError::Misconfigured` with the notice beneath it.
 
 A ZeroMQ ingestor keeps the driver's `ZmqError` as the typed cause of its `ZeroMqPullIngestorError`. `Bind`
 and `Connect` name the configured address and sit beneath `IngestorError::Resume`, and `Receive` sits
@@ -1807,7 +1835,9 @@ fields becoming typed nulls. `REQUIRED SKIP` drops that message; `REQUIRED WAIT`
 in memory, applies backpressure, and restarts resolution from the first dependency after progress.
 These are successful *resolution outcomes*, not error reports. A missing record during an ownership
 handoff may take the same declared policy when a remote description says rejected, absent, or not
-ready. A transport failure or an executed remote failure does not become absence.
+ready. A transport failure or an executed remote failure does not become absence. A remote read
+has no deadline of its own: a busy owner delays the message rather than failing it. When the
+interconnect's liveness ends the owner or its connection, the read ends as a transport failure.
 
 Schema mismatch, a repeated dependency, an invalid default expression, a missing required default
 field, and a snapshot that cannot be decoded are failures. The materialized read or snapshot owner
@@ -1970,12 +2000,21 @@ file and the step that failed.
 An Iceberg emitter verifies its catalog table before it is ready. A missing namespace or table
 uses `EntityVerificationError::Missing`, carrying `namespace` or `table` and the configured
 name. For example, `DESCRIBE EMITTER` shows
-`misconfigured: table 'Analytics.Events.orders' does not exist`. Refused catalog access uses
+`misconfigured: table 'Analytics.Events.orders' does not exist`. A table registered at another
+location than `LOCATION`, or one the mapped columns cannot be written into, uses
+`EntityVerificationError::Incompatible`, which `DESCRIBE EMITTER` shows as
+`misconfigured: table 'Analytics.Events.orders' cannot be used as configured` followed by the
+cause. Refused catalog access uses
 `EntityVerificationError::Refused` and a lookup interrupted by an outage uses
 `EntityVerificationError::Unavailable`. Both keep the catalog's typed error. The Nervix Iceberg
 REST driver exposes HTTP status and OAuth error code through a typed `RestResponseError` source.
 It lets the emitter distinguish credential failures from a temporary outage even when the
-catalog uses the same error wording. Object-store failures retain the OpenDAL cause.
+catalog uses the same error wording. A lookup the catalog answered carries that answer as its
+external code where the emitter's declaration names it, such as `403` or `503`; a lookup no
+catalog answered, such as one whose connection was refused, carries none. An `IcebergEmitterError` identifies the operation beneath
+the host's open, lifecycle, verification or write error. A failure to create the staging
+directory retains the filesystem error. A failure to read or append staged batches retains the
+stage's own error report.
 
 An emitter whose connector keeps one value per header name and whose `INVOKE` clause writes one literal
 header name twice is refused with `RegistryError::ReplacedHeaderWrite`, which names the domain, the
@@ -2161,10 +2200,10 @@ Ingestor and reingestor planning has typed failures for an ingestor whose connec
 resolves to another kind or name, a missing codec, a signaling protocol its client names that the
 domain does not hold, a route or input relay missing from the domain, a route whose declared branch
 is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
-routes, and a filter, route or branch construction that cannot be lowered. The report names the
-ingestor or reingestor, the route or input relay where the contract is route-local, and the
-operation. Binding the lowered programs on a node has its own typed failures: a relay or branch
-schema the node has not instantiated, a program that does not compile against the node's schemas,
+routes, and a filter, route construction or parametrization that cannot be lowered. The report
+names the ingestor or reingestor, the route or input relay where the contract is route-local,
+and the operation. Binding the lowered programs on a node has its own typed failures: a relay or
+branch schema the node has not instantiated, a program that does not compile against the node's schemas,
 lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
@@ -2282,11 +2321,10 @@ and fails with `ExecutionBuildError::StopEmitter` above the stop report, beneath
 drain as a printable attachment, which a rendered chain does not show, so `StopEmitter` carries that
 description and its message ends with it. A later stop can still end the retained task.
 
-The task bounds buffer draining by its deadline, then lets the emitter's finish answer within half the
-supervisor's response grace while still passing the original deadline to the emitter. A finish that
-reports unsent records at its deadline supplies its own count to the stop report. A buffer drain
-that misses the deadline, or a finish that never answers within that reporting window, reports the
-stop deadline instead.
+The task bounds buffer draining by its deadline, passes that deadline to the emitter's finish and
+waits for the finish's answer with no limit of its own. A finish that reports unsent records
+supplies its own count to the stop report, however late it answers. A buffer drain that misses the
+deadline, or a finish that reports success only after it, reports the stop deadline instead.
 
 ### Node Startup
 
@@ -2457,9 +2495,9 @@ What each failure gets:
 | A payload its codec refuses (a [decode rejection](#decode-rejections)), a row its codec cannot encode, a batch container the codec cannot write | `codec` |
 | A record over `MAX SIZE`, a payload over a `RATE LIMIT` clause's `BURST`, a window row its retention bound cannot admit, a WASM guest that exhausts `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` | `limit` |
 | A record larger than its destination can take, whether the destination answered so or the connector found it before sending: a broker's largest message or packet, a request body over what the server accepts (HTTP `413`), a document over the server's document limit, more message attributes than the destination carries | `destination_limit` |
-| A required field left unset, a value a connector or an admission check refuses, an invalid HTTP request field | `validation` |
+| A required field left unset, a value a connector or an admission check refuses, a mapped value its row store does not hold, an invalid HTTP request field | `validation` |
 | A destination that refuses a record, a model that refuses a row, a guest's declared message error, an emitter publish that fails for good | `refused` |
-| The rows an emitter still holds when its `GIVE UP AFTER` passes, and the staged rows it drops then | `unavailable` |
+| The rows an emitter still holds when its `GIVE UP AFTER` passes, the staged rows it drops then, and under `ON LOST IN FLIGHT FAIL` the rows a broken transfer had written | `unavailable` |
 | Emitter work cut at a stop or shutdown deadline, and an ingested payload whose domain is not running or whose branch Nervix closed before it was routed | `interrupted` |
 | A model output of the wrong shape, a guest trap or invalid output, and every failure of Nervix's own processing | `internal` |
 
@@ -2488,7 +2526,14 @@ An emitter's retry policy produces `unavailable` once its [`GIVE UP AFTER`](./em
 passes: every row the given-up unit still holds fails with operation `publish`, a message that
 names the limit and the latest failure, and the outside system's code of that failure as
 `error.external_code` when the connector reported one. The staged rows of an emitter that stages
-writes for a commit fail without a record, through `ON GENERAL ERROR`, with the same class. At this
+writes for a commit fail without a record, through `ON GENERAL ERROR`, with the same class. An
+emitter whose statement writes [`ON LOST IN FLIGHT FAIL`](./emitters.md#lost-in-flight) produces
+`unavailable` too, with operation `publish`, for each row a transfer that broke had at least partly
+written: its message says the row's outcome is unknown and names no value of it, and it carries no
+`error.external_code`, because the destination never answered for the row. A connector that reports
+rows lost in flight where its emitter declares no `ON LOST IN FLIGHT` breaks the connector contract:
+the host fails the attempt with `UndeclaredLostInFlight`, a violation it does not retry, as it does
+for an answer about a record the write did not carry. At this
 stage `throttled` and `timeout` are defined but never produced: the rate-limit rework and the
 lost-work timeout of the [error handling](https://app.clickup.com/t/86bd54b3d) epic produce them.
 
@@ -2590,13 +2635,14 @@ the processing cadence and avoids putting source payloads in reports.
 ### Decode Rejections
 
 An input payload its ingestor's codec refuses is the codec's own judgement of that payload, which
-presenting the payload again would only repeat. `PayloadDecodeFailure::Codec` carries that refusal,
-and `PayloadDecodeFailure::NotAdmitted` the executor's refusal to unfold the payload now, which
-judged nothing. The two are told apart by these typed variants, never by text. An ingest group that
-decodes a batch keeps decoding the payloads after a codec refusal and returns each refusal with the
-payload's place in its batch. An unfolding refusal takes the whole batch back out of the group and
-is returned as the batch's own failure, which the ingestor host reports beneath its intake's dispatch
-failure.
+presenting the payload again would only repeat. A batch's decoding reports that refusal as a
+`DecodeEvent::Failed` carrying the codec's report and the payload's place in its batch, after the
+runs of messages the payload produced before the failure, and keeps decoding the payloads after it.
+The executor's refusal to unfold a payload now, which judged nothing, is the batch's own failure,
+`UnfoldingNotAdmitted`, which the ingestor host reports beneath its intake's failure; the messages
+decoded and not yet accepted are dropped from the group. A lookup reads each line whole and tells the
+two apart as `PayloadDecodeFailure::Codec` and `PayloadDecodeFailure::NotAdmitted`. They are told
+apart by these typed variants, never by text.
 
 The ingestor host, or the endpoint that received the payload, turns each codec refusal into a
 `DecodeRejection`: a UUIDv7 reference, the class `codec`, the operation `decode`, what refused the
@@ -2797,18 +2843,20 @@ schema was not prepared or does not match, an ordering group column that is miss
 that could not be selected. A record whose own envelope fails keeps its `EnvelopeError` instead:
 the host rejects only that record, as an `evaluation` error of the `publish` operation whose message
 begins `envelope`. It names the program by its clause, such as
-`FILTER WHERE`, `FILTER-MAP` or branch construction, and the failure the step returned, such as the
+`FILTER WHERE`, `FILTER-MAP` or parametrization, and the failure the step returned, such as the
 VM's `RuntimeError` or a `RuntimeSchemaError`, stays beneath it. The node's general or internal
 error policy renders the whole chain when it reports the failure and resolves the
 acknowledgements. That report already names the node, so the planned failure does not repeat it.
 
-Branch construction keeps the outcome of each row as a typed value. A row whose branch `SET`
-recorded an error holds that `SideError`, and a row the program did not select says so; neither
-builds a report or a message until the row is reported. An ingestor route offers such a row to its
-error arms with the `evaluation` class and the `set` operation. A reingestor route fails its whole
-batch with a `PlannedGeneralError` naming the input row, with the row's failure beneath it. On
-either kind of route, a branch field that cannot be read or is null, and a program that writes no
-branch field, fail the whole batch.
+Parametrization keeps each row's key or typed failure. A row whose assignment failed holds its
+`SideError`, and a row the program did not select records that outcome. The runtime formats the
+error when it builds the message error. Ingestor and reingestor routes offer these rows to their
+error arms with class `evaluation` and operation `parametrization`. A reingestor supplies the
+original input and branch, the finalized route output as `partial_output`, and the captured
+materialized state. The compilation site supplies the assignment position and affected fields
+when the VM names the assignment. Delivery and acknowledgements use the route's existing per-row
+outcomes. A program that fails as a whole, or whose output cannot be read as a branch key,
+reports a `PlannedGeneralError` through the batch-wide path.
 
 A failure that ends a node's work as a whole, rather than one message of it, reaches the node's
 policy as a typed `error_stack::Report`. An ingestor and an emitter apply their `ON GENERAL ERROR`
@@ -4651,7 +4699,9 @@ boundary. Hyper enforces header capacity with 431 and closes incomplete headers 
 A read into an allocation the input charge does not cover yet waits for room before it reads;
 an input-memory refusal passes its complete admission report through the foreign I/O error, and
 the request ledger retains only its status classification. Idle and TLS setup expiry also carry typed
-connection-expiry reports in their I/O errors.
+connection-expiry reports in their I/O errors. The warning for a failed HTTP or HTTPS endpoint
+connection renders Hyper's error with every cause beneath it, so an idle expiry or a client's reset
+is named in the log rather than hidden behind "connection error".
 After an input refusal, Hyper completes the response and half-closes writes before the node
 discards residual transport bytes within `http-refusal-drain-timeout`. This prevents an ongoing
 upload's reset from erasing the response. The drain keeps the accepted connection's lease, uses

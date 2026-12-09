@@ -259,7 +259,7 @@ Feature: Web console visual ingestor creation
       CREATE SCHEMA visual_branch_output (tenant STRING, secret STRING);
       CREATE SCHEMA visual_branch_key (tenant STRING);
       CREATE SCHEMA visual_branch_error (reason STRING OPTIONAL);
-      CREATE PARAMETRIZER visual_branch SCHEMA visual_branch_key TTL 5m;
+      CREATE PARAMETRIZER visual_branch SCHEMA visual_branch_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA visual_branch_wire MODE STRICT (tenant string, secret string);
       CREATE WIRE JSON CODEC visual_branch_codec FROM WIRE SCHEMA visual_branch_wire TO SCHEMA visual_branch_input;
       CREATE RELAY visual_branch_relay SCHEMA visual_branch_output PARAMETRIZED BY visual_branch;
@@ -342,6 +342,7 @@ Feature: Web console visual ingestor creation
       CREATE HTTP CLIENT visual_http_client CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
         'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000,
         'secret.visual_token' = 'Bearer visual-fixture-token'
       };
       """

@@ -280,6 +280,9 @@ pub(super) struct RelayProcessorNode {
     /// processor reads its committed alive interval here once work it holds waits. It is the
     /// processor's own handle because its correlator dispatch borrows the whole branch meanwhile.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's line for route and collect buffers, resolved when the processor was bound, which
+    /// its input collectors and output routes report what they hold to.
+    pub(super) held_buffers: nervix_execution::HeldLine,
 }
 
 #[derive(Debug)]
@@ -719,6 +722,8 @@ pub(super) struct RelayProcessorOutputNode {
     pub(super) pending: Vec<RelayRecordBatch>,
     pub(super) flush_timer: BranchBufferTimer,
     pub(super) compiled_program: Option<CompiledProgramWithMaterializedInterest>,
+    /// What `pending` carries, in the node's line for route and collect buffers.
+    pub(super) held: super::held_batches::HeldBatches,
 }
 
 impl RelayProcessorOutputNode {
@@ -752,10 +757,13 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn enqueue(
         &mut self,
-        batch: RelayRecordBatch,
+        mut batch: RelayRecordBatch,
         clock: &DomainClock,
         snapshot: &DomainExecutionSnapshot,
     ) -> BranchBufferTimingResult<bool> {
+        // The route's output is new: its buffers count in the node's total from here, and its
+        // bytes in the buffers' line until the route flushes it.
+        self.held.take(&mut batch);
         self.pending.push(batch);
         let Some(policy) = self.flush_policy else {
             return Ok(true);
@@ -783,6 +791,7 @@ impl RelayProcessorOutputNode {
 
     pub(super) fn take_pending(&mut self) -> Vec<RelayRecordBatch> {
         self.flush_timer.clear();
+        self.held.release_all();
         std::mem::take(&mut self.pending)
     }
 }
@@ -1215,8 +1224,8 @@ pub(super) struct PlannedMessageError {
 /// report, and nothing is formatted until the node's error policy reports the failure.
 #[derive(Debug, PartialEq, thiserror::Error)]
 pub(super) enum PlannedGeneralError {
-    #[error("reingestors cannot construct inherited branches")]
-    InheritedBranchConstruction,
+    #[error("reingestor route parametrization cannot compute an inherited branch key")]
+    InheritedReingestorParametrization,
     #[error(
         "{} received {found} {sidecar} rows for {expected} records",
         ProgramName::of(.operation)
@@ -1263,20 +1272,18 @@ pub(super) enum PlannedGeneralError {
     ProjectOutput { relay: RelayName },
     #[error("FILTER-MAP output schema does not match relay '{relay}'")]
     OutputSchemaMismatch { relay: RelayName },
-    #[error("failed to select the input rows of branch construction")]
-    SelectBranchInputs,
-    #[error("branch construction wrote '{field}', which is not a field name")]
+    #[error("failed to select the input rows of parametrization")]
+    SelectParametrizationInputs,
+    #[error("parametrization wrote '{field}', which is not a field name")]
     BranchFieldName { field: String },
-    #[error("branch construction wrote field '{field}' as a type no branch key holds")]
+    #[error("parametrization wrote field '{field}' as a type no branch key holds")]
     BranchFieldType { field: FieldName },
-    #[error("failed to read branch field '{field}'")]
+    #[error("failed to read branch field '{field}' from the parametrization output")]
     BranchFieldValue { field: FieldName },
-    #[error("branch field '{field}' is null")]
+    #[error("parametrization left branch field '{field}' null")]
     BranchFieldNull { field: FieldName },
-    #[error("branch construction wrote no branch key")]
+    #[error("parametrization wrote no branch key")]
     BranchKey,
-    #[error("branch construction failed for input row {row}")]
-    BranchRow { row: usize },
     #[error("failed to group output rows by their branch")]
     GroupByBranch,
     #[error("ordering group expression produced no ordering group column")]
@@ -1295,14 +1302,14 @@ impl PlannedGeneralError {
     /// The class of the batch-wide failure this names.
     ///
     /// A program that could not run over the batch (a UDF trap or watchdog, a `LOOKUP_HASH_MAP` key
-    /// expression, a column limit the whole batch exceeds) could not be computed; a branch key the
-    /// construction left empty or null, or a row whose branch construction failed, is data that
-    /// did not fit; every other step is Nervix's own planning, whose failure breaks its contract.
+    /// expression, a column limit the whole batch exceeds) could not be computed. A branch key
+    /// the parametrization left empty or null is data that did not fit. Every other step is
+    /// Nervix's own planning, whose failure breaks its contract.
     pub(super) fn class(&self) -> MessageErrorClass {
         match self {
-            Self::Execute { .. } | Self::BranchRow { .. } => MessageErrorClass::EVALUATION,
+            Self::Execute { .. } => MessageErrorClass::EVALUATION,
             Self::BranchFieldNull { .. } | Self::BranchKey => MessageErrorClass::VALIDATION,
-            Self::InheritedBranchConstruction
+            Self::InheritedReingestorParametrization
             | Self::SidecarRowCount { .. }
             | Self::SelectedRowCount { .. }
             | Self::SelectedRowOutOfBounds { .. }
@@ -1314,7 +1321,7 @@ impl PlannedGeneralError {
             | Self::OutputSchemaUnprepared { .. }
             | Self::ProjectOutput { .. }
             | Self::OutputSchemaMismatch { .. }
-            | Self::SelectBranchInputs
+            | Self::SelectParametrizationInputs
             | Self::BranchFieldName { .. }
             | Self::BranchFieldType { .. }
             | Self::BranchFieldValue { .. }
@@ -1360,7 +1367,6 @@ impl std::fmt::Display for ProgramName {
             MessageErrorOperation::FilterWhere => "FILTER WHERE",
             MessageErrorOperation::RouteWhere => "ROUTE WHERE",
             MessageErrorOperation::Set => "FILTER-MAP",
-            MessageErrorOperation::BranchSet => "branch construction",
             operation => operation.as_ref(),
         };
         formatter.write_str(name)

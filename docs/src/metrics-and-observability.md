@@ -127,10 +127,11 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
   `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
   `interrupted`, `internal`), `node_kind` the node's kind in its snake_case name (`junction`,
-  `emitter`, `window_processor`) and `operation` the work that failed (`set`, `publish`, `decode`,
-  `rate_limit`, `window`, ...). A node exposes a series only for a class and operation it has
-  produced, and its series leave with the node. Decode and `RATE LIMIT` rejections count here under
-  their ingestor beside their own families. No label carries a branch key or a payload value.
+  `emitter`, `window_processor`) and `operation` the work that failed (`set`, `parametrization`,
+  `publish`, `decode`, `rate_limit`, `window`, ...). A node exposes a series only for a class and
+  operation it has produced, and its series leave with the node. Decode and `RATE LIMIT`
+  rejections count here under their ingestor beside their own families. No label carries a branch
+  key or a payload value.
 - `nervix_placement_violating_units{domain}`: units of the domain whose live owner a winning
   `REQUIRE NODES` rule does not admit, as the physical node observes the committed schedule and
   node records
@@ -422,9 +423,6 @@ Transport pools:
   differs, or a timing is outside the bound two nodes may hold apart
 - `nervix_interconnect_stream_resets_total`: streams that ended without a result, by `class` and
   `reason`, where `reason` is `deadline`, `capacity`, `peer`, `shutdown`, or `malformed`
-- `nervix_interconnect_quota_failures_total`: requests refused because every place of the shared
-  admission queue was held, by `direction` and `operation`; a request of a reserved subquota waits
-  for a stream slot instead, so only `operation="shared"` counts refusals
 - `nervix_interconnect_requests_total` and `nervix_interconnect_request_seconds_total`: typed
   requests completed and the round trip they took, by `operation`. Divide the seconds by the count
   for average latency; `operation="liveness"` is the peer health probe, so that ratio is health
@@ -469,6 +467,21 @@ blocking-thread ceiling. Connector interaction metrics describe the outcomes of 
 See [Kafka client retirement](./connector-contract.md#kafka-client-retirement) for the native
 lifetimes when a broker stops answering.
 
+- `nervix_held_memory_bytes`: the bytes this node's graphs hold, in motion and at rest, with
+  every Arrow buffer that batches share counted once: the batches in relays, route and collect
+  buffers, ingest groups and their payloads before decoding (for an answer read as it arrives,
+  the bytes it has not decoded yet), batches waiting for room in a relay
+  and a forwarder's pending batch, deliveries between nodes (the sender's encoded body, and on the
+  receiver the body, the room to decode it and the decoded batch), emitters' buffered records and
+  what they prepared from them, and generators' output. A buffer counts from the moment its batch
+  is made or reaches its first counted holder until the buffer is freed, so memory that work
+  outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+- `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
+  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`). A
+  line counts the bytes a batch's columns carry, the visible part of each column and its
+  watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
+  counts in both lines, and memory only other work keeps alive counts in none, so the lines need
+  not add up to `nervix_held_memory_bytes`. No label names a branch.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:
@@ -680,7 +693,8 @@ The two wait counters preserve fractional seconds.
 | Family | Additional label | Meaning |
 | --- | --- | --- |
 | `nervix_emitter_records_rejected_total` | `code="refused\|limit\|destination_limit\|validation\|evaluation\|codec"` | Source rows definitively rejected: refused by the destination, over a limit Nervix declares such as `MAX SIZE`, larger than the destination can take, holding a value that does not fit, whose expression could not be computed, or that the codec could not encode. `code` is the [error class](./errors-and-diagnostics.md#the-message-error-record) of the row's own message error, the one its error route reads as `error.class`, so the two never disagree; a rejection is always of the `REJECTED` group. The host counts a row when its message-error handling settles its rejection. |
-| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure or after the emitter gave them up. Delivered, rejected and connector-staged rows are excluded. |
+| `nervix_emitter_records_failed_total` | None | Previously unresolved source rows whose message-error handling completed after a terminal publish failure, after the emitter gave them up, or after a broken transfer that had written them under `ON LOST IN FLIGHT FAIL`. Delivered, rejected and connector-staged rows are excluded. |
+| `nervix_emitter_records_lost_in_flight_total` | `action="resend\|assume_delivered\|fail"` | Source rows a transfer that broke had at least partly written, counted once per occurrence under the [`ON LOST IN FLIGHT`](./emitters.md#lost-in-flight) action the host settled them with. A row `RESEND` keeps counts again each time a later transfer that wrote it breaks. |
 | `nervix_emitter_records_retried_total` | None | Unresolved source rows selected by each retried host publish attempt, after transport acquisition. Drain retries count too. A staged commit alone presents no source rows again. |
 | `nervix_emitter_retries_total` | `cause="publish\|connect\|commit"` | Successfully scheduled retry deferrals and inline retry waits, classified by the typed operation being retried. |
 | `nervix_emitter_retry_wait_seconds_total` | None | Sum of the delays actually scheduled for those retries, rather than elapsed time or a suggested backoff. |
@@ -692,6 +706,12 @@ The two wait counters preserve fractional seconds.
 | `nervix_emitter_finishes_total` | `outcome="nothing_held\|flushed\|unsent\|failed"` | Each transport finish's typed outcome. Cancellation before an answer counts as failed. |
 | `nervix_emitter_unsent_records_total` | None | Exact record counts reported by `EmitterFinishError::Unsent`, summed across finishes. |
 | `nervix_emitter_transient_failure` | None | `1` while the current task has a published host or connector failure, otherwise `0`. Ending the task resets the observation to `0`; an ending predecessor cannot clear its replacement. |
+
+Beside the lost-in-flight counts, `DESCRIBE EMITTER` shows the latest occurrence on a
+`lost_in_flight_last{<selector>}` line: `action=<action> messages=<rows> at=<time>`, where `at` is
+the execution time of the batch the first of those rows came from, in RFC 3339, or `-` before the
+first occurrence. Like the counters, it keeps its process-local history across task restarts, and
+each occurrence is also logged at `debug` with the emitter, the action and the number of rows.
 
 These counters describe host attempts and source membership. Retrying an unresolved record can
 duplicate its external delivery. Once its outcome is resolved, its retry count stops increasing.

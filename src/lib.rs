@@ -38,16 +38,17 @@ compile_error!(
 );
 
 /// The process allocator for the whole crate: jemalloc, wrapped in tests by `alloc_count`'s counter
-/// so the allocation-counting tests of every module measure the same allocator.
+/// and the test allocator's high-water mark, so the allocation-counting tests of every module
+/// measure the same allocator.
 #[cfg(not(test))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-/// The test build's counting wrapper around the same allocator.
+/// The test build's counting wrappers around the same allocator.
 #[cfg(test)]
 #[global_allocator]
-static GLOBAL: alloc_count::AllocCounter<tikv_jemallocator::Jemalloc> =
-    alloc_count::AllocCounter(tikv_jemallocator::Jemalloc);
+static GLOBAL: test_allocator::PeakCounter<alloc_count::AllocCounter<tikv_jemallocator::Jemalloc>> =
+    test_allocator::PeakCounter(alloc_count::AllocCounter(tikv_jemallocator::Jemalloc));
 
 pub mod application;
 #[cfg(test)]
@@ -75,9 +76,12 @@ pub mod runtime_schema;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_selection_tests;
 mod state_inspection_cursor;
+mod std_collection_memory;
 #[doc(hidden)]
 pub mod subscription_row;
 pub(crate) mod task_shutdown;
+#[cfg(test)]
+mod test_allocator;
 
 #[cfg(feature = "testing")]
 pub use fault_injection::{
@@ -140,6 +144,28 @@ impl ConfiguredFaultInjection {
     /// A node built without the test harness always has the product's largest membership.
     pub(crate) const fn lowered_membership(&self) -> Option<usize> {
         None
+    }
+
+    /// A node built without the test harness never holds a health round.
+    pub(crate) async fn hold_health_round_if_armed(&self, _node: &nervix_models::ClusterNodeName) {}
+
+    /// A node built without the test harness composes every health round from the whole of what its
+    /// gossip knows.
+    pub(crate) fn withhold_gossip_peers<Node>(
+        &self,
+        _observer: &nervix_models::ClusterNodeName,
+        _listed: &mut std::collections::BTreeMap<nervix_models::ClusterNodeName, Node>,
+        known: std::collections::BTreeMap<nervix_models::ClusterNodeName, Node>,
+    ) -> std::collections::BTreeMap<nervix_models::ClusterNodeName, Node> {
+        known
+    }
+
+    /// A node built without the test harness keeps no record of the live sets it publishes.
+    pub(crate) const fn observe_published_live_targets(
+        &self,
+        _node: &nervix_models::ClusterNodeName,
+        _live: &std::collections::BTreeSet<nervix_models::ClusterNodeName>,
+    ) {
     }
 }
 

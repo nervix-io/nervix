@@ -40,7 +40,7 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -156,7 +156,7 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -254,14 +254,17 @@ Feature: WASM guest-state qualification across crash windows
       | before_capture         |
       | before_acknowledgement |
 
-  # Stopping a node ends each processor task within its shutdown grace. A branch task still waiting
-  # for its checkpoint when its processor task is ended is ended with it, so it cannot outlive its
-  # node, keep the node's state store open, or settle acknowledgements after the node stopped.
+  # A node's terminal teardown waits for each processor task no save stopped only until the node's
+  # termination limit, its shutdown timeout, passes, and ends what still runs then. A branch task
+  # still waiting for its checkpoint when its processor task is ended is ended with it, so it cannot
+  # outlive its node, keep the node's state store open, or settle acknowledgements after the node
+  # stopped.
   @long_running
   Scenario: A cluster stopped while its owner holds a checkpoint ends the held branch with its node
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"
     And the production sticky scheduler is configured
+    And shutdown timeout is configured as "20s"
     And a 3 node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And the leader node is configured with these Plexus commands
@@ -280,7 +283,7 @@ Feature: WASM guest-state qualification across crash windows
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {

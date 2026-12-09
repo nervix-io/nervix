@@ -359,8 +359,9 @@ The shared variables are:
   record rejection: Nervix retries the still-unconfirmed records as an infrastructure failure.
   The broker may have accepted a timed-out record, so confirming modes are at least once and can
   duplicate on this path.
-- `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>]` is required by every
-  mode. Infrastructure retry delays begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
+- `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>] [ON LOST IN FLIGHT
+  RESEND | ASSUME DELIVERED | FAIL]` is required by every mode, `ON LOST IN FLIGHT` where
+  [a transfer can break partway](#lost-in-flight) and nowhere else. Infrastructure retry delays begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
   server-requested delay, such as an HTTP rate-limit interval, can extend an individual transient
   delay up to `MAX`. A misconfigured destination waits `MAX` from the first failure and ignores
   server-requested delays. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
@@ -391,6 +392,8 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
   no open connection. A batch that only waits for a retry already scheduled has not been attempted
   and has no clock yet. An encoding the node's bounded execution could not take yet judged nothing
   about the destination, so it neither starts nor ends a clock.
+- Waiting for a place in a client pool or under `MAX REQUESTS` pauses the clocks of the batches
+  held by the attempt. Work after admission and the retry backoff still count.
 - A payload the emitter already wrote once, with its exact bytes and members, is retried as one
   unit, so every batch whose rows that payload carries gives up together with the batch whose limit
   passed first.
@@ -435,8 +438,10 @@ call with its own optional `timeout_ms`, while Nervix sets no deadline on its RE
 requests, as [Iceberg retries](#iceberg-retries) describes. For every emitter, Nervix accounts for
 records individually wherever the transport exposes individual results: delivered records acknowledge
 upstream, definitively invalid records follow the error arms, and a retry resends only records
-that are neither delivered nor rejected. An ambiguous or infrastructure-wide failure is never used
-to discard a record.
+that are neither delivered nor rejected. An ambiguous or infrastructure-wide failure never
+discards a record by itself. Only a transfer that broke after part of it was written leaves records
+whose outcome nobody knows, and the statement's [`ON LOST IN FLIGHT`](#lost-in-flight) decides
+whether they are sent again, counted as delivered or failed.
 
 | Emitter | Mode forms | Publish success boundary |
 | --- | --- | --- |
@@ -444,19 +449,71 @@ to discard a record.
 | Pulsar | `NO ACK`; `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | Producer acceptance for `NO ACK`; one broker receipt per record for `ACK` |
 | RabbitMQ | `NO ACK`; `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | The channel's answer to one round trip after each write for `NO ACK`; publisher confirm for `ACK` |
 | MQTT | `NO ACK` at `QOS 0`; `ACK SEQUENTIAL` or `ACK PARALLEL MAX <n>` at `QOS 1` or `QOS 2` | Client acceptance at `QOS 0`, `PUBACK` at `QOS 1`, or `PUBCOMP`, which completes the QoS 2 handshake, at `QOS 2` |
-| NATS SUBJECT | `NO ACK` | The Core NATS write's queued bytes drained and flushed on the same connection, without a server round trip |
+| NATS SUBJECT | `NO ACK` with a required `ON LOST IN FLIGHT` action | The Core NATS write's queued bytes drained and flushed on the same connection, without a server round trip; a broken write settles its handed-over records by the declared action |
 | NATS STREAM | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | JetStream `PubAck` for each record |
 | Redis Pub/Sub | `NO ACK` | Server acceptance of `PUBLISH`; the subscriber count is not a delivery guarantee |
 | ZeroMQ | `NO ACK` | Socket acceptance |
-| Syslog COLLECTOR | `NO ACK` | The local socket accepts and flushes the complete frame; no remote delivery acknowledgment |
+| Syslog COLLECTOR | `NO ACK` | The local socket accepts and flushes the complete frame; no remote delivery acknowledgment. Over TCP or TLS, the frames a write had put on a connection that broke are settled by `ON LOST IN FLIGHT` |
 | SQS | `ACK` | Successful per-record or per-entry service response |
 | Sentry | `ACK` | A `2xx` answer to the event's one-event envelope |
 | OTEL | `ACK` | Successful OTLP Export response; `partial_success` is acknowledged with a warning |
-| ClickHouse, Postgres, MySQL | `ACK` | Successful insert/write result |
+| ClickHouse TABLE | `ACK` with a required `ON LOST IN FLIGHT` action | A successful insert result. If an upload starts and the result is lost, the declared action settles that insert's rows. |
+| Postgres, MySQL | `ACK` | Successful insert/write result |
 | MongoDB | `ACK` | The server's answer that it applied the document, from a successful write or from a failed one, such as a write whose write concern the deployment could not satisfy |
 | Iceberg | `ACK` | Successful catalog commit |
 | HTTP | `ACK` | Complete successful response headers |
 | Client | `ACK SEQUENTIAL`; `ACK PARALLEL MAX <n>` | A current consumer attempt's explicit application ACK |
+
+### Lost in flight
+
+A transfer that carries several messages over one connection can break after part of it was
+written: the connection closes, resets or stops answering while the emitter is still writing. The
+messages written before the break may or may not have reached the destination, and nothing the
+transport answers can tell. An entity whose transfers can break this way declares it, with the
+modes and client transports where it holds, and its statements must say what happens to those
+messages with `ON LOST IN FLIGHT`, written after the retry policy:
+
+```text
+MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT ASSUME DELIVERED
+```
+
+- `RESEND` writes them again with the messages the transfer never wrote, so a destination that
+  kept them receives them twice.
+- `ASSUME DELIVERED` counts them as delivered and acknowledges them upstream, so a destination that
+  did not keep them never receives them.
+- `FAIL` gives each of them an `unavailable` error of the `publish` operation saying its outcome is
+  unknown, with no `error.external_code`, which the emitter's error arms handle like any row error.
+
+The messages the transfer never wrote stay pending under every action and are written again under
+the retry policy, and `GIVE UP AFTER` limits how long they, and the messages `RESEND` keeps, are
+retried. Nervix never guesses what the destination kept: the connector reports which messages were
+written, and the statement's action alone decides what happens to them.
+
+The clause is required where the entity's declaration says a transfer can break partway, in the
+mode the statement writes and over its client's transport, and refused everywhere else, by name: an
+entity whose transfers cannot break partway refuses it as `<entity> emitters take no ON LOST IN
+FLIGHT`, and a client whose transport cannot break partway refuses it with the transport named. The
+registry checks the rule on the complete result of every change: a `CREATE`, a `SET MODE`, a
+`SET CLIENT`, or a client replaced in the same transaction. A change that moves an emitter between
+a transport that requires the clause and one that refuses it writes its clause change in the same
+statement, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`, or a `SET MODE` that writes or
+leaves out the clause. `SET ON LOST IN FLIGHT <action>` changes the action of the emitter's current
+mode and keeps the rest of it.
+
+| Emitter | Where a transfer can break partway | Transfer |
+| --- | --- | --- |
+| RabbitMQ QUEUE and EXCHANGE | `MODE NO ACK` | The messages written before the channel was lost or the round-trip answer missed its deadline, including a message whose write had started |
+| Syslog COLLECTOR | `MODE NO ACK` over a `tcp` or `tls` client | The frames of one write on one connection, a partly written frame included |
+| NATS SUBJECT | `MODE NO ACK` over Core NATS | The records one write handed to the client before it lost its connection or timed out without completing its flush |
+| ClickHouse TABLE | `MODE ACK` over HTTP or HTTPS | The rows of one insert that started uploading before its connection broke or its reply timed out |
+
+Every other emitter takes no `ON LOST IN FLIGHT`.
+
+`DESCRIBE EMITTER` writes the clause on its `mode:` line. Its `destination:` section counts the
+messages each action settled in `nervix_emitter_records_lost_in_flight_total` by `action`, and its
+`lost_in_flight_last` line shows the latest occurrence: the action, how many messages it settled
+and the execution time of the batch the first of them came from, or `-` before the first. Each
+occurrence is also logged at `debug`.
 
 ### The outside system's code
 
@@ -507,6 +564,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A consumer refuses a delivery with a reason of its own text, which carries no code. |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | Buffers | batches retained for consumers on a node: at most 134217728 bytes; when full, holds back what fills it |
 | Network waits | a delivery attempt: `ACK TIMEOUT` |
 | Driver limits | None declared. |
@@ -596,9 +654,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads and declared headers; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `422` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `403`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>a request and the redirects it follows: for each, name resolution within half of what is left, each address's connection within an equal share of what is left after it, the proxy's TLS and tunnel, TLS, writing it and its final response headers: `timeout_ms`; required |
 | Driver limits | HTTP/1.1 response heads above 100 fields or 417,792 bytes, and HTTP/2 header lists of 16,384 bytes or more as HTTP/2 counts them, are refused.<br>Redirects and proxies require the client's explicit opt-in. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
@@ -769,6 +828,10 @@ or response body.
 
 #### HTTP client transport
 
+With `MAX REQUESTS` on the client, every local emitter waits for a place before sending a request.
+`timeout_ms` starts when the request gets its place and runs through redirects. See
+[Limiting active requests](database-client-pools.md#limiting-active-requests).
+
 An `HTTP CLIENT` means the same transport for HTTP polling and for the HTTP emitter. Both speak
 HTTP through maintained implementations, Reqwest for polling and hyper for the emitter, over
 HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
@@ -804,7 +867,7 @@ HTTP/2 when the endpoint's TLS negotiates it and HTTP/1.1 otherwise, and:
   request was sent, which no endpoint sees.
 
 ```plexus
-CREATE HTTP CLIENT partner CONFIG {
+CREATE HTTP CLIENT partner MAX REQUESTS 4 CONFIG {
   'endpoint' = 'https://partner.example.com',
   'timeout_ms' = 5000,
   'follow_redirects' = true,
@@ -1248,13 +1311,17 @@ the write lists them, with the same result, while a sharded deployment may apply
 MongoDB names every document it rejects, so its healthy documents are delivered by the write itself
 without a row-by-row pass.
 
-A write whose outcome is unknown — the connection failed or the destination stopped answering — is
-retried with its rows unresolved. The rows before it stay delivered, so the retry packs the same
-rows into the same writes again, and a write the destination already took is taken twice; use a
+A connection failure before a write starts leaves its rows pending for retry. When ClickHouse
+loses the result after an insert starts uploading, [its declared action](#clickhouse) settles only
+that insert's rows. Earlier inserts with answers keep them, and later inserts stay pending. If
+a one-row insert during isolation loses its result, only that row follows the action.
+
+Postgres and MySQL retry a write whose outcome is unknown with its rows unresolved. The rows
+before it stay delivered, so a retry can repeat a write that the destination already took. Use a
 conflict policy where duplicates matter. Where MongoDB answered for some documents of a write, the
 retry carries only the documents it left unresolved. That includes a write whose write concern the
-deployment could not satisfy: the documents the server applied stay applied, so they are delivered
-and never written again, as [MongoDB](#mongodb) describes.
+deployment could not satisfy. The documents the server applied stay applied and are delivered, as
+[MongoDB](#mongodb) describes.
 
 Each emitter writes a `BYTES` value in its native binary form: the octets themselves in a ClickHouse
 `String`, the `bytea` hex format Postgres reads back as the same octets, the octets bound to a MySQL
@@ -1312,6 +1379,7 @@ ALTER <CONNECTOR> <ENTITY> EMITTER <emitter>
   | SET DETACHED
   | SET INSTANCES <count>
   | SET INSTANCES PER PARTITION
+  | SET ON LOST IN FLIGHT RESEND | ASSUME DELIVERED | FAIL
   | SET BATCH MAX MESSAGES <n> MAX SIZE <bytes>
   | DROP BATCH
   | SET FLUSH EACH <duration> MAX BATCH SIZE <bytes>
@@ -1370,6 +1438,11 @@ The other operations change one part of the stored emitter and keep the rest of 
   [instances](#emitter-instances), revalidating its inputs' shared branch and every placement rule
   that names it. An entity that runs one instance does not offer the operation and refuses it with
   its reason.
+- `SET ON LOST IN FLIGHT <action>` replaces the action of the emitter's current mode and keeps the
+  rest of it, and only an entity that declares a transfer can break partway offers it; the others
+  refuse it with their reason. Whether the mode and the client the result names take the clause is
+  checked once every operation of the statement has applied, as [Lost in flight](#lost-in-flight)
+  describes.
 - `ADD <arm> [AT <n>]`, `DROP ON ERROR [<n>]`, `REPLACE ON ERROR <n> <arm>` and `SET <arm> …` change
   the emitter's error arms, as [Altering Error Arms](processors.md#altering-error-arms) describes
   them, without `ALTER ROUTE TO`, since an emitter writes one list.
@@ -1443,13 +1516,38 @@ Bare fields, `message.field`, and `input.field` read the source row. Direct emit
 
 Nervix checks these mappings against the source schema during `CREATE` and `ALTER`, before opening
 the destination. Database and Iceberg columns accept Plexus scalar, array and vector types, except a
-`DURATION`, alone or as a list element, which each of them declares rejected: `VALUES key 'wait' is
-a DURATION, which POSTGRES TABLE declares rejected`. OTEL fields require their documented exact
+type the store declares rejected, alone or as a list element: every store refuses a `DURATION`, and
+Iceberg also a `U64`, with a message such as `VALUES key 'wait' is a DURATION, which POSTGRES TABLE
+declares rejected: no PostgreSQL column holds a DURATION losslessly`. OTEL fields require their documented exact
 types. For example, an I32 source field can supply `severity_number`, while the integer literal `9`
 is inferred as I64 and is refused for that field. OTEL attributes accept supported scalar values and
 arrays or vectors of those values; no OTEL field or attribute takes a `DURATION`. `RESOURCE` entries
 must be literal expressions. Mapping types are never implicitly coerced. A refused alteration
 preserves the emitter's accepted configuration.
+
+### Values a store does not hold
+
+Each database and Iceberg emitter declares, for every Plexus type at the top level and as a list
+element, the representation it writes and the values that representation holds exactly; the
+emitter's capability table below shows the declaration. A store either holds a value exactly or
+refuses its row, and never writes another value in its place. A mapped value outside what its store
+holds, at the top level or anywhere in a list, refuses its row before the write: the row follows the
+emitter's error arms with a `validation` error of operation `values`, whose message names the
+mapping and what the store does not hold, never the value, such as `MONGODB VALUES key 'at' holds a
+DATETIME finer than whole milliseconds, which the store does not hold`, and whose affected field is
+`<connector>.<column>`. Every other row of the write is unaffected, and the refusal is permanent, so
+the row does not retry. A null is stored as the null it is.
+
+| Store | Values it refuses |
+| --- | --- |
+| `POSTGRES TABLE` | A NaN or infinite element of an `ARRAY` or `VEC`, which JSON cannot carry |
+| `MYSQL TABLE` | A NaN or infinite float, at the top level or as a list element |
+| `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
+| `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
+| `ICEBERG TABLE` | A `DATETIME` finer than whole microseconds |
+
+To store a value a store would refuse, write the conversion in `VALUES`, such as
+`date_trunc('millisecond', input.at)`; the converted value is then stored exactly.
 
 ## Header invocations
 
@@ -1740,10 +1838,11 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | KEY 'record-key'<br>PARTITION FROM BRANCH<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Kafka broker error, by librdkafka's name: upper-case words joined by underscores, as rd_kafka_err2name names the code the broker answered with; for example `MSG_SIZE_TOO_LARGE` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `INVALID_MSG`: record rejection<br>`INVALID_MSG_SIZE`: record rejection<br>`MSG_SIZE_TOO_LARGE`: record rejection<br>`INVALID_TIMESTAMP`: record rejection<br>`INVALID_RECORD`: record rejection<br>`SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
 | Buffers | native topic metadata response for verification or PARTITION FROM BRANCH: driver default, receive.message.max.bytes 100000000; when full, fails the publish for the host to retry<br>records the producer queues under ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, holds back what fills it<br>records the producer queues under NO ACK: driver default, queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | topic verification or PARTITION FROM BRANCH metadata, including connector executor admission: driver default, socket.timeout.ms, 60 s; maximum 300 s<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter disables allow.auto.create.topics and checks the topic before publishing. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter checks the topic with the producer's allow.auto.create.topics setting before publishing; librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>librdkafka sends a failed produce request again by itself, up to message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or max.in.flight.requests.per.connection=1, a resend can put one key's records out of order under NO ACK and ACK PARALLEL.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-emit).
@@ -1759,11 +1858,13 @@ block. The `KAFKA CLIENT` it names requires `bootstrap.servers` and refuses the 
 call with the same name adds another entry, and the emitter preserves the name's spelling and
 case. An ingestor can read those repeated values back in the same order.
 
-Provision the topic before starting the emitter. Nervix checks the topic's metadata before
-marking the emitter ready, both when it starts and when it resumes. The check disables automatic
-creation even when the broker allows it. Kafka brokers support this request flag starting in
-version 0.11. See [Kafka publish outcomes](#kafka-publish-outcomes) for what the emitter reports
-while it waits for the topic to be created.
+Nervix checks the topic's metadata before marking the emitter ready, both when it starts and when
+it resumes. The check uses the producer's `allow.auto.create.topics` setting: librdkafka defaults
+it to `true` when the client omits it. A broker that allows implicit creation may create the
+missing topic during that check. Nervix itself sends no topic-creation request. If the broker or
+client does not allow implicit creation, provision the topic before starting the emitter. See
+[Kafka publish outcomes](#kafka-publish-outcomes) for what the emitter reports while it waits for
+the topic to become available.
 
 `TIMESTAMP <expression>` sets the time each record carries as its Kafka `CreateTime`. The
 expression's `DATETIME` counts nanoseconds and a Kafka record time counts whole milliseconds, so
@@ -1938,6 +2039,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | KEY 'record-key'<br>PARTITION FROM BRANCH<br>TIMESTAMP occurred_at<br>DELIVER AFTER 5s |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Pulsar protocol ServerError: the name of the ServerError value the broker answered with; for example `NotAllowedError` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | Buffers | receipts held under NO ACK: at most 100 receipts; when full, holds back what fills it<br>messages the driver queues for its connection: driver default, 100 messages; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 10 s per address<br>topic lookup, producer creation and receipts: driver default, the operation timeout: ACK TIMEOUT under ACK, 30 s under NO ACK |
 | Driver limits | Messages above the broker's announced maximum are rejected. |
@@ -2065,6 +2167,7 @@ CREATE RABBITMQ QUEUE EMITTER <name>
   FROM <relay>
   TO <client> QUEUE 'orders'
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
     [PERSISTENT]
     [MANDATORY]
@@ -2082,7 +2185,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | RABBITMQ client |
 | Locator and validation rule | QUEUE 'orders' (rabbitmq_queue) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
 | Options in statement order | No entity-specific options. |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -2094,6 +2197,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the queue check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
@@ -2110,6 +2214,7 @@ CREATE RABBITMQ EXCHANGE EMITTER <name>
   TO <client> EXCHANGE 'events'
   (ROUTING KEY input.category)
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
     [PERSISTENT]
     [MANDATORY]
@@ -2127,7 +2232,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | RABBITMQ client |
 | Locator and validation rule | EXCHANGE 'events' (rabbitmq_exchange) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
 | Options in statement order | `ROUTING KEY input.category` (expression); required |
 | Headers | `write_header`; `sorted_by_name`, exact names: one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -2139,6 +2244,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | PERSISTENT<br>MANDATORY<br>TIMESTAMP occurred_at |
 | PROPERTIES keys and exact types | content_type: STRING<br>content_encoding: STRING<br>message_id: STRING<br>correlation_id: STRING<br>reply_to: STRING<br>expiration: STRING<br>priority: U8<br>type: STRING<br>app_id: STRING<br>user_id: STRING |
 | External code (`error.external_code`) | AMQP reply code: a decimal number, the reply code of the broker's basic.return, or of the channel or connection close; for example `312` |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the messages of one write whose channel was lost or whose round-trip answer missed its deadline, including a partly written message; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | External outcomes | `311`: record rejection<br>`312`: record rejection<br>`403`: misconfigured<br>`404`: misconfigured<br>`text containing PRECONDITION_FAILED - message size`: record rejection |
 | Buffers | publishes awaiting confirmation: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>messages the broker returns unrouted under MANDATORY, until the write that published them reads them: set by the messages of one write; when full, holds back what fills it |
 | Network waits | connection: name resolution, address attempts, TLS, the AMQP handshake, channel open, confirm select and the exchange check: `connect_timeout_ms`; 30s when omitted<br>a publish: unbounded<br>a confirmation under ACK: `ACK TIMEOUT`<br>the round trip that ends a publish under NO ACK: `timeout_ms`; unbounded when omitted |
@@ -2249,9 +2355,10 @@ The broker's reply tells Nervix what can be retried and what can be settled.
   `RETRY POLICY`'s `MAX` from the first failure. `GIVE UP AFTER` still applies. When the emitter
   gives up after a broker reply, the error carries its decimal code, such as `403`, as
   `error.external_code`. See [emitter outcomes and lifecycle](metrics-and-observability.md#emitter-outcomes-and-lifecycle).
-- **Transient.** A lost connection, a timeout or an unclassified reply leaves the unresolved
-  records pending on the ordinary retry schedule. For example, a `406 PRECONDITION_FAILED`
-  reply about a queue setting uses this schedule.
+- **Transient.** The ordinary retry schedule applies to unresolved records. In `NO ACK`, a lost
+  channel or a missed round-trip deadline first settles the messages already written according to
+  the emitter's `ON LOST IN FLIGHT` action. A broker reply that does not identify a record remains
+  part of the write's diagnostic.
 - **Record rejection.** When the broker returns a message with `311 CONTENT_TOO_LARGE` or
   `312 NO_ROUTE`, or reports a size refusal the emitter can tie to a message, the emitter sends
   that message's records through its error arms. Other messages keep their own outcomes.
@@ -2267,12 +2374,12 @@ Under `ACK` the broker returns the message ahead of its confirmation, but the dr
 that return to another message's confirm. Nervix publishes up to `MAX` messages concurrently,
 collects that window's answers, and attributes every return before refilling the window or
 reporting a mandatory record delivered. Each message retains its original `ACK TIMEOUT`.
-Under `NO ACK` the return precedes the answer to the round trip that ends the write, so the emitter
-reads every return of the write once that answer arrives. A return names the message's exchange,
-routing key, complete AMQP properties and body, not its Nervix record. It rejects the first matching
-message in publication order: within the current confirmation window under `ACK`, or the write
-under `NO ACK`. Identical transport messages therefore take returns in that order. A return never
-changes a record settled by an earlier window.
+Under `NO ACK` the return precedes the answer to the round trip that ends the write. The emitter
+also keeps the returns it already received if the channel or round-trip answer is lost. A return
+identifies the message by exchange, routing key, complete AMQP properties and body. It rejects
+the first matching mandatory message in publication order, within the current confirmation
+window under `ACK` or the current write under `NO ACK`. Identical mandatory messages take returns
+in that order.
 
 If a confirmation window is interrupted by a timeout or channel loss, a mandatory record's
 positive confirm alone may not establish delivery: another unresolved confirm can carry its
@@ -2280,22 +2387,29 @@ return. Such records stay unresolved for retry, which can duplicate a message th
 Definitively attributed returns remain rejected, and positive nonmandatory answers remain delivered.
 An unmatched return fails the write instead of guessing which record to reject.
 
-Both entities publish the same way. `ACK` enables publisher confirms and waits for the confirm of
-each message. A broker nack is an infrastructure failure and is retried with backpressure. In `NO ACK` the broker confirms nothing,
-so once a write's messages are on the channel, the emitter asks the channel for one round trip,
-which the broker answers only after it has taken every message written before it, and that answer
-acknowledges them. A `NO ACK` write therefore waits for one round trip to the broker however many
-messages it carries, and a channel or connection lost before the answer leaves the write's messages
-to the retry. When the client sets `timeout_ms`, a round trip the broker does not answer within it
-fails the write, reported naming the key and its bound, and leaves the write's messages to the
-retry, which reopens the emitter's connection first. Without `timeout_ms` the round trip waits as
-long as the connection lives.
+Both entities publish the same way. `ACK` enables publisher confirms and waits for each message's
+confirmation. A broker nack is an infrastructure failure and is retried with backpressure. In
+`NO ACK`, the emitter makes one round trip after a write. The broker answers once it has taken the
+messages written before that request. The answer acknowledges them in one step, however many
+messages the write carries.
+
+In `MODE NO ACK`, both entities require `ON LOST IN FLIGHT RESEND`, `ON LOST IN FLIGHT ASSUME
+DELIVERED` or `ON LOST IN FLIGHT FAIL` after the retry policy. The action applies when the channel
+or connection breaks before the broker's answer, or when the round trip reaches the client's
+`timeout_ms`. It covers every unresolved message whose write started, including one cut partway
+through. Messages whose write never started stay pending for retry, and attributed mandatory
+returns stay rejected. The timeout report names `timeout_ms` and its bound. When the client omits
+that key, the round trip waits as long as the connection lives.
+
+`MODE ACK` uses the broker's confirmations as its completion rule and refuses the clause. When
+altering from `ACK` to `NO ACK`, include `SET ON LOST IN FLIGHT <action>` in the same `ALTER` as
+`SET MODE NO ACK`. Setting `MODE ACK` replaces the policy with one that takes its answers from
+the broker. See [Lost in flight](#lost-in-flight) for each action's delivery outcome.
 
 Publisher confirms establish the broker's acceptance, not that any consumer processed the
-message. `MANDATORY` checks routing, and `PERSISTENT` requests persistence; neither replaces
-publisher confirms or a durable destination. A transient message can be routed and confirmed
-without surviving a broker restart. A lost confirm or round-trip answer can cause a retry to
-repeat a message the broker already accepted, so consumers must tolerate duplicates.
+message. `MANDATORY` checks routing, and `PERSISTENT` requests persistence. Persistence across a
+broker restart requires a persistent message and a durable destination. A retry after a lost
+confirm or `ON LOST IN FLIGHT RESEND` can repeat a message the broker already accepted.
 
 The broker's `max_message_size`, 16 MiB by default in RabbitMQ 4.x, applies to the message body
 alone. A larger body prompts the broker to close the channel with `406 PRECONDITION_FAILED`. Nervix
@@ -2362,9 +2476,10 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Redis error prefix: the upper-case word the server's error reply begins with; for example `ERR` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `NOAUTH`: misconfigured<br>`WRONGPASS`: misconfigured<br>`NOPERM`: misconfigured<br>`text containing called without any password configured for the default user`: misconfigured<br>`text containing client sent auth, but no password is set`: misconfigured<br>`text containing protocol error: invalid bulk length`: record rejection<br>`text containing string exceeds maximum allowed size`: record rejection |
 | Buffers | connections the command pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | checking out a connection, the PING that tests it and a new one's name resolution, connection, TLS and Redis setup included: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
+| Network waits | room in the command pool: unbounded<br>opening or testing a command connection after a pool place is granted: PING, name resolution, connection, TLS and Redis setup: `connect_timeout_ms`; 30s when omitted<br>the answer to the checkout's PING and to the PUBLISH: driver default, 500 ms |
 | Driver limits | A payload above the server's proto-max-bulk-len is rejected, and Redis then closes the connection that sent it.<br>The pool tries again to open a connection that failed, after 400 ms and then twice as long each time, at most half of connect_timeout_ms, and stops at the first failure after connect_timeout_ms has passed since its first try. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER connect_timeout_ms` |
 
@@ -2394,7 +2509,8 @@ connection out of the client's pool and returns it once Redis answers. The pool 
 connection it hands over with a `PING`, so each publish takes two round trips; a connection that
 fails the test is closed, and the checkout takes another one or opens a new one. Checking out,
 that test and opening a new connection share the client's `connect_timeout_ms`, 30 seconds by
-default. The pool tries again by itself to open a connection that failed, after 400 ms and then
+default. The deadline starts after the publish obtains a place in the pool. The pool tries again
+by itself to open a connection that failed, after 400 ms and then
 twice as long each time, at most half of `connect_timeout_ms`, and stops at the first failure
 after `connect_timeout_ms` has passed since its first try. Those tries happen while a checkout
 waits within the same deadline, so a short outage can end before the publish fails; a checkout
@@ -2527,6 +2643,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | RETAIN |
 | PROPERTIES keys and exact types | content_type: STRING<br>message_expiry: U32<br>response_topic: STRING<br>correlation_data: BYTES |
 | External code (`error.external_code`) | MQTT 5 reason code: a decimal number, the reason code byte of the broker's PUBACK, PUBREC or PUBCOMP; for example `135` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `CONNACK ProtocolError`: misconfigured<br>`CONNACK UnsupportedProtocolVersion`: misconfigured<br>`CONNACK ClientIdentifierNotValid`: misconfigured<br>`CONNACK BadUserNamePassword`: misconfigured<br>`CONNACK NotAuthorized`: misconfigured<br>`CONNACK ServerUnavailable`: transient<br>`CONNACK ServerBusy`: transient<br>`CONNACK Banned`: misconfigured<br>`CONNACK BadAuthenticationMethod`: misconfigured<br>`CONNACK QuotaExceeded`: transient<br>`CONNACK ConnectionRateExceeded`: transient<br>`135`: misconfigured<br>`144`: record rejection<br>`151`: transient<br>`153`: record rejection<br>`SessionReset`: transient<br>`RequestChannelFull`: transient |
 | Buffers | publishes queued for the driver: set by 1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL; when full, fails the publish for the host to retry |
 | Network waits | connection: name resolution, TCP, TLS and CONNECT: driver default, 5 s<br>answers to QOS 1 and 2 publishes: `ACK TIMEOUT`<br>writes to the connection: unbounded<br>a silent connection: client key `keep_alive_ms`; two intervals of it, pinging after the first, or of the broker's Server Keep Alive; 60 s when omitted |
@@ -2667,12 +2784,17 @@ answer, and a subscription receives what a `NATS STREAM` emitter publishes to it
 either [NATS ingestor](ingestors.md#nats) reads what either emitter publishes to a subject it
 reads.
 
+Both emitters use `ordered_repeats` with exact names. If `write_header` writes `Trace=one`,
+`Route=blue`, then `Trace=two`, those three headers travel in that order. A name such as `trace`
+is distinct from `Trace`. The stream emitter also writes its JetStream headers as described below.
+
 <!-- connector-matrix:emit-nats-subject:start -->
 ```plexus,ignore
 CREATE NATS SUBJECT EMITTER <name>
   FROM <relay>
   TO <client> SUBJECT 'orders.Created'
     MODE <mode>
+    ON LOST IN FLIGHT <action>
     ENCODE USING <codec>
     [REPLY TO reply_queue]
   <construction>
@@ -2687,7 +2809,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | NATS client |
 | Locator and validation rule | SUBJECT 'orders.Created' (nats_publish_subject) |
-| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
 | Options in statement order | No entity-specific options. |
 | Headers | `write_header`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | Connector events | None declared. |
@@ -2698,7 +2820,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | REPLY TO reply_queue |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | Not offered: Core NATS answers no publish; a record the client refuses itself carries no code. |
+| External code (`error.external_code`) | Not offered: Core NATS answers no publish with a code: the server's notice that it refused a publish carries text only, and a record the client refuses itself carries no code. |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK`, refused elsewhere; the transfer unit is the records one Core NATS write handed to its client before its connection changed or its timeout_ms expired, with no completed flush; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`max_payload exceeded`: record rejection |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>a core publish and its flush to the client's socket, not a server round trip: `timeout_ms`; unbounded when omitted |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2714,28 +2838,42 @@ subject, the written headers and the payload. Optional `REPLY TO <expression>` e
 `STRING` once for each outgoing record and sets its reply subject. It follows the publication
 subject rule. A literal is validated when the emitter is created or altered; an invalid computed
 name is rejected per record before any bytes are published.
-A retry retains that evaluated reply subject. Header writes retain their order, including
-interleaved repeated names, with exact name matching. `BATCH` is optional.
-The NATS protocol sets no message size of its own:
-each server announces its `max_payload`, and the client refuses a batch message above it before
-writing it, as [Broker and message emitters](#broker-and-message-emitters) describes.
+A retry retains that evaluated reply subject. `BATCH` is optional. Each NATS server announces its
+own `max_payload` limit. The client rejects a message above that limit before writing it, with
+error class `destination_limit`. The other messages can still be written. The rejection carries
+no `error.external_code` because the client rejects it before the server answers. See
+[Broker and message emitters](#broker-and-message-emitters) for how the limit applies to batches.
 
-`NO ACK` publishes through Core NATS. A write delivers its records only after the client's queued
-bytes have drained and their connection has flushed. The flush is local: the server answers
+`NO ACK` publishes through Core NATS. Every `NATS SUBJECT EMITTER` writes `ON LOST IN FLIGHT`
+after its retry policy, choosing `RESEND`, `ASSUME DELIVERED` or `FAIL`. A write delivers its
+records only after the client's queued bytes have drained and their connection has flushed. The
+flush is local: the server answers
 nothing, so a delivered record can still be lost if its connection fails before the server reads
-it. If the connection is replaced before the write completes, its records stay unresolved and
-Nervix retries them on the emitter's policy. A replacement connection's flush cannot certify bytes
-discarded with the failed connection. Records queued while the client is already disconnected
-can complete on its next connection; another replacement makes that write uncertain too.
+it, or if the server refuses it. A server that refuses the client's login, or the subject to a user
+who may not publish to it, makes the emitter misconfigured: `DESCRIBE EMITTER` shows
+`misconfigured: NATS answered: Authorization Violation` or `misconfigured: NATS answered:
+Permissions Violation for Publish to "<subject>"`, the records wait, and the emitter tries again at
+its `RETRY POLICY`'s `MAX`. The server sends a refused publish's notice only after it read the
+publish, so the records of a write flushed before the notice arrived count as delivered, and the
+next write is the first the emitter holds. If the connection is replaced before a write's flush
+completes, the records that write handed to the client have an unknown outcome. A replacement
+connection's flush cannot certify bytes discarded with the failed connection. Nervix applies the
+emitter's `ON LOST IN FLIGHT` action to precisely those records: `RESEND` writes them again and
+may duplicate records the server received; `ASSUME DELIVERED` counts them as delivered without
+writing them again and may lose records the server did not receive; `FAIL` gives each an
+`unavailable` publish error whose outcome is unknown, which the emitter's error arms handle.
+Records the write had not handed to the client remain unresolved and follow the normal retry
+policy. Records queued while the client is already disconnected can complete on its next
+connection; another replacement makes that write uncertain too.
 
 The client's optional `timeout_ms` bounds each write, the hand-over and the flush included. A write
 that runs out of it, because the client cannot write to a server that went down or stopped reading,
-fails as the emitter's transient status, which names `timeout_ms` and its bound, and the emitter
-retries it on its policy. The client may still send records from that attempt, while a failed
-connection may have discarded others, so a retry can duplicate records the server received. A
-write first drains what an earlier attempt left with the client, within its own `timeout_ms`,
-before handing over more records. If that pending flush used a replacement connection, the write
-reports the uncertainty before the next retry resends the unresolved records. Without
+fails as the emitter's transient status, which names `timeout_ms` and its bound. The records it
+handed to the client are lost in flight and follow the declared action. The client may still send
+records from that attempt, while a failed connection may have discarded others. A write first
+drains what an earlier attempt left with the client, within its own `timeout_ms`, before handing
+over more records. If that pending flush used a replacement connection, the write reports the
+uncertainty of the earlier attempt before it handles its own records. Without
 `timeout_ms` a write waits for its flush however long that takes.
 
 The client connects again on its own after it loses its server, on the emitter's `RETRY POLICY`: it
@@ -2776,6 +2914,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | MESSAGE ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; its MESSAGE ID envelope and written headers travel with the payload. |
 | External code (`error.external_code`) | JetStream API error code: a decimal number, the err_code of the server's JetStream error; for example `10060` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`no responders`: misconfigured<br>`10060`: misconfigured<br>`10054`: record rejection<br>`max_payload exceeded`: record rejection |
 | Buffers | commands queued for the connection: driver default, 2048 commands; when full, holds back what fills it<br>PubAck answers awaiting settlement: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the stream lookup: `ACK TIMEOUT`<br>a JetStream acknowledgement: `ACK TIMEOUT` |
 | Driver limits | Messages above the server's max_payload are rejected. |
@@ -2784,18 +2924,29 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-emit).
 <!-- connector-matrix:emit-nats-stream:end -->
 
-`STREAM` names a stream an operator provisioned; Nervix never creates one. The emitter looks the
-stream up when it opens, within `ACK TIMEOUT`. While the stream does not exist the emitter stays
-unavailable and its records wait: `DESCRIBE EMITTER` shows `NATS stream '<stream>' does not exist`
-with the reconnect backoff, and the host opens the emitter again on its `RETRY POLICY` until the
-stream is provisioned. Once open, its client connects again after it loses its server as a
-`NATS SUBJECT` emitter's client does, and a stopping emitter has nothing to finish, since every
-publish ends with each record answered or retained for the retry. `SUBJECT` names one literal
-publication subject, under the rule of a
-`NATS SUBJECT` emitter's subject. Every message carries the expected-stream header,
-`Nats-Expected-Stream` with the stream's name, so JetStream stores it only in that stream: a record
-whose subject the named stream does not capture, because no stream or another stream captures it,
-is rejected through the error arms, as is one above the server's `max_payload`.
+`STREAM` names a stream an operator provisioned. The emitter connects and looks it up within
+`ACK TIMEOUT` before publishing. If JetStream says the stream is missing (code `10059`),
+`DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>' does not exist` with its reconnect
+backoff. A denied lookup shows `misconfigured: access to NATS stream '<stream>' was refused` with
+the server's notice. A refused login shows `misconfigured: NATS answered: Authorization
+Violation`. The records wait while the host retries these setup failures at its `RETRY POLICY`'s
+`MAX`. When the server gives no answer to the lookup, the emitter stays unready and retries on
+its normal transient schedule. Nervix only reads the stream configuration during this check.
+
+Once open, its client reconnects after it loses its server as a `NATS SUBJECT` emitter's client
+does. A stopping emitter has nothing to finish because each publish ends with each record
+answered or retained for retry. `SUBJECT` names one literal publication subject, under the rule of
+a `NATS SUBJECT` emitter's subject. JetStream checks that subject when it receives each message.
+The message carries `Nats-Expected-Stream` with the stream's name so JetStream stores it only in
+that stream. All messages share the same stream and subject. If no stream captures the subject,
+or a different stream captures it (JetStream code `10060`), the emitter is misconfigured and
+holds every message. A publish denied by the server also makes the emitter misconfigured.
+`DESCRIBE EMITTER` shows the server's answer. The emitter looks up its stream again at the
+`RETRY POLICY`'s `MAX` and delivers the waiting records once an operator repairs the setup.
+`GIVE UP AFTER` still ends the records it holds, with JetStream's code as `error.external_code`
+where the answer carried one. A message larger than the stream's maximum message size (JetStream
+error code 10054) or the server's `max_payload` is rejected alone through the error arms, with class
+`destination_limit`.
 
 `MESSAGE ID <expr>` writes `Nats-Msg-Id`. JetStream drops a message whose ID the stream already
 stored within its duplicate window, an interval the stream's operator configures. The host
@@ -2849,6 +3000,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: The PUSH socket sends one payload frame. Multipart envelopes and additional per-record envelope clauses are not offered. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A PUSH socket hands frames to its peer without any answer, so nothing refuses a record with a code. |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | bytes queued for a peer: unbounded |
 | Network waits | connecting and the ZMTP handshake: `connect_timeout_ms`; 30s when omitted<br>a send: `timeout_ms`; unbounded when omitted |
@@ -2921,6 +3073,7 @@ CREATE SYSLOG COLLECTOR EMITTER <name>
   FROM <relay>
   TO <client>
     MODE <mode>
+    [ON LOST IN FLIGHT <action>]
     ENCODE USING <codec>
   <construction>
   [BATCH MAX MESSAGES <count> MAX SIZE <bytes>]
@@ -2947,6 +3100,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
+| ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is `tcp` or `tls`, refused elsewhere; the transfer unit is the frames of the current batch written on the broken connection, a partly written frame included; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
@@ -3006,7 +3160,8 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | DELAY 5s<br>DEDUPLICATION ID id |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | queue service error code: the error code the queue service names a refused entry or a failed request with; for example `InvalidMessageContents` |
-| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `InvalidParameterValue with text containing deduplication`: transient<br>`InvalidMessageContents`: record rejection<br>`MessageTooLong`: record rejection<br>`InvalidParameterValue with text containing message body`: record rejection<br>`InvalidParameterValue with text containing message attribute`: record rejection<br>`InvalidParameterValue with text containing messagegroupid`: record rejection<br>`InvalidParameterValue with text containing message group id`: record rejection<br>`AccessDenied`: misconfigured<br>`AccessDeniedException`: misconfigured<br>`AWS.SimpleQueueService.NonExistentQueue`: misconfigured<br>`QueueDoesNotExist`: misconfigured<br>`KMS.AccessDeniedException`: misconfigured<br>`KmsAccessDenied`: misconfigured<br>`KMS.DisabledException`: misconfigured<br>`KmsDisabled`: misconfigured<br>`KMS.InvalidKeyUsageException`: misconfigured<br>`KmsInvalidKeyUsage`: misconfigured<br>`KMS.NotFoundException`: misconfigured<br>`KmsNotFound`: misconfigured<br>`KMS.OptInRequired`: misconfigured<br>`KmsOptInRequired`: misconfigured<br>`InvalidSecurity`: misconfigured<br>`InvalidClientTokenId`: misconfigured<br>`SignatureDoesNotMatch`: misconfigured<br>`UnrecognizedClientException`: misconfigured<br>`MissingAuthenticationToken`: misconfigured<br>`IncompleteSignature`: misconfigured<br>`ExpiredToken`: misconfigured<br>`RequestThrottled`: transient<br>`KMS.ThrottlingException`: transient<br>`KmsThrottled`: transient<br>`KMS.InvalidStateException`: transient<br>`KmsInvalidState`: transient<br>`RequestExpired`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, TCP and TLS: driver default, 3.1 s<br>the queue URL lookup at start and a send: `timeout_ms`; unbounded when omitted |
 | Driver limits | A batch request holds at most 10 entries and 1 MiB; a record above 1 MiB is rejected. |
@@ -3050,13 +3205,18 @@ rejection. The error operation is `publish` and `error.external_code` carries th
 `MessageTooLong` gives `error.code = 'destination_limit'`. The other record rejections in the table
 give `error.code = 'refused'`.
 
-A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient. A
-refusal of a whole `SendMessageBatch` ends the write. A code the table lists as a record rejection
-is transient in that case because the response identifies no individual record. A batch reply
-also ends the write if it omits a result or returns an entry ID that is unknown or repeated. When
-a missing queue or denied access is classified as a misconfiguration, it appears on the
-`misconfigured:` line of `DESCRIBE EMITTER`. A misconfiguration makes the emitter use the retry
-policy's maximum delay, including when it occurs in just one unresolved batch entry.
+A fault that SQS attributes to itself, an unlisted code or an unanswered request is transient.
+Throttling and `KMS.InvalidStateException` are also transient. The latter can report a temporary
+key state such as a replica key that AWS is still creating. A refusal of a whole
+`SendMessageBatch` ends the write. A code the table lists as a record rejection is transient in
+that case because the response identifies no individual record. A batch reply also ends the
+write if it omits a result or returns an entry ID that is unknown or repeated.
+
+A missing queue, denied access to a queue or its encryption key, and refusals of a key's
+configuration or the client's credentials appear on the `misconfigured:` line of
+`DESCRIBE EMITTER`. For example, `KMS.AccessDeniedException` means the configured AWS identity
+lacks permission to use the queue's encryption key. A misconfiguration makes the emitter use
+the retry policy's maximum delay, including when it occurs in just one unresolved batch entry.
 
 The retry sends records still awaiting an outcome, including ones the write had yet to send. If
 SQS accepts the first of three messages, refuses the second with `InvalidMessageContents` and
@@ -3173,6 +3333,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | HTTP status code: three decimal digits; for example `400` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`422`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | a request: name resolution, connection, TLS and the response headers: `timeout_ms`; required |
@@ -3355,6 +3516,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
@@ -3404,6 +3566,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
@@ -3454,6 +3617,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
 | Buffers | the export request of a publish without BATCH: unbounded |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
@@ -3650,6 +3814,7 @@ CREATE CLICKHOUSE TABLE EMITTER <name>
   FROM <relay>
   TO <client> TABLE 'sales.Orders'
     MODE <mode>
+    ON LOST IN FLIGHT <action>
     VALUES { '<field>' = <expression>, ... }
   <construction>
   BATCH MAX MESSAGES <count> MAX SIZE <bytes>
@@ -3663,7 +3828,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | --- | --- |
 | Reference | CLICKHOUSE client |
 | Locator and validation rule | TABLE 'sales.Orders' (clickhouse_table) |
-| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s |
+| Modes (complete bodies after MODE) | ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND |
 | Options in statement order | No entity-specific options. |
 | Headers | Not offered: The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity. |
 | Connector events | None declared. |
@@ -3674,11 +3839,15 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Batch transformation required | no |
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
-| External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row with; for example `VIOLATED_CONSTRAINT` |
+| External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row or the write with; for example `VIOLATED_CONSTRAINT` |
+| ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is the rows of one insert whose upload began before its connection broke or its timeout_ms expired without an answer; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | an insert: connection, TLS, upload and the response: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
+| VALUES held at the top level | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
+| VALUES held in a list (JSON array) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
 
 See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilities.md#clickhouse-table-emit).
 <!-- connector-matrix:emit-clickhouse-table:end -->
@@ -3687,7 +3856,7 @@ See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilitie
 CREATE CLICKHOUSE TABLE EMITTER to_ch
   FROM notifications
   TO clickhouse_client TABLE 'my_table'
-  MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+  MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
     "clickhouse_user_id" = input.user_id,
     "clickhouse_now" = NOW(),
     "clickhouse_action" = LOWER(input.action)
@@ -3699,7 +3868,7 @@ CREATE CLICKHOUSE TABLE EMITTER to_ch
 ClickHouse clients use the HTTP endpoint:
 
 ```plexus
-CREATE CLICKHOUSE CLIENT ch
+CREATE CLICKHOUSE CLIENT ch MAX REQUESTS 4
   CONFIG {
     'addr' = 'http://127.0.0.1:8123',
     'user' = 'default',
@@ -3712,7 +3881,8 @@ CREATE CLICKHOUSE CLIENT ch
 `'database'`, `'tls_ca_file'`, `'tls_cert_file'`, `'tls_key_file'`, `'tcp_keepalive_ms'`, and
 `'pool_idle_timeout_ms'`; unknown keys are refused.
 The timeout bounds both sending an insert body and waiting for ClickHouse to finish the insert and
-return its result.
+return its result. When `MAX REQUESTS` is set, the timeout starts after the insert gets one of the
+named client's [request places](database-client-pools.md#limiting-active-requests) on its node.
 
 `'addr'` is the `http` or `https` URL of ClickHouse's HTTP interface. Every insert goes to its host,
 port and path with a query string the client composes itself: the `INSERT` statement, `'database'`
@@ -3758,9 +3928,9 @@ connection and tries the answers in order; a literal IPv4 or IPv6 address is dia
 Every request keeps `addr` as its authority, and over HTTPS the server certificate must name that
 host, whichever address accepted the connection. The connection, lookup included, is made while the
 insert waits for its result, so `timeout_ms` bounds it too. A missing name, a silent name server or
-an unreachable answer fails the insert, which the emitter retries on its `RETRY POLICY`; nothing is
-acknowledged until ClickHouse returns the insert's result. A pooled connection stays in use when its
-host's answer changes, and the next connection resolves again.
+an unreachable answer fails before any rows can be sent. The emitter keeps them pending and
+retries on its `RETRY POLICY`. A pooled connection stays in use when its host's answer changes, and
+the next connection resolves again.
 
 ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
 `MAX MESSAGES` rows whose `JSONEachRow` body is at most `MAX SIZE` bytes, as
@@ -3769,6 +3939,20 @@ The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's comp
 and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
 neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
 compressed.
+
+Every ClickHouse table emitter must write [`ON LOST IN FLIGHT`](#lost-in-flight) after its retry
+policy. If the HTTP client starts uploading an insert and then the connection breaks or
+`timeout_ms` expires without a result, ClickHouse may have saved some or all of the rows. The
+action applies to every row in that insert, because Nervix cannot tell which ones ClickHouse kept.
+
+- `RESEND` retries the rows. Any rows already stored may appear twice.
+- `ASSUME DELIVERED` acknowledges the rows. Any rows ClickHouse missed are lost.
+- `FAIL` sends each row to the emitter's error arms as `unavailable` during `publish`, with no
+  external code.
+
+The action leaves earlier answered inserts and later unsent rows alone. Change it with
+`ALTER CLICKHOUSE TABLE EMITTER <name> SET ON LOST IN FLIGHT <action>`.
+
 ClickHouse writes each `JSONEachRow` line directly from the mapped Arrow columns in `VALUES`
 order, using the same typed JSON column writer as schemaful JSON emission. Null mapped values are
 written as `null`, including null list elements. Column names are escaped once for each write, and
@@ -3784,7 +3968,7 @@ The ClickHouse `VALUES` encoding contract is:
 | --- | --- |
 | `BOOL` | JSON boolean |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | JSON integer number, including the full `U64` range |
-| `F32`, `F64` | JSON number; `F32` is widened to `F64`; NaN and infinities become `null` |
+| `F32`, `F64` | JSON number; `F32` is widened to `F64`; a NaN or infinite value, which `JSONEachRow` cannot carry, refuses its row |
 | `STRING` | JSON string with escaped quotes, backslashes, and control characters |
 | `BYTES` | Raw octets in a JSON string, escaping quote, backslash, and control octets; no base64 conversion |
 | `DATETIME` | RFC 3339 JSON string |
@@ -3802,20 +3986,39 @@ codecs format `F32` directly. A `BYTES` value is written as its own octets, whic
 stores unchanged, where schemaful JSON codecs write padded base64.
 
 ClickHouse answers a failed insert with an exception whose name its response text carries in
-parentheses, such as `(CANNOT_PARSE_NUMBER)`. The emitter treats an insert as refused for its rows
-only when that name is `CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `CANNOT_PARSE_DATE`,
-`CANNOT_PARSE_DATETIME`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_TEXT`, `TOO_LARGE_STRING_SIZE` or
-`VIOLATED_CONSTRAINT`, or when the answer's text contains `413 Payload Too Large` or `413 Request
-Entity Too Large`, as a proxy in front of ClickHouse answers an oversized body; the emitter names
-that refusal `PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as
-`error.external_code`, and a row of a request refused as too large is `destination_limit` with no
-code, since that answer names no ClickHouse exception. Every other failure is infrastructure-wide:
-another exception name, a lost connection, an expired `timeout_ms` or a failed lookup leaves the
-insert's rows unresolved, and the emitter retries them on its `RETRY POLICY`. For ClickHouse,
-Postgres, and MySQL, a failed multi-row insert is classified first as record-specific or
-infrastructure-wide. Infrastructure failures retry with backpressure. A record-specific failure is
-isolated by re-executing the insert one record at a time so healthy rows land and only poison rows
-follow the error arms. Postgres and MySQL re-execute them on the connection the failed insert
+parentheses, such as `(CANNOT_PARSE_NUMBER)`, and the emitter reads what the answer means from the
+exception table its entity declares, which the [capability
+reference](./connector-capabilities.md) lists as its external outcomes. Where the message quotes
+the refused row, the exception ClickHouse names last decides. A value ClickHouse cannot parse as
+its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DATETIME`,
+`CANNOT_PARSE_INPUT_ASSERTION_FAILED` and the other `CANNOT_PARSE_*` exceptions of a row's value),
+`CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
+the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
+as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
+`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
+and a row of a request refused as too large is `destination_limit` with no code, since that answer
+names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
+`AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
+`default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
+`NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
+exception in `DESCRIBE` and retries at its retry policy's maximum delay. Other ClickHouse answers
+are transient. The insert's rows stay unresolved and the emitter retries them on its
+`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
+broke or timed out without an answer.
+
+Each insert names every mapped column, `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, so a
+`VALUES` column the table lacks is refused with `NO_SUCH_COLUMN_IN_TABLE` rather than its value
+being dropped. Before it first writes, and again after an answer that its table or database does not
+exist, the emitter asks `EXISTS TABLE` for its table within `timeout_ms`. A missing table shows as
+`misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it;
+Nervix never creates it. The lookup needs the `SHOW TABLES` privilege on the table, which the
+`INSERT` privilege the emitter writes with implies, and it takes a place under the client's
+`MAX REQUESTS` like an insert.
+
+For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
+or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific
+failure is isolated by re-executing the insert one record at a time so healthy rows land and only
+poison rows follow the error arms. Postgres and MySQL re-execute them on the connection the failed insert
 already holds, so isolation does not wait for the client's pool again, as [Database client
 pools](./database-client-pools.md#borrowing-and-waiting) describes. Isolation can reapply rows from
 the failed insert; use the emitter's idempotent write facilities where available. Dividing a flush
@@ -3881,15 +4084,15 @@ it to the column's declared type:
 | --- | --- |
 | `BOOL` | `true` or `false` |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Decimal integer text, through the full `U64` range |
-| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; a non-finite value binds `NULL` |
+| `F32`, `F64` | The shortest decimal text that reads back as the same `F64`, an `F32` widened first; NaN, `+Inf` and `-Inf` bind as `NaN`, `Infinity` and `-Infinity` |
 | `STRING` | The UTF-8 text |
 | `BYTES` | `bytea` hex text: `\x`, then two hex digits per octet |
 | `DATETIME` | RFC 3339 timestamp text at UTC offset `+00:00` |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64 and non-finite floats are `null` |
+| `ARRAY<T>`, `VEC<T>` | Recursive JSON text; `BYTES` elements are padded base64; a NaN or infinite element, which JSON cannot carry, refuses its row |
 
-A typed null binds as a `NULL` element, and so does a non-finite float, which a `NOT NULL` column
-then refuses. A mapping without a supported concrete column type is refused at `CREATE` and
+A typed null binds as a `NULL` element. A `real` or `double precision` column stores NaN and the
+infinities as they are; a column of another type reads the words as its own type would. A mapping without a supported concrete column type is refused at `CREATE` and
 `ALTER`; an untyped `NULL` cannot infer one.
 
 The cast names the column's type without its modifiers, and storing the cast value applies them as
@@ -3935,11 +4138,14 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | SQLSTATE: five characters, as PostgreSQL documents them; for example `23505` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `3D000`: misconfigured<br>`3F000`: misconfigured<br>`42501`: misconfigured<br>`42P01`: misconfigured<br>`42703`: misconfigured<br>`class 21`: record rejection<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 28`: misconfigured<br>`class 08`: transient<br>`class 40`: transient<br>`class 53`: transient<br>`class 57`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | a pool checkout: the wait for the pool, name resolution, connection, TLS, authentication and the borrow test: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
+| Network waits | room in the client pool: unbounded<br>name resolution, connection, TLS, authentication and the borrow test after a pool place is granted: `pool_acquire_timeout_ms`; 30s when omitted<br>each catalog query and each insert: `timeout_ms`; unbounded when omitted<br>closing an interrupted query connection: driver default, SQLx close-on-drop timeout, 5 s<br>testing a connection returned to the pool, which keeps its place until the server answers: unbounded |
 | Driver limits | timeout_ms accepts at most 2147483647 milliseconds, PostgreSQL's statement_timeout maximum.<br>Without timeout_ms, catalog queries and inserts have no Nervix response deadline.<br>The pool tries again to open a connection the server refuses, by refusing the TCP connection or answering SQLSTATE 53300 (too_many_connections) or 57P03 (cannot_connect_now), after 10 ms and then twice as long each time, at most a fifth of what remained of pool_acquire_timeout_ms at its first try, and stops when pool_acquire_timeout_ms has passed since the checkout or the pool's opening began. Any other failure to connect ends that checkout or opening at once. A publish whose checkout ends without a connection fails, and RETRY POLICY decides the next attempt. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
+| VALUES held at the top level | `BOOL`: text true or false; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: decimal integer text, through the full U64 range; every value<br>`F32`: the shortest decimal text that reads back as the same value, widened to F64 first; NaN, Infinity or -Infinity for a non-finite value; every value<br>`F64`: the shortest decimal text that reads back as the same value; NaN, Infinity or -Infinity for a non-finite value; every value<br>`STRING`: UTF-8 text; every value<br>`BYTES`: bytea hex text: \x, then two hex digits per octet; every value<br>`DATETIME`: RFC 3339 timestamp text at UTC offset +00:00 with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no PostgreSQL column holds a DURATION losslessly |
+| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
 
 See the [POSTGRES TABLE capability and mirror reference](connector-capabilities.md#postgres-table-emit).
 <!-- connector-matrix:emit-postgres-table:end -->
@@ -4044,8 +4250,8 @@ three keys take precedence over the URL's `sslrootcert`, `sslcert` and `sslkey` 
 out.
 
 Four more Nervix-owned keys set how the client's pool treats a connection.
-`pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout, independent of how long an
-accepted query then runs. `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, 10 and 30 minutes by
+`pool_acquire_timeout_ms`, 30 seconds by default, bounds each checkout after the pool grants a
+place. The accepted query has its own deadline. `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, 10 and 30 minutes by
 default, retire a connection, and `pool_test_before_acquire`, `true` by default, has each checkout
 test an idle connection before handing it over. `DESCRIBE CLIENT` reports all four, and
 [Connection lifetimes](database-client-pools.md#connection-lifetimes) states what each one does.
@@ -4085,6 +4291,18 @@ a row whose packet the server still refuses as larger than `max_allowed_packet` 
 `destination_limit` with the code `1153 (08S01)`. Automatic sizing against that server setting is
 outside the current contract.
 
+Before it first writes, the emitter prepares its own insert for one row, with its `ON CONFLICT`
+clause, which MySQL answers as it would the insert itself while it stores nothing. A missing table
+or mapped column shows the emitter as misconfigured, naming it, such as
+`misconfigured: table 'orders' does not exist` or
+`misconfigured: column 'orders.action' does not exist`. A privilege the insert needs, `INSERT` on
+the table or on its mapped columns and `UPDATE` under `ON CONFLICT`, shows as
+`misconfigured: access to table 'orders' was refused`, and a target that cannot take the insert,
+such as a view or a mapped generated column, as `misconfigured: table 'orders' cannot be used as
+configured`. The emitter, which creates nothing, checks again at its `RETRY POLICY` maximum delay
+until the setup is repaired, and again after any insert MySQL refuses because the setup is wrong,
+such as a table dropped while the emitter writes.
+
 MySQL emitters may include an insert conflict policy after `VALUES`:
 
 <!-- connector-matrix:emit-mysql-table:start -->
@@ -4119,10 +4337,14 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MySQL server error number and SQLSTATE: the error number, then the SQLSTATE in parentheses, as MySQL writes an error; for example `1062 (23000)` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `1153`: record rejection<br>`1265`: record rejection<br>`1366`: record rejection<br>`3819`: record rejection<br>`1044`: misconfigured<br>`1045`: misconfigured<br>`1049`: misconfigured<br>`1054`: misconfigured<br>`1142`: misconfigured<br>`1143`: misconfigured<br>`1146`: misconfigured<br>`1364`: misconfigured<br>`1471`: misconfigured<br>`1862`: misconfigured<br>`3105`: misconfigured<br>`3118`: misconfigured<br>`1205`: transient<br>`1213`: transient<br>`class 22`: record rejection<br>`class 23`: record rejection<br>`class 08`: transient |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
-| Network waits | pool checkout, including connection and authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds each pool checkout when shorter: `timeout_ms`; unbounded when omitted |
+| Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
+| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: RFC 3339 timestamp bytes with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
+| VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
 
 See the [MYSQL TABLE capability and mirror reference](connector-capabilities.md#mysql-table-emit).
 <!-- connector-matrix:emit-mysql-table:end -->
@@ -4143,6 +4365,38 @@ an insert-ignore operation. Without `ON CONFLICT`, the connector sends an ordina
 a duplicate-key rejection follows the error arms. `INSERT IGNORE`, `REPLACE` and `LOAD DATA`
 are not offered by this entity.
 
+MySQL answers a refused statement with an error number and a SQLSTATE, which a row's
+`error.external_code` holds together, such as `1062 (23000)`. The emitter's declared table, its
+External outcomes above, says what each answer means, by its error number first and by its
+SQLSTATE's class after. A row MySQL will never store is refused for its rows: a data exception
+(class `22`) or an integrity constraint violation (`23`), such as a value too long for its column,
+a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_packet` (1153), an
+`ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
+violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
+time, and a row MySQL still refuses on its own follows the error arms, named by its error number
+and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+server's message can quote a value.
+A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
+expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
+missing table (1146) or column (1054), a missing privilege on the table or a column (1142, 1143), a
+`NOT NULL` column without a default that `VALUES` leaves out (1364), a generated column `VALUES`
+writes (3105) and a target that cannot take inserts (1471). A login the client cannot complete is a
+misconfiguration too, although MySQL answers nothing: MySQL asks the client to log in with an
+authentication method it does not implement, such as `sha256_password`, or with
+`mysql_clear_password` or `mysql_old_password` while the client's address does not enable them
+through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a method instead of
+refusing an account that does not exist: it picks one of its own methods for each account name, so
+that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
+shows it as misconfigured, such as
+`misconfigured: MySQL refused the connection with error 1045 (28000)`,
+`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: table 'orders' does not exist`, and it retries at its `RETRY POLICY` maximum delay
+until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
+not complete carries no `error.external_code`. A lost or refused
+connection (class `08`), a lock wait that timed out (1205), a deadlock (1213) and every other
+answer leave the insert's rows unresolved for `RETRY POLICY` as a transient publish failure, such
+as a read-only server (1290).
+
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
 values bind as SQL `NULL`. The target table must already exist and provide compatible columns.
 
@@ -4151,12 +4405,12 @@ values bind as SQL `NULL`. The target table must already exist and provide compa
 | `BOOL` | Integer `0` or `1` |
 | `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `I64` | Signed 64-bit integer |
 | `U64` | Signed integer through `i64::MAX`; unsigned integer above it |
-| `F32`, `F64` | Double, including non-finite values; the server decides whether its column accepts the value |
+| `F32`, `F64` | Double; MySQL holds no NaN or infinite double, so such a value refuses its row |
 | `STRING` | UTF-8 bytes |
 | `BYTES` | The original octets |
 | `DATETIME` | RFC 3339 timestamp bytes with nanosecond precision where needed |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements and non-finite floating-point elements become JSON `null` |
+| `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements become JSON `null`, and a NaN or infinite element, which JSON cannot carry, refuses its row |
 
 Other Arrow representations are outside the declared direct-value contract. Mapped expressions
 are checked at `CREATE` and `ALTER`; duplicate `VALUES` keys are refused before execution.
@@ -4192,7 +4446,7 @@ variants. Unknown standalone CONFIG keys are refused. The generated
 type and confidentiality. `DESCRIBE CLIENT` shows effective defaults; `SHOW CREATE CLIENT`
 preserves authored configuration.
 
-`pool_acquire_timeout_ms` bounds each checkout, including connection establishment and
+`pool_acquire_timeout_ms` bounds each checkout after the pool grants a place, including connection establishment and
 authentication, and defaults to 30 seconds. `timeout_ms`, when configured, also bounds checkout,
 initial validation and each insert as separate operations. Checkout uses the shorter applicable
 bound, including in the minimum keeper. An insert's operation bound starts after checkout, and
@@ -4291,11 +4545,11 @@ inside arrays, and BSON field order follows `VALUES` order.
 | `BOOL` | Boolean |
 | `I8`, `I16`, `I32`, `U8`, `U16` | Int32 |
 | `I64`, `U32` | Int64 |
-| `U64` | Int64 when at most `i64::MAX`; otherwise a record rejection |
+| `U64` | Int64 when at most `i64::MAX`; a larger value refuses its row |
 | `F32`, `F64` | Double, including non-finite values |
 | `STRING` | String |
 | `BYTES` | Binary with the Generic subtype |
-| `DATETIME` | Date, rounded down to whole Unix milliseconds |
+| `DATETIME` | Date in whole Unix milliseconds; an instant with finer digits refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | Array, with each element mapped by this table |
 
@@ -4305,9 +4559,12 @@ conversion of existing documents. Unsupported mapped types, repeated `VALUES` ke
 containing a NUL byte are refused at `CREATE` and `ALTER`, before a graph starts. BSON keys retain
 their spelling, including dots, dollar signs and Unicode; Nervix does not rewrite them.
 
-A `U64` value above the signed 64-bit range has no BSON integer. Such a record is rejected before its document is written: it follows
-the error arms with a `validation` error whose affected field is `mongodb.<column>`, it is never
-inserted, and its value is never used as an `ON CONFLICT` target. The rejection is permanent, so the
+A `U64` value above the signed 64-bit range has no BSON integer, and a BSON Date holds no digit
+finer than a millisecond. Such a record is refused before its document is written, at the top level
+or anywhere in a list, as [every row store refuses a value it does not hold](#values-a-store-does-not-hold):
+it follows the error arms with a `validation` error whose affected field is `mongodb.<column>`, it
+is never inserted, and its value is never used as an `ON CONFLICT` target. Write
+`date_trunc('millisecond', <instant>)` in `VALUES` to store an instant at a whole millisecond. The rejection is permanent, so the
 record does not retry. Every other record in the same write is unaffected, and a mapped value that
 is genuinely NULL is still written as BSON null.
 
@@ -4345,11 +4602,14 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | MongoDB error code: a decimal number; for example `11000` |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `13`: misconfigured<br>`18`: misconfigured<br>`26`: misconfigured<br>`121`: record rejection<br>`10334`: record rejection<br>`11000`: record rejection |
 | Buffers | connections the pool holds: set by POOL SIZE MAX; when full, holds back what fills it |
 | Network waits | connection: name resolution, TCP and TLS: driver default, connectTimeoutMS, 10 s<br>server selection: driver default, 30 s<br>the handshake, a pool wait, verification at open or after a missing namespace answer, and a write: unbounded |
 | Driver limits | A document above the declared BSON document limit is rejected.<br>The driver sends a write, or the collection lookup at open, again by itself: once after a network error or a retryable server error, a write only on a replica set or sharded cluster, and up to twice with its own backoff after an error the server labels as overload. A resent write carries the same transaction number, so the server applies each document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries what the driver leaves unresolved. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
+| VALUES held at the top level | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly |
+| VALUES held in a list (Array) | `BOOL`: Boolean; every value<br>`U8`, `I8`, `U16`, `I16`: Int32; every value<br>`U32`: Int64; every value<br>`I32`: Int32; every value<br>`U64`: Int64; values up to the signed 64-bit maximum; larger ones are refused<br>`I64`: Int64; every value<br>`F32`: Double, widened from F32, including NaN and infinities; every value<br>`F64`: Double, including NaN and infinities; every value<br>`STRING`: String; every value<br>`BYTES`: Binary with the Generic subtype; every value<br>`DATETIME`: Date, in Unix milliseconds; whole milliseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no BSON type holds a DURATION losslessly |
 
 See the [MONGODB COLLECTION capability and mirror reference](connector-capabilities.md#mongodb-collection-emit).
 <!-- connector-matrix:emit-mongodb-collection:end -->
@@ -4487,11 +4747,14 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Envelope | Not offered: This implementation maps payloads; it declares no additional per-record envelope clauses for this entity. |
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Iceberg REST, OAuth and object storage: HTTP status or named failure; for example `403` |
-| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`LocationMismatch`: misconfigured<br>`IncompatibleSchema`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>`Unexpected`: transient |
+| ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
+| External outcomes | `401`: misconfigured<br>`403`: misconfigured<br>`503`: transient<br>`invalid_client`: misconfigured<br>`unauthorized_client`: misconfigured<br>`NamespaceNotFound`: misconfigured<br>`TableNotFound`: misconfigured<br>`CredentialInvalid`: misconfigured<br>`PermissionDenied`: misconfigured<br>`ConfigInvalid`: misconfigured<br>`CatalogCommitConflicts`: transient<br>`RateLimited`: transient<br>whole_operation: every answer judges a whole operation, never a single record: no answer rejects a record, and an answer no declared outcome names is transient |
 | Buffers | records staged on disk until a commit: set by COMMIT EACH ... MAX SIZE; when full, holds back what fills it |
 | Network waits | catalog requests: unbounded<br>object-store metadata operations: stat, directory creation, rename and presign: `timeout_ms`; 1m when omitted<br>object-store reads, writes, lists, copies and deletes: `timeout_ms`; 10s when omitted |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
+| VALUES held at the top level | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly |
+| VALUES held in a list (list) | `BOOL`: boolean; every value<br>`U8`, `I8`, `U16`, `I16`: int; every value<br>`U32`: long; every value<br>`I32`: int; every value<br>`U64`: refused when the statement is created: Iceberg has no unsigned 64-bit type<br>`I64`: long; every value<br>`F32`: float, including NaN and infinities; every value<br>`F64`: double, including NaN and infinities; every value<br>`STRING`: string; every value<br>`BYTES`: binary; every value<br>`DATETIME`: timestamptz, in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no Iceberg type holds a DURATION losslessly |
 
 See the [ICEBERG TABLE capability and mirror reference](connector-capabilities.md#iceberg-table-emit).
 <!-- connector-matrix:emit-iceberg-table:end -->
@@ -4717,13 +4980,15 @@ cause, and the emitter checks the table again at the maximum delay of its policy
 | A column with required nested values mapped from an expression whose nested values can be null | `table column 'tags' requires every value nested in it, but the VALUES expression mapped into it can produce a null one` |
 
 The comparison uses the types the emitter writes. An Iceberg `timestamptz` column stores
-microseconds, so Nervix narrows every UTC `DATETIME` from nanoseconds to the microsecond that
-contains it, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<DATETIME>>`,
-including values before the Unix epoch. A `DATETIME` therefore maps to a `timestamptz` column, at
-the top level or as a list element, and a `timestamptz_ns` column is refused at open. An integer
-that Iceberg holds in a wider integer keeps its value: `I8`, `U8`, `I16` and `U16` write an `int`
-column and `U32` writes a `long` column, while a `U64` has no Iceberg type and is refused at open. A
-`DURATION` is refused when the emitter is created or altered.
+microseconds, so a `DATETIME` maps to a `timestamptz` column, at the top level or as a list element,
+and a `timestamptz_ns` column is refused at open. An instant that falls on a whole microsecond is
+written exactly, at every depth of a mapped `VEC` or `ARRAY` value such as `VEC<VEC<DATETIME>>`,
+including before the Unix epoch; one with finer digits refuses its row, as [every row store refuses
+a value it does not hold](#values-a-store-does-not-hold). Write `date_trunc('microsecond', <instant>)`
+in `VALUES` to store it at a whole microsecond. An integer that Iceberg holds in a wider integer keeps
+its value: `I8`, `U8`, `I16` and `U16` write an `int` column and `U32` writes a `long` column. Iceberg
+has no unsigned 64-bit type, so a `U64`, alone or as a list element, is refused when the emitter is
+created or altered, and so is a `DURATION`.
 An `ARRAY` value writes an Iceberg list of its elements, and `BYTES` writes a `binary` column.
 
 Every commit matches the mapped columns against the table's schema as that commit finds it, by the
@@ -4931,15 +5196,23 @@ its commits, and the object store, which answers the reads and writes of the tab
 emitter classifies the answers it declares, which also supply the **External outcomes** row above
 and in the [ICEBERG TABLE emit table](connector-capabilities.md#iceberg-table-emit). That row writes
 an answer as the catalog's HTTP status, as an OAuth error code of the catalog's token endpoint, or
-as the name the Iceberg library, the object store or its request signer gives the failure, which
-the table below explains. Every answer the row does not name is transient. `LocationMismatch` and
-`IncompatibleSchema` name the emitter's own findings about a table it checked, not answers of
-either system, so `error.external_code` never carries them.
+as the name the Iceberg library, the object store or its request signer gives the answer, which
+the table below explains. It ends with what the emitter declares about every answer: each one
+judges a whole operation, and an answer the row does not name is transient.
 
 No answer rejects a record. A table check or a commit judges the destination, not a row, so its
 outcome applies alike to every row it covers, and the emitter keeps those rows, staged with their
 acknowledgements, until a commit holds them or the emitter gives them up. The emitter rejects a row
 only before it stages it, as [Iceberg staging and commits](#iceberg-staging-and-commits) describes.
+
+A failure that got no answer has no code of an outside system to carry: a request whose connection
+is refused or lost, whose host name does not resolve or that runs past its deadline, and a
+storage configuration that OpenDAL refuses before it sends any request, such as an `S3` client
+without a region. A server error (`5xx`) other than the catalog's `503` carries no code either. The
+row does not name it, and the Iceberg library and OpenDAL keep no status the emitter could read
+for the catalog's `500`, `502` or `504` to a commit or for any server error of the object store.
+The emitter's own findings about a table it checked, a location other than `LOCATION` or columns
+the mapped values cannot be written into, are not answers either, and carry no code.
 
 | What the emitter met | Outcome | What the emitter does |
 | --- | --- | --- |
@@ -4948,17 +5221,18 @@ only before it stages it, as [Iceberg staging and commits](#iceberg-staging-and-
 | A table check the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client` | Misconfigured | Stays unready, shows `access to table 'Analytics.Events.orders' was refused` on its `misconfigured:` line, followed by the answer, such as `403 Forbidden`, and checks again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A table check the catalog answers with `503` or with an answer the row does not name, or that gets no answer, such as after a lost connection or a failed name lookup | Transient | Stays unready, shows `could not verify table 'Analytics.Events.orders'` on its `transient error:` line, followed by the cause, and checks again on its `RETRY POLICY`'s backoff |
 | A commit the catalog answers that the table does not exist (`TableNotFound`), because the table or its namespace is gone | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, and checks the table again, as in the rows above, before it tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
-| A commit the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client`; an object-store request refused for its credentials or permissions (`PermissionDenied`, `CredentialInvalid`); or an object store that cannot work as the storage client configures it (`ConfigInvalid`), such as an `S3` client without a region | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, followed by the answer, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
+| A commit the catalog refuses with `401` or `403`, or its token endpoint with `invalid_client` or `unauthorized_client`; an object-store request refused for its credentials or permissions (`PermissionDenied`, `CredentialInvalid`); an object store that answers that the storage client's bucket does not exist (`ConfigInvalid`); or a storage configuration OpenDAL refuses before it sends any request, such as an `S3` client without a region | Misconfigured | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `misconfigured:` line, followed by the answer or the refused configuration, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure |
 | A commit whose table no longer takes the mapped columns, after a change since the check | Misconfigured | Keeps its staged rows and their acknowledgements, shows the column and its cause on its `misconfigured:` line, and tries the commit again after its `RETRY POLICY`'s `MAX`, from the first failure, as [Iceberg table schema](#iceberg-table-schema) describes |
-| A commit conflict (`CatalogCommitConflicts`); a request over its rate limit (`RateLimited`); a catalog `503`; or a failure the Iceberg library reports as `Unexpected`: a catalog `500`, `502` or `504`, after which the fate of the commit is unknown, a server error of the object store, or a request that gets no answer, such as after a lost connection, a failed name lookup or an object-store call past its `timeout_ms` | Transient | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff, first looking for its append in the table's history, as [Iceberg retries](#iceberg-retries) describes |
+| A commit conflict (`CatalogCommitConflicts`); a request over its rate limit (`RateLimited`); a catalog `503`; a catalog `500`, `502` or `504`, after which the fate of the commit is unknown; a server error of the object store; or a request that gets no answer, such as after a refused or lost connection, a failed name lookup or an object-store call past its `timeout_ms` | Transient | Keeps its staged rows and their acknowledgements, shows `failed to commit Iceberg staged batches` on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff, first looking for its append in the table's history, as [Iceberg retries](#iceberg-retries) describes |
 | A commit that fails for another reason, such as a table with a partition field or one that declares an encryption key, as [Iceberg data files](#iceberg-data-files) describes, or an Azure account the location does not name | Transient | Keeps its staged rows and their acknowledgements, shows the failure on its `transient error:` line, and tries the commit again on its `RETRY POLICY`'s backoff |
 
 When a configured [`GIVE UP AFTER`](#giving-up) ends the retry of rows the emitter holds before it
 stages them, such as while its table check fails, their error carries the last failure's answer as
 `error.external_code` where the **External outcomes** row names it: `403` or `503` from the
-catalog, for example, or `Unexpected` for a catalog Nervix could not reach. It carries none after a
-missing namespace or table, a table that cannot be used as configured, a failure to open the
-emitter, or an answer the row does not name. Rows the emitter staged give up together, through
+catalog, for example. It carries none after a failure that got no answer, such as a catalog Nervix
+could not reach, a server error other than the catalog's `503`, a missing namespace or table, a
+table that cannot be used as configured, a failure to open the emitter, or an answer the row does
+not name. Rows the emitter staged give up together, through
 its `ON GENERAL ERROR` policy, and that report names no row, as [Giving up](#giving-up) describes.
 
 ## Codec Behavior On Emission
@@ -5034,8 +5308,8 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | --- | --- | --- | --- |
 | Kafka | `ACK` retry after an ambiguous delivery report or timeout; librdkafka's own resend after a lost broker answer unless the client enables idempotence; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` can lose a record after local producer-queue admission; broker durability follows Kafka client and topic configuration | None; Kafka producer idempotence is pass-through client configuration, which keeps librdkafka's own resends from storing a record twice but not a retry the emitter sends after `ACK TIMEOUT` |
 | Pulsar | `ACK` retry after an ambiguous broker receipt; either mode after a lost upstream ACK or attached sibling failure | `NO ACK` does not expose broker failures after producer acceptance; retention and durability remain broker policy | None |
-| NATS | JetStream retry after an ambiguous `PubAck`; Core `NO ACK` retry after a timed-out write or a connection change, including records the server may already have received; either mode after a lost upstream ACK or attached sibling failure | Core NATS `NO ACK` confirms a local drain and flush on the write's connection, without durable stream acknowledgement; a connection failure after that completion can lose what the server has not read | On a `NATS STREAM` emitter, `MESSAGE ID`: JetStream does not store again a message whose `Nats-Msg-Id` its stream stored within the stream's duplicate window, which the stream's operator configures. A retry carries the ID its first attempt carried, and an ID computed from the record's own fields also covers its redelivery within that window. Core `NO ACK` offers none |
-| RabbitMQ | Confirming `ACK` retry after a nack, timeout, or lost confirm; `NO ACK` retry after its channel or connection is lost before a write's round trip completes; either mode after a lost upstream ACK or attached sibling failure | Without `MANDATORY`, a message no binding routes is dropped by the broker and its record reported delivered; `NO ACK` can lose a record after the broker's channel has taken it; persistence requires PERSISTENT and a provisioned durable queue | None |
+| NATS | JetStream retry after an ambiguous `PubAck`; Core `NO ACK` retry of a write that timed out or lost its connection only with `ON LOST IN FLIGHT RESEND`, including records the server may already have received; either mode after a lost upstream ACK or attached sibling failure | Core NATS `NO ACK` confirms only a local drain and flush on the write's connection, so a later connection failure can lose what the server has not read. `ON LOST IN FLIGHT ASSUME DELIVERED` can count an uncertain record as delivered when the server missed it; `FAIL` sends its unknown outcome to the emitter's error arms | On a `NATS STREAM` emitter, `MESSAGE ID`: JetStream does not store again a message whose `Nats-Msg-Id` its stream stored within the stream's duplicate window, which the stream's operator configures. A retry carries the ID its first attempt carried, and an ID computed from the record's own fields also covers its redelivery within that window. Core `NO ACK` offers none |
+| RabbitMQ | `ACK` retry after a nack, timeout or lost confirm. `NO ACK` with `ON LOST IN FLIGHT RESEND` can repeat a written message after a lost round-trip answer. Either mode can repeat a message after a lost upstream ACK or attached sibling failure. | Without `MANDATORY`, the broker drops a message no binding routes and Nervix reports it delivered. `ON LOST IN FLIGHT ASSUME DELIVERED` can acknowledge a message the broker missed. `FAIL` reports each uncertain message to the error arms. Persistence requires `PERSISTENT` and a provisioned durable queue. | None |
 | SQS | Retry after an ambiguous `SendMessage` or `SendMessageBatch` result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; SQS retains its own at-least-once behavior | On a FIFO queue, `DEDUPLICATION ID` or the queue's content-based deduplication: SQS does not deliver again a message whose id, or body, it accepted within the previous five minutes. A retry carries the id and body its first attempt carried, and an id computed from the record's own fields also covers its redelivery within that interval |
 | MQTT | QoS 1 or 2 retry after an ambiguous handshake or a missed `ACK TIMEOUT`, as a new publish beside the client's own publish of the record, answered late or sent again after a reconnect that resumes the session; at QoS 1, the client's own resend after a reconnect of a publish whose `PUBACK` the lost connection carried away; any mode after a lost upstream ACK or attached sibling failure | QoS 0 can lose a record after client acceptance; later delivery follows the configured broker and session guarantees | None |
 | Redis Pub/Sub | Retry after a `PUBLISH` whose answer missed the driver's 500 ms or was lost with its connection, which Redis may already have delivered; retry after Redis accepts `PUBLISH` but the Nervix ACK is lost, or after attached sibling failure | Any failure after detached relay acceptance; subscribers that are absent or disconnected miss the message | None |
@@ -5044,7 +5318,7 @@ out the additional mode- and transport-specific duplicate and loss conditions.
 | Sentry | Retry after an ambiguous HTTP result, which sends the same envelope and `event_id` again; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; an accepted event can still be subject to Sentry service policy | None |
 | OTEL | Retry after an ambiguous Export result, which resends the same request bytes; lost ACK; or attached sibling failure | Any failure after detached relay acceptance; `partial_success` acknowledges the whole request, so receiver-rejected records in that response are lost | None |
 | HTTP | Retry after a lost response, failed connection, or timeout following an endpoint that applied the request; a lost ACK or attached sibling failure | Any failure after detached relay acceptance; a `2xx` delivers on its headers, so an endpoint that later fails its own processing loses the record | None; the endpoint can deduplicate by a stable key the emitter writes with `write_header` |
-| ClickHouse | Retry after an ambiguous insert result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a crash after insert but before acknowledgement can also leave an inserted batch that later retries | None |
+| ClickHouse | `ON LOST IN FLIGHT RESEND` can repeat rows after an insert starts uploading and loses its result. A lost upstream ACK or attached sibling failure can also lead to a retry. | `ASSUME DELIVERED` acknowledges rows ClickHouse may have missed. `FAIL` sends uncertain rows to the error arms. Detached relay acceptance can precede a later delivery failure. | None |
 | Postgres | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MySQL | Retry after an ambiguous transaction result, lost ACK, or attached sibling failure | Any failure after detached relay acceptance; a committed insert can survive a crash before Nervix observes success | `ON CONFLICT` |
 | MongoDB | Retry after a write the server never answered, lost ACK, or attached sibling failure; a failed write concern adds none, since its retry carries only the documents the write left unresolved | Any failure after detached relay acceptance; a committed write can survive a crash before Nervix observes success; a document the server applied under a write concern it could not satisfy is delivered, and lost if the deployment later rolls the write back | `ON CONFLICT` |

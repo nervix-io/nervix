@@ -15,7 +15,7 @@
 use std::time::Duration;
 
 use ahash::{HashMap, HashSet};
-use error_stack::Report;
+use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt;
 use nervix_models::{
     CorrelationTimeoutAction, CreateParametrizer, CreateSchema, DomainName, FieldName, Model,
@@ -25,7 +25,7 @@ use nervix_models::{
 };
 use nervix_vm::{
     CompileOptions, OutputMode, compile_program_with_options_for_bindings_with_sensitivity,
-    lower_branch_construction,
+    lower_parametrization,
 };
 use petgraph::{graph::DiGraph, prelude::NodeIndex};
 use sorted_vec::SortedSet;
@@ -232,18 +232,16 @@ pub(in crate::registry) fn ensure_route_parametrization(
 
     let branch = parametrizer_model(domain, identifier, models, branch_ref)?;
     let branch_schema = schema_model(domain, identifier, models, &branch.schema)?;
-    let parsed = lower_branch_construction(
+    let parsed = lower_parametrization(
         assignments,
         arrow_schema_for_internal_schema(branch_schema).as_ref(),
         arrow_schema_for_internal_schema(output_schema).as_ref(),
         arrow_schema_for_internal_schema(input_schema).as_ref(),
     )
-    .map_err(|reason| {
-        Report::new(RegistryError::InvalidModel {
-            domain: domain.as_str().to_string(),
-            identifier: identifier.as_str().to_string(),
-            reason: format!("branch construction is invalid: {reason}"),
-        })
+    .change_context_lazy(|| RegistryError::LowerRouteParametrization {
+        domain: domain.clone(),
+        identifier: identifier.clone(),
+        relay: output.relay.clone(),
     })?;
     let original_parsed = parsed.clone();
     let LookupHashMapRewriteResult {
@@ -268,35 +266,27 @@ pub(in crate::registry) fn ensure_route_parametrization(
         models,
         &original_parsed,
         &local_namespaces,
-        "branch SET",
+        "parametrization",
     )?);
     bindings.extend(lookup_hash_map_bindings(lookup_fields));
-    {
-        let mapping_input = compile_program_with_options_for_bindings_with_sensitivity(
-            &parsed,
-            arrow_schema_for_internal_schema(branch_schema),
-            schema_sensitivity_for_internal_schema(branch_schema),
-            bindings,
-            udf_compile_options(
-                models,
-                CompileOptions {
-                    output_mode: OutputMode::ExplicitOnly,
-                    ..CompileOptions::default()
-                },
-            ),
-        );
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let message = error.current_context().message.clone();
-                error.change_context(RegistryError::InvalidModel {
-                    domain: domain.as_str().to_string(),
-                    identifier: identifier.as_str().to_string(),
-                    reason: format!("branch SET compile failed: {}", message),
-                })
-            }),
-        }
-    }?;
+    compile_program_with_options_for_bindings_with_sensitivity(
+        &parsed,
+        arrow_schema_for_internal_schema(branch_schema),
+        schema_sensitivity_for_internal_schema(branch_schema),
+        bindings,
+        udf_compile_options(
+            models,
+            CompileOptions {
+                output_mode: OutputMode::ExplicitOnly,
+                ..CompileOptions::default()
+            },
+        ),
+    )
+    .change_context_lazy(|| RegistryError::CompileRouteParametrization {
+        domain: domain.clone(),
+        identifier: identifier.clone(),
+        relay: output.relay.clone(),
+    })?;
     Ok(())
 }
 
@@ -1201,7 +1191,7 @@ mod tests {
             schema: named("binary_branch_schema"),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         };
         let models = ModelIndex::from_iter([branch_schema_with_types(
             "binary_branch_schema",
@@ -1413,17 +1403,21 @@ mod tests {
             )
             .expect_err("branch value type mismatch must fail");
 
-        let message = format!("{err}");
-        assert!(matches!(
+        assert_eq!(
             err.current_context(),
-            RegistryError::InvalidModel { .. }
-        ));
-        assert!(
-            message.contains(
-                "branch SET compile failed: SET field 'value' has expression type Utf8, expected \
-                 declared output type UInt32"
-            ),
-            "unexpected error: {message}"
+            &RegistryError::CompileRouteParametrization {
+                domain: domain.clone(),
+                identifier: named("events_in"),
+                relay: named("events"),
+            },
+        );
+        let cause = err
+            .downcast_ref::<nervix_vm::CompileError>()
+            .assured("the registry error retains the compiler's type mismatch");
+        assert_eq!(cause.code, nervix_vm::CompileErrorCode::TypeMismatch);
+        assert_eq!(
+            cause.message,
+            "SET field 'value' has expression type Utf8, expected declared output type UInt32"
         );
 
         let _ = fs::remove_dir_all(path);
@@ -1457,20 +1451,29 @@ mod tests {
             )
             .expect_err("missing branch field should fail");
 
-        assert!(matches!(
+        assert_eq!(
             err.current_context(),
-            RegistryError::InvalidModel { .. }
-        ));
-        assert!(
-            format!("{err}").contains("unknown finalized output field 'missing_key'"),
-            "unexpected error: {err}"
+            &RegistryError::LowerRouteParametrization {
+                domain: domain.clone(),
+                identifier: named("ing"),
+                relay: named("notifications"),
+            },
+        );
+        let cause = err
+            .downcast_ref::<nervix_vm::FrontendError>()
+            .assured("the registry error retains the frontend's missing field");
+        assert_eq!(
+            cause.kind,
+            nervix_vm::FrontendErrorKind::UnknownFinalizedOutputField {
+                field: named("missing_key")
+            },
         );
 
         let _ = fs::remove_dir_all(path);
     }
 
     #[test]
-    fn apply_batch_rejects_incomplete_ingestor_branch_construction() {
+    fn apply_batch_rejects_incomplete_ingestor_parametrization() {
         let path = temp_db_path();
         let registry = Registry::open(&path).expect("registry should open");
         let domain = DomainName::parse("default").expect("valid domain");
@@ -1604,11 +1607,11 @@ mod tests {
 
         assert!(matches!(
             err.current_context(),
-            RegistryError::InvalidModel { .. }
+            RegistryError::LowerRouteParametrization { relay, .. } if relay.as_str() == "notifications"
         ));
         assert!(
-            format!("{err}").contains("required branch field 'tenant' remains uninitialized"),
-            "unexpected error: {err}"
+            format!("{err:#}").contains("required branch field 'tenant' remains uninitialized"),
+            "unexpected error: {err:#}"
         );
 
         let _ = fs::remove_dir_all(path);

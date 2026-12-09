@@ -20,7 +20,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY records SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
@@ -334,7 +334,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, tier string );
       CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge checkpoint-files-{{test_id}}.example.com;
@@ -399,7 +399,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON SCHEMA profile_wire MODE STRICT ( tenant string, tier string );
       CREATE WIRE JSON CODEC profile_codec FROM WIRE SCHEMA profile_wire TO SCHEMA profile;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge handoff-capture-{{test_id}}.example.com;
@@ -463,7 +463,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA enriched_event ( tenant STRING, seq I64, tier STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -536,7 +536,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, value integer );
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY probes SCHEMA reading PARAMETRIZED BY by_tenant;
@@ -628,7 +628,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
         last_value I32 OPTIONAL
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
       CREATE VHOST edge window-claim-{{test_id}}.example.com;
@@ -687,13 +687,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
   # asks node-2 to describe and send the row, which node-2 seals for it on its bulk workers. With
-  # every bulk worker busy, the fetch waits for one instead of being refused, so the event is held
-  # back rather than dropped as an internal error. The class frees within the fetch's request
-  # deadline, and the event is enriched and delivered once. The periodic snapshot is ten minutes
-  # away: node-2 would answer the fetch from a generation its checkpoint writer had already sealed,
-  # with no bulk job left to wait.
+  # every bulk worker busy, the fetch waits for one instead of being refused, and only node-2's
+  # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
+  # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
+  # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
+  # checkpoint writer had already sealed, with no bulk job left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -708,7 +708,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA enriched_event ( tenant STRING, seq I64, tier STRING );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY profiles SCHEMA profile PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
@@ -747,11 +747,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","seq":1}
       """
     Then within "20s" a bulk job waits for a place on node "node-2"
-    When bulk execution is released on every node
+    When physical time passes for "40s"
+    And bulk execution is released on every node
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
       """
+    And the relay subscription does not receive a payload within "1s"
 
   # A committed change compiles each user-defined function it adds on the bulk workers. The change
   # is already decided, and a full bulk class holds the compilation back until a place frees.
@@ -824,7 +826,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE VHOST edge compile-wasm-{{test_id}}.example.com;

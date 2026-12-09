@@ -18,21 +18,25 @@ External feeds commonly contain records for many tenants, users, devices, or acc
 Parametrization lets one Nervix graph process those groups independently. A parametrizer names the
 schema for the key that identifies a group. Each distinct key gets its own branch of the graph.
 
-- `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m` isolates each user
-- `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m` isolates each tenant
-- `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m` isolates each tenant/user pair
+- `CREATE PARAMETRIZER by_user SCHEMA user_branch TTL 5m MAX BRANCHES 1000 EVICT LRU` isolates each user
+- `CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 100 EVICT LRU` isolates each tenant
+- `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1000 EVICT LRU`
+  isolates each tenant/user pair
 - `PARTITIONS <n>` divides the parametrizer's concrete keys into partitions that each have their own
   relay owners; see [Relay Partitions](#relay-partitions)
 - `PARTITIONS INHERITED` and `PARTITIONS <n> INHERITED` follow enumerable external partitions;
   see [Inherited Partitions](partitioning.md)
-- `MAX BRANCHES <n> EVICT LRU` can cap active branches for that parametrizer
+- Every parametrizer requires `MAX BRANCHES <n> EVICT LRU` with a positive count. The limit
+  applies independently to each partition. Each empty partition starts with zero live branches,
+  and branch state is created as keys arrive.
 
 The web console's **Create** menu also has a parametrizer form. Its schema picker searches internal
 schemas in the captured domain, including schemas staged earlier in the attached transaction; the
-form requires a TTL, starts its partition count at 1, and accepts the optional positive LRU
-branch limit. Registry validation remains authoritative for whether the selected schema can
-serve as a branch key. `SHOW CREATE PARAMETRIZER <name>` returns the stored parametrizer's
-canonical declaration.
+form requires a TTL and a positive branch limit, and starts its partition count at 1. Registry
+validation checks whether the selected schema can serve as a branch key. `SHOW CREATE PARAMETRIZER
+<name>` returns the canonical declaration and `DESCRIBE PARAMETRIZER <name>` reports its
+configured maximum. The [branch lifecycle metrics](metrics-and-observability.md#branch-lifecycle-signals)
+report how many branches are live.
 
 The same menu has a relay form. It selects the relay's schema and parametrizer from server-backed lists
 of the captured domain, including models staged earlier in the attached transaction, and requires
@@ -54,7 +58,7 @@ CREATE RELAY global_notifications SCHEMA notification UNPARAMETRIZED;
 A parametrizer declares how many partitions its concrete keys are divided into:
 
 ```plexus
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 100 EVICT LRU;
 ```
 
 The count is a whole number from 1 through 65535. A declaration that writes no count has one
@@ -145,7 +149,7 @@ as `not_ready`; retry it with a fresh inspection. Continuations keep their usual
 control-revision fences.
 
 While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` names that count and
-how far moving them has come:
+how far moving them has come, in all and for each unit of every entity that moves keys:
 
 ```text
 parametrizer: by_tenant
@@ -156,14 +160,31 @@ partition epoch: 2
 previous partitions: 4
 keys pending: 3
 keys claimed: 12
+deduplicator seen_orders partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=2
+deduplicator seen_orders partition 1: owner=node-2 held=2 claiming=0 waiting=0 claimed=1
+deduplicator seen_orders partition 5: owner=node-3 held=0 claiming=1 waiting=1 claimed=4
+relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5
 labels: {}
 ```
 
-The last line holds the parametrizer's [labels](entity-labels.md).
+The last line holds the parametrizer's [labels](entity-labels.md). The unit lines above are cut
+short: every unit of every entity that moves keys has one, in entity and partition order.
 
 `keys pending` counts the keys partitions still hold outside the partition the current count places
 them in, together with the claims in flight; `keys claimed` counts the keys the partitions' current
-owners claimed in this epoch. A partition the new count drops stays scheduled as a holding unit
+owners claimed in this epoch. Each unit line names the unit's owner and counts:
+
+- `held`: the keys the unit holds that the current count places in another partition, a released
+  key included until the partition that claimed it tells the unit to forget it;
+- `claiming`: the keys whose claim from another partition the unit has in flight;
+- `waiting`: the keys whose records wait in the unit for their key to be found or claimed;
+- `claimed`: the keys the unit claimed from another partition in this epoch.
+
+`keys pending` is the sum of every unit's `held` and `claiming`, and `keys claimed` the sum of its
+`claimed`. The report counts keys and never names one: reading the keys, claims and waiting records
+themselves is outside state inspection by decision. A unit whose owner cannot answer reports
+`unavailable (owner_unavailable)` in place of its counts, a unit that has not published them yet
+`unavailable (not_ready)`, and the totals then report the same in place of their counts. A partition the new count drops stays scheduled as a holding unit
 until it holds no key, and takes no new records. Once no partition holds a key outside its
 partition, the leader retires the transition, which pauses nothing: `previous partitions`
 disappears from `DESCRIBE PARAMETRIZER`, every partition stops claiming keys and the holding units are

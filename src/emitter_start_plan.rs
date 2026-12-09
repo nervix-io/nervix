@@ -36,13 +36,13 @@ use nervix_models::{
     EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
     EmitterValueMapping, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
     IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter,
-    KafkaTopicEmitter, Literal, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter,
-    MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter,
-    NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings,
-    OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter,
-    RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter,
-    RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter, SqsEmitter,
-    SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter,
+    MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
+    MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
+    OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
+    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
+    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
+    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
     ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
@@ -176,6 +176,9 @@ pub(super) struct MappedValuesPlan {
     pub(super) label: &'static str,
     pub(super) columns: Vec<String>,
     pub(super) program: SpannedNode<Program>,
+    /// How the row store holds each mapped value, for a store that declares it; a protocol
+    /// emitter's named fields declare exact types instead.
+    pub(super) encodings: Option<&'static nervix_models::StoreEncodings>,
 }
 
 impl MappedValuesPlan {
@@ -183,6 +186,7 @@ impl MappedValuesPlan {
         emitter: &nervix_models::EmitterName,
         label: &EmitterPlanLabel,
         mappings: &[EmitterValueMapping],
+        encodings: Option<&'static nervix_models::StoreEncodings>,
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if mappings.is_empty() {
             return Err(Report::new(EmitterStartPlanError::EmptyValues {
@@ -220,6 +224,7 @@ impl MappedValuesPlan {
                 .map(|mapping| mapping.column.clone())
                 .collect(),
             program,
+            encodings,
         })
     }
 
@@ -793,6 +798,9 @@ pub(super) struct EmitterStartPlan<Config = ResolvedClientConfig> {
     /// How long after a unit's first failed attempt the emitter gives up on it, absent when its
     /// `RETRY POLICY` declares no `GIVE UP AFTER` and the emitter retries without a limit.
     pub(super) give_up_after: Option<Duration>,
+    /// What the host does with the records a transfer that broke had already written, absent where
+    /// the entity, its mode and its client's transport cannot break a transfer partway.
+    pub(super) lost_in_flight: Option<LostInFlightAction>,
     pub(super) connector: EmitterConnectorPlan<Config>,
 }
 
@@ -821,9 +829,18 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 .batch
                 .verified("the registry checked this entity's required BATCH declaration")
         };
-        let decide_values = |mappings: &[EmitterValueMapping]| {
-            MappedValuesPlan::decide(&emitter.name, &label, mappings)
+        // A row store's declaration travels with its mapping, so the host refuses each value the
+        // store cannot hold before the write.
+        let encodings = match connector.mapped_value_types() {
+            Some(nervix_models::MappedValueTypes::Columns(encodings)) => Some(encodings),
+            Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
         };
+        let decide_values = |mappings: &[EmitterValueMapping]| {
+            MappedValuesPlan::decide(&emitter.name, &label, mappings, encodings)
+        };
+        // The registry required the action where a transfer can break partway and refused it
+        // elsewhere, against the client this plan is decided with.
+        let lost_in_flight = policy.retry_policy().lost_in_flight;
         if let EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
             schema,
             mode,
@@ -841,6 +858,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 label: label.namespace,
                 retry_policy,
                 give_up_after,
+                lost_in_flight,
                 connector: EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(
                     ClientConsumerEmitterPlan {
                         schema: schema.clone(),
@@ -875,6 +893,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                     &client.config,
                 )?,
                 origin: Self::decide_http_origin(expected, &client.config)?,
+                max_requests: client.max_requests,
             })),
             (
                 EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
@@ -1149,6 +1168,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             ) => EmitterConnectorPlan::ClickHouse(ClickHouseEmitterPlan::Table(
                 ClickHouseTableEmitterPlan {
                     batch: required_batch(),
+                    max_requests: client.max_requests,
                     client: EmitterClientSpec::declared(
                         expected,
                         &client.name,
@@ -1270,6 +1290,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             label: label.namespace,
             retry_policy,
             give_up_after,
+            lost_in_flight,
             connector: emitter_plan,
         })
     }
@@ -1291,6 +1312,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
             label: self.label,
             retry_policy: self.retry_policy,
             give_up_after: self.give_up_after,
+            lost_in_flight: self.lost_in_flight,
             connector,
         })
     }

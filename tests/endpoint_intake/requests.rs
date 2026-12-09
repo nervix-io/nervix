@@ -8,7 +8,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use cucumber::{then, when};
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     task::{AbortOnDropHandle, spawn},
     time::{Instant, timeout},
@@ -50,7 +50,12 @@ impl EndpointRequests {
                 .body(payload)
                 .send()
                 .await
-                .unwrap_or_else(|error| panic!("endpoint request failed: {error}"));
+                .unwrap_or_else(|error| {
+                    // reqwest's own text names only the request; the transport's cause lies
+                    // beneath.
+                    let error = error_stack::Report::new(error);
+                    panic!("endpoint request failed: {error:#}")
+                });
             let received_at = Instant::now();
             let status = response.status().as_u16();
             let retry_after = match response.headers().get(reqwest::header::RETRY_AFTER) {
@@ -116,6 +121,7 @@ async fn post(
     path: String,
     #[step] step: &cucumber::gherkin::Step,
 ) {
+    let node = expand_placeholders(world, &node);
     let host = expand_placeholders(world, &host);
     let path = expand_placeholders(world, &path);
     let payload = expand_placeholders(world, docstring(step));
@@ -124,6 +130,50 @@ async fn post(
         .http_uri(&node, &path)
         .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
     world.endpoint_requests.post(name, uri, host, payload);
+}
+
+/// Send enough independent records in one acknowledged request to fill a Core NATS client's
+/// socket while the controlled endpoint stops reading it. A small single-record write can finish
+/// its local flush before the endpoint drops the connection.
+#[when(
+    expr = "endpoint request {string} posts {int} padded records of branch {string} on node \
+            {string} host {string} path {string}"
+)]
+async fn post_padded_records(
+    world: &mut ScenarioWorld,
+    name: String,
+    count: usize,
+    branch: String,
+    node: String,
+    host: String,
+    path: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let uri = world
+        .cluster()
+        .http_uri(&node, &path)
+        .unwrap_or_else(|error| panic!("endpoint node '{node}' is unavailable: {error}"));
+    let padding = "x".repeat(240_000);
+    let records = (1..=count)
+        .map(|number| {
+            serde_json::json!({
+                "branch": &branch,
+                "record": format!("{branch}-burst-{number}"),
+                "padding": &padding,
+            })
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::to_string(&records)
+        .assured("the scenario's strings and integer record numbers form valid JSON");
+    world.endpoint_requests.post(name, uri, host, payload);
+    world
+        .placeholders
+        .insert("nats_burst_count".to_string(), count.to_string());
+    world
+        .placeholders
+        .insert("nats_padding_bytes".to_string(), padding.len().to_string());
 }
 
 /// The request is still held: the node has not answered it within `duration`, which leaves the
@@ -171,7 +221,12 @@ async fn answers(
     cause: String,
 ) {
     let response = world.endpoint_requests.collect(&name).await;
-    assert_eq!(response.status, status, "endpoint request '{name}'");
+    assert_eq!(
+        response.status,
+        status,
+        "endpoint request '{name}' answered with {:?}",
+        String::from_utf8_lossy(&response.body)
+    );
     let outcome: serde_json::Value =
         serde_json::from_slice(&response.body).unwrap_or_else(|error| {
             panic!("endpoint did not encode the client outcome vocabulary: {error}")

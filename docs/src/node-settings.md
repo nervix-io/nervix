@@ -67,7 +67,7 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--listener-buffer-bytes` | 408 KiB | HTTP/1 read buffer, and the largest body copy made on the connection; minimum 8 KiB |
 | `--listener-header-timeout` | 30 s | Complete HTTP/1 request head |
 | `--listener-tls-timeout` | 10 s | HTTPS, console TLS and gRPC TLS handshake |
-| `--listener-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress |
+| `--listener-idle-timeout` | 60 s | Accepted public I/O without read or write byte progress, except while an HTTP endpoint prepares a request's answer |
 | `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
 | `--listener-http-keepalive` | true | HTTP/1 connection reuse |
 | `--http-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
@@ -136,7 +136,13 @@ The startup preflight requires the intake pool to hold two body limits plus the 
 read scratch and collection metadata. An explicit inconsistent pair refuses startup before stores
 or listeners open.
 
-Read and write byte progress both renew idle time. A WebSocket upgrade retains the accepted
+Read and write byte progress both renew idle time. The idle deadline ends a connection whose client
+stopped talking, never one whose client waits for an answer the node still owes: from an HTTP
+endpoint request's complete body until its answer is ready, while the endpoint waits for the
+graph's acknowledgement or for its paused ingestor to resume, the deadline holds, and the idle time
+starts again once the answer is ready. That wait ends as the ingestor's mode declares, at its
+`ACK TIMEOUT`, the client's disconnect or the intake's end ([endpoint
+manual](ingestors.md#http-endpoint)). A WebSocket upgrade retains the accepted
 socket's lease and deadline, so a silent peer waiting for its next frame eventually loses its
 connection. The frame size setting caps each frame's payload. The message size setting caps the
 assembled message across its frames. See the [endpoint manual](ingestors.md#websockets-endpoint)
@@ -270,7 +276,7 @@ without adding a prerequisite or changing graph acceptance.
 | Server option | Default | Meaning |
 | --- | --- | --- |
 | `--interconnect-concurrent-handshakes` | 32 | Concurrent transport handshakes |
-| `--interconnect-incoming-queue-capacity` | 1,024 | General request and relay admission capacity |
+| `--interconnect-incoming-queue-capacity` | 1,024 | Relay admission capacity and the depth of a connection's incoming application queue |
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
@@ -319,9 +325,9 @@ describes the headroom it needs.
 A node keeps every peer it is given. Every member must reach every other member for consensus,
 health and relay delivery, so a node keeps a dial target, its connections and a relay owner for
 every peer, however many there are; the operator decides the cluster's size, which licensing never
-limits. Connections follow the peers: each peer gets the fixed
-[pool layout](interconnect.md#listener-and-peer-topology) of six connections in each direction, the five
-preconnected connections and the on-demand bulk connection, and at most
+limits. Each peer gets the fixed [pool layout](interconnect.md#listener-and-peer-topology) of six
+serving slots in each direction, the five preconnected slots and the on-demand bulk slot. A slot
+may also keep one draining predecessor during replacement. At most
 `interconnect-concurrent-handshakes` connections are in setup at once. One health round probes
 every peer together.
 
@@ -331,8 +337,8 @@ size becomes known. The [stream slot layout](interconnect.md#traffic-and-resourc
 fixed per connection, so a node's request capacity grows with every peer it has, without a
 derivation. An append stream keeps its slot for its whole lifetime, and the replication connection
 reserves a second slot for its replacement. Health checks, cancellations and terminal outcomes have
-slots of their own, so ordinary traffic cannot take their streams. Requests without a reserved kind
-also share `interconnect-incoming-queue-capacity`, and a refusal there is a typed capacity outcome.
+slots of their own, so ordinary traffic cannot take their streams. No node-wide count refuses a
+request: a slow peer holds back only the requests sent to it.
 
 The transport has no request or progress timeout. A typed request, a stream and a relay delivery
 wait for their peer for as long as the liveness below keeps the peer and its connection, and end
@@ -472,14 +478,18 @@ again. The initial membership, scheduling, health and resource pass delays deriv
 round. Derived values have no independent flag.
 
 Local transaction-application and gate release/engagement retries, clock-progress delivery,
-backup retries and restore conversion admission have their own `--control-plane-*` capabilities.
-Their defaults are 100ms for transaction application and for gate release and engagement, 200ms
-for clock progress, 50ms for backups, and a 30s restore conversion wait retried every 50ms.
+clock authority reassignment, backup retries and restore conversion admission have their own
+`--control-plane-*` capabilities. Their defaults are 100ms for transaction application and for
+gate release and engagement, 200ms for clock progress and for clock authority reassignment
+(`--control-plane-domain-clock-authority-retry-interval`), 50ms for backups, and a 30s restore
+conversion wait retried every 50ms. A change to the Raft heartbeat changes none of them.
 `--control-plane-runtime-state-retry-interval` keeps runtime admission, installation and node
 capability publication retries at 500ms by default, independently of the Raft heartbeat. A node
 may tune that retry without changing the cluster's consensus prerequisite.
-Completion probes use one Raft heartbeat, authority reassignment retries four fifths of a heartbeat,
-cordon release keeps four heartbeats, and shutdown leader observation uses one tenth of a heartbeat.
+Completion probes use one Raft heartbeat. A stopping node's cordon release keeps four heartbeats
+and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
+that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
+stopping node's drain request, its cordon and the cordon's release.
 `--task-grace-period` controls cooperative listener and background-task stop grace, two seconds by
 default. `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten
 minutes by default, counted from the end of its save, which has no limit of its own; [Shutdown And
@@ -680,7 +690,9 @@ A cluster starts with the embedded free policy, which disables every capability:
 `licensing.dummy` and `storage.encryption` are disabled. Licensing never limits base features: it refuses no
 node join, domain creation or restore, so a cluster has only the limits it has without a license.
 Free mode contacts no licensing service, including after restart. [Licensing](licensing.md)
-describes what a license adds and how to obtain one.
+describes what a license adds and how to obtain one. [Licensing Architecture](licensing-architecture.md)
+explains how the cluster publishes policy, preserves authority through leader changes and
+enforces the expiry and restore rules.
 
 ```plexus
 ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-ABCDEFG2-your-secret';
@@ -1020,7 +1032,6 @@ policy from the policy each node has installed.
 | `REMOTE_ACK_ALIVE_INTERVAL` | 100ms | Report cadence of a retained remote delivery and of held local work; paces retries |
 | `REMOTE_ACK_SWEEP_INTERVAL` | 1s | How often a sender applies membership and the admission bound to the remote deliveries and acknowledgements it waits for |
 | `REMOTE_RELAY_TOTAL_TIMEOUT` | 5m | Total remote admission budget: the ceiling of one delivery |
-| `PAYLOAD_UNFOLD_LIMIT` | 65,536 | Maximum records one codec unfolds from one ingested payload |
 
 Every duration is positive and no longer than `u32::MAX` seconds. The sweep divides the total
 admission budget exactly, including its nanoseconds; an assignment that breaks that is refused with
@@ -1030,8 +1041,7 @@ remote delivery and an acknowledgement wait for their receiver for as long as me
 transport keep its run, as [Liveness And Deadlines](interconnect.md#liveness-and-deadlines)
 states. A delivery's retries are paced from the alive interval, starting at a quarter of it and
 doubling up to twenty-five of it, 25 milliseconds up to 2.5 seconds at the default; these are
-derivations without flags of their own. The unfold limit is a positive 32-bit record count, independent
-of the maximum declared emitter batch size.
+derivations without flags of their own.
 
 Both domain drain and gate budgets must independently fit every admitted node's shutdown timeout. Parameter transitions capture those capacity claims in their commit fence;
 a concurrently changed claim requires revalidation. A node joining or restarting with insufficient
@@ -1073,6 +1083,7 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 | `--runtime-relay-memory-recheck` | 10ms | Delay before a held relay delivery checks for room again |
 | `--runtime-checkpoint-announcement-retry` | 100ms | Delay before a checkpoint owner repeats an offer to lagging replicas |
 | `--runtime-replica-confirmation-recheck` | 100ms | Delay before a WASM checkpoint or reset checks its replica assignment again |
+| `--runtime-stop-report-after` | 2s | How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop |
 | `--runtime-catch-up-concurrency` | 16 | Checkpoint fetches admitted in one catch-up round |
 | `--runtime-catch-up-pages` | 64 | Catalog pages visited in one catch-up round |
 | `--runtime-retained-removals` | 1024 | Catalog removals retained for incremental replication |
@@ -1108,10 +1119,14 @@ State Read admission, preserving isolation between those owners. Provision both 
 reservation and its streaming working set in the relevant pools. Streaming snapshot and transfer
 chunks use the executor's `bulk_chunk_bytes`.
 Catalog pages derive their entry and variable-key byte allowance from the replication frame limit;
-they preserve ordered cursor progress without materializing the entire catalog. Task teardown
-receives one fifteenth of the domain drain budget, two seconds at the default. Internal drain,
-freeze and replication rechecks derive from their owning deadline or replication cadence, with a
-one-nanosecond floor. Every ONNX session, a branch's and a binding inspection's alike, uses one
+they preserve ordered cursor progress without materializing the entire catalog. No task has a stop
+limit of its own: a graceful stop waits for each task it ends until the task has finished the work
+in its hands, and an enforced stop ends it at once, so only the whole operation has a time limit
+([Shutdown And Recovery](./shutdown.md#terminal-teardown)). `--runtime-stop-report-after` decides
+only when a stop still waiting for a task reports it at `warn`, once. A task whose ownership is
+frozen for a handoff waits for the freeze's own change notification rather than polling it.
+Internal drain and replication rechecks derive from their owning deadline or replication cadence,
+with a one-nanosecond floor. Every ONNX session, a branch's and a binding inspection's alike, uses one
 intra-operation and one inter-operation thread because the executor already owns the parallel
 admission of model runs, and ONNX Runtime's full graph optimization level, the library's own
 default, declared so that an upgrade cannot change it. Whether a session keeps a memory arena and
@@ -1272,8 +1287,10 @@ defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include
 that buffer in their bulk admission before encoding. Captured-section reads group sixteen
 bulk quanta, capped at half the immutable bulk pool so a preceding transport buffer and the next
-read can coexist; the default read remains 1 MiB. Existing operation working-set checks
-still apply. Peer receive limits derive from these final limits before transport construction.
+read can coexist; the default read remains 1 MiB. A hash map that reads its resource file line by
+line reads it through a buffer of one chunk, and counts a longer line in the relay pool while it
+holds it ([Lookups](lookups.md)). Existing operation working-set checks still apply. Peer receive
+limits derive from these final limits before transport construction.
 
 `--client-producer-node-bytes` and `--client-consumer-node-bytes` each default to 1/32 of node
 memory, holding at least the default 32 MiB session window, or 128 MiB with unknown memory.
@@ -1501,7 +1518,7 @@ describes, defaults included.
 | `--password-iterations` | cluster parameter | password creation policy |
 | `--licensing-request-timeout`, `--licensing-retry-backoff-max`, `--licensing-stream-idle-timeout` | cluster parameter | licensing coordination |
 | `--state-snapshot-interval` | cluster parameter | runtime |
-| `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*`, `--payload-unfold-limit` | cluster parameter | cluster policy |
+| `--domain-drain-timeout`, `--entity-gate-deadline`, `--remote-ack-*`, `--remote-relay-*` | cluster parameter | cluster policy |
 | `--runtime-delivery-capacity` and the data-plane runtime options above | node capability | data-plane capacity |
 | `--forced-recovery-budget`, `--ownership-handoff-poll-interval`, `--entity-gate-poll-interval`, `--domain-drain-poll-interval`, `--runtime-readiness-propagation-bound` | cluster parameter | coordination guarantees |
 | `--max-batch-messages`, `--client-producer-session-bytes`, `--client-consumer-session-bytes`, `--udf-code-bytes`, `--udf-compile-budget`, `--http-header-bytes`, `--http-header-fields`, `--client-batch-rows` | cluster parameter | model and session policy |

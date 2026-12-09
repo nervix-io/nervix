@@ -18,14 +18,14 @@ Runnable end-to-end graphs live under `examples/`:
 The Docker Compose setup explicitly provisions the external bucket, catalog namespace, and tables
 used by the datalake graph. Nervix never creates those external entities during node startup.
 
-## Kafka ingestion with route-local branch construction
+## Kafka ingestion with route-local parametrization
 
 ```plexus
 CREATE SCHEMA user_id_branch (
   user_id U32
 );
 
-CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m;
+CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE SCHEMA notification (
   user_id U32,

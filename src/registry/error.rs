@@ -16,9 +16,9 @@ use std::fmt;
 
 use error_stack::{Context, Report};
 use nervix_models::{
-    ClientName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName, EndpointType,
-    ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind, ModelName,
-    NodeParametrization, ParametrizerName, ReingestorName, RelayName,
+    ClientName, CodecName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
+    EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType, ModelKind,
+    ModelName, NodeParametrization, ParametrizerName, ReingestorName, RelayName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
@@ -186,6 +186,10 @@ pub(crate) enum ConnectorDeclarationIssue {
         kind: nervix_models::PulsarSubscriptionType,
         instances: nervix_models::IngestorInstances,
     },
+    /// An `ON LOST IN FLIGHT` clause the entity or the publishing mode refuses, or one missing
+    /// where every transport of the entity can break a transfer partway.
+    #[error(transparent)]
+    LostInFlight(nervix_models::LostInFlightRefusal),
     #[error("VALUES requires at least one mapping")]
     EmptyValues,
     #[error("{entity} declares no direct value type contract")]
@@ -207,13 +211,19 @@ pub(crate) enum ConnectorDeclarationIssue {
         expected: nervix_models::MappedValueType,
         actual: arrow_schema::DataType,
     },
-    /// The entity's binding declares a `DURATION`, alone or as a list element, rejected: no
-    /// destination column holds one losslessly.
-    #[error("{section} key '{key}' is a DURATION, which {entity} declares rejected")]
-    RejectedDuration {
+    /// The entity's store declares the mapped type's innermost scalar rejected at its position,
+    /// alone or as a list element: the store holds no value of it.
+    #[error(
+        "{section} key '{key}' {is} {scalar}, which {entity} declares rejected: {reason}",
+        is = if position.nested { "is a list of" } else { "is a" },
+        scalar = position.scalar
+    )]
+    RejectedType {
         section: nervix_models::MappedValueSection,
         key: String,
+        position: nervix_models::StoreTypePosition,
         entity: EmitterEntityKind,
+        reason: &'static str,
     },
     #[error("{0}")]
     Envelope(nervix_models::EnvelopeDeclarationError),
@@ -378,6 +388,24 @@ pub(crate) enum RegistryError {
         relay: RelayName,
         parametrization: ParametrizerName,
     },
+    #[error(
+        "parametrization is invalid for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    LowerRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
+    },
+    #[error(
+        "parametrization compile failed for model '{identifier}' route to '{relay}' in domain \
+         '{domain}'"
+    )]
+    CompileRouteParametrization {
+        domain: DomainName,
+        identifier: ModelName,
+        relay: RelayName,
+    },
     #[error("external partition topology is invalid in domain '{domain}'")]
     PartitionTopology { domain: DomainName },
     #[error("inferencer '{node}' has invalid tensor schemas in domain '{domain}'")]
@@ -447,6 +475,20 @@ pub(crate) enum RegistryError {
         ingestor: ModelName,
         field: FieldName,
         kind: IngestorEntityKind,
+        site: IngestorPayloadReadSite,
+    },
+    /// An ingestor reads a payload fact its codec withholds: the codec decodes each payload value
+    /// by value as it arrives, so the payload's size is not known while its messages flow.
+    #[error(
+        "ingestor '{ingestor}' in domain '{domain}' reads payload.{field} in {site}, but codec \
+         '{codec}' reads each payload value by value as it arrives, so its size is not known \
+         while its messages flow"
+    )]
+    WithheldIngestorPayload {
+        domain: DomainName,
+        ingestor: ModelName,
+        field: FieldName,
+        codec: CodecName,
         site: IngestorPayloadReadSite,
     },
     /// An ingestor's route reads a metadata field the entity of its input does not declare.
@@ -558,6 +600,12 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
+    /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
+    #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]
+    InvalidHttpRequestAnswers {
+        domain: DomainName,
+        ingestor: ModelName,
+    },
     /// The method refusal is the frame beneath, rendered once in the chain.
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot use its METHOD")]
     InvalidHttpRequestMethod {
@@ -644,15 +692,6 @@ pub(crate) enum RegistryError {
          requires duration WIDTH and STEP"
     )]
     WindowSketchRequiresTimePanes {
-        domain: DomainName,
-        processor: ModelName,
-        route: RelayName,
-    },
-    #[error(
-        "window processor '{processor}' in domain '{domain}' route '{route}' uses a sketch and \
-         requires its parametrizer to declare MAX BRANCHES"
-    )]
-    WindowSketchRequiresBranchLimit {
         domain: DomainName,
         processor: ModelName,
         route: RelayName,

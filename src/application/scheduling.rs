@@ -141,9 +141,8 @@ struct ShutdownMoveBudget {
     deadline: ShutdownDeadline,
 }
 
-/// The leader's view of the time a stopping node gave it for moving scheduled work. Each unit
-/// leaves a sixth of that time for the units after it and for the stopping node to hear the answer
-/// before its shutdown timeout passes.
+/// The leader's view of the time a stopping node gave it for moving scheduled work. The node's
+/// moves have that time as a whole, and each unit's move has what is left of it.
 struct ShutdownLeaderDrainBudget {
     started: Instant,
     timeout: Duration,
@@ -218,12 +217,9 @@ impl ShutdownLeaderDrainBudget {
     }
 
     fn unit_handoff_budget(&self) -> Duration {
-        let remaining = self
-            .timeout
+        self.timeout
             .checked_sub(self.started.elapsed())
-            .unwrap_or(Duration::ZERO);
-        let reserve = self.timeout / 6;
-        remaining.checked_sub(reserve).unwrap_or(Duration::ZERO)
+            .unwrap_or(Duration::ZERO)
     }
 }
 
@@ -1434,8 +1430,13 @@ impl SessionServiceImpl {
             shutdown_timeout = %humantime::format_duration(deadline.timeout()),
             "moving this node's units to other nodes within the shutdown timeout"
         );
-        let budget =
-            ShutdownMoveBudget::new(deadline, self.inner.raft_timings.heartbeat_interval() * 4);
+        let release_grace = nervix_primitives::expect_lint!(
+            nervix::hidden_tunable,
+            "the cordon release keeps four heartbeats until Desired Placement 06 deletes the \
+             shutdown cordon and its release https://app.clickup.com/t/86bd72dnh",
+            self.inner.raft_timings.heartbeat_interval() * 4
+        );
+        let budget = ShutdownMoveBudget::new(deadline, release_grace);
         let operator_cordon_exists = self
             .inner
             .consensus
@@ -1569,7 +1570,12 @@ impl SessionServiceImpl {
             if left.is_zero() {
                 return waited;
             }
-            let rejudge = self.inner.raft_timings.heartbeat_interval() / 10;
+            let rejudge = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "a stopping node re-judges its cordon release every tenth of a heartbeat until \
+                 Desired Placement 06 deletes the release https://app.clickup.com/t/86bd72dnh",
+                self.inner.raft_timings.heartbeat_interval() / 10
+            );
             sleep(left.min(rejudge)).await;
         }
     }
@@ -1655,7 +1661,13 @@ impl SessionServiceImpl {
             if let Some(leader) = self.current_shutdown_leader(departed).await {
                 return ShutdownDrainRoute::Leader(leader);
             }
-            sleep(self.inner.raft_timings.heartbeat_interval() / 10).await;
+            let ask_again = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "a stopping node asks again every tenth of a heartbeat until Desired Placement 06 \
+                 deletes its request https://app.clickup.com/t/86bd72dnh",
+                self.inner.raft_timings.heartbeat_interval() / 10
+            );
+            sleep(ask_again).await;
         }
     }
 
@@ -1733,7 +1745,13 @@ impl SessionServiceImpl {
                         .await;
                 }
                 Ok(StoppingNodeDrainResponse::NotLeader) => {
-                    sleep(self.inner.raft_timings.heartbeat_interval() / 10).await;
+                    let ask_again = nervix_primitives::expect_lint!(
+                        nervix::hidden_tunable,
+                        "a stopping node asks again every tenth of a heartbeat until Desired Placement \
+                         06 deletes its request https://app.clickup.com/t/86bd72dnh",
+                        self.inner.raft_timings.heartbeat_interval() / 10
+                    );
+                    sleep(ask_again).await;
                 }
                 Err(error) => {
                     requests.record_unanswered(local_node_id, &leader, "drain", &error);
@@ -1812,7 +1830,13 @@ impl SessionServiceImpl {
                     return ShutdownReleaseAnswer::Failed { leader, report };
                 }
                 Ok(StoppingNodeDrainResponse::NotLeader) => {
-                    sleep(self.inner.raft_timings.heartbeat_interval() / 10).await;
+                    let ask_again = nervix_primitives::expect_lint!(
+                        nervix::hidden_tunable,
+                        "a stopping node asks again every tenth of a heartbeat until Desired Placement \
+                         06 deletes its request https://app.clickup.com/t/86bd72dnh",
+                        self.inner.raft_timings.heartbeat_interval() / 10
+                    );
+                    sleep(ask_again).await;
                 }
                 Err(error) => {
                     requests.record_unanswered(local_node_id, &leader, "cordon release", &error);
@@ -1853,7 +1877,13 @@ impl SessionServiceImpl {
             if let Some(leader) = self.current_shutdown_leader(departed).await {
                 return leader;
             }
-            sleep(self.inner.raft_timings.heartbeat_interval() / 10).await;
+            let ask_again = nervix_primitives::expect_lint!(
+                nervix::hidden_tunable,
+                "a stopping node asks again every tenth of a heartbeat until Desired Placement 06 \
+                 deletes its request https://app.clickup.com/t/86bd72dnh",
+                self.inner.raft_timings.heartbeat_interval() / 10
+            );
+            sleep(ask_again).await;
         }
     }
 

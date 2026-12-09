@@ -1,11 +1,12 @@
 //! Data-plane work a node admits through its bounded executor, measured as the runtime submits it:
-//! preparing a parametrized entrypoint input into its branch batches, and encoding an emitter's rows
-//! through a codec transformation.
+//! preparing a parametrized entrypoint input into its branch batches, encoding an emitter's rows
+//! through a codec transformation, and decoding a JSON payload, JSON Lines or one array, through a
+//! JAQ codec's `ON INGESTION` program into ingest groups.
 
 use arch_into::ArchInto as _;
 use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
-    ParametrizedInputBenchmark, TransformedEncodingBenchmark,
+    JaqDecodingBenchmark, JaqPayloadShape, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
 };
 
 /// Rows of one input, and how many branch keys they are spread over.
@@ -13,6 +14,16 @@ const PARAMETRIZED_INPUTS: [(usize, usize); 3] = [(1_024, 1), (1_024, 16), (1_02
 
 /// Rows of one emitter batch.
 const ENCODED_ROWS: [usize; 2] = [64, 1_024];
+
+/// Records of one JSON payload, held one per line or as one array, and the rows at which its ingest
+/// groups close: the default group bound, and a bound of the payload's records, so one group holds
+/// the whole payload.
+const DECODED_PAYLOADS: [(usize, usize); 4] = [
+    (1_000, 1_024),
+    (100_000, 1_024),
+    (1_000, 1_000),
+    (100_000, 100_000),
+];
 
 fn admitted_work_benches(criterion: &mut Criterion) {
     let mut parametrized = criterion.benchmark_group("admitted_work/parametrized_input");
@@ -34,6 +45,26 @@ fn admitted_work_benches(criterion: &mut Criterion) {
         });
     }
     encoding.finish();
+
+    let mut decoding = criterion.benchmark_group("admitted_work/jaq_decoding");
+    for shape in [JaqPayloadShape::Lines, JaqPayloadShape::Array] {
+        for (values, row_bound) in DECODED_PAYLOADS {
+            let benchmark = JaqDecodingBenchmark::new(shape, values, row_bound);
+            decoding.throughput(Throughput::Bytes(benchmark.payload_bytes().arch_into()));
+            let groups = if row_bound == values {
+                "one_group".to_string()
+            } else {
+                format!("groups_of_{row_bound}")
+            };
+            decoding.bench_function(
+                format!("{}_{values}_values_{groups}", shape.name()),
+                |bencher| {
+                    bencher.iter(|| black_box(benchmark.decode()));
+                },
+            );
+        }
+    }
+    decoding.finish();
 }
 
 criterion_group!(benches, admitted_work_benches);

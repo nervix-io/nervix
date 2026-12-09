@@ -224,9 +224,12 @@ impl PacedIngestorLoopServices for ChannelHost {
         &mut self,
         poll: IngestorPoll,
         _intake_batch: NonZeroUsize,
-    ) -> IngestorIntakeResult<bool> {
-        let mut messages = Vec::with_capacity(poll.messages.len());
-        for message in &poll.messages {
+    ) -> IngestorIntakeResult<PollIntake> {
+        let nervix_connector::IngestorPollAnswer::Messages(polled) = &poll.answer else {
+            panic!("the checks drive polls of messages read whole");
+        };
+        let mut messages = Vec::with_capacity(polled.len());
+        for message in polled {
             nervix_primitives::task::consume_budget().await;
             messages.push(IngestorIntakeMessage {
                 payload: &message.payload,
@@ -237,10 +240,16 @@ impl PacedIngestorLoopServices for ChannelHost {
             });
         }
         if messages.is_empty() {
-            return Ok(false);
+            return Ok(PollIntake {
+                entered: false,
+                arriving: None,
+            });
         }
         self.intake_unacknowledged(messages, None).await?;
-        Ok(true)
+        Ok(PollIntake {
+            entered: true,
+            arriving: None,
+        })
     }
 
     fn should_skip_poll(&self) -> bool {

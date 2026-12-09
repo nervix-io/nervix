@@ -39,7 +39,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -158,7 +158,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-give-up-{{test_id}}.example.com;
@@ -175,7 +175,7 @@ Feature: An emitter's error route reads the source row its route built the recor
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_stranded FROM orders
         TO syslog_down
-          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec
         SET facility = 1 AS U8,
             severity = 3 AS U8,
@@ -238,7 +238,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         error_message STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-refusal-{{test_id}}.example.com;
@@ -315,7 +315,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
