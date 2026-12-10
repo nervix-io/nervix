@@ -857,17 +857,20 @@ impl KafkaTopicEmitter {
                 .change_context(KafkaProducerStartError::Creation)
         }
         .await;
-        result.map_err(|error| {
-            let description = match error.downcast_ref::<KafkaError>() {
-                Some(native) => native.to_string(),
-                None => format!("{error:#}"),
-            };
-            error
-                .change_context(EmitterOpenError::Initialize {
-                    connector: ConnectorKind::Kafka.keyword(),
-                })
-                .attach_printable(description)
-        })
+        match result {
+            Ok(producer) => Ok(producer),
+            Err(error) => {
+                let description = match error.downcast_ref::<KafkaError>() {
+                    Some(native) => native.to_string(),
+                    None => format!("{error:#}"),
+                };
+                Err(error
+                    .change_context(EmitterOpenError::Initialize {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
+                    .attach_printable(description))
+            }
+        }
     }
 
     /// Opens the emitter's producer: its first one, or another in place of one librdkafka ended.

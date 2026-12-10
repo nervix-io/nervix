@@ -61,6 +61,13 @@ impl Deref for KafkaConsumer {
 }
 
 impl Drop for KafkaConsumer {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "marks the consumer as retiring once on its worker before native close"
+        )
+    )]
     fn drop(&mut self) {
         // The retirement worker owns this consumer exclusively. Respond to an event a cancelled
         // read already took before the native destructor polls for the group's final revocation.
@@ -254,6 +261,12 @@ impl KafkaConsumerContext {
         self.group.lock().rebalance.take()
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the connector job's stream consumer and the retirement \
+                                   callback's base consumer both apply the native rebalance \
+                                   under a connector permit")
+    )]
     fn apply_rebalance(
         &self,
         consumer: &impl Consumer<Self>,
