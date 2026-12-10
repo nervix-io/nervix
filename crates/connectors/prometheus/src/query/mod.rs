@@ -38,9 +38,10 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         tls_policy,
         reason = "the Prometheus query ingestor dials through its node's resolver under the \
-                  node's outward TLS policy"
+                  node's outward TLS policy and reports the body allocations it owns"
     )
 )]
 
@@ -48,9 +49,9 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError,
-    IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollMessage, IngestorResult,
-    PacedIngestorConnector, RetainedIngestHeaders, RetainedIngestMetadata,
+    BackoffHint, HeldBytes, HeldLine, HttpClientConfig, HttpClientConfigError, IngestorConnector,
+    IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollMessage,
+    IngestorResult, PacedIngestorConnector, RetainedIngestHeaders, RetainedIngestMetadata,
     RetainedIngestMetadataValue, physical_time::actual_utc_now,
 };
 use nervix_dns::DnsResolver;
@@ -109,6 +110,7 @@ struct PrometheusQuery {
 
 pub struct PrometheusQueryIngestor {
     client: HttpClient,
+    buffer_memory: Option<HeldLine>,
     query: PrometheusQuery,
 }
 
@@ -195,6 +197,7 @@ impl IngestorConnector for PrometheusQueryIngestor {
         let client = Self::open_client(&plan.client_config, host)?;
         Ok(Self {
             client,
+            buffer_memory: host.held_buffer_line(),
             query: plan.query,
         })
     }
@@ -342,11 +345,13 @@ impl PrometheusQueryIngestor {
         // An API asking to slow down states how long in its Retry-After, read as the answer
         // arrives; the host decides when the next poll runs.
         let backoff_hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
-        match Self::bounded_body(response, self.query.max_body_size).await {
+        let mut held_body = self.buffer_memory.as_ref().map(|line| line.hold(0));
+        match Self::bounded_body(response, self.query.max_body_size, held_body.as_mut()).await {
             Ok(body) => Ok(PrometheusQueryResponse {
                 status,
                 body,
                 backoff_hint,
+                _held_body: held_body,
             }),
             Err(unread) if status.is_success() => Err(unread),
             Err(unread) => {
@@ -373,6 +378,7 @@ impl PrometheusQueryIngestor {
     async fn bounded_body(
         mut response: reqwest::Response,
         limit: PayloadSizeLimit,
+        mut held_body: Option<&mut HeldBytes>,
     ) -> Result<Vec<u8>, Report<PrometheusQueryIngestorError>> {
         let limit_bytes = limit.bytes().get();
         if let Some(announced) = response.content_length()
@@ -406,6 +412,9 @@ impl PrometheusQueryIngestor {
                 ));
             }
             body.extend_from_slice(&chunk);
+            if let Some(held) = held_body.as_deref_mut() {
+                held.resize(u64::try_from(body.capacity()).assured("a body allocation fits u64"));
+            }
         }
     }
 
@@ -703,6 +712,7 @@ mod tests {
     ) -> PrometheusQueryIngestor {
         PrometheusQueryIngestor {
             client: HttpClient::new(),
+            buffer_memory: None,
             query: PrometheusQuery {
                 api_root: PrometheusApiRoot::parse(&format!("http://{address}"))
                     .expect("the test listener's address is an API root"),
@@ -759,6 +769,52 @@ mod tests {
         result
     }
 
+    #[nervix_primitives::test]
+    async fn the_response_owns_its_body_charge_until_it_is_dropped() {
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .assured("the fixture can listen on a local ephemeral port");
+        let address = listener
+            .local_addr()
+            .assured("the listener has its address");
+        let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
+        let server = answer_once(listener, Framing::Announced.response("200 OK", &[], body));
+        let dns = DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .assured("the test host has its resolver");
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default())
+            .with_dns(dns)
+            .host();
+        let executor = host.executor();
+        let plan = PrometheusQueryIngestorPlan::from_rendered_config(
+            vec![
+                entry("addr", &format!("http://{address}")),
+                entry("timeout_ms", "5000"),
+            ],
+            "up".to_string(),
+            nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
+        )
+        .assured("the local endpoint and number of milliseconds form a query plan");
+        let ingestor = PrometheusQueryIngestor::open(plan, &host, 0)
+            .await
+            .assured("the fixture provides the services the ingestor opens with");
+        let answer = ingestor
+            .query_at(Timestamp::from_unix_nanos(0))
+            .await
+            .assured("the fixture sent the complete response");
+        server.await.assured("the fixture answered the query");
+
+        assert_eq!(answer.body, body.as_bytes());
+        let retained = u64::try_from(answer.body.capacity())
+            .assured("a response allocation fits u64 on supported targets");
+        assert_eq!(executor.held_memory().report().total_bytes, retained);
+        drop(answer);
+        assert_eq!(executor.held_memory().report().total_bytes, 0);
+    }
+
     /// A body of exactly its bound is read whole, however it is framed, and one byte more fails
     /// the poll with the typed error that names the bound and nothing of the body.
     #[nervix_primitives::test]
@@ -808,6 +864,7 @@ mod tests {
     async fn prometheus_query_failures_have_distinct_typed_contexts() {
         let unavailable = PrometheusQueryIngestor {
             client: HttpClient::new(),
+            buffer_memory: None,
             query: PrometheusQuery {
                 api_root: PrometheusApiRoot::parse("http://127.0.0.1:1")
                     .expect("the unused port's address is an API root"),
@@ -1286,6 +1343,7 @@ mod tests {
     async fn a_failed_request_reports_nothing_of_its_url() {
         let unavailable = PrometheusQueryIngestor {
             client: HttpClient::new(),
+            buffer_memory: None,
             query: PrometheusQuery {
                 api_root: PrometheusApiRoot::parse(
                     "http://reader:hunter2@127.0.0.1:1/behind-a-proxy",
