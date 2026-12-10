@@ -35,8 +35,8 @@ use super::{
         finish_forget, finish_release,
     },
     processor_unit_steps::{
-        StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops, finish_checkpoint,
-        over_branch_limit, start_checkpoint,
+        StepDone, UnitSteps, begin_eviction, begin_expiry, begin_owner_removals,
+        finish_branch_stops, finish_checkpoint, over_branch_limit, start_checkpoint,
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
@@ -73,6 +73,8 @@ pub(super) enum ProcessorBranchTaskError {
     DecodeLruSnapshot,
     #[error("could not read the domain time of accepted input ({branch})")]
     AcceptedInputClock { branch: BranchScope },
+    #[error("could not follow the parametrizer partition's branch decision ({branch})")]
+    OwnerDecision { branch: BranchScope },
     #[error("the processor task is unavailable ({branch})")]
     Unavailable { branch: BranchScope },
     #[error("the processor has not restored its branches")]
@@ -431,7 +433,9 @@ pub(super) async fn run_processor_node_runtime(
             DomainNodeUnitRef::new(ownership_entity.clone(), template.owner.unit),
         )
     );
-    runtime_handle.register_branch_lifecycle_metrics(&domain, template.parametrizer.as_ref());
+    if template.parametrizer.is_none() {
+        runtime_handle.register_branch_lifecycle_metrics(&domain, None);
+    }
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -500,6 +504,10 @@ pub(super) async fn run_processor_node_runtime(
     // Whether the unit restored its branches or began a key's branch since it was last within its
     // branch limit: it then evicts down to the limit before it takes more input.
     let mut eviction_due = false;
+    let mut owner_removal_due = false;
+    let mut branch_changes = template.parametrizer.as_ref().and_then(|parametrizer| {
+        runtime_handle.branch_partition_changes(&domain, parametrizer, template.owner.unit)
+    });
     let mut reads_open = true;
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -578,7 +586,7 @@ pub(super) async fn run_processor_node_runtime(
                     pending_restore = None;
                     // A unit over its branch limit evicts its least recently active branches
                     // before it takes input: the eviction below starts at once.
-                    eviction_due = true;
+                    eviction_due = template.parametrizer.is_none();
                     if let (Some(transition), Some(reports)) =
                         (template.partition_transition.clone(), claim_reports.clone())
                     {
@@ -615,11 +623,42 @@ pub(super) async fn run_processor_node_runtime(
             }
             did_scheduled_work = true;
         }
+        if owner_removal_due
+            && pending_restore.is_none()
+            && pending_build.is_none()
+            && !steps.branch_step_runs()
+            && !steps.visits_whole_unit()
+        {
+            if let Some(parametrizer) = template.parametrizer.as_ref() {
+                let stale = instances
+                    .branches()
+                    .filter_map(|(key, _)| {
+                        let branch_key = key.as_ref()?;
+                        let current = runtime_handle
+                            .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
+                            .ok()?;
+                        (current != instances.incarnation_of(key)).then(|| key.clone())
+                    })
+                    .collect::<Vec<_>>();
+                begin_owner_removals(
+                    &restore_context,
+                    &template,
+                    stale,
+                    &mut instances,
+                    &mut steps,
+                );
+            }
+            owner_removal_due = false;
+            did_scheduled_work = true;
+        }
         // A unit that restored its branches or began a key's branch, and is over its branch limit,
         // stops its least recently active branches as a step and takes no input until they have
         // stopped. One step changes single branches at a time, a checkpoint visits every branch,
         // and a pending build's lifetime was allocated from the branch registry, so the eviction
         // waits for each of them.
+        if template.parametrizer.is_some() {
+            eviction_due = false;
+        }
         if eviction_due && !over_branch_limit(&template, &instances) {
             eviction_due = false;
         }
@@ -654,7 +693,9 @@ pub(super) async fn run_processor_node_runtime(
             && !ownership_frozen
             && Instant::now() >= next_expiration_scan
         {
-            if let Some(branch_ttl) = template.branch_ttl {
+            if template.parametrizer.is_none()
+                && let Some(branch_ttl) = template.branch_ttl
+            {
                 begin_expiry(
                     &restore_context,
                     &template,
@@ -799,6 +840,7 @@ pub(super) async fn run_processor_node_runtime(
                     () = until_restore_progresses(&mut restore_attempt),
                         if restore_attempt.is_some() => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
+                    () = until_branch_table_change(&mut branch_changes) => UnitEvent::BranchTable,
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
@@ -898,6 +940,10 @@ pub(super) async fn run_processor_node_runtime(
                 continue;
             }
             UnitEvent::Progressed => continue,
+            UnitEvent::BranchTable => {
+                owner_removal_due = true;
+                continue;
+            }
             UnitEvent::Built(built) => {
                 progress = progress
                     .checked_add(1)
@@ -919,8 +965,8 @@ pub(super) async fn run_processor_node_runtime(
                 )
                 .await;
                 // The key's branch, once its build succeeded, may take the unit over its limit.
-                if instances.len() > branches {
-                    eviction_due = true;
+                if template.parametrizer.is_none() && instances.len() > branches {
+                    eviction_due = template.parametrizer.is_none();
                 }
                 continue;
             }
@@ -1440,7 +1486,7 @@ pub(super) async fn run_processor_node_runtime(
             )
             .await;
             // A batch that began its key's branch may take the unit over its limit.
-            if instances.len() > branches {
+            if template.parametrizer.is_none() && instances.len() > branches {
                 eviction_due = true;
             }
             if let Some(input) = held {
@@ -1641,6 +1687,20 @@ enum UnitEvent {
     /// A restore attempt no longer waits for capacity, or a maintenance deadline passed while the
     /// unit took no events.
     Progressed,
+    /// The parametrizer partition published a new branch lifetime table.
+    BranchTable,
+}
+
+async fn until_branch_table_change(receiver: &mut Option<watch::Receiver<u64>>) {
+    match receiver {
+        Some(receiver) => {
+            if receiver.changed().await.is_err() {
+                // A replaced schedule also replaces this view; the unit's stop owns teardown.
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 /// How a processor unit ends once no step runs and no event waits.
@@ -1810,6 +1870,82 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
             return DispatchedInput::Done;
         }
     };
+    let owned_incarnation = if let (Some(parametrizer), Some(branch_key)) =
+        (template.parametrizer.as_ref(), key.as_ref())
+    {
+        let mut decision =
+            runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
+        if !matches!(decision, Ok(Some(_))) {
+            let _ = runtime_handle
+                .refresh_branch_partition_view(domain, parametrizer, branch_key)
+                .await;
+            decision =
+                runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
+        }
+        match decision {
+            Ok(Some(incarnation)) => Some(incarnation),
+            Ok(None) | Err(_) => {
+                runtime_handle.handle_internal_processor_error_for_acks(
+                    domain,
+                    template.owner.node.kind,
+                    &template.owner.node.identifier,
+                    &template.general_error_policy,
+                    batch.acks.iter(),
+                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                        branch: BranchScope::from(&key),
+                    }),
+                );
+                return DispatchedInput::Done;
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(incarnation) = owned_incarnation {
+        if let (Some(parametrizer), Some(branch_key)) =
+            (template.parametrizer.as_ref(), key.as_ref())
+        {
+            if let Err(error) = runtime_handle
+                .report_branch_activity(
+                    domain,
+                    parametrizer,
+                    branch_key,
+                    incarnation,
+                    nervix_interconnect::BranchActivitySource::ProcessorInput,
+                    accepted_at,
+                )
+                .await
+            {
+                runtime_handle.handle_internal_processor_error_for_acks(
+                    domain,
+                    template.owner.node.kind,
+                    &template.owner.node.identifier,
+                    &template.general_error_policy,
+                    batch.acks.iter(),
+                    &error.change_context(ProcessorBranchTaskError::OwnerDecision {
+                        branch: BranchScope::from(&key),
+                    }),
+                );
+                return DispatchedInput::Done;
+            }
+        }
+        if instances
+            .incarnation_of(&key)
+            .is_some_and(|stored| stored != incarnation)
+            && let Some(slot) = instances.remove(&key)
+            && let Some(task) = slot.live()
+        {
+            stop_processor_branch_task(
+                domain,
+                &template.owner.node.identifier,
+                &key,
+                task,
+                ProcessorBranchStopMode::Evict,
+                runtime_handle.graceful_task_stop(),
+            )
+            .await;
+        }
+    }
     if (key
         .as_ref()
         .is_some_and(|key| key.external_partition().is_some())
@@ -1834,7 +1970,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         batch,
         work: dequeued_work,
         accepted_at,
-        incarnation: instances.next_incarnation(),
+        incarnation: owned_incarnation.unwrap_or_else(|| instances.next_incarnation()),
     };
     let mut attempt = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -2023,16 +2159,28 @@ impl FirstBatch {
         };
         // Nothing changes the branch registry while a key's first branch is built, so the
         // registry records the branch under the lifetime it was built for.
-        debug_assert_eq!(
-            instances.next_incarnation(),
-            incarnation,
-            "the branch registry changed while a key's first branch was built"
-        );
+        if template.parametrizer.is_none() {
+            debug_assert_eq!(
+                instances.next_incarnation(),
+                incarnation,
+                "the branch registry changed while a key's first branch was built"
+            );
+        }
         let task = prepared.start(VecDeque::new());
-        let state =
-            instances.insert_changed(key.clone(), accepted_at, ProcessorBranchSlot::Live(task));
+        let state = if template.parametrizer.is_some() {
+            instances.insert_restored(
+                key.clone(),
+                accepted_at,
+                incarnation,
+                ProcessorBranchSlot::Live(task),
+            )
+        } else {
+            instances.insert_changed(key.clone(), accepted_at, ProcessorBranchSlot::Live(task))
+        };
         // The branch creation transition registers its one metric identity.
-        runtime_handle.observe_branch_created(domain, template.parametrizer.as_ref(), &key);
+        if template.parametrizer.is_none() {
+            runtime_handle.observe_branch_created(domain, None, &key);
+        }
         debug!(
             domain = domain.as_str(),
             processor = template.owner.node.identifier.as_str(),

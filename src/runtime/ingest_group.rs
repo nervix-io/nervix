@@ -1192,6 +1192,7 @@ impl EntrypointDispatchBatch {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn branch_selections(
         &self,
     ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
@@ -1232,35 +1233,89 @@ impl EntrypointDispatchBatch {
         Ok(selections)
     }
 
+    /// Keep the order of source rows at a branch owner's new-key wait. A later row cannot be
+    /// grouped into an earlier key's batch ahead of the record whose key has no branch yet.
+    pub(super) fn branch_runs_in_source_order(
+        &self,
+    ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
+        let row_count = self.batch.batch().num_rows();
+        if self.metadata.len() != row_count
+            || self.keys.len() != row_count
+            || self.acks.len() != row_count
+        {
+            return Err(Report::new(IngestGroupError::BranchInputRowCount {
+                arrow_rows: row_count,
+                metadata_rows: self.metadata.len(),
+                branch_keys: self.keys.len(),
+                ack_sets: self.acks.len(),
+            }));
+        }
+        let mut runs: Vec<RoutedBranchSelection> = Vec::new();
+        for (index, key) in self.keys.iter().enumerate() {
+            if let Some(last) = runs.last_mut()
+                && last.key == *key
+            {
+                last.rows.push(index);
+            } else {
+                runs.push(RoutedBranchSelection {
+                    key: key.clone(),
+                    rows: vec![index],
+                });
+            }
+        }
+        Ok(runs)
+    }
+
     pub(super) fn filter_branch(
         &self,
         selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
-        let predicate = match self.branch_predicate(&selection) {
-            Ok(predicate) => predicate,
-            Err(error) => {
-                return Err(IngestGroupFailure::new(error, self.acks.clone()));
-            }
-        };
-        // The filter keeps rows in batch order, so the metadata and ACKs follow the predicate's set
-        // bits rather than the order the selection lists its rows in.
-        let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
-        let filtered_batch = match self.batch.filter(&predicate) {
-            Ok(batch) => batch,
-            Err(error) => {
-                return Err(IngestGroupFailure::new(
+        // Source-order branch runs are contiguous. Slice them without building a whole-input
+        // predicate for every run; the noncontiguous selection path remains for other callers.
+        let contiguous = selection.rows.first().copied().is_some_and(|start| {
+            selection
+                .rows
+                .iter()
+                .enumerate()
+                .all(|(offset, row)| start.checked_add(offset) == Some(*row))
+        });
+        let (filtered_batch, metadata, selected_rows) = if contiguous {
+            let start = selection.rows[0];
+            let length = selection.rows.len();
+            let batch = self.batch.slice(start, length).map_err(|error| {
+                IngestGroupFailure::new(
                     error.change_context(IngestGroupError::RuntimeSchema {
                         operation: IngestGroupRecordOperation::FilterBranchInput,
                     }),
                     self.acks.clone(),
-                ));
-            }
+                )
+            })?;
+            (
+                batch,
+                self.metadata.slice(start, length),
+                selection.rows.clone(),
+            )
+        } else {
+            let predicate = self
+                .branch_predicate(&selection)
+                .map_err(|error| IngestGroupFailure::new(error, self.acks.clone()))?;
+            // The filter keeps rows in source order, so the metadata and ACKs use its set bits.
+            let selected_rows = predicate.values().set_indices().collect::<Vec<_>>();
+            let batch = self.batch.filter(&predicate).map_err(|error| {
+                IngestGroupFailure::new(
+                    error.change_context(IngestGroupError::RuntimeSchema {
+                        operation: IngestGroupRecordOperation::FilterBranchInput,
+                    }),
+                    self.acks.clone(),
+                )
+            })?;
+            let metadata = self
+                .metadata
+                .take(&selected_rows)
+                .verified("the predicate spans this batch and its metadata has one entry per row");
+            (batch, metadata, selected_rows)
         };
-        let metadata = self.metadata.take(&selected_rows).verified(
-            "the selection predicate spans this batch's rows, and its metadata has one entry for \
-             every row",
-        );
         let mut acks = Vec::with_capacity(selected_rows.len());
         for row in selected_rows {
             acks.push(match ack_boundary {
@@ -1390,7 +1445,7 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
             &acks,
             executor.run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
                 let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
-                let selections = match batch.branch_selections() {
+                let selections = match batch.branch_runs_in_source_order() {
                     Ok(selections) => selections,
                     Err(error) => {
                         return Err(IngestGroupFailure::new(error, batch.acks.clone()));

@@ -418,7 +418,8 @@ impl ModelKind {
     pub fn is_schedulable(self) -> bool {
         matches!(
             self,
-            Self::Generator
+            Self::Parametrizer
+                | Self::Generator
                 | Self::Inferencer
                 | Self::Ingestor
                 | Self::Reingestor
@@ -1517,7 +1518,10 @@ impl Model {
     /// branch's partition count moves that state between the model's units.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
-            Self::Deduplicator(_) | Self::WindowProcessor(_) | Self::WasmProcessor(_) => true,
+            Self::Deduplicator(_)
+            | Self::WindowProcessor(_)
+            | Self::WasmProcessor(_)
+            | Self::Parametrizer(_) => true,
             Self::Inferencer(inferencer) => !inferencer.state.is_empty(),
             Self::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,

@@ -23,7 +23,7 @@ schema for the key that identifies a group. Each distinct key gets its own branc
 - `CREATE PARAMETRIZER by_tenant_user SCHEMA tenant_user_branch TTL 5m MAX BRANCHES 1000 EVICT LRU`
   isolates each tenant/user pair
 - `PARTITIONS <n>` divides the parametrizer's concrete keys into partitions that each have their own
-  relay owners; see [Relay Partitions](#relay-partitions)
+  branch owner and relay owners; see [Relay Partitions](#relay-partitions)
 - `PARTITIONS INHERITED` and `PARTITIONS <n> INHERITED` follow enumerable external partitions;
   see [Inherited Partitions](partitioning.md)
 - Every parametrizer requires `MAX BRANCHES <n> EVICT LRU` with a positive count. The limit
@@ -83,6 +83,13 @@ then round-robin, so four partitions on three nodes span at least two of them. P
 partitioned relay as a whole only through `REQUIRE COLOCATION`, which keeps every partition with its
 placement group; preferences and soft separation leave its partitions where the scheduler spread
 them. See [Placement](placement.md).
+
+The parametrizer has a separate scheduled unit for each partition. It keeps that partition's
+branch identities, activity order, TTL and limit in one registry and publishes the branch table
+that entry points, processors and generators follow. A new key's first record waits at the
+ingestor or reingestor entry point until this owner answers; the owner holds no message. A
+generator's own output does not refresh the branch's TTL. At this revision `MAX BRANCHES` is the
+numeric maximum within each partition.
 
 Each partition owner holds:
 
@@ -376,25 +383,23 @@ Expiration semantics:
 
 - paced domains use domain logical time
 - unpaced domains use wall clock time
-- a branch's idle time is measured from the time at which its last input was accepted. A relay
-  owner or processor that spends a long time waiting for input does not spend that wait out of the
-  branch's TTL, so every branch receives its complete declared lifetime from its own last record
+- a branch's idle time is measured from the time at which its last input was accepted. An
+  entry point or processor that spends a long time waiting for input does not spend that wait out
+  of the branch's TTL. A generator's repeated output is not new input
 - idle time counts every reason a branch receives no input. When a stalled ingestor or a stalled
   upstream delivery holds a branch's input back for longer than the TTL, every relay owner and
   processor that holds the branch releases it at its next scan, and a window processor drops the
   rows it retained for that branch
-- every relay owner, processor, ingestor, reingestor and emitter using the branch applies its TTL
-  to its own branch-local runtime state. Releasing the branch ends only that entity's branch-local
-  state and the relay delivery channels it owns or publishes through for the branch. Other
-  entities and an emitter's other sources keep their own branches and deliveries in flight, even
-  when their branch keys and schemas are equal
+- the parametrizer partition makes one expiry and capacity decision for the entry points,
+  processors and generators of its branch. Those units follow its table and release their local
+  parts when it removes the branch. Relay owners still manage concrete relay presence and
+  materialized state, and emitters still retain their own unresolved output
 - an emitter never retires a source branch while it holds rows of that branch no attempt has
   resolved, or a batch of it in processing: the branch stays, and its TTL counts again from that
   scan, so a slow or unavailable destination costs latency rather than rows (see
   [Emitters](emitters.md))
-- relay TTL and `MAX BRANCHES ... EVICT LRU` are enforced once by the relay owner across all
-  producers in the cluster. A partitioned relay enforces them in each partition owner on the keys
-  of that partition, so `MAX BRANCHES` caps each partition
+- a parametrizer partition counts and evicts only its own keys. No other parametrizer
+  partition's keys use its limit or enter its least-recently-used order
 
 TTL is the expiration boundary; releasing the expired branch is a separate maintenance scan that
 runs on the physical clock. A branch is never released before its TTL has elapsed in the domain's

@@ -55,6 +55,8 @@ pub(super) enum EntitySwapRestoreError {
     StartPrevious,
     #[error("its previous placement could not be built again")]
     BuildPlacement,
+    #[error("its previous parametrizer partition owners could not be restored")]
+    ParametrizerPartitions,
     #[error("its previous placement holds no materialized state for a unit it ran")]
     MissingMaterializedState,
 }
@@ -125,6 +127,13 @@ journal_step!(ProcessorUnitSwap, Processor);
 pub(super) enum EntitySwapStep {
     /// The swap installed the desired revision's state identities.
     StateIdentities,
+    /// The branch owners and views this node had before a speculative schedule swap.
+    ParametrizerPartitions(
+        Vec<(
+            DomainNodeUnitRef,
+            Arc<parametrizer_partition::ParametrizerPartitionService>,
+        )>,
+    ),
     /// The swap stopped or started units of one ingestor.
     Ingestor(IngestorSwap),
     /// The swap gave one relay the services of its new partition count.
@@ -648,6 +657,25 @@ impl Runtime {
     ) {
         match step {
             EntitySwapStep::StateIdentities => self.install_state_identities(restore.previous),
+            EntitySwapStep::ParametrizerPartitions(previous) => {
+                self.restore_parametrizer_partition_services(restore.domain, previous)
+                    .await;
+                if let Some(local_node_id) = restore.local_node_id.as_ref()
+                    && let Err(error) = self
+                        .install_parametrizer_partitions(
+                            restore.domain,
+                            restore.previous,
+                            local_node_id,
+                        )
+                        .await
+                {
+                    failures.any = true;
+                    self.report_restore_failure(
+                        restore.domain,
+                        error.change_context(EntitySwapRestoreError::ParametrizerPartitions),
+                    );
+                }
+            }
             EntitySwapStep::Ingestor(step) => {
                 self.restore_ingestor_units(restore, &step.ingestor, &step.stopped, failures)
                     .await;

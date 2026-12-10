@@ -1303,7 +1303,13 @@ that reads its report, and a finish's wait against the last report.
 
 ### Branch processor state
 
-A partitioned processor has one supervisor and branch registry per `NodeUnitRef`. Its retained
+A partitioned processor has one supervisor and local branch handles per `NodeUnitRef`. The
+parametrizer partition holds the one mutable branch registry for the partition. It serializes
+place requests in arrival order, publishes one immutable revision for each removal and creation,
+and supplies one view per cluster node through typed interconnect messages. An entry point waits
+with one source record and its acknowledgement while a new key is placed; later records in an
+already accepted input stay behind it. A processor follows the published incarnation and never
+chooses its own capacity victim or expires a branch. Its retained
 template names that exact unit for state, quiesce accounting and ownership freezes. Domain routing
 publishes plans under those same unit identities, while prepared engine artifacts are shared by
 the logical node. A unit move replaces only that unit's task and placement handles.

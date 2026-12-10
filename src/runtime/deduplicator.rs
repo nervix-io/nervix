@@ -511,6 +511,13 @@ impl DeduplicatorKeyspace {
         &self.state
     }
 
+    /// An evicted branch leaves no remembered keys for a later incarnation of the same branch.
+    /// Publish that empty generation before the stopping checkpoint is persisted or replicated.
+    pub(super) fn evict(&mut self) {
+        self.recent_keys = ExpiryMap::new();
+        self.state.publish(Vec::new());
+    }
+
     fn prune_expired(&mut self, now: Timestamp, max_time: Duration) {
         while let Some((_, seen_at)) = self.recent_keys.oldest() {
             if checked_add_duration_to_timestamp(*seen_at, max_time) > now {
@@ -763,6 +770,21 @@ mod tests {
 
     fn key(value: &str) -> DeduplicatorKey {
         DeduplicatorKey::new(vec![ReorderKeyPart::Utf8(value.to_string())])
+    }
+
+    #[test]
+    fn evicting_a_branch_gives_its_next_incarnation_an_empty_keyspace() {
+        let state = empty_state();
+        let seen = key("same-record");
+        let at = Timestamp::from_unix_nanos(1);
+        let mut branch = ReplicatedDeduplicatorState::keyspace(&state);
+        assert!(branch.reserve_new_key(seen.clone(), at, MAX_TIME));
+        branch.publish();
+        assert!(!branch.reserve_new_key(seen.clone(), at, MAX_TIME));
+
+        branch.evict();
+        let mut returning = ReplicatedDeduplicatorState::keyspace(&state);
+        assert!(returning.reserve_new_key(seen, at, MAX_TIME));
     }
 
     #[test]

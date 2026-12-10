@@ -209,6 +209,8 @@ impl Runtime {
                 pool_waits: DashMap::default(),
                 emitter_confirmation_waits: DashMap::default(),
                 executions: DashMap::default(),
+                parametrizer_partitions: DashMap::default(),
+                branch_place_sequence: AtomicU64::new(1),
                 domain_routings: domain_execution::DomainRoutings::default(),
                 message_error_routes: DashMap::default(),
                 compiled_domain_udfs: DashMap::default(),
@@ -1109,6 +1111,11 @@ impl Runtime {
         for task in execution.tasks {
             Self::await_shutdown_task(task, wait, domain, None, "domain execution").await;
         }
+        // The partition's maintenance task retains the runtime for periodic expiry and
+        // replication. End it with this execution, then write its last activity order before
+        // the domain waits for final checkpoint writes. Otherwise it can keep a stopped node's
+        // database open after every scheduled task has returned.
+        self.stop_parametrizer_partition_services(domain).await;
         // Every task of the execution has ended, having finished its work or at once as an
         // enforced stop ends it, so nothing changes the state of its placements any more: each
         // placement's checkpoint writer is told to write what that state holds now, which is what

@@ -610,6 +610,11 @@ impl Runtime {
                 .answer_materialized_partition_claim(&subject, key, step)
                 .await;
         }
+        if subject.entity.kind == ModelKind::Parametrizer {
+            return self
+                .answer_parametrizer_partition_claim(&subject, key, step)
+                .await;
+        }
         let commands = {
             let Some(execution) = self.inner.executions.get(&subject.domain) else {
                 return Err(RemoteOperationFailure::unavailable(entity_subject()));

@@ -592,6 +592,12 @@ stop's report names.
 stop's teardown stops it: each emitter finishes what its client holds within the domain drain
 timeout, every task ends, and every placement writes its final checkpoint.
 
+Each scheduled parametrizer partition has a background task that expires idle branches and
+publishes its branch table to follower nodes. After the graph's tasks end, the stop ends this
+background task and writes the partition registry's last membership and activity order. It does
+this before waiting for the domain's final checkpoint writes. The task cannot keep a stopped node's
+database open, and a restart or promoted replica reads the last completed branch registry.
+
 A WASM processor branch keeps the acknowledgements of its latest guest callback open until that
 callback's checkpoint reaches stable storage and every assigned replica, and its callback holds the
 work it took until then, so the save waits for that checkpoint as work in motion. The checkpoint has

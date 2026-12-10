@@ -256,6 +256,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
+  A scheduled parametrizer partition counts and removes branches once for its entry points,
+  processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
   competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
   which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,

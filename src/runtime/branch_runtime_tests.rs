@@ -482,6 +482,7 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
             )
             .expect("route input batch should build"),
             &domain_clock,
+            None,
         )
         .await;
     assert_eq!(counters.admitted_work(), 1);

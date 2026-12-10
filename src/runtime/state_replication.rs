@@ -941,7 +941,11 @@ impl Runtime {
     }
 
     pub(super) fn node_has_branch_lifecycle(kind: ModelKind) -> bool {
-        kind.is_processor() || matches!(kind, ModelKind::Ingestor | ModelKind::Reingestor)
+        kind.is_processor()
+            || matches!(
+                kind,
+                ModelKind::Ingestor | ModelKind::Reingestor | ModelKind::Parametrizer
+            )
     }
 
     fn expected_ownership_handoff_placements(

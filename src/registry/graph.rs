@@ -716,6 +716,7 @@ impl ActiveNode {
         }
 
         let declared_parametrizer = match self.config.as_ref() {
+            Model::Parametrizer(parametrizer) => Some(&parametrizer.name),
             Model::Relay(relay) => relay.parametrization.parametrizer(),
             model => {
                 model_parametrization(model).and_then(|selection| selection.parametrizer_ref())

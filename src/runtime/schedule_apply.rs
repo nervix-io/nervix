@@ -1266,8 +1266,16 @@ impl Runtime {
         // Materialized relay state uses a start-version-qualified schema fingerprint. Install the
         // desired fingerprints before constructing state so the post-swap stale-state purge does
         // not discard the newly attached state instance.
+        journal.record_step(EntitySwapStep::ParametrizerPartitions(
+            self.snapshot_parametrizer_partition_services(domain),
+        ));
         journal.record_step(EntitySwapStep::StateIdentities);
         self.install_state_identities(revision);
+        if let Some(local_node_id) = local_node_id {
+            self.install_parametrizer_partitions(domain, revision, local_node_id)
+                .await
+                .change_context_lazy(build)?;
+        }
         let repartitioned =
             Box::pin(self.repartition_relays(domain, revision, local_node_id, journal)).await?;
         let registrations = InstalledRegistrations::new(installed, &repartitioned);
@@ -1330,6 +1338,10 @@ impl Runtime {
                         journal,
                     ))
                     .await?;
+                }
+                ModelKind::Parametrizer => {
+                    // Its scheduled partition service was installed above. It has no
+                    // processor task or operator-facing node runtime to replace.
                 }
                 _ => {
                     Box::pin(self.swap_processor_entity(
@@ -1839,7 +1851,7 @@ impl Runtime {
                 .unit_execution_node(*unit)
                 .cloned()
                 .or_else(|| executes_locally.then(|| local_node_id.clone()));
-            if node.kind() != ModelKind::Relay
+            if !matches!(node.kind(), ModelKind::Relay | ModelKind::Parametrizer)
                 && let Some(primary) = aggregate_primary
             {
                 let aggregate = self
@@ -1892,7 +1904,7 @@ impl Runtime {
                         .replication
                         .push(task);
                 }
-            } else if node.kind() != ModelKind::Relay {
+            } else if !matches!(node.kind(), ModelKind::Relay | ModelKind::Parametrizer) {
                 self.inner.metrics.register_global_node_unit(
                     domain,
                     node.kind(),
@@ -1900,7 +1912,7 @@ impl Runtime {
                     *unit,
                     Some(local_node_id),
                 );
-            } else if *unit == Unit::SINGLE {
+            } else if node.kind() == ModelKind::Relay && *unit == Unit::SINGLE {
                 self.inner.metrics.register_global_node(
                     domain,
                     node.kind(),

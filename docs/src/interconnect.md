@@ -1795,6 +1795,22 @@ an attached record acknowledged when no attached consumer took the batch, so an 
 cannot be committed at its ingestor without a consumer having completed it. A batch without record
 acknowledgements, such as a detached send, completes at admission as before.
 
+## Parametrizer Partition Decisions
+
+Each scheduled parametrizer partition has one owner. A route that computes a new branch key sends
+one typed place request to that owner while retaining its one source record and acknowledgement.
+The owner serializes these requests, chooses any capacity removal, persists its registry revision,
+and publishes the removal and creation in one immutable branch-table revision. Nodes running
+entry points, processor units or generator units keep one view of that partition's table. A node
+that missed a publication receives a complete table from the owner before the request is answered.
+
+Activity reports distinguish entry-point input, processor input, generator input and a
+generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
+the count of work a follower still owns for a draining branch, requests that take only an already
+drained place, and withdrawal of a request whose entry point stopped. These shapes allow the
+draining and waiting rules to use the same request path when those rules are enabled. The
+ownership-handoff poll interval supplies the retry cadence after an owner becomes unavailable.
+
 ## Membership, Consensus, And Bulk Transfer
 
 Gossip carries membership-scoped state: node identities and endpoints, prerequisites, admission

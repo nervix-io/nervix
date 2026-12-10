@@ -319,6 +319,14 @@ under [Qualification Evidence](#qualification-evidence).
 
 ## Capture On The Owners
 
+A parametrizer partition is a scheduled state owner. Its branch registry is stored as the
+partition's branch-lifecycle checkpoint, including each key's incarnation and last activity.
+A quiesced backup asks the owner for its current registry under the backup publication fence,
+then archives that checkpoint with the other node-owned state. Handoff captures the current
+registry before the old owner releases its unit; a successor restores the checkpoint before it
+accepts new-key place requests. The branch table is reconstructed from this registry rather than
+stored as a second source of truth.
+
 The coordinator sends one capture request, naming the domain, the cut revision and whether the cut
 is quiesced, to every node the committed schedule names as the primary of a placement whose state
 the archive captures: a WASM guest save, Kafka domain offsets, the branch lifecycle of an ingestor,

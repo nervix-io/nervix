@@ -129,6 +129,16 @@ where
         self.entries.get(key).map(|entry| entry.state.clone())
     }
 
+    /// The lifetime assigned when this key entered the registry, unchanged by activity touches.
+    pub fn incarnation_of(&self, key: &K) -> Option<u64> {
+        self.entries.get(key).map(|entry| entry.incarnation)
+    }
+
+    /// The latest accepted activity of this lifetime, without changing its LRU position.
+    pub fn last_activity_of(&self, key: &K) -> Option<Timestamp> {
+        self.entries.get(key).map(|entry| entry.last_ingestion)
+    }
+
     /// Replace the state of one existing branch, keeping its lifetime, its activity and its place
     /// in the eviction order. The branch's lifecycle is unchanged, so the version is too.
     pub fn replace_state(&mut self, key: &K, state: V) -> Option<Arc<V>> {

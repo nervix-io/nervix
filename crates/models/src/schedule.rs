@@ -434,7 +434,8 @@ impl ScheduledNode {
     fn uses_branch_units(config: &Model) -> bool {
         matches!(
             config,
-            Model::Relay(_)
+            Model::Parametrizer(_)
+                | Model::Relay(_)
                 | Model::Junction(_)
                 | Model::Deduplicator(_)
                 | Model::Reorderer(_)
@@ -513,7 +514,7 @@ impl ScheduledNode {
 
     pub fn ownership_state_components(&self) -> Vec<OwnershipStateComponent> {
         let mut components = Vec::new();
-        if self.kind() != ModelKind::Relay {
+        if !matches!(self.kind(), ModelKind::Relay | ModelKind::Parametrizer) {
             components.push(OwnershipStateComponent::BranchAggregated);
         }
         if let Model::Relay(relay) = self.config.as_ref()
@@ -529,6 +530,7 @@ impl ScheduledNode {
             components.push(OwnershipStateComponent::KafkaOffsets);
         }
         if self.kind().is_processor()
+            || self.kind() == ModelKind::Parametrizer
             || matches!(self.kind(), ModelKind::Ingestor | ModelKind::Reingestor)
         {
             components.push(OwnershipStateComponent::BranchLifecycle);

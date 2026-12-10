@@ -1343,6 +1343,36 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
 }
 
 #[nervix_primitives::test]
+async fn a_new_key_wait_keeps_interleaved_source_records_behind_the_first() {
+    let batch = EntrypointDispatchBatch::from_inputs(vec![
+        parametrized_input("acme", 1),
+        parametrized_input("beta", 2),
+        parametrized_input("acme", 3),
+    ])
+    .expect("compatible branch inputs must concatenate");
+    let runs = batch
+        .branch_runs_in_source_order()
+        .expect("aligned input has ordered runs");
+    assert_eq!(
+        runs.iter()
+            .map(|run| run.rows.as_slice())
+            .collect::<Vec<_>>(),
+        [&[0][..], &[1][..], &[2][..],]
+    );
+    for (run, expected) in runs.into_iter().zip([1, 2, 3]) {
+        let one = batch
+            .filter_branch(run, BranchAckBoundary::Preserve)
+            .expect("one source-order run is valid");
+        assert_eq!(one.message_count(), 1);
+        assert_eq!(
+            one.batch.value(0, "value").expect("readable value"),
+            Some(RuntimeValue::I64(expected)),
+        );
+        assert_eq!(one.acks.len(), 1);
+    }
+}
+
+#[nervix_primitives::test]
 async fn parametrized_root_without_children_acks_success() {
     let runtime = Runtime::default();
     let root_domain = domain("default");

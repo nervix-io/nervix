@@ -1453,10 +1453,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_round_trip_through_current_storage_shape/corpus"
-domain_version = 38
+domain_version = 39
 features = []
 id = "scheduled-units"
-invariant = "The current Models of a domain with the partition epochs of its branches keep every identity, epoch number, count and transition, and the committed record of each unit their declaration names keeps its generation and every independent placement and state lifetime, through archive encoding."
+invariant = "The current Models of a domain, including schedulable parametrizer partition units, and the partition epochs of its branches keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement and state lifetime through archive encoding."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-models"
@@ -1538,6 +1538,21 @@ package = "nervix-interconnect"
 random_iterations = 256
 source = "crates/interconnect/src/partition_transition.rs"
 test = "partition_transition::properties::bolero_partition_transition_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "branch-ownership-wire"
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, table publication and replacement, query, and a refusal."
+manifest = "Cargo.toml"
+max_input_bytes = 256
+package = "nervix-interconnect"
+random_iterations = 256
+source = "crates/interconnect/src/branch_ownership.rs"
+test = "branch_ownership::properties::bolero_branch_ownership_messages_round_trip"
 test_target = "lib"
 
 [[target]]

@@ -888,6 +888,40 @@ impl Runtime {
                                 .or_default()
                                 .push(row);
                         }
+                        if let Some(parametrizer) = source_parametrization.parametrizer() {
+                            let missing = source_state_by_branch
+                                .keys()
+                                .filter_map(|branch_key| branch_key.as_ref())
+                                .filter(|key| {
+                                    !runtime
+                                        .entrypoint_branch_incarnation(
+                                            &task_domain,
+                                            parametrizer,
+                                            key,
+                                        )
+                                        .is_ok_and(|incarnation| incarnation.is_some())
+                                })
+                                .cloned()
+                                .collect::<Vec<_>>();
+                            for key in missing {
+                                let _ = runtime
+                                    .refresh_branch_partition_view(&task_domain, parametrizer, &key)
+                                    .await;
+                            }
+                            source_state_by_branch.retain(|branch_key, _| {
+                                let Some(key) = branch_key.as_ref() else {
+                                    return false;
+                                };
+                                !matches!(
+                                    runtime.entrypoint_branch_incarnation(
+                                        &task_domain,
+                                        parametrizer,
+                                        key,
+                                    ),
+                                    Ok(None)
+                                )
+                            });
+                        }
                     }
 
                     if !state_load_failed {

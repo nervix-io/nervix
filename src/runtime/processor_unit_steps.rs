@@ -134,6 +134,8 @@ pub(super) enum LeaveCause {
     Expired,
     /// The unit held more branches than its limit of `max_branches`.
     Evicted { max_branches: NonZeroUsize },
+    /// The partition owner removed this lifetime from the published table.
+    OwnerRemoved,
 }
 
 impl LeaveCause {
@@ -141,7 +143,7 @@ impl LeaveCause {
     fn reason(self) -> BranchEvictionReason {
         match self {
             Self::Expired => BranchEvictionReason::Ttl,
-            Self::Evicted { .. } => BranchEvictionReason::Lru,
+            Self::Evicted { .. } | Self::OwnerRemoved => BranchEvictionReason::Lru,
         }
     }
 
@@ -150,7 +152,7 @@ impl LeaveCause {
     fn reach(self) -> StepReach {
         match self {
             Self::Expired => StepReach::Branches,
-            Self::Evicted { .. } => StepReach::Evicting,
+            Self::Evicted { .. } | Self::OwnerRemoved => StepReach::Evicting,
         }
     }
 }
@@ -464,6 +466,24 @@ pub(super) fn begin_eviction(
     true
 }
 
+/// Stop exactly the local handles whose lifetime the partition owner removed or replaced.
+pub(super) fn begin_owner_removals(
+    context: &ProcessorRuntimeContext,
+    template: &Arc<BranchTemplate>,
+    keys: Vec<Option<BranchKey>>,
+    instances: &mut ProcessorBranches,
+    steps: &mut UnitSteps,
+) {
+    begin_branch_stops(
+        context,
+        template,
+        LeaveCause::OwnerRemoved,
+        keys,
+        instances,
+        steps,
+    );
+}
+
 /// Whether the unit holds more branches than its limit, counting no branch a step is changing.
 pub(super) fn over_branch_limit(template: &BranchTemplate, instances: &ProcessorBranches) -> bool {
     let Some(max_branches) = template.branch_max_branches else {
@@ -585,6 +605,12 @@ fn leave_unit(
             scope = %BranchScope::from(key),
             max_branches,
             "evicted processor branch task by lru"
+        ),
+        LeaveCause::OwnerRemoved => debug!(
+            domain = context.domain.as_str(),
+            processor = processor.as_str(),
+            scope = %BranchScope::from(key),
+            "removed processor branch after parametrizer partition decision"
         ),
     }
 }

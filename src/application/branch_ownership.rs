@@ -1,0 +1,41 @@
+//! The authenticated entry to the runtime's typed partition owner requests.
+//!
+//! Layer: control plane.
+//! - **Owns.** Registration of the interconnect request handler.
+//! - **Depends on.** The runtime's partition owner and the transport's typed request.
+//! - **Must not know.** A branch's key, eviction order or follower state.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        control_plane,
+        reason = "registers the branch ownership request boundary"
+    )
+)]
+
+use error_stack::ResultExt as _;
+use nervix_interconnect::{BranchOwnershipRequest, BranchOwnershipResponse};
+
+use super::{AppError, session_service::SessionServiceImpl};
+
+impl SessionServiceImpl {
+    pub(super) fn register_branch_ownership_handler(&self) -> error_stack::Result<(), AppError> {
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<BranchOwnershipRequest, _, _>(move |context, request| {
+                let service = service.clone();
+                let peer = context.peer_node_id().clone();
+                async move {
+                    BranchOwnershipResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_branch_ownership(&peer, request)
+                            .await,
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)
+    }
+}
