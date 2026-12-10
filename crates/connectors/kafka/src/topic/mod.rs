@@ -1456,7 +1456,7 @@ impl nervix_connector::EmitterConnector for KafkaTopicEmitter {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::{num::NonZeroUsize, sync::Arc, time::Duration};
+    use std::{num::NonZeroUsize, time::Duration};
 
     use error_stack::{AttachmentKind, Context, FrameKind, Report};
     use meticulous::ResultExt as _;
@@ -1465,7 +1465,7 @@ mod tests {
     };
     use nervix_execution::Executor;
     use nervix_models::{ClientConfigEntry, ConnectorKind, ExternalErrorCode};
-    use nervix_primitives::sync::oneshot;
+    use nervix_primitives::sync::{StdArc, oneshot};
     use rdkafka::{
         config::ClientConfig,
         error::{KafkaError, RDKafkaErrorCode},
@@ -1891,7 +1891,7 @@ mod tests {
         config.set("queue.buffering.max.kbytes", "0");
         let (closes_with_the_producer, _destroyed) = oneshot::channel();
         let Err(failure) = KafkaTopicEmitter::create_producer(
-            Arc::new(config),
+            StdArc::new(config),
             Executor::default(),
             closes_with_the_producer,
         )
