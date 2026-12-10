@@ -44,10 +44,10 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        ARROW_BUFFER_ALIGNMENT, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
-        RowsLayout, RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
+        REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY, RowsLayout,
+        RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
     },
-    std_collection_memory::{grown_vector_peak, hash_set_bytes, shared_allocation_bytes},
+    std_collection_memory::{hash_set_bytes, shared_allocation_bytes},
 };
 
 /// The bytes rkyv's serializer arena heads each of its blocks with: the pointer to the next block
@@ -417,13 +417,7 @@ pub(super) fn column_encoding(
         .checked_add(layout.gather_working().ok_or_else(too_large)?)
         .ok_or_else(too_large)?;
     let encoded = section_bound(layout, framing)?;
-    let written = usize::try_from(encoded).map_err(|_| too_large())?;
-    let writer = grown_vector_peak(written).ok_or_else(too_large)?;
-    Ok(SectionEncoding {
-        projection,
-        writer: writer.arch_into(),
-        encoded,
-    })
+    SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)
 }
 
 /// The column section a group of `layout`'s rows encodes to, at most, for a schema whose empty
@@ -433,11 +427,8 @@ fn section_bound(
     framing: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
     let too_large = || Report::new(MaterializedSnapshotError::Admission);
-    framing
-        .checked_add(ARROW_BUFFER_ALIGNMENT)
-        .ok_or_else(too_large)?
-        .checked_add(layout.body_bytes().ok_or_else(too_large)?)
-        .ok_or_else(too_large)
+    let body = layout.body_bytes().ok_or_else(too_large)?;
+    SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)
 }
 
 /// The shape of a sealed container that a reader admits memory for before it holds any of the
@@ -1107,23 +1098,15 @@ impl ResidentEncodingPlan {
         let layout = RowsLayout::bound(schema, rows, bytes)
             .change_context(MaterializedSnapshotError::Admission)?;
         let framing = empty_section_length(schema)?;
-        let encoded = framing
-            .checked_add(ARROW_BUFFER_ALIGNMENT)
-            .ok_or_else(too_large)?
-            .checked_add(layout.body)
+        let encoded = SectionEncoding::encoded_bound(layout.body, framing)
             .ok_or_else(too_large)?
             .min(section_limit);
-        let written = usize::try_from(encoded).map_err(|_| too_large())?;
-        let columns = SectionEncoding {
-            projection: layout
-                .projected
-                .checked_add(layout.gather)
-                .ok_or_else(too_large)?,
-            writer: grown_vector_peak(written)
-                .ok_or_else(too_large)?
-                .arch_into(),
-            encoded,
-        };
+        let projection = layout
+            .projected
+            .checked_add(layout.gather)
+            .ok_or_else(too_large)?;
+        let columns =
+            SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)?;
         let steps = GroupSteps::of(0, &identities, &columns, section_limit)?;
         GroupSteps::with_container(steps.peak, steps.kept, steps.framed)
     }
