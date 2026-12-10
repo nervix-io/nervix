@@ -396,6 +396,13 @@ operator's interrupt, a `CancelRequest`, stops it at once and frees its session,
 reported as cancelled with no effect. [Client Session
 Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
 
+During a repartition, `DESCRIBE PARAMETRIZER` uses the same streaming and cancellation rules.
+It shows the parametrizer's description first, then each owner's unit lines as that owner answers.
+An answer that exceeds the session's record limits arrives in consecutive pieces. The complete
+totals follow the owner updates. The final reply includes every unit in entity and partition
+order. See [Changing the partition count](./relay.md#changing-the-partition-count) for the progress
+counts and refusals.
+
 ## Concurrency
 
 No recurring path gains a lock, a shared map or a wakeup for inspection. A reorderer's route and a

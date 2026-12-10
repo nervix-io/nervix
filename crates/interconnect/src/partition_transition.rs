@@ -21,7 +21,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, DomainName, NodeRef, ParametrizerName, PartitionEpochNumber,
-    RemoteRuntimeRecordMetadata, Timestamp, Unit,
+    RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -117,28 +117,6 @@ pub struct UnitPartitionHoldings {
     pub entity: NodeRef,
     pub unit: Unit,
     pub counts: UnitPartitionCounts,
-}
-
-/// How far one unit has come with its part of a partition transition, by counts of keys.
-#[derive(Debug, Clone, Copy, Default, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct UnitPartitionCounts {
-    /// Keys the unit holds that the current count places in another unit, a released key
-    /// included until its claimant asks the unit to forget it.
-    pub held: u64,
-    /// Keys whose claim from another unit the unit has in flight.
-    pub claiming: u64,
-    /// Keys whose input waits in the unit for the key to be found or claimed.
-    pub waiting: u64,
-    /// Keys the unit claimed from another unit in this epoch.
-    pub claimed: u64,
-}
-
-impl UnitPartitionCounts {
-    /// The keys the unit's part of the transition still has to move: those it holds outside
-    /// their partition and those it is claiming.
-    pub fn pending(&self) -> Option<u64> {
-        self.held.checked_add(self.claiming)
-    }
 }
 
 /// What one unit's owner is asked about a branch's partition transition.

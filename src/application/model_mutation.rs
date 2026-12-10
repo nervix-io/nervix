@@ -2498,7 +2498,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_branch(domain, describe).await
+                self.describe_branch(domain, describe, output).await
             }
             Statement::DescribeReingestor(describe) => {
                 let domain = domain

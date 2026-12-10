@@ -23,7 +23,7 @@ use nervix_models::{ClusterNodeName, DomainNodeRef, Unit};
 
 use super::ObservationError;
 use crate::application::{
-    command_result::{CommandRecord, CommandRecordOutput},
+    command_result::{CommandRecordOutput, DescribeRecordWriter},
     describe_output::append_metrics_lines,
 };
 
@@ -84,7 +84,7 @@ impl StreamedDescribe<'_> {
         output: &mut CommandRecordOutput<'_>,
     ) -> error_stack::Result<String, ObservationError> {
         let unit_count = u64::try_from(self.unit_count).assured("a bounded unit count fits u64");
-        let mut writer = RecordWriter { output, open: true };
+        let mut writer = DescribeRecordWriter::new(output);
         writer
             .write(DescribeRecord::Started {
                 entity: self.entity,
@@ -127,27 +127,6 @@ impl StreamedDescribe<'_> {
         }
         lines.extend(metrics);
         Ok(append_metrics_lines(self.head, lines))
-    }
-}
-
-/// Writes records while the session takes them. Once the session refuses one, because it ended,
-/// the description writes no more and still completes, so its final reply stays whole.
-struct RecordWriter<'o, 'a> {
-    output: &'o mut CommandRecordOutput<'a>,
-    open: bool,
-}
-
-impl RecordWriter<'_, '_> {
-    async fn write(&mut self, record: DescribeRecord) {
-        if !self.open {
-            return;
-        }
-        if (self.output)(CommandRecord::Describe(record), None)
-            .await
-            .is_err()
-        {
-            self.open = false;
-        }
     }
 }
 
