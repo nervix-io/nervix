@@ -580,9 +580,10 @@ current connection, retry and deadline limits.
 - Choose Redis Pub/Sub only where losing and repeating messages is acceptable. Redis keeps nothing
   for a subscription that is closed: a disconnect, an ownership handoff, a graceful shutdown and
   intake that falls behind Redis's Pub/Sub output-buffer limit each lose what is published
-  meanwhile, and an emitter retries a `PUBLISH` answered later than the driver's 500 ms, which a
-  subscriber can then receive twice. The Redis sections of `Ingestors` and `Emitters` state each
-  window.
+  meanwhile, and an emitter retries a `PUBLISH` answered later than its client's `timeout_ms`, 500
+  ms unless the client sets it, which a subscriber can then receive twice. Raise `timeout_ms` on a
+  client whose server can be slow to answer. The Redis sections of `Ingestors` and `Emitters` state
+  each window.
 - An `SQS QUEUE` ingestor uses `MODE ACK SEQUENTIAL`, or `MODE ACK PARALLEL MAX <n> BATCH TIMEOUT
   ...` with `n` at most 10, with `ON QUIESCE SUSPEND`; a rejected batch returns on its
   `RETRY POLICY`, and a queue visibility timeout shorter than `ACK TIMEOUT` can hand a message still

@@ -973,7 +973,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`.
+  omitted one `(default)`. A `REDIS` client's `timeout_ms`, read only by its emitters, bounds
+  Redis's answer to each `PING` and `PUBLISH` of the command pool, 500 ms when omitted; raise it for
+  a server that can be slow to answer, and see `Emitters` → `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the
