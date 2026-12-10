@@ -27,7 +27,7 @@ use crate::{
     EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
     EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
     EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding, StoreEncoding,
-    StoreEncodings, StorePrecision, StoreScalar,
+    StoreEncodings, StoreScalar,
 };
 
 configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
@@ -76,36 +76,28 @@ pub fn validate_clickhouse_client_config(
     CLIENT_CONFIG.validate_rendered(entries)
 }
 
-/// How a `CLICKHOUSE TABLE` insert writes each mapped value in its `JSONEachRow` line, at the top
-/// level and inside a JSON array alike. The format carries no NaN or infinity, so such a float is
-/// refused, and no ClickHouse column holds a `DURATION` losslessly.
+/// The native types of values in a `CLICKHOUSE TABLE` insert, including array elements.
+/// The emitter checks each value against the destination column's declared type and precision.
 pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
     use StoreEncoding as E;
     use StoreScalar as S;
-    const INTEGER: StoreEncoding = E::exact("JSON integer number, including the full U64 range");
     const VALUES: [ScalarEncoding; StoreScalar::COUNT] = [
-        ScalarEncoding::new(S::Bool, E::exact("JSON boolean")),
-        ScalarEncoding::new(S::U8, INTEGER),
-        ScalarEncoding::new(S::I8, INTEGER),
-        ScalarEncoding::new(S::U16, INTEGER),
-        ScalarEncoding::new(S::I16, INTEGER),
-        ScalarEncoding::new(S::U32, INTEGER),
-        ScalarEncoding::new(S::I32, INTEGER),
-        ScalarEncoding::new(S::U64, INTEGER),
-        ScalarEncoding::new(S::I64, INTEGER),
-        ScalarEncoding::new(
-            S::F32,
-            E::narrowed("JSON number, widened to F64 first", StorePrecision::Finite),
-        ),
-        ScalarEncoding::new(S::F64, E::narrowed("JSON number", StorePrecision::Finite)),
-        ScalarEncoding::new(S::String, E::exact("escaped JSON string")),
-        ScalarEncoding::new(S::Bytes, E::exact("raw octets in a JSON string")),
+        ScalarEncoding::new(S::Bool, E::exact("Bool")),
+        ScalarEncoding::new(S::U8, E::exact("UInt8")),
+        ScalarEncoding::new(S::I8, E::exact("Int8")),
+        ScalarEncoding::new(S::U16, E::exact("UInt16")),
+        ScalarEncoding::new(S::I16, E::exact("Int16")),
+        ScalarEncoding::new(S::U32, E::exact("UInt32")),
+        ScalarEncoding::new(S::I32, E::exact("Int32")),
+        ScalarEncoding::new(S::U64, E::exact("UInt64")),
+        ScalarEncoding::new(S::I64, E::exact("Int64")),
+        ScalarEncoding::new(S::F32, E::exact("Float32, including NaN and infinities")),
+        ScalarEncoding::new(S::F64, E::exact("Float64, including NaN and infinities")),
+        ScalarEncoding::new(S::String, E::exact("UTF-8 bytes in String")),
+        ScalarEncoding::new(S::Bytes, E::exact("raw octets in String")),
         ScalarEncoding::new(
             S::Datetime,
-            E::exact(
-                "RFC 3339 JSON string with every nanosecond digit; the column keeps its own \
-                 precision",
-            ),
+            E::exact("DateTime64, checked against the destination column's precision"),
         ),
         ScalarEncoding::new(
             S::Duration,
@@ -114,7 +106,7 @@ pub const CLICKHOUSE_STORE_ENCODINGS: StoreEncodings = {
             },
         ),
     ];
-    StoreEncodings::new(VALUES, "JSON array", VALUES)
+    StoreEncodings::new(VALUES, "ClickHouse Array", VALUES)
 };
 
 pub type ClickHouseValueMapping = EmitterValueMapping;
@@ -251,6 +243,8 @@ pub const CLICKHOUSE_EXCEPTION_NAMES: crate::ExternalCodeDeclaration =
                 "(NO_SUCH_COLUMN_IN_TABLE)",
                 crate::ConnectorOutcome::Misconfiguration,
             ),
+            exception("(INCORRECT_DATA)", crate::ConnectorOutcome::Transient),
+            exception("(TYPE_MISMATCH)", crate::ConnectorOutcome::Transient),
         ],
     };
 
@@ -276,8 +270,8 @@ const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "the table's verification, an EXISTS TABLE query: connection, TLS and the \
-                   response",
+            wait: "the table's column description, a DESCRIBE TABLE query: connection, TLS and \
+                   the response",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Required,
@@ -296,7 +290,7 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
         headers: None,
         reference: EmitterReferenceKind::Client(ConnectorKind::ClickHouse),
         body: EmitterBodyForm::Values,
-        payload: super::EmitterPayloadFormat::JsonEachRow,
+        payload: super::EmitterPayloadFormat::ClickHouseRowBinary,
         batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: ClickHouseTablePublishingMode::KINDS,

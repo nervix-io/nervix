@@ -291,17 +291,57 @@ Feature: ClickHouse answers and table verification
       | 1            |
       | 3            |
 
-  # A value ClickHouse cannot parse as its column's type refuses that row alone: it reaches the
-  # error arms with the exception as its external code, and the rest of its write is stored.
-  Scenario Outline: A row ClickHouse cannot parse reaches the error arms and the rest of its write is stored
+  Scenario Outline: ClickHouse numeric columns require an explicit conversion from text
     Given a <cluster_size> node nervix cluster is started
-    And ClickHouse table "parsed_{{test_id}}" exists
-    And the leader node is configured with these Plexus commands
+    And ClickHouse table "numeric_text_{{test_id}}" exists
+    And the leader node is configured with these Plexus statements
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (code STRING, action STRING);
+      CREATE SCHEMA rejected_event (code STRING, detail STRING);
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE CLICKHOUSE CLIENT db CONFIG {
+        'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
+      };
+      CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'numeric_text_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
+        VALUES { "clickhouse_user_id" = input.code, "clickhouse_action" = input.action }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON VALIDATION ERROR SEND TO rejected_events SET code = input.code, detail = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
+      START;
+      """
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "code STRING, action STRING"
+    And producer "events" submits batch "text" with rows
+      | code | action |
+      | 41   | text   |
+    Then batch "text" completes
+    And the ClickHouse table contains exactly the records ""
+    And within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "code":"41" | clickhouse_user_id | requires an explicit conversion
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A row refused by a ClickHouse constraint reaches the error arms and the other rows are stored
+    Given a <cluster_size> node nervix cluster is started
+    And ClickHouse table "checked_{{test_id}}" exists with columns "clickhouse_user_id UInt32, clickhouse_now String, clickhouse_action String, CONSTRAINT allowed_id CHECK clickhouse_user_id != 42"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (code I64, action STRING);
       CREATE SCHEMA rejected_event (
-        code STRING, error_code STRING, error_operation STRING, external_code STRING OPTIONAL
+        code I64, error_code STRING, error_operation STRING, external_code STRING OPTIONAL
       );
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
@@ -313,7 +353,7 @@ Feature: ClickHouse answers and table verification
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
-      CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'parsed_{{test_id}}'
+      CREATE CLICKHOUSE TABLE EMITTER checked FROM events TO db TABLE 'checked_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.code, "clickhouse_now" = NOW() AS STRING, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
@@ -328,15 +368,15 @@ Feature: ClickHouse answers and table verification
       START;
       """
     And client "publisher" is connected to the leader node
-    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "code STRING, action STRING"
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "code I64, action STRING"
     And producer "events" submits batch "mixed" with rows
       | code | action |
       | 41   | first  |
-      | abc  | broken |
+      | 42   | broken |
       | 43   | third  |
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "code":"abc" | "error_code":"refused" | "error_operation":"publish" | "external_code":"CANNOT_PARSE_INPUT_ASSERTION_FAILED"
+      "code":42 | "error_code":"refused" | "error_operation":"publish" | "external_code":"VIOLATED_CONSTRAINT"
       """
     And batch "mixed" completes
     And the ClickHouse table eventually contains a row
