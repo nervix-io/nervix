@@ -75,7 +75,8 @@ Feature: Kafka ingestion
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR {
         'session.timeout.ms' = '6000',
         'heartbeat.interval.ms' = '500'
       };
