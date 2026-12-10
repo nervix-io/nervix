@@ -1,4 +1,4 @@
-//! The persisted lifecycle checkpoint for concrete processor branches.
+//! The persisted lifecycle checkpoint for processor branches.
 //!
 //! Layer: data plane.
 //! - **Owns.** Encoding and validating branch keys, last activity, and incarnations in the

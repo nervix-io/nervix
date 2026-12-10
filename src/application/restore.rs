@@ -809,9 +809,9 @@ fn restore_state_warnings(
 /// `unit`: none when it installs no state archived there.
 fn restored_state_schema(node: Option<PlacedNode<'_>>, unit: Unit) -> Option<SchemaFingerprint> {
     let PlacedNode { node, placement } = node?;
-    // A branch's partitions place an archived key's state in the unit the restored count gives the
-    // key, whichever unit archived it, so such state is restored even from a unit the restored
-    // schedule no longer holds.
+    // A parametrizer's partitions place an archived key's state in the unit the restored count
+    // gives the key, whichever unit archived it, so such state is restored even from a unit the
+    // restored schedule no longer holds.
     if placement.unit(unit).is_some() || node.partition_parametrizer().is_some() {
         return Some(node.schema_fingerprint);
     }
@@ -988,7 +988,7 @@ mod backup_state_warning_tests {
         };
 
         let parametrizer =
-            ParametrizerName::parse("by_tenant").assured("the test branch name is valid");
+            ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid");
         let relay = CreateRelay {
             labels: Default::default(),
             name: RelayName::parse("events").assured("the test relay name is valid"),
@@ -1017,7 +1017,7 @@ mod backup_state_warning_tests {
     }
 
     #[test]
-    fn state_a_branch_s_partitions_divide_is_restored_from_any_archived_unit() {
+    fn state_a_parametrizer_s_partitions_divide_is_restored_from_any_archived_unit() {
         let partitioned = relay(Some(4));
         // The restored schedule places no unit 6 of four partitions: the archived state of a key a
         // shrink had not moved yet still lies there, and the restore places it in the key's unit.

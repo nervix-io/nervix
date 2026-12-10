@@ -64,7 +64,7 @@ Options:
                          ${fault}). backup-fault requires one of owner-crash, leader-crash,
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
-  --state-partitions N   Stateful fixture branch partitions: 1 or 4 (default: 1).
+  --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
@@ -1187,9 +1187,16 @@ helper_request() {
     compose exec -T --interactive=false "${service}" timeout -k 5s "${limit}s" "$@" </dev/null
 }
 
+# Runs COMMAND_TEXT through the packaged CLI in the administration helper, in DOMAIN when one is
+# named, and prints what the CLI printed. Docker carries the CLI's stdout and stderr as two streams
+# and keeps no order between them, so a caller that reads the answer names a STDERR file: only the
+# CLI's stdout, which holds the answer, is then printed, and its stderr is kept in that file.
+# Without one, both streams are printed as they arrived. Fails with the CLI's status, or with 1 when
+# the CLI succeeded but either stream reports an error.
 run_cli() {
     local domain="$1"
     local command_text="$2"
+    local stderr_file="${3:-}"
     local cli_output
     cli_output="$(mktemp "${artifact_dir}/.cli.XXXXXX")"
     local cli_status=0
@@ -1197,16 +1204,19 @@ run_cli() {
     if [[ -n "${domain}" ]]; then
         domain_args=(--domain "${domain}")
     fi
-    helper_request admin \
-        nervix-cli \
-        --server "http://${cli_host}:47391" \
-        "${domain_args[@]}" \
-        --password "${CHAOS_PASSWORD}" \
-        --command "${command_text}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    local client=(nervix-cli --server "http://${cli_host}:47391" "${domain_args[@]}"
+        --password "${CHAOS_PASSWORD}" --command "${command_text}")
+    local transcripts=("${cli_output}")
+    if [[ -n "${stderr_file}" ]]; then
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>"${stderr_file}" || cli_status=$?
+        transcripts+=("${stderr_file}")
+    else
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    fi
     cat "${cli_output}"
     if [[ "${cli_status}" -eq 0 ]] \
-        && ! grep -Fq 'Error:' "${cli_output}" \
-        && ! grep -Eq '^error:' "${cli_output}"; then
+        && ! grep -Fq 'Error:' "${transcripts[@]}" \
+        && ! grep -Eq '^error:' "${transcripts[@]}"; then
         rm -f "${cli_output}"
         return 0
     fi
@@ -1217,17 +1227,21 @@ run_cli() {
     return "${cli_status}"
 }
 
+# Runs COMMAND_TEXT outside any domain, as run_cli does, keeping the CLI's stderr in the optional
+# STDERR file.
 cli_command() {
     local command_text="$1"
-    run_cli "" "${command_text}"
+    run_cli "" "${command_text}" "${2:-}"
 }
 
 # shellcheck source=cluster-parameters.sh
 source "${script_dir}/cluster-parameters.sh"
 
+# Runs COMMAND_TEXT in the baseline domain, as run_cli does, keeping the CLI's stderr in the
+# optional STDERR file.
 domain_cli_command() {
     local command_text="$1"
-    run_cli chaos_baseline "${command_text}"
+    run_cli chaos_baseline "${command_text}" "${2:-}"
 }
 
 broker_admin() {

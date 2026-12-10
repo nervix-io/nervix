@@ -243,8 +243,8 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
 
     fn assignment(count: u16) -> ScheduledDomain {
         let domain = DomainName::parse("orders").assured("valid fixture domain");
-        let branch =
-            nervix_models::ParametrizerName::parse("by_tenant").assured("valid fixture branch");
+        let parametrizer = nervix_models::ParametrizerName::parse("by_tenant")
+            .assured("valid fixture parametrizer");
         let source = nervix_models::IngestorName::parse("input").assured("valid fixture ingestor");
         let mut values =
             nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary);
@@ -287,12 +287,12 @@ fn shuttle_partition_observation_and_instance_assignment_publish_one_epoch() {
                 epoch: u64::from(count.get()),
             },
         );
-        schedule
-            .partition_topology
-            .parametrizers
-            .insert(branch.clone(), InheritedPartitionLayout::Identity(count));
+        schedule.partition_topology.parametrizers.insert(
+            parametrizer.clone(),
+            InheritedPartitionLayout::Identity(count),
+        );
         schedule.partition_epochs.insert(
-            branch,
+            parametrizer,
             nervix_models::ParametrizerPartitionEpoch {
                 number: PartitionEpochNumber::new(
                     NonZeroU64::new(u64::from(count.get())).assured("positive fixture epoch"),

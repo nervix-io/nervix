@@ -15,12 +15,14 @@ fn relay_name(name: &str) -> RelayName {
 }
 
 fn parametrizer_name(name: &str) -> ParametrizerName {
-    ParametrizerName::parse(name).assured("the test names a valid branch")
+    ParametrizerName::parse(name).assured("the test names a valid parametrizer")
 }
 
-fn relay(name: &str, schema: &str, branch: Option<&str>, materialized: bool) -> CreateRelay {
-    let parametrization = match branch {
-        Some(branch) => RelayParametrization::parametrized_by(parametrizer_name(branch)),
+fn relay(name: &str, schema: &str, parametrizer: Option<&str>, materialized: bool) -> CreateRelay {
+    let parametrization = match parametrizer {
+        Some(parametrizer) => {
+            RelayParametrization::parametrized_by(parametrizer_name(parametrizer))
+        }
         None => RelayParametrization::unparametrized(),
     };
     let materialized_state = if materialized {
@@ -129,14 +131,14 @@ fn processor_questions_compare_a_candidate_with_the_first_input() {
         "a further input keeps the first input's schema and exact parametrization"
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::ProcessorBranch {
+        relays.admitted(&RelayQuestion::ProcessorParametrization {
             source: relay_name("first"),
         }),
         ["first", "labels", "same", "state"],
         "an output or error relay keeps only the source's parametrization"
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::ProcessorBranch {
+        relays.admitted(&RelayQuestion::ProcessorParametrization {
             source: relay_name("parametrized_state"),
         }),
         ["parametrized", "parametrized_state"]
@@ -206,19 +208,21 @@ fn emitter_questions_compare_a_candidate_with_the_schema_or_the_shared_parametri
 fn branch_questions_compare_a_candidate_with_the_branch_alone() {
     let relays = Relays::new();
     assert_eq!(
-        relays.admitted(&RelayQuestion::OnBranch(None)),
+        relays.admitted(&RelayQuestion::OnParametrization(None)),
         ["first", "labels", "same", "state"]
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::OnBranch(Some(parametrizer_name("by_id")))),
+        relays.admitted(&RelayQuestion::OnParametrization(Some(parametrizer_name(
+            "by_id"
+        )))),
         ["parametrized", "parametrized_state"]
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::MaterializedOnBranch(None)),
+        relays.admitted(&RelayQuestion::MaterializedOnParametrization(None)),
         ["state"]
     );
     assert_eq!(
-        relays.admitted(&RelayQuestion::MaterializedOnBranch(Some(
+        relays.admitted(&RelayQuestion::MaterializedOnParametrization(Some(
             parametrizer_name("by_id")
         ))),
         ["parametrized_state"]
@@ -226,22 +230,24 @@ fn branch_questions_compare_a_candidate_with_the_branch_alone() {
 }
 
 #[test]
-fn a_generator_state_admits_what_its_form_offers_on_some_branch() {
+fn a_generator_state_admits_what_its_form_offers_on_some_parametrization() {
     let relays = Relays::new();
-    let mut on_some_branch = relays.admitted(&RelayQuestion::MaterializedOnBranch(None));
-    let on_by_id = relays.admitted(&RelayQuestion::MaterializedOnBranch(Some(
+    let mut on_some_parametrization =
+        relays.admitted(&RelayQuestion::MaterializedOnParametrization(None));
+    let on_by_id = relays.admitted(&RelayQuestion::MaterializedOnParametrization(Some(
         parametrizer_name("by_id"),
     )));
-    on_some_branch.extend(on_by_id);
-    on_some_branch.sort_unstable();
+    on_some_parametrization.extend(on_by_id);
+    on_some_parametrization.sort_unstable();
     assert_eq!(
         relays.admitted(&RelayQuestion::GeneratorState),
         ["parametrized_state", "state"]
     );
     assert_eq!(
         relays.admitted(&RelayQuestion::GeneratorState),
-        on_some_branch,
-        "the generator's branch follows its relay, so any branch its form could choose counts"
+        on_some_parametrization,
+        "the generator's parametrization follows its relay, so any parametrization its form could \
+         choose counts"
     );
 }
 
@@ -252,7 +258,7 @@ fn a_question_naming_a_relay_that_is_not_configured_has_no_rule() {
         RelayQuestion::ProcessorInput {
             first: relay_name("missing"),
         },
-        RelayQuestion::ProcessorBranch {
+        RelayQuestion::ProcessorParametrization {
             source: relay_name("missing"),
         },
         RelayQuestion::ProcessorState {
@@ -292,7 +298,7 @@ fn a_rule_names_the_configured_relays_of_its_question_in_order() {
         ["same", "first"]
     );
     assert_eq!(
-        named(&RelayQuestion::ProcessorBranch {
+        named(&RelayQuestion::ProcessorParametrization {
             source: relay_name("first"),
         }),
         ["first"]
@@ -315,6 +321,6 @@ fn a_rule_names_the_configured_relays_of_its_question_in_order() {
         }),
         ["same"]
     );
-    assert!(named(&RelayQuestion::OnBranch(None)).is_empty());
+    assert!(named(&RelayQuestion::OnParametrization(None)).is_empty());
     assert!(named(&RelayQuestion::GeneratorState).is_empty());
 }

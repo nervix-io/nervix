@@ -76,8 +76,8 @@ impl CreateSignals {
     }
 
     /// The question for the first input relay: any relay for a reingestor, and relays with exactly
-    /// the node-wide branch for the families that declare one. A correlator asks it for the first
-    /// relay of each side.
+    /// the node-wide parametrizer for the families that declare one. A correlator asks it for the
+    /// first relay of each side.
     fn processor_first_input_question(
         self,
         draft: &ProcessorDraft,
@@ -129,12 +129,12 @@ impl CreateSignals {
                 "Select a domain before choosing an input relay",
             ),
             NodeParametrizationDraft::Parametrized(_) => {
-                let Some(branch) = draft.parametrization.current_parametrizer() else {
+                let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
                     return Err(prerequisites.unnamed);
                 };
                 self.processor_model_question(
                     ChoiceTarget::IngestParametrizedRelay,
-                    NodeRef::new(ModelKind::Parametrizer, branch),
+                    NodeRef::new(ModelKind::Parametrizer, parametrizer),
                     "Select a domain before choosing an input relay",
                     20,
                 )
@@ -319,7 +319,7 @@ impl CreateSignals {
                         "Choose the materialized relay before its output relay",
                     )?;
                     return self.processor_relay_question(
-                        ChoiceTarget::ProcessorInputBranchRelay,
+                        ChoiceTarget::ProcessorInputParametrizationRelay,
                         source,
                         "Select a domain before choosing an output relay",
                         20,
@@ -334,12 +334,13 @@ impl CreateSignals {
                         "Select a domain before choosing an output relay",
                     ),
                     RouteParametrizationDraft::Parametrized { .. } => {
-                        let Some(branch) = route.parametrization.current_parametrizer() else {
+                        let Some(parametrizer) = route.parametrization.current_parametrizer()
+                        else {
                             return Err("Choose the route’s parametrizer before its output relay");
                         };
                         self.processor_model_question(
                             ChoiceTarget::IngestParametrizedRelay,
-                            NodeRef::new(ModelKind::Parametrizer, branch),
+                            NodeRef::new(ModelKind::Parametrizer, parametrizer),
                             "Select a domain before choosing an output relay",
                             20,
                         )
@@ -377,7 +378,7 @@ impl CreateSignals {
                 )
             }
             ChoiceControl::ProcessorBranchField => {
-                let Some(branch) = draft
+                let Some(parametrizer) = draft
                     .active_route()
                     .and_then(|route| route.parametrization.current_parametrizer())
                 else {
@@ -385,7 +386,7 @@ impl CreateSignals {
                 };
                 self.processor_model_question(
                     ChoiceTarget::BranchField,
-                    NodeRef::new(ModelKind::Parametrizer, branch),
+                    NodeRef::new(ModelKind::Parametrizer, parametrizer),
                     "Select a domain before choosing a branch field",
                     100,
                 )
@@ -396,7 +397,7 @@ impl CreateSignals {
                     "Choose the materialized relay before the error relay",
                 )?;
                 self.processor_relay_question(
-                    ChoiceTarget::ProcessorInputBranchRelay,
+                    ChoiceTarget::ProcessorInputParametrizationRelay,
                     source,
                     "Select a domain before choosing an error relay",
                     20,
@@ -440,14 +441,14 @@ impl CreateSignals {
                     "Select a domain before choosing a materialized relay",
                 ),
                 NodeParametrizationDraft::Parametrized(_) => {
-                    let Some(branch) = draft.parametrization.current_parametrizer() else {
+                    let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
                         return Err(
                             "Choose the generator’s parametrizer before its materialized relay",
                         );
                     };
                     self.processor_model_question(
                         ChoiceTarget::GeneratorMaterializedRelay,
-                        NodeRef::new(ModelKind::Parametrizer, branch),
+                        NodeRef::new(ModelKind::Parametrizer, parametrizer),
                         "Select a domain before choosing a materialized relay",
                         20,
                     )
@@ -518,7 +519,7 @@ impl CreateSignals {
                 )
             }
             ChoiceControl::ProcessorBranchKeyField => {
-                let Some(branch) = draft.parametrization.current_parametrizer() else {
+                let Some(parametrizer) = draft.parametrization.current_parametrizer() else {
                     return Err("Choose the parametrizer before its key fields");
                 };
                 if !draft.has_output_assignment() {
@@ -526,7 +527,7 @@ impl CreateSignals {
                 }
                 self.processor_model_question(
                     ChoiceTarget::BranchField,
-                    NodeRef::new(ModelKind::Parametrizer, branch),
+                    NodeRef::new(ModelKind::Parametrizer, parametrizer),
                     "Select a domain before choosing a branch field",
                     100,
                 )

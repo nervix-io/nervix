@@ -81,7 +81,7 @@ mod tests {
     #[test]
     fn parses_and_completes_show_create_parametrizer() {
         let parsed = parse_show_create("SHOW CREATE PARAMETRIZER by_tenant;")
-            .expect("a named branch has a SHOW CREATE form");
+            .expect("a named parametrizer has a SHOW CREATE form");
         assert_eq!(parsed.kind, ModelKind::Parametrizer);
         assert_eq!(parsed.name.as_str(), "by_tenant");
         assert!(parse_show_create("SHOW CREATE PARAMETRIZER;").is_err());

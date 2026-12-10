@@ -20,10 +20,10 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::registry::test_fixtures::{
-    assert_example_graph_validates, branch_for_relay, branch_schema, client_model, codec, emitter,
-    full_graph_batch, ingestor, ingestor_with_params, named, processor, relay,
-    relay_parametrized_by_relay_branch, relay_parametrized_like, sample_transport_model, schema,
-    temp_db_path, wire_schema, with_inherit_all,
+    assert_example_graph_validates, branch_schema, client_model, codec, emitter, full_graph_batch,
+    ingestor, ingestor_with_params, named, parametrizer_for_relay, processor, relay,
+    relay_parametrized_by_relay_parametrizer, relay_parametrized_like, sample_transport_model,
+    schema, temp_db_path, wire_schema, with_inherit_all,
 };
 
 #[test]
@@ -955,10 +955,10 @@ fn apply_batch_is_order_independent() {
         codec("event_codec", "event_schema"),
         client_model("broker_out"),
         relay_parametrized_like("p99", "event_schema", "notifications"),
-        relay_parametrized_by_relay_branch("notifications", "event_schema"),
+        relay_parametrized_by_relay_parametrizer("notifications", "event_schema"),
         emitter("emit", "p99", "event_codec", "broker_out"),
         branch_schema("value_branch", &["value"]),
-        branch_for_relay("notifications", "value_branch"),
+        parametrizer_for_relay("notifications", "value_branch"),
         ingestor_with_params(
             "ing",
             "notifications",
@@ -1186,9 +1186,9 @@ fn deduplicator_dependencies_participate_in_candidate_graph_validation() {
                 wire_schema("event_wire"),
                 codec("event_codec", "my_schema"),
                 client_model("broker_in"),
-                relay_parametrized_by_relay_branch("input", "my_schema"),
+                relay_parametrized_by_relay_parametrizer("input", "my_schema"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("input", "value_branch"),
+                parametrizer_for_relay("input", "value_branch"),
                 ingestor_with_params("ing", "input", "event_codec", "broker_in", &["value"]),
                 processor("p99_proc", "input", "missing_output"),
             ],
@@ -1328,10 +1328,10 @@ fn drop_batch_rejects_delete_of_deduplicator_output_stream() {
                 wire_schema("event_wire"),
                 codec("event_codec", "event_schema"),
                 client_model("broker_in"),
-                relay_parametrized_by_relay_branch("input", "event_schema"),
+                relay_parametrized_by_relay_parametrizer("input", "event_schema"),
                 relay_parametrized_like("output", "event_schema", "input"),
                 branch_schema("value_branch", &["value"]),
-                branch_for_relay("input", "value_branch"),
+                parametrizer_for_relay("input", "value_branch"),
                 ingestor_with_params("ing", "input", "event_codec", "broker_in", &["value"]),
                 processor("p99_proc", "input", "output"),
             ],
@@ -1367,7 +1367,7 @@ fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_not
             vec![
                 schema("event_schema"),
                 branch_schema("tenant_key", &["tenant"]),
-                crate::registry::test_fixtures::branch("by_tenant", "tenant_key"),
+                crate::registry::test_fixtures::parametrizer("by_tenant", "tenant_key"),
                 crate::registry::test_fixtures::relay_parametrized_by(
                     "events",
                     "event_schema",
@@ -1383,7 +1383,7 @@ fn a_drop_of_a_parametrizer_a_relay_still_names_is_refused_and_succeeds_once_not
 
     let refused = registry
         .drop_batch(&domain, vec![drop_parametrizer.clone()])
-        .expect_err("a relay still branches by the parametrizer");
+        .expect_err("a relay is still parametrized by the parametrizer");
     assert!(matches!(
         refused.current_context(),
         RegistryError::DeleteInUse { .. }

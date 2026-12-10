@@ -60,10 +60,11 @@ The shared [inspection block](connector-contract.md#shared-entity-presentation) 
 envelope, batching, output flush policies, general error policy and every route's numbered error
 arms. `SHOW INGESTORS` prints the pair alone, such as `from=KAFKA TOPIC`.
 
-A connector that verifies a provisioned input checks it before reading. If the input is missing,
-`DESCRIBE INGESTOR` names it and shows a misconfiguration. See
-[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
-for the checks and their permissions.
+Before reading, a connector checks an input that must already exist where the external service
+offers a read-only lookup. A confirmed missing input appears by kind and name under
+`misconfigured:` in `DESCRIBE INGESTOR`. The per-entity
+[verification table](connector-contract.md#verification-of-provisioned-entities) lists the checks,
+their permissions and when a service can provision the input as part of its own behavior.
 
 Every ingestor defines:
 
@@ -253,9 +254,10 @@ policy, paces what happens between polls: taking its transport up again, and pol
 misconfiguration. Its shown failure clears once its transport is up again or a poll succeeds, and a
 poll that succeeds returns the wait to its start.
 
-The cadence paces the ingestor's own attempts. Where a driver would connect or ask again by itself,
-Nervix turns that off wherever the driver can be told to; a driver that still does, such as Kafka's
-or ZeroMQ's, keeps the schedule its section below states.
+The cadence paces the ingestor's own attempts. Nervix disables independent driver retries or
+configures them from the same policy where the driver allows it. The per-entity driver limits
+describe any retries the driver still owns. See the
+[shared retry cadence](connector-contract.md#retry-cadence).
 
 ## Rate Limits
 
@@ -737,7 +739,7 @@ and finishes.
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL and
+parametrizes its rows or becomes unparametrized. The parametrizer owns the key schema, TTL and
 maximum branch count.
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
@@ -747,7 +749,7 @@ maximum branch count.
   finalization and route filtering
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
-- the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
+- the parametrizer defines both the branch identity and its key shape; downstream relays and parametrization-preserving processors must reference that same parametrizer
 - decoded rows are appended to matching destination relays inside that group's branch
 - downstream normal processors keep the same group until a `REINGESTOR` or `EMITTER` boundary
 
@@ -912,26 +914,18 @@ Some ingestors receive transport metadata alongside the decoded payload body. Th
 - `read_headers(name)` returns a required `LIST<STRING>` in the order the connector's header model
   keeps the values, or an empty list when the header is absent
 
-The `name` argument can be any expression that returns `STRING`. Both functions are available in top-level `FILTER WHERE` and in per-route `SET` / `WHERE` expressions for these ingestors:
+The `name` argument can be any expression that returns `STRING`. The ingestors in the generated
+table support both functions in top-level `FILTER WHERE` and in per-route `SET` and `WHERE`
+expressions. Each entity's declared [header model](./connector-contract.md#header-models) decides
+name matching, order and repeated values. `DESCRIBE INGESTOR` shows the model on its `headers:` line.
 
-- `HTTP ENDPOINT` and `HTTP REQUEST` expose HTTP headers with UTF-8 values; an `HTTP ENDPOINT`
-  drops a request header value that is not UTF-8 and counts it in
-  `nervix_ingestor_header_values_dropped_total`
-- `WEBSOCKETS ENDPOINT` exposes UTF-8 headers from the opening HTTP upgrade request, dropping and
-  counting a value that is not UTF-8 the same way
-- `WEBSOCKETS CONNECTION` exposes printable ASCII headers from its opening HTTP upgrade response
-- `KAFKA TOPIC` exposes Kafka record headers
-- `MQTT TOPIC` exposes MQTT 5 user properties
-- `NATS SUBJECT` exposes message headers
-- `NATS STREAM` exposes the headers each message was published with
-- `PULSAR TOPIC` exposes message properties
-- `RABBITMQ QUEUE` exposes AMQP message headers, converting typed AMQP values to strings
-- `SQS QUEUE` exposes message attributes as text: a `String` or `Number` attribute's value as SQS
-  carries it, and a `Binary` attribute's bytes read as UTF-8, each invalid sequence replaced by
-  U+FFFD
-
-Each of these ingestors declares a [header model](./connector-contract.md#header-models), which
-`DESCRIBE INGESTOR` shows as its `headers:` line. The model decides what the two functions find:
+`HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` expose UTF-8 request headers, from the opening HTTP
+upgrade in the WebSocket case. They count dropped non-UTF-8 values in
+`nervix_ingestor_header_values_dropped_total`. `HTTP REQUEST` exposes UTF-8 response headers.
+`WEBSOCKETS CONNECTION` exposes printable ASCII headers from its upgrade response.
+`RABBITMQ QUEUE` converts typed AMQP headers to strings. `SQS QUEUE` reads `String` and `Number`
+attributes as the service sends them and decodes `Binary` attributes as UTF-8, replacing invalid
+sequences with U+FFFD.
 
 <!-- connector-matrix:ingest-headers:start -->
 | Ingestor | Header model | What `read_header` and `read_headers` find |
@@ -1701,10 +1695,10 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can construct [inherited branches](partitioning.md). With `OFFSET BY DOMAIN
-INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external partitions and is placed
-with the matching branch partition. Consumer-group readers using a fixed instance count still
-inherit the native partition and route records to its owner.
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+`OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
+partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
+fixed instance count still inherit the native partition and route records to its owner.
 
 <!-- connector-matrix:ingest-kafka-topic:start -->
 ```plexus,ignore
@@ -1999,10 +1993,10 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can construct [inherited branches](partitioning.md). With `INSTANCES PER
-TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's partition
-topics and is placed with the matching branch partition. Readers using a fixed count continue to
-route inherited keys to their branch owners.
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+`INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
+partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
+continue to route inherited keys to their branch owners.
 
 <!-- connector-matrix:ingest-pulsar-topic:start -->
 ```plexus,ignore
@@ -2435,10 +2429,10 @@ The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` a
 For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
 shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
 expired, it shows
-`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance waits the longest delay in its
-retry cadence before each new attempt, starting with the first failure. A failure such as a lost
-connection, an expired deadline or an unclassified reply is transient and uses the ordinary
-schedule. See [retry cadence](#retry-cadence).
+`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance uses its
+[configured retry cadence](#retry-cadence), starting at the initial delay and growing to its
+maximum. A lost connection, an expired deadline or an unclassified reply is a transient failure
+and uses the same cadence.
 
 #### Suspension and reconnects
 
@@ -4591,7 +4585,7 @@ A transport without partitions is not followed even when an operator splits it i
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the branch's
+no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
 `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
@@ -4604,17 +4598,17 @@ require all its units to share an owner. Connector identities retain the global 
 moves; an owner never renumbers its local instances. Broker competition retains the transport's
 own subscription and delivery guarantees.
 
-`INSTANCES PER TRANSPORT PARTITION` creates one instance per Nervix partition of the branch its
-routes construct, and deals the transport's partitions among them: transport partition `k` is read
-by instance `k mod n`. Every constructing route must target the same ordered key-field contract and
-partition count. Branch names and retention settings may differ. At least one route must construct
-a branch; additional unparametrized routes do not define its partition structure. Instance `p` is
-colocated with partition `p` of every constructed relay. A branch with one partition places
-instance `0` with the relay's `Single` unit and deals it every transport partition. Into an
-[inherited branch](partitioning.md), instance `p` reads exactly the transport partitions of branch
-partition `p`, so no record crosses a node. Into a branch that divides its keys by fingerprint
-(`PARTITIONS n`), a transport partition still carries keys of every branch partition, and a record
-travels once to its key's partition.
+`INSTANCES PER TRANSPORT PARTITION` creates one instance per Nervix partition of the parametrizer
+its routes parametrize by, and deals the transport's partitions among them: transport partition `k`
+is read by instance `k mod n`. Every constructing route must target the same ordered key-field
+contract and partition count. Parametrizer names and retention settings may differ. At least one
+route must be parametrized; additional unparametrized routes do not define its partition structure.
+Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
+partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
+Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
+divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
+parametrizer partition, and a record travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only
 to the partition topics dealt to it, and an instance dealt none stays idle. Its instances wait,

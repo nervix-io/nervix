@@ -482,7 +482,13 @@ async fn the_branch_counter_counts_its_branch_rows_and_restores_the_count() {
         .assured("the checked-in branch counter compiles");
 
     let mut alpha = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), None)
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            None,
+        )
         .await
         .assured("a new branch starts without saved state");
     let first = alpha
@@ -524,7 +530,13 @@ async fn the_branch_counter_counts_its_branch_rows_and_restores_the_count() {
     assert_eq!(saved, 4_i64.to_le_bytes());
 
     let mut restored = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), Some(&saved))
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            Some(&saved),
+        )
         .await
         .assured("a branch restores the saved count");
     let resumed = restored
@@ -546,7 +558,13 @@ async fn the_branch_counter_counts_its_branch_rows_and_restores_the_count() {
     );
 
     let mut beta = compiled
-        .instantiate_branch(limits(), init("beta"), context(), None)
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("beta"),
+            context(),
+            None,
+        )
         .await
         .assured("another branch starts its own instance");
     let other = beta
@@ -585,7 +603,13 @@ async fn the_branch_counter_refuses_saved_state_of_another_shape() {
         .await
         .assured("the checked-in branch counter compiles");
     let refused = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), Some(&[1, 2, 3, 4]))
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            Some(&[1, 2, 3, 4]),
+        )
         .await;
     let Err(error) = refused else {
         panic!("a four-byte saved state must be refused");

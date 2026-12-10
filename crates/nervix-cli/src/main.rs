@@ -2689,7 +2689,7 @@ mod tests {
                 optional: false,
                 sensitive: false,
             }],
-            branch: None,
+            parametrization: None,
         };
         SubscriptionEvent::Rows(nervix_client_core::SubscriptionRowsEvent {
             relay: nervix_models::RelayName::parse("orders").assured("a valid relay name"),
@@ -2746,19 +2746,19 @@ mod tests {
         else {
             panic!("the frame contains typed subscription rows");
         };
-        let branch = RowParametrization::new(
+        let parametrization = RowParametrization::new(
             nervix_models::ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             vec![field("tenant", ParseAsType::String, false, false)],
         )
-        .assured("the branch has a key field");
+        .assured("the parametrization has a key field");
         let schema = nervix_client_core::RowSchema {
             fields: vec![
                 field("id", ParseAsType::U64, false, false),
                 field("note", ParseAsType::String, true, false),
                 field("secret", ParseAsType::String, false, true),
             ],
-            branch: Some(branch),
+            parametrization: Some(parametrization),
         };
         let event = SubscriptionEvent::Rows(nervix_client_core::SubscriptionRowsEvent {
             relay: nervix_models::RelayName::parse("orders").assured("the relay name is valid"),
