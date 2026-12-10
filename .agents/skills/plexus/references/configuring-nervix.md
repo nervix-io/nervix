@@ -861,8 +861,10 @@ Choose checks relevant to the configured graph:
   materialized rows, deduplicator keys and windows. Paced mappings project downtime; normal `START`
   establishes a new generation and clears materialized state. Restored deduplicator keys expire at
   their archived first sighting plus `MAX TIME`; a window whose model or branch incarnation changed
-  starts empty and the restore warns about it. A Kafka ingestor restored with its offsets reads again
-  the rows its windows retained at the cut. `START` remains blocked until the complete state installation
+  starts empty and the restore warns about it. A window confirms each row as it admits it, so a
+  Kafka ingestor restored with its offsets reads none of a quiesced cut's retained rows again; a
+  window restored from a `WITHOUT PAUSE` archive continues without the rows it confirmed after its
+  copy, and the restore reports it. `START` remains blocked until the complete state installation
   succeeds, including after a failed restore or restart. A domain name that exists is
   refused, so copy a domain with `AS`. An archived branch key that is not a key of the branch its
   restored entity declares refuses the restore before anything changes, naming the section, entry

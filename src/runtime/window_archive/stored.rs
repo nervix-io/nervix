@@ -26,7 +26,7 @@ use nervix_primitives::sync::StdArc;
 
 use super::{WindowAccumulatorState, WindowArchiveError, WindowDelayedRemoval};
 use crate::runtime::{
-    MaterializedGeneration, MaterializedGenerationRecord, WindowAccumulatorSnapshot,
+    MaterializedGeneration, MaterializedGenerationRecord, WindowAccumulatorSnapshot, WindowCopy,
     materialized_snapshot::column_index::ColumnarCheckpointIndex,
     snapshot_staging::MappedArtifact,
     window_state::layout::{AdmittedWindowLayout, WindowCheckpointLayout},
@@ -168,6 +168,10 @@ impl StoredWindowState {
             .incarnation
             .verified("an opened stored window has a branch lifetime")
     }
+    pub(in crate::runtime) fn copy(&self) -> WindowCopy {
+        self.layout.layout.header.copy
+    }
+
     pub(in crate::runtime) fn next_sequence(&self) -> u64 {
         self.layout.layout.header.next_sequence
     }

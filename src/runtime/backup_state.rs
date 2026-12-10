@@ -1928,6 +1928,8 @@ mod tests {
                     next_sequence: 0,
                     incarnation: Some(3),
                     accumulators: Vec::new(),
+                    copy: crate::runtime::WindowCopy::Final,
+                    pace: crate::runtime::window_state::WindowSavePace::Interval,
                 },
             ),
         ));

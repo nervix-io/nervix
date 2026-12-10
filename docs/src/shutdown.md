@@ -495,12 +495,10 @@ volatile; terminal cancellation never treats an unanswered member as delivered.
 
 Window processors are the one exception to that release. A force flush purges timed-out aggregate
 state but emits only windows that have met their declared `WIDTH`. A partially filled window is not
-emitted early by a shutdown, so its rows do not reach the emitter. A row's acknowledgement completes
-when the window steps past the row; until then its shares are parked, so the drain does not wait
-for them. The branch's final checkpoint keeps the retained rows for the next task of the branch to
-restore, and teardown ends their shares unacknowledged: an ingestor with external acknowledgements
-redelivers those rows after the restart, and the restored window admits them beside the rows it
-restored.
+emitted early by a shutdown, so its rows do not reach the emitter. The window confirmed each row
+as it admitted it, so its retained rows hold no acknowledgement for the drain to wait for and
+nothing about them is cut. The branch's final checkpoint, a final copy of the window, keeps the
+retained rows for the next task of the branch to restore, and no source sends them again.
 
 An ownership handoff publishes the remaining window for the destination to restore. Evicting a
 branch has a different endpoint: it drops the branch's retained rows and aggregate state
@@ -516,8 +514,9 @@ flush is not left behind. A domain rests only when that confirming generation co
 Quiesced backup applies the same admitted-work view to its selected domain across all live nodes.
 Like the save, it asks a node for a draining generation only while that node holds admitted
 work, and it requests a separate cluster-wide confirming generation before capturing checkpoints.
-Parked `REQUIRED WAIT` messages and the rows windows retain do not hold that cut open, and a failed
-drain resumes the domain. The cut captures retained window rows as window state.
+Parked `REQUIRED WAIT` messages do not hold that cut open, the rows windows retain hold no
+acknowledgement, and a failed drain resumes the domain. The cut captures retained window rows as
+window state, a final copy of each window.
 When a parked message has crossed nodes, remote ACK progress carries its parked state back through
 the ingestor's acknowledgement chain. The drain excludes that chain while the message is parked;
 resuming it reactivates the chain, and only a terminal ACK completes the ingestor attempt.
@@ -561,8 +560,8 @@ never holds the save open:
   is present.
 - **Records an emitter holds for a retry.** Its destination did not take them, and only its retry
   schedule would send them again.
-- **Rows a reorderer holds until their release time, records a correlator holds until their partner
-  arrives, and rows a window retains** until further input steps it past them.
+- **Rows a reorderer holds until their release time, and records a correlator holds until their
+  partner arrives.**
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
   inside it.
 
@@ -577,16 +576,15 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
-| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `window_acknowledgements`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
+| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
 | `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
-window's retained rows are the exception the table names: the window's final checkpoint keeps the
-rows, and only their acknowledgements are cut, so the restored window admits the redelivered rows
-beside the rows it restored. These are the same cuts, by the same kinds, as a completed domain
-stop's report names.
+window's retained rows are not cut: the window confirmed them as it admitted them, and its final
+checkpoint keeps them. These are the same cuts, by the same kinds, as a completed domain stop's
+report names.
 
 **The final checkpoints.** The save then stops every domain's execution, as a completed domain
 stop's teardown stops it: each emitter finishes what its client holds within the domain drain
@@ -1265,11 +1263,11 @@ work in motion does, and a request's clause still acts at its time: the owner ab
 a late node holds when an `ENFORCE AFTER`, a `CANCEL AFTER` or the
 licensing stop's fixed time comes due, acts on it, and drains again from a releasing round. The
 drain has no time limit: the domain drain timeout bounds neither it nor the publish attempts on the
-wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an
-emitter's retry, a reorderer or correlator until its time or its partner, or a window until further
-input fills it, never holds it open. During a stop, an emitter that a generation finds waiting for
-a retry completes the generation at once, and one whose publish fails during a generation hands the
-records to its retry schedule rather than retrying inline. Only then does the owner commit the
+wire it waits for. Work that cannot move on, held by a `REQUIRED WAIT`, an emitter's retry, or a
+reorderer or correlator until its time or its partner, never holds it open, and the rows a window
+retains are state rather than held work. During a stop, an emitter that a generation finds waiting
+for a retry completes the generation at once, and one whose publish fails during a generation hands
+the records to its retry schedule rather than retrying inline. Only then does the owner commit the
 domain stopped, and each node tears the domain down. The teardown is part of the node's installation
 of the stopped domain, whichever application installs it: the node's own reconciliation, or the
 handler of another node's request, such as a drain-status request. Once begun, it runs to its end
@@ -1279,12 +1277,14 @@ A completed stop's teardown first lets a publish already on the wire run to its 
 what it is about to cut, and then ends the domain's tasks with the final snapshot writes described
 above. Each node records its cut while the domain's tasks still run, before it installs the stopped
 domain clock that the same committed revision carries, because a branch that loses its clock ends
-on its own and with it the count of what it held. An enforced stop's teardown, once a request's `ENFORCE AFTER` or the licensing stop's fixed
-time has passed, records what it cuts and ends the tasks at once, with no time of their own:
-emitters get no time to finish, every relay, processor, generator, reingestor and placement task
-ends where it is, and each deduplicator, window, inferencer and WASM processor branch keeps the last
-snapshot it took before the stop instead of writing what it published since. Each node keeps what its teardown cut,
-by entity and kind, until the owner collects it into the stop's report. See [Stopping A
+on its own and with it the count of what it held. An enforced stop's teardown, once a request's
+`ENFORCE AFTER` or the licensing stop's fixed time has passed, records what it cuts and ends the
+tasks at once, with no time of their own: emitters get no time to finish, every relay, processor,
+generator, reingestor and placement task ends where it is, and each deduplicator, window,
+inferencer and WASM processor branch keeps the last snapshot it took before the stop instead of
+writing what it published since; a window that continues from a running copy after `START` is
+reported as [What Survives](#what-survives) describes. Each node keeps what its teardown cut, by
+entity and kind, until the owner collects it into the stop's report. See [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
 Generators and reingestors are waited for together. A generator reads its source relay from the
@@ -1438,7 +1438,7 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch an enforced stop ended; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | WASM guest-state checkpoints | Every checkpoint that released an acknowledgement is already synchronized | Reopen at the newest checkpoint on the node's storage, which covers every acknowledged input |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
@@ -1503,6 +1503,17 @@ stop or a forced exit ends keeps what it had published and loses the changes it 
 Stateful inference publishes after every admitted batch. Eviction publishes an empty final
 generation, so a returning branch begins with `INITIAL`; dropping the inferencer removes its
 snapshots.
+
+A window confirms each row as it admits it. After a crash, a forced ending, a forced recovery or a
+host power loss, a window branch therefore continues from the newest surviving copy of its window,
+and the rows it confirmed after that copy are lost: no source sends them again, so nothing is
+counted twice, as [Replay, Skips And Duplicates](inferencer-state.md#replay-skips-and-duplicates)
+states for carried inferencer tensors. Every copy records whether it is the branch's final copy,
+which a graceful shutdown, a stop or a handoff always leaves even when the window has not changed
+since its last periodic save, or a running copy with the domain time it was published at. A branch
+that continues from a running copy is reported at `info` with the copy's age and counted in
+`nervix_window_state_recoveries_total`; see [Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery).
 
 Route buffers live in memory, and a failover or forced recovery elsewhere in the domain does not
 lose them on a node that stays live, even the buffer of a junction route whose sibling output relay
@@ -1603,7 +1614,9 @@ A processor task restores the branches its branch lifecycle checkpoint names bef
 input. It reads the checkpoint an ownership transfer left for the node, else the lifecycle the node
 holds, else the one its storage keeps, and each branch resumes the incarnation the checkpoint
 records. A window branch therefore reopens the window its retained rows hold, and a deduplicator or
-WASM branch resumes the state it checkpointed. The restore reads only the node's state and the
+WASM branch resumes the state it checkpointed. One restore reports once, at `info`, the window
+branches that reopened a running copy rather than a final one, as [What Survives](#what-survives)
+describes. The restore reads only the node's state and the
 processor's execution plan, which carries the schema a window's retained rows are read under, so it
 does not wait for the domain's routing, which installation publishes after it starts the tasks.
 

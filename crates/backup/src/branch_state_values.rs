@@ -25,7 +25,7 @@ use nervix_primitives::sync::StdArc;
 
 use crate::{
     DeduplicatorStateDescriptor, DelayedHistogramRemoval, SectionContent, SectionPath, StateField,
-    StateValue, WindowAccumulatorRecord, WindowStateDescriptor,
+    StateValue, WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
     archive_values::{Section, Values},
     wasm_properties::Descriptors,
 };
@@ -320,6 +320,13 @@ impl Values<'_> {
                 bucket: self.0.entropy().any_u64(),
             })
             .collect();
+        let copy = if self.0.entropy().flag() {
+            WindowCopyRecord::Final
+        } else {
+            WindowCopyRecord::Running {
+                published_at: Timestamp::from_unix_nanos(self.0.entropy().any_i64()),
+            }
+        };
         Window {
             descriptor: WindowStateDescriptor {
                 domain: domain.clone(),
@@ -341,6 +348,7 @@ impl Values<'_> {
                         delayed_removals: removals,
                     },
                 ],
+                copy,
             },
             groups,
         }

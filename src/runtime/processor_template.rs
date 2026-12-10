@@ -620,7 +620,7 @@ impl RelayProcessorTemplate {
                             processor: self.processor.clone(),
                             branch: BranchScope::from(key),
                         })?;
-                    let state = replicated_state
+                    let restored = replicated_state
                         .restore_state(plan, input_schema, incarnation, opening.executor(runtime))
                         .await
                         .change_context_lazy(|| ProcessorTemplateError::WindowRestore {
@@ -637,8 +637,13 @@ impl RelayProcessorTemplate {
                         aggregate: aggregate.clone(),
                         plan: plan.clone(),
                         compiled_aggregates: compiled_aggregates.clone(),
-                        state,
+                        state: restored.state,
                         replicated_state,
+                        // The branch resolves where its results start their roots once, here.
+                        result_roots: WindowResultRoots::new(
+                            runtime.domain_ack_root_tracker(domain),
+                        ),
+                        continued_from: restored.continued_from,
                     }
                 }
                 RelayProcessorOperationTemplate::Reorderer {

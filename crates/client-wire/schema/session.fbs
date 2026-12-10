@@ -1949,8 +1949,6 @@ enum DiscardedWorkKind : ubyte {
   UndeliveredRecords,
   /// Rows a reorderer held until their release time.
   HeldRows,
-  /// Rows resting in a window.
-  WindowRows,
   /// Records a correlator held until their partner arrived.
   WaitingRecords,
   /// Messages a REQUIRED WAIT retained until their materialized state was present.
@@ -2036,8 +2034,6 @@ enum StopCutKind : ubyte {
   EmitterRecordsInMotion,
   /// Publish attempts of an emitter that were on the wire.
   PublishOnTheWire,
-  /// The acknowledgements still pending for rows resting in a window.
-  WindowAcknowledgements,
   /// Rows a reorderer holds until their release time.
   ReordererRows,
   /// Records a correlator holds until their partner arrives.

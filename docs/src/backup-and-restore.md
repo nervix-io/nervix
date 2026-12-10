@@ -52,7 +52,8 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
   checksums and sizes. It omits the version bytes.
 - `WITHOUT STATE` omits runtime state, retains configuration and labels, and takes no domain mutation lease.
 - `WITHOUT PAUSE` includes published runtime checkpoints without pausing a running domain. Its
-  state and configuration need not be from one quiesced cut.
+  state and configuration need not be from one quiesced cut, and a window restored from it
+  continues as after a crash, without the rows it confirmed after the copy it had published.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut
@@ -72,14 +73,15 @@ Each domain records the applied configuration revision and Raft log entry of its
 every owner applies that revision before it reads state. For a quiesced running domain, the leader
 holds a replicated domain mutation lease, pauses the domain and drains its admitted work across the
 live nodes and every node the schedule assigns the domain's work to, asks the scheduled state owners
-to publish and stage their checkpoints, and reads the configuration while the cut is held. Messages parked by `REQUIRED WAIT` and the rows a window retains do not hold
-the drain: the cut captures them as state. The leader resumes the domain and releases its lease
-before it copies the staged state into the final archive, and other domains continue
-independently. A stopped domain needs no pause: its owners read their stored checkpoints. A
-stopping domain refuses the lease until its stop ends or is called off, so a backup that meets one
-is refused as one that meets any other held domain. A `WITHOUT PAUSE` capture takes no lease and
-reads the latest published checkpoints while the domain runs, and reports a live cut even for a
-stopped domain.
+to publish and stage their checkpoints, and reads the configuration while the cut is held. Messages
+parked by `REQUIRED WAIT` do not hold the drain, and the rows a window retains hold no
+acknowledgement: the cut captures them as state, each window as a final copy that holds every row
+the window confirmed. The leader resumes the domain and releases its lease before it copies the
+staged state into the final archive, and other domains continue independently. A stopped domain
+needs no pause: its owners read their stored checkpoints. A stopping domain refuses the lease until
+its stop ends or is called off, so a backup that meets one is refused as one that meets any other
+held domain. A `WITHOUT PAUSE` capture takes no lease and reads the latest published checkpoints
+while the domain runs, and reports a live cut even for a stopped domain.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
@@ -448,11 +450,17 @@ archived window model, and its branch must be the lifetime the restored branch l
 otherwise the restore reports a warning and that branch's window starts empty. Branch keys,
 admission sequences, watermarks and aggregate argument values are preserved exactly.
 
-Archived Kafka positions follow acknowledged records, and a window acknowledges a row only when it
-steps past it. The positions of a domain that reads Kafka records into a window therefore stand
-before the rows its windows retain at the cut, and an ingestor that resumes from them reads those rows
-again, which the restored window then admits beside the rows it restored. A restart has the same
-effect; see [Shutdown And Recovery](shutdown.md).
+Archived Kafka positions follow acknowledged records, and a window acknowledges a row as soon as it
+admits it. A quiesced cut archives each window as a final copy that holds every row the window
+confirmed, so the positions of a domain that reads Kafka records into a window stand after the rows
+its windows retain at the cut, and an ingestor that resumes from them reads none of them again. A
+`WITHOUT PAUSE` capture, and a stopped domain's capture, archive the kind of copy each window branch
+last published: a final copy, or a running copy with the domain time it was published at. A
+running copy lacks the rows the window confirmed after it, which no source sends again, so the
+restored window counts nothing twice and loses those rows; the restore installs the archived kind,
+and the branch reports the recovery when it reopens, as [Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery) describes. A graceful restart carries
+every row the same way a quiesced cut does; see [Shutdown And Recovery](shutdown.md).
 
 For a paced `RESUME`, the archived wall/logical origin and time rate are installed verbatim. The
 mapping projects elapsed downtime; the leader chooses a fresh clock authority for this cluster.
@@ -851,7 +859,7 @@ arrives.
 | `domains/<domain>/state/materialized_relay/<relay>/<unit>/groups/<group>/columns.arrow` | Exact-schema Arrow IPC columns in identity order | With each identity group |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/descriptor.rkyv` | Deduplicator identity, schema fingerprint, typed branch key, revision, key count and group count | Every captured deduplicator branch unless `WITHOUT STATE` |
 | `domains/<domain>/state/deduplicator/<deduplicator>/<unit>/<branch>/groups/<group>/keys.arrow` | Arrow IPC with one typed column per `DEDUPLICATE ON` expression and the `seen_at` timestamp of each key | Every nonempty deduplicator group |
-| `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count and delayed histogram removals | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
+| `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/descriptor.rkyv` | Window identity, schema fingerprint, window model digest, typed branch key, revision, branch incarnation, row sequences and watermarks, group count, delayed histogram removals and whether the window is a final copy or a running copy with the domain time it was published at | Every captured window branch with a branch lifetime unless `WITHOUT STATE` |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/input.arrow` | The retained input rows as Arrow IPC of the window's input relay schema | Every nonempty window group |
 | `domains/<domain>/state/window_processor/<processor>/<unit>/<branch>/groups/<group>/arguments.arrow` | Each retained row's aggregate argument values, one nullable column per argument in demand order, row-aligned with the input rows | With each window input group |
 
@@ -925,7 +933,7 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
 | Materialized record identities | 9 | 5 | The scheduled unit and ordered row identities: an unparametrized identity or typed branch fields, and low/high ingestion watermarks |
 | Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
-| Window state descriptor | 11 | 5 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, and each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket |
+| Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
 | Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited branch's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
 

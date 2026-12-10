@@ -12,9 +12,9 @@ acknowledgements and processor state while waiting for a place, and takes no mor
 The wait produces no error-policy outcome or retry, including for `NO ACK` sources and detached
 consumers. The same rule covers branch input preparation, expression programs, inference session
 setup and model runs, and WASM input and output processing. Active waits renew the held
-acknowledgements, including other rows retained by a reorderer or correlator; parked window
-acknowledgements and an HTTP endpoint's absolute ACK deadline retain their existing meaning.
-Normal evaluation failures keep their
+acknowledgements, including other rows retained by a reorderer or correlator; an HTTP endpoint's
+absolute ACK deadline retains its existing meaning. A window holds no acknowledgement to renew,
+because it confirms each row as it admits it. Normal evaluation failures keep their
 existing handling. Stop, eviction and ownership teardown bound the wait with their existing
 deadlines; logical timers due during a wait run in order afterwards. See
 [VM Execution Bounds](vm-functions.md#scheduling-and-execution-bounds).
@@ -90,10 +90,11 @@ construct branch keys.
 `DROP <kind> <processor>` removes a processor at once and waits for nothing it holds. Every node
 that runs it first takes it out of the relays it reads, then destroys each branch with what it
 holds, without a final flush: collected input and output waiting in a route's buffer, `REQUIRED
-WAIT` messages, rows a reorderer or a window holds, records a correlator holds for a partner and
-messages a WASM guest holds. The processor's share of each is counted as done, the answer reports
-them by kind, and the processor's stored state, a deduplicator's keys or a window's rows included,
-is removed on every node, so a processor created later under the same name starts empty.
+WAIT` messages, rows a reorderer holds, records a correlator holds for a partner and messages a
+WASM guest holds. The processor's share of each is counted as done, the answer reports them by
+kind, and the processor's stored state, a deduplicator's keys or a window's rows included, is
+removed on every node, so a processor created later under the same name starts empty. A window
+confirmed its rows as it admitted them, so a dropped window reports nothing it discarded.
 
 ### Partitioned processing
 
@@ -536,6 +537,55 @@ restoring a snapshot re-admits its retained rows.
 In a window route, `COUNT`, `SUM`, `FIRST`, `LAST`, `MIN`, and `MAX` always name window aggregates.
 The [array and vector functions](filter-map-functions.md#array-and-vector-functions) with the same
 names apply to one `ARRAY` or `VEC` value everywhere else.
+
+### Window Acknowledgements And Recovery
+
+A window confirms each input row as soon as it admits the row into its state, once the row fits
+`MAX STATE SIZE` and its aggregate arguments have been evaluated. The rows it retains hold no
+acknowledgement: they are state, like a deduplicator's keys, and stepping past a row answers
+nothing. A source therefore never waits for a window to fill or step, and a `MODE ACK SEQUENTIAL`
+source can feed a window that needs several rows. A row the window refuses before admission,
+because it would exceed `MAX STATE SIZE` or an aggregate argument fails, is handled by the node's
+error handling, as [Message errors](#message-errors) describes.
+
+Each window result is a new row with an acknowledgement of its own, as a generator's row is. Nothing
+waits for its outcome, and a domain drain counts it only while it is in motion. A result that fails
+downstream refuses no input row and makes no source send anything again. `ATTACHED` and `DETACHED`
+windows produce results the same way.
+
+No failure after admission empties a window. A publication of the live window that fails keeps
+every row, is reported as an `INTERNAL` error through the processor's general error policy and is
+tried again at the next publication. A single result that fails is handled by its route's error
+rules, as above, and the window steps as after any result. A window that cannot compute its
+results at all reports the failure through the same policy and keeps its rows. Only the eviction
+or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
+
+A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
+order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
+quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
+recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
+continues from the newest surviving copy of its window. Rows the window confirmed after that copy
+are lost: no source sends them again, so nothing is counted twice. A crash loses at most the rows
+accepted since the window's newest copy, which is the contract [Inferencer State And
+Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+
+Every copy a window branch publishes records whether it is the branch's final copy, published as the
+branch stopped or handed over or taken by a quiesced backup cut, after which the window confirmed
+nothing, or a running copy with the domain time it was published at. A planned ending always leaves
+a final copy, even when the window has not changed since its last save. The first running copy
+after a final copy, and the first copy of a branch lifetime, is persisted at the next replication
+poll instead of waiting for the snapshot interval, so a crash right after `START` leaves unreported
+at most the loss of the rows taken before that poll; later copies keep the interval.
+
+Each restore of a window processor's branches that continues any of them from a running copy, and
+each branch a partition move installs from one, is reported once at `info`: `window branches
+continued from running copies; rows the window confirmed after a copy are lost`, with the `domain`,
+the `window`, the number of `branches` that continued from a running copy,
+`oldest_copy_published_at`, the domain time of the oldest such copy, and `oldest_copy_age`, its
+age in domain time, left out when the domain's clock cannot be read or stands before the copy. No
+branch key appears. The counter
+[`nervix_window_state_recoveries_total`](metrics-and-observability.md#window-state-recoveries)
+counts these reports.
 
 ### Inspect Retained Window State
 

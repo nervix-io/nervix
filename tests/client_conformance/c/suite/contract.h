@@ -801,15 +801,13 @@ static void test_boundary_public_enumeration_domains(void) {
     DOMAIN(nx_settlement, NX_SETTLEMENT_CONFIRMED, NX_SETTLEMENT_STALE_REFERENCE,
         NX_SETTLEMENT_WRONG_CONSUMER, NX_SETTLEMENT_INVALID_REASON, NX_SETTLEMENT_CONSUMER_ENDED);
     DOMAIN(nx_discarded_work_kind, NX_DISCARDED_UNDELIVERED_RECORDS, NX_DISCARDED_HELD_ROWS,
-        NX_DISCARDED_WINDOW_ROWS, NX_DISCARDED_WAITING_RECORDS, NX_DISCARDED_WAITING_MESSAGES,
-        NX_DISCARDED_RETAINED_PAYLOADS, NX_DISCARDED_RELAY_MESSAGES,
-        NX_DISCARDED_UNPROCESSED_MESSAGES);
+        NX_DISCARDED_WAITING_RECORDS, NX_DISCARDED_WAITING_MESSAGES, NX_DISCARDED_RETAINED_PAYLOADS,
+        NX_DISCARDED_RELAY_MESSAGES, NX_DISCARDED_UNPROCESSED_MESSAGES);
     DOMAIN(nx_stop_ending, NX_STOP_COMPLETED, NX_STOP_ENFORCED_BY_OPERATOR,
         NX_STOP_ENFORCED_BY_LICENSING);
     DOMAIN(nx_stop_cut_kind, NX_STOP_CUT_NODE_WORK_IN_MOTION, NX_STOP_CUT_RELAY_BATCHES_IN_MOTION,
         NX_STOP_CUT_RELAY_ADMITTING, NX_STOP_CUT_EMITTER_RECORDS_IN_MOTION,
-        NX_STOP_CUT_PUBLISH_ON_THE_WIRE, NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS,
-        NX_STOP_CUT_REORDERER_ROWS, NX_STOP_CUT_CORRELATOR_RECORDS,
+        NX_STOP_CUT_PUBLISH_ON_THE_WIRE, NX_STOP_CUT_REORDERER_ROWS, NX_STOP_CUT_CORRELATOR_RECORDS,
         NX_STOP_CUT_REQUIRED_WAIT_MESSAGES, NX_STOP_CUT_EMITTER_UNDELIVERED,
         NX_STOP_CUT_BRANCH_LIMIT_ENTRY, NX_STOP_CUT_RELAY_BATCHES, NX_STOP_CUT_NODE_BATCHES,
         NX_STOP_CUT_INGESTOR_PAUSE_BUFFER);
@@ -1329,12 +1327,12 @@ static void test_node_preview_retains_committed_facts(void) {
     REQUIRE(nodes == NULL);
 }
 
-/* A window that is not ready yet refuses the read, which then has no counts. */
-static void suite_await_resting_rows(nx_session *session) {
+/* A reorderer that is not running yet refuses the read, which then has no counts. */
+static void suite_await_held_rows(nx_session *session) {
     for (int attempt = 0; attempt < 480; ++attempt) {
         size_t mark = suite_mark();
         nx_outcome *outcome = suite_execute(session,
-            "SHOW WINDOW PROCESSOR c_resting STATE FOR UNPARAMETRIZED FORMAT JSON;");
+            "SHOW REORDERER c_held STATE FOR UNPARAMETRIZED FORMAT JSON;");
         nx_inspection *inspection = NULL;
         suite_check(nx_outcome_inspection(outcome, &inspection));
         HOLD(nx_inspection, inspection);
@@ -1345,25 +1343,23 @@ static void suite_await_resting_rows(nx_session *session) {
         struct timespec pause = {0, 250000000};
         nanosleep(&pause, NULL);
     }
-    suite_require(false, "the window retained both rows within 120 seconds");
+    suite_require(false, "the reorderer held both rows within 120 seconds");
 }
 
-/* Two rows resting in window c_resting, which needs a hundred, published through a client ingestor
- * whose producer stays open with their submission pending. */
-static nx_producer *suite_rows_resting_in_a_window(nx_session *session, const char *domain) {
+/* Two rows reorderer c_held holds back until its route's hourly flush, published through a
+ * client ingestor whose producer stays open with their submission pending. */
+static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const char *domain) {
     suite_completed(session, "CREATE SCHEMA c_reading ( id U32 );");
-    suite_completed(session, "CREATE SCHEMA c_summary ( samples I64 );");
     suite_completed(session, "CREATE RELAY c_readings SCHEMA c_reading UNPARAMETRIZED;");
-    suite_completed(session, "CREATE RELAY c_summaries SCHEMA c_summary UNPARAMETRIZED;");
+    suite_completed(session, "CREATE RELAY c_ordered SCHEMA c_reading UNPARAMETRIZED;");
     suite_completed(session,
         "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
         "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
     suite_completed(session,
-        "CREATE WINDOW PROCESSOR c_resting FROM c_readings "
-        "WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED "
-        "TO c_summaries SET samples = COUNT(input.id);");
+        "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
+        "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
     nx_fields *fields = nx_fields_new();
     HOLD(nx_fields, fields);
     suite_check(nx_fields_add(fields, suite_bytes("id"), 2, NX_TYPE_U32, 0, false, false));
@@ -1385,16 +1381,16 @@ static nx_producer *suite_rows_resting_in_a_window(nx_session *session, const ch
     suite_check(nx_batch_builder_finish(builder, &batch));
     HOLD(nx_batch, batch);
     suite_submit(producer, batch);
-    suite_await_resting_rows(session);
+    suite_await_held_rows(session);
     return producer;
 }
 
 static void test_drop_report_says_what_the_dropped_entity_discarded(void) {
     nx_session *session = suite_connect(NULL, NULL);
     nx_producer *producer =
-        suite_rows_resting_in_a_window(session, suite_env("NERVIX_PROBE_DOMAIN"));
+        suite_rows_held_by_a_reorderer(session, suite_env("NERVIX_PROBE_DOMAIN"));
     // ANCHOR: drop_report
-    nx_outcome *outcome = suite_completed(session, "DROP WINDOW PROCESSOR c_resting;");
+    nx_outcome *outcome = suite_completed(session, "DROP REORDERER c_held;");
     nx_drop_report *report = NULL;
     suite_check(nx_outcome_drop_report(outcome, &report));
     HOLD(nx_drop_report, report);
@@ -1403,19 +1399,19 @@ static void test_drop_report_says_what_the_dropped_entity_discarded(void) {
     const uint8_t *kind = NULL, *name = NULL;
     size_t kind_len = 0, name_len = 0, discarded = 0;
     REQUIRE(nx_drop_report_entity(report, 0, &kind, &kind_len, &name, &name_len, &discarded));
-    REQUIRE(suite_equal(kind, kind_len, "WINDOW PROCESSOR"));
-    REQUIRE(suite_equal(name, name_len, "c_resting"));
+    REQUIRE(suite_equal(kind, kind_len, "REORDERER"));
+    REQUIRE(suite_equal(name, name_len, "c_held"));
     REQUIRE(discarded == 1);
-    nx_discarded_work_kind work = NX_DISCARDED_HELD_ROWS;
+    nx_discarded_work_kind work = NX_DISCARDED_UNDELIVERED_RECORDS;
     uint64_t items = 0;
     REQUIRE(nx_drop_report_discarded(report, 0, 0, &work, &items));
-    REQUIRE(work == NX_DISCARDED_WINDOW_ROWS && items == 2);
+    REQUIRE(work == NX_DISCARDED_HELD_ROWS && items == 2);
     REQUIRE(nx_drop_report_unreported_count(report) == 0);
     REQUIRE(!nx_drop_report_unreported_node(report, 0, &name, &name_len));
     suite_drop(report);
     // ANCHOR_END: drop_report
     suite_drop(producer);
-    nx_outcome *empty = suite_completed(session, "DROP RELAY c_summaries;");
+    nx_outcome *empty = suite_completed(session, "DROP RELAY c_ordered;");
     report = NULL;
     suite_check(nx_outcome_drop_report(empty, &report));
     HOLD(nx_drop_report, report);
@@ -1442,7 +1438,7 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
     suite_completed(session, create);
     nx_session *owner = suite_connect(NULL, domain);
     suite_completed(owner, "START;");
-    nx_producer *producer = suite_rows_resting_in_a_window(owner, domain);
+    nx_producer *producer = suite_rows_held_by_a_reorderer(owner, domain);
     // ANCHOR: stop_report
     nx_outcome *outcome = suite_completed(owner, "STOP;");
     nx_stop_report *report = NULL;
@@ -1468,9 +1464,9 @@ static void test_stop_report_says_how_the_stop_ended_and_what_it_cut(void) {
             uint64_t items = 0;
             REQUIRE(nx_stop_report_cut(report, node, index, &kind, &kind_len, &text, &text_len,
                                        &cut, &reason, &items));
-            REQUIRE(suite_equal(kind, kind_len, "WINDOW PROCESSOR"));
-            REQUIRE(suite_equal(text, text_len, "c_resting"));
-            REQUIRE(cut == NX_STOP_CUT_WINDOW_ACKNOWLEDGEMENTS);
+            REQUIRE(suite_equal(kind, kind_len, "REORDERER"));
+            REQUIRE(suite_equal(text, text_len, "c_held"));
+            REQUIRE(cut == NX_STOP_CUT_REORDERER_ROWS);
             REQUIRE(reason == NX_STOP_CUT_REASON_NOT_SAVED_YET);
             cut_rows += items;
         }

@@ -232,6 +232,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
+| `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -453,7 +454,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures` and `correlator-comparison` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -481,6 +482,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -982,6 +984,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -3304,6 +3307,33 @@ source read each payload once and that no negative-outcome counter increased.
 `window-result/` holds the accepted inputs, observed results, and counter evidence.
 The verdict in `results/symptoms.json` names the failed checks.
 
+### Window Terminal
+
+`just chaos run window-terminal --nodes 3 --image IMAGE` reproduces the defect [Terminal
+Windows 01](https://app.clickup.com/t/86bd6tdm1) repairs: an `ATTACHED` window that holds each
+reading's acknowledgement until it steps past the reading, so every planned operation and every
+failed result makes an acknowledged source send readings again while the window still holds them.
+The domain `chaos_terminal` installs `fixtures/window-terminal.plexus`. An acknowledged and an
+unacknowledged Kafka source each feed two branches of one window, which takes three readings per
+branch and names the first and the last reading of each result. Five bursts
+(`fixtures/generate-window-terminal.jq`) leave one uncounted reading in every branch's window
+between two bursts, while the run performs, in turn, `RELOCATE` of the window, `DRAIN NODE` of the
+node that runs it followed by `UNCORDON NODE`, a graceful restart of that node, and a quiesced
+backup of the domain followed by `STOP` and a restore of the archive as `chaos_terminal_restored`
+with `--resume`, which reads the last burst. The first window of each acknowledged branch sums to
+zero, and a junction downstream divides by the total with no arm for the failure, so those results
+fail after the window produced them.
+
+The verdict is strict. `window-terminal-expected.jq` derives each branch's results from the
+accepted readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly
+those results, every field included: a reading counted twice or not at all changes a result, and a
+result produced twice is a duplicate. The negative-outcome counters of the segment before the
+restart must not increase; a process restart resets them, so later segments are not compared. The
+verdict (`verify-window-terminal.jq`) names `window-results`, `negative-acknowledgements` and
+`emitter-failures`. `window-terminal/` holds the accepted inputs, the expected and observed results,
+the placements, each operation's answer and the counter evidence. `just test-chaos-window-terminal`
+checks the option rules, the burst generator, the expected results and the verdict without Docker.
+
 ### Burst Loads
 
 `burst-load.sh` produces a backlog: every line of a fixture as one Kafka message, with one kcat
@@ -3780,6 +3810,8 @@ The `smoke` suite runs in seven shards:
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
 | 3 | `lifetimes-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash` | 25 |
+| 3 | `window-result` | `window-result --nodes 3` | 8 |
+| 3 | `window-terminal` | `window-terminal --nodes 3` | 20 |
 | 4 | `stateful-partitions-3-owner-crash` | `stateful --nodes 3 --state-partitions 4 --fault owner-crash` | 25 |
 | 5 | `binding-endpoints-1` | `binding-endpoints --nodes 1 --fault none` | 10 |
 | 5 | `binding-endpoints-3-owner-stop` | `binding-endpoints --nodes 3 --fault owner-stop` | 12 |

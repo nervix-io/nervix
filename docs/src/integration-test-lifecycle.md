@@ -848,9 +848,7 @@ the payment reaches the deduplicator. Under load, the routed delivery of a one-m
 the deduplicator's node failed when its relay body transfer did not complete or its send timed out,
 and the payment was lost without a trace, so the exact summary oracle waited for a key that never
 arrived. The deduplicator forgets a key whose summary it could not forward and
-drops one it already forwarded, so a repeated payment yields its summary exactly once. The window's
-rows keep `MODE NO ACK`: a window acknowledges a row only when it steps past it, so an acknowledged
-post of one row would wait for the rows after it.
+drops one it already forwarded, so a repeated payment yields its summary exactly once.
 
 The web console's busy relay tab outline and the CLI's high-volume subscription outline post their
 270 metrics through an acknowledged HTTP endpoint, `MODE ACK MAX 8 ACK TIMEOUT 60s` with `ON
@@ -3539,16 +3537,16 @@ refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, onc
 
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting
-the output failure. Their bounded subscription assertions therefore exercise replay and
-acknowledgement isolation after ingestor initialization, without spending those assertions' budgets
-on automatic topic creation and consumer discovery.
+the output failure. Their bounded subscription assertions therefore exercise acknowledgement
+isolation after ingestor initialization, without spending those assertions' budgets on automatic
+topic creation and consumer discovery.
 
-The attached-window fixture publishes both rows through one producer and allows a thirty-second
-partial-batch wait. Collection ends as soon as its two-message ACK batch is full; the window can
-then produce the output whose failure rejects both records. Separate publication steps can exceed
-a short collection window, leaving one retained window row waiting for input while the ingestor waits
-for that partial batch's ACK. The fixture retains its five-second ACK timeout and exact four-record
-replay assertion within eight seconds.
+The attached-window fixture publishes its four rows through one producer and allows a thirty-second
+partial-batch wait. Collection ends as soon as its two-message ACK batch is full, and each window's
+result then fails at the emitter. The window confirmed its rows as it admitted them, so the failed
+results refuse no input record: the fixture keeps its five-second ACK timeout, requires each of the
+four records exactly once within eight seconds, and then requires that none is read again for
+eight seconds more.
 
 A second standalone Pulsar broker authenticates every client, so a scenario can show a client
 refused without disturbing the shared broker, which keeps accepting every client. Its plaintext
