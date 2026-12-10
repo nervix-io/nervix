@@ -25563,6 +25563,30 @@ async fn then_last_command_output_contains(world: &mut ScenarioWorld, #[step] st
     );
 }
 
+#[then(expr = "the last command output reports a reconnect backoff from {string} through {string}")]
+fn then_last_command_output_reports_backoff_in_range(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    maximum: String,
+) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    let backoff = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("reconnect backoff: "))
+        .expect("DESCRIBE must report a reconnect backoff");
+    let backoff = parse_duration_text(backoff)
+        .expect("a misconfigured connector must report a numeric reconnect backoff");
+    let minimum = parse_duration_text(&minimum).expect("step minimum must be a valid duration");
+    let maximum = parse_duration_text(&maximum).expect("step maximum must be a valid duration");
+    assert!(
+        (minimum..=maximum).contains(&backoff),
+        "reconnect backoff {backoff:?} is outside the expected {minimum:?}..={maximum:?} range"
+    );
+}
+
 /// How often a wait for a node's `DESCRIBE DOMAIN` output asks again.
 const DESCRIBE_DOMAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 

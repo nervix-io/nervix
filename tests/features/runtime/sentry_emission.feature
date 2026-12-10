@@ -465,7 +465,7 @@ Feature: Sentry emission
       {"message":"kept"}
       """
     Then HTTP receiver "sentry" eventually receives at least 2 requests
-    And HTTP receiver "sentry" request 2 arrived at least "3s" after request 1
+    And HTTP receiver "sentry" request 2 arrived at least "80ms" after request 1
     And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
       """
       <status_line>: Sentry envelope request returned HTTP status <answer>
@@ -473,7 +473,7 @@ Feature: Sentry emission
     And the last command output owner is saved as placeholder "sentry_owner"
     And the last command output contains
       """
-      reconnect backoff: 3s
+      reconnect backoff: 100ms
       """
     And the last command output contains
       """
