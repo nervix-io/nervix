@@ -956,20 +956,26 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the failed operation or reports a setup problem
-through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
-the host distinguish setup problems from transient failures. The host keeps unresolved work,
-publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the same
-growing retry delay from `BACKOFF` to `MAX` as a transient failure.
-`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
-everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
-with the count of records the client still held, and `Flush` when the client failed while it sent
-them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
-the emitter's transient error. A record the destination refuses for good is none of
-these errors: it is a rejection in the write's per-record outcome, with the structured message
-error the route's policy receives.
-[Failure and observation](./connector-contract.md#failure-and-observation) owns the contract, and
-the paragraphs below record what each integration keeps beneath it.
+them. The entity's declared table maps the server's answer to a
+[connector outcome](./connector-contract.md#failure-and-observation). That outcome tells the host
+whether to resolve a row or retain work for another attempt. The public
+[message error class](#the-message-error-record) describes the reason once the host has an error
+to report for a record.
+
+A definitive refusal goes in the write's per-record outcome. It carries the structured error
+that the emitter's error arms receive. A connector that finds the refusal before sending uses the
+[typed local rejection helpers](./connector-contract.md#typed-local-rejections). For an attempt
+failure, `IngestorError` names the connector and operation. Setup failures use typed contexts
+`IngestorError::Misconfigured`, `EmitterOpenError::DestinationMisconfigured`,
+`EmitterLifecycleError::ResumeMisconfigured` and `EmitterWriteError::Misconfigured`. The host keeps
+unresolved work and reports those causes under `misconfigured:` in `DESCRIBE`. It reports a
+transient attempt failure separately and uses any applicable
+[back-off hint](./connector-contract.md#back-off-hints).
+
+`EmitterFinishError` reports a finish that left client-held records when the emitter stopped.
+`Unsent` names the count still held at the deadline and `Flush` keeps the failure that prevented
+the client from sending them. A stop that requested the finish fails and teardown records the
+transient error. The host makes one finish attempt.
 
 Resolving an event counter during connector construction returns `UndeclaredConnectorEvent` if
 the entity declares no such event. The typed event identity stays beneath the connector's open
@@ -1077,11 +1083,13 @@ failure keeps the back-off hint its answer stated.
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
 `QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
-transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
-poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
-line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
-be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
-beneath `IngestorError::Decode`, and the host consumes it as a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints. The next
+poll follows its scheduled beat and any applicable back-off hint. A misconfiguration shows its
+cause on the `misconfigured:` line and follows the
+[node's reconnect cadence](./ingestors.md#retry-cadence), beginning at its initial backoff and
+growing to its maximum. A sample whose value or instant cannot be read ends no poll. The connector
+hands its `InvalidSampleValue` or `InvalidTimestamp` over beneath `IngestorError::Decode`,
+and the host consumes it as a
 [decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
 go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
 string, and a codec that refuses it is the refuser of its decode rejection.
