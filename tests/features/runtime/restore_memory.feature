@@ -5,6 +5,55 @@ Feature: Saved state restores without waiting for memory its own restores hold
   that holds each of them alone, and a relay split into several parts starts however much its parts
   need together.
 
+  # Reopening a saved relay renders each branch key again. The quoted and escaped key text must
+  # remain the same when the opening reserves its temporary conversion memory.
+  Scenario: A saved relay reopens an escaped two-field branch key within the default memory pools
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 1 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, site STRING, value I64 );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, site string, value integer );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA branch_key ( tenant STRING, site STRING );
+      CREATE PARAMETRIZER by_site SCHEMA branch_key TTL 30m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_site
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE VHOST edge key-restore-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_site
+          SET tenant = message.tenant, site = message.site
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then node "node-1" eventually accepts http traffic for host "key-restore-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","site":"north\"west","value":1}
+      """
+    And within "60s" node "node-1" eventually reports materialized state for relay "readings" containing
+      """
+      {"branch":{"site":"north\"west","tenant":"acme"},"fields":{"tenant":"acme","site":"north\"west","value":1}}
+      """
+    When the cluster is restarted
+    Then within "90s" node "node-1" eventually reports materialized state for relay "readings" containing
+      """
+      {"branch":{"site":"north\"west","tenant":"acme"},"fields":{"tenant":"acme","site":"north\"west","value":1}}
+      """
+    And node "node-1" eventually accepts http traffic for host "key-restore-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","site":"north\"west","value":2}
+      """
+    And within "60s" node "node-1" eventually reports materialized state for relay "readings" containing
+      """
+      {"branch":{"site":"north\"west","tenant":"acme"},"fields":{"tenant":"acme","site":"north\"west","value":2}}
+      """
+
   # Three processors keep the same rows, one window per tenant, and each reopens its windows one after
   # another. Their restores wait behind full bulk workers once they are released, so all three ask for
   # room together, in room for one window only.
@@ -31,7 +80,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR first_windows FROM readings
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), source = 'first',
@@ -158,7 +207,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE WINDOW PROCESSOR reading_windows FROM readings
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant),
@@ -249,7 +298,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -348,7 +397,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -426,7 +475,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE;
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """

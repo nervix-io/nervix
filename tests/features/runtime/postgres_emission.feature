@@ -362,7 +362,7 @@ Feature: Postgres emission
       """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
-      "error_class":"refused" | "error_node":"to_pg" | "error_node_kind":"emitter" | "external_code":"23514" | "error_message":"Postgres rejected record with SQLSTATE 23514" | "source_user_id":2 | "source_action":"POISON"
+      "error_class":"refused" | "error_node":"to_pg" | "error_node_kind":"emitter" | "external_code":"23514" | "error_message":"POSTGRES rejected record with SQLSTATE 23514" | "source_user_id":2 | "source_action":"POISON"
       """
     And the relay subscription does not receive a payload within "1s"
     And the Postgres table eventually holds exactly these rows
@@ -385,7 +385,7 @@ Feature: Postgres emission
       """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
-      "error_class":"refused" | "error_node":"to_pg" | "error_node_kind":"emitter" | "external_code":"23514" | "error_message":"Postgres rejected record with SQLSTATE 23514" | "source_user_id":4 | "source_action":"POISON"
+      "error_class":"refused" | "error_node":"to_pg" | "error_node_kind":"emitter" | "external_code":"23514" | "error_message":"POSTGRES rejected record with SQLSTATE 23514" | "source_user_id":4 | "source_action":"POISON"
       """
     And the relay subscription does not receive a payload within "1s"
     And the Postgres table eventually holds exactly these rows
@@ -510,7 +510,7 @@ Feature: Postgres emission
     When the lock on Postgres table "first_held_{{test_id}}" is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "error_code":"refused" | "error_message":"Postgres rejected record with SQLSTATE 23514" | "source_user_id":2 | "source_action":"POISON"
+      "error_code":"refused" | "error_message":"POSTGRES rejected record with SQLSTATE 23514" | "source_user_id":2 | "source_action":"POISON"
       """
     And the Postgres table "poison_pg_{{test_id}}" eventually holds exactly these rows
       """

@@ -138,7 +138,7 @@ Feature: Postgres answers and table verification
       | 1   | refused |
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: Postgres request failed with SQLSTATE 42501
+      misconfigured: POSTGRES request failed with SQLSTATE 42501
       """
     When Postgres grants INSERT on the table to role "writer_{{test_id}}"
     Then batch "held" completes

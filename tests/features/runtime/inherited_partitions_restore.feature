@@ -55,6 +55,7 @@ Feature: Inherited topology and provenance survive a native backup and restore
       "tenant":"alpha" | "seq":1
       "tenant":"gamma" | "seq":1
       """
+    And within "30s" DESCRIBE INGESTOR "inherited_reader" metric "messages_total" "sent" relay "events" totals 2
     When Kafka topic "growing_input_{{test_id}}" partition count is changed to 16
     And Kafka message is published to topic "growing_input_{{test_id}}" partition 13
       """

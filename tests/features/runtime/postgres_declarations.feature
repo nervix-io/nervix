@@ -79,6 +79,10 @@ Feature: Postgres declarations describe the table and client Nervix can execute
       """
       private-pg-credential
       """
+    And the last command error does not contain
+      """
+      private-port
+      """
 
     Examples:
       | nodes | scheme     | query                                | tls                                     | reason                                                   |
