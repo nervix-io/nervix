@@ -7,7 +7,7 @@
 //! - **Depends on.** The table module it tests, the fake emitter host and Arrow test batches.
 //! - **Must not know.** A running MySQL server: a test that dials one dials a port that refuses it.
 
-use arrow_array::builder::{BinaryBuilder, ListBuilder};
+use arrow_array::builder::{BinaryBuilder, ListBuilder, TimestampNanosecondBuilder};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use nervix_primitives::sync::StdArc;
 
@@ -183,7 +183,7 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
             StdArc::new(Float64Array::from(vec![Some(1.5), Some(2.0)])),
             StdArc::new(StringArray::from(vec![Some("first"), Some("second")])),
             StdArc::new(TimestampNanosecondArray::from(vec![
-                Some(1_700_000_000_123_456_789),
+                Some(1_700_000_000_123_456_000),
                 None,
             ])),
         ],
@@ -209,7 +209,7 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
             Value::Int(7),
             Value::Double(1.5),
             Value::Bytes(b"first".to_vec()),
-            Value::Bytes(b"2023-11-14T22:13:20.123456789+00:00".to_vec()),
+            Value::Date(2023, 11, 14, 22, 13, 20, 123_456),
         ]
     );
     let second = columns
@@ -280,7 +280,13 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
             Datetime,
             TimestampNanosecondArray,
             0_i64,
-            Value::Bytes(b"1970-01-01T00:00:00+00:00".to_vec())
+            Value::Date(1970, 1, 1, 0, 0, 0, 0)
+        ),
+        binding!(
+            Datetime,
+            TimestampNanosecondArray,
+            -1_000_i64,
+            Value::Date(1969, 12, 31, 23, 59, 59, 999_999)
         ),
         binding!(I64, Int64Array, None::<i64>, Value::NULL),
     ];
@@ -308,6 +314,9 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
         },
         ParseAsType::Vec {
             element: Box::new(ParseAsType::Bytes),
+        },
+        ParseAsType::Vec {
+            element: Box::new(ParseAsType::Datetime),
         },
     ] {
         assert!(
@@ -381,31 +390,40 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
             let mut numbers = Vec::with_capacity(rows);
             let mut strings = Vec::with_capacity(rows);
             let mut octets = Vec::with_capacity(rows);
+            let mut timestamps = Vec::with_capacity(rows);
             for _ in 0..rows {
                 let length = usize::try_from(arbitrary.entropy().boundary_biased(0..=300))
                     .assured("a generated payload has at most 300 bytes");
                 let number = arbitrary.entropy().any_u64();
                 let text = arbitrary.entropy().pick(["a", "é", "'", "`", "\0"]);
                 let octet = arbitrary.entropy().byte();
+                let micros = arbitrary.entropy().any_i64() / 1_000;
+                let timestamp = micros
+                    .checked_mul(1_000)
+                    .assured("truncating i64 nanoseconds toward zero keeps the multiple in i64");
                 if arbitrary.entropy().flag() {
                     numbers.push(None);
                     strings.push(None);
                     octets.push(None);
+                    timestamps.push(None);
                 } else {
                     numbers.push(Some(number));
                     strings.push(Some(text.repeat(length)));
                     octets.push(Some(vec![octet; length]));
+                    timestamps.push(Some(timestamp));
                 }
             }
             let names = [
                 "key.with.dot".to_string(),
                 "tick`column".to_string(),
                 "octets".to_string(),
+                "at".to_string(),
             ];
             let schema = StdArc::new(Schema::new(vec![
                 Field::new("id", DataType::UInt64, true),
                 Field::new("text", DataType::Utf8, true),
                 Field::new("data", DataType::Binary, true),
+                Field::new("at", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
             ]));
             let batch = RecordBatch::try_new(
                 schema,
@@ -413,11 +431,12 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
                     StdArc::new(UInt64Array::from(numbers)),
                     StdArc::new(StringArray::from(strings)),
                     StdArc::new(BinaryArray::from_iter(octets)),
+                    StdArc::new(TimestampNanosecondArray::from(timestamps)),
                 ],
             )
             .assured("the generated columns have the same bounded row count");
             let columns = MappedMySqlColumns::new(&batch, &names)
-                .assured("the declared integer, string and byte columns are supported");
+                .assured("the declared integer, string, byte and datetime columns are supported");
             let mut members = (0..rows)
                 .map(|row| MappedEmitterMember { carrier: 0, row })
                 .collect::<Vec<_>>();
@@ -428,7 +447,7 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
             members.rotate_left(rotation);
             let statement = emitter
                 .insert_statement(&names)
-                .assured("a declared table and three columns form an insert");
+                .assured("a declared table and four columns form an insert");
             let values = BoundValues::bind(&[columns], &members, names.len());
             for start in 0..rows {
                 let first_end = start
@@ -437,10 +456,10 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
                 for end in first_end..=rows {
                     let begin = start
                         .checked_mul(names.len())
-                        .assured("eight rows of three parameters fit usize");
+                        .assured("eight rows of four parameters fit usize");
                     let finish = end
                         .checked_mul(names.len())
-                        .assured("eight rows of three parameters fit usize");
+                        .assured("eight rows of four parameters fit usize");
                     let mut encoded = Vec::new();
                     for value in &values.values[begin..finish] {
                         value.serialize(&mut encoded);
@@ -622,18 +641,33 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
     blobs.values().append_value(b"\x00\xff");
     blobs.append(true);
     let blobs = blobs.finish();
+    let mut instants = ListBuilder::new(TimestampNanosecondBuilder::new());
+    instants.values().append_value(1_700_000_000_123_456_789);
+    instants.append(true);
+    let instants = instants.finish();
     let raw = BinaryArray::from(vec![b"\x00\xff".as_slice()]);
     let schema = StdArc::new(Schema::new(vec![
         Field::new("pair", pairs.data_type().clone(), true),
         Field::new("blobs", blobs.data_type().clone(), true),
+        Field::new("instants", instants.data_type().clone(), true),
         Field::new("raw", DataType::Binary, true),
     ]));
     let batch = RecordBatch::try_new(
         schema,
-        vec![StdArc::new(pairs), StdArc::new(blobs), StdArc::new(raw)],
+        vec![
+            StdArc::new(pairs),
+            StdArc::new(blobs),
+            StdArc::new(instants),
+            StdArc::new(raw),
+        ],
     )
     .expect("the mapped batch should build");
-    let names = ["pair".to_string(), "blobs".to_string(), "raw".to_string()];
+    let names = [
+        "pair".to_string(),
+        "blobs".to_string(),
+        "instants".to_string(),
+        "raw".to_string(),
+    ];
 
     let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
 
@@ -642,6 +676,7 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
         vec![
             Value::Bytes(b"[1,10]".to_vec()),
             Value::Bytes(br#"["AP8="]"#.to_vec()),
+            Value::Bytes(br#"["2023-11-14T22:13:20.123456789+00:00"]"#.to_vec()),
             Value::Bytes(b"\x00\xff".to_vec()),
         ]
     );

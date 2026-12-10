@@ -1081,7 +1081,8 @@ unit it was written in. `DESCRIBE EMITTER` reports it on its `batch:` line, as
 
 Its `batch container:` line identifies the effective format and container, including a codec's
 `ON EMITTING BATCH` transformation, a protobuf batch message, a native database write, an OTEL export
-or an Iceberg Parquet file. A protobuf batch retains its declared message type when a transformation
+or an Iceberg Parquet file. The default JAQ batches appear as `JSON value sequence` or
+`CBOR value sequence`. A protobuf batch retains its declared message type when a transformation
 constructs its value. The shared typed presentation and canonical configuration read the same
 validated policy; CLI and native-client commands use the existing inspection interface.
 The destination section separates source records, encoded payload preparations and retained work;
@@ -1102,12 +1103,12 @@ boundaries.
 ### Batch payloads
 
 A Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter that declares
-the clause publishes batch payloads instead of one payload per record. Each payload is one message,
-one event or one frame whose value is the codec's
-[batch container](schemas-and-codecs.md#batch-containers): an array for JSON, CBOR, YAML and Avro, a
-single `batch` key for TOML, a single `batch` root element for XML, the codec's `BATCH MESSAGE` for
-protobuf and one RFC 5424 frame for `SYSLOG`, or the single value an `ON EMITTING BATCH`
-transformation built instead.
+the clause publishes each batch as one message, event or frame. The codec chooses its
+[batch container](schemas-and-codecs.md#batch-containers). JAQ JSON puts one value on each line, and
+JAQ CBOR writes consecutive values. WIRE JSON, WIRE CBOR, YAML and Avro use arrays. TOML uses a
+single `batch` key, XML uses a single `batch` root element, protobuf uses its `BATCH MESSAGE` and
+`SYSLOG` uses one RFC 5424 frame. An `ON EMITTING BATCH` transformation produces one value in the
+codec's format.
 
 The emitter walks the Arrow carriers released by one flush in arrival order, and each carrier's
 eligible rows in source order. A payload can span carriers only while their source relay, exact
@@ -1236,7 +1237,7 @@ another broker checks against the new one's. A Pulsar topic can also set a small
 policy of its own. Only the broker applies it, measuring the metadata and payload with ten bytes of
 framing, so such a message is written and refused afterwards. In `MODE ACK` the refusal rejects
 every member the same way, as `destination_limit` with the broker's reason and its server error
-`NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
+`NotAllowedError` as `error.external_code`, such as `the PULSAR broker does not allow the message:
 Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
 tells it from the broker's other `NotAllowedError` refusals by the reason Pulsar's broker gives it.
 A delivery delay beyond what the namespace or topic allows rejects its record as `refused`. A
@@ -1293,7 +1294,7 @@ command, and the wire-protocol header. The measured size is exact, and a write o
 `MAX SIZE` bytes is sent. A candidate that measures more is halved, and its first half is measured
 again while the rest returns to the front of the next candidate. A row whose own write still
 measures more follows the error arms with class `limit`, operation `encode`, and a message
-naming the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`.
+naming the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
 The rows around it are written.
 
 The destination's own limits bound every write too. A MySQL statement binds at most 65,535
@@ -1550,13 +1551,14 @@ the row does not retry. A null is stored as the null it is.
 | Store | Values it refuses |
 | --- | --- |
 | `POSTGRES TABLE` | A `U64` above `i64::MAX`, a `DATETIME` finer than whole microseconds, or a list that the destination cannot hold as a PostgreSQL array |
-| `MYSQL TABLE` | A NaN or infinite float, at the top level or as a list element |
+| `MYSQL TABLE` | A `DATETIME` finer than whole microseconds at the top level, or a NaN or infinite float at the top level or as a list element |
 | `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
 | `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
 | `ICEBERG TABLE` | A `DATETIME` finer than whole microseconds |
 
 To store a value a store would refuse, write the conversion in `VALUES`, such as
-`date_trunc('millisecond', input.at)`; the converted value is then stored exactly.
+`date_trunc('microsecond', input.at)` for MySQL or `date_trunc('millisecond', input.at)` for MongoDB;
+the converted value is then stored exactly.
 
 ## Header invocations
 
@@ -4230,18 +4232,18 @@ rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data excep
 a value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
 `CHECK`, unique or foreign-key violation), and writes its rows again one at a time. A row Postgres
 still refuses on its own follows the error arms, named by its SQLSTATE only, such as
-`Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
+`POSTGRES rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
 `error.external_code` is that SQLSTATE.
 A setup Postgres refuses is a misconfiguration: a refused login (class `28`), a database, schema,
 table or column that does not exist (`3D000`, `3F000`, `42P01`, `42703`) and a missing privilege
 (`42501`). The emitter keeps the rows, `DESCRIBE EMITTER` shows it as misconfigured, such as
-`misconfigured: Postgres request failed with SQLSTATE 42501` or
+`misconfigured: POSTGRES request failed with SQLSTATE 42501` or
 `misconfigured: table 'events' does not exist`, and it retries at its `RETRY POLICY` maximum delay
 until the operator repairs the setup; its `GIVE UP AFTER` still applies.
 Every other answer leaves the insert's rows unresolved for `RETRY POLICY` as a transient publish
 failure: a lost connection (class `08`), a rolled-back transaction (`40`), a server short of
 resources (`53`), an operator's intervention or an expired `timeout_ms` (`57`), and any other
-SQLSTATE, such as `Postgres request failed with SQLSTATE 42P10`. A failure no retry cures until the
+SQLSTATE, such as `POSTGRES request failed with SQLSTATE 42P10`. A failure no retry cures until the
 table or the statement changes is retried the same way, such as a conflict target no unique index
 matches (`42P10`) or a value mapped to a generated column (`428C9`).
 
@@ -4406,7 +4408,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Network waits | room in the client pool: unbounded<br>opening or testing a connection after a pool place is granted, including authentication; timeout_ms also applies when shorter: `pool_acquire_timeout_ms`; when omitted, the client's declared pool_acquire_timeout_ms default<br>initial validation and each insert; also bounds opening or testing a connection when shorter: `timeout_ms`; unbounded when omitted |
 | Driver limits | Without timeout_ms, initial validation after checkout and inserts have no operation deadline.<br>Maximum connection age is checked on reuse, return and the driver's idle scan; active inserts are not interrupted.<br>TLS identity keys use the driver's RSA PKCS#1 private-key format.<br>A prepared insert binds at most 65,535 placeholders; mapped column count narrows its row limit. |
 | Stalled-peer checks | `STALLED PEER timeout_ms`<br>`STALLED PEER pool_acquire_timeout_ms` |
-| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: RFC 3339 timestamp bytes with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
+| VALUES held at the top level | `BOOL`: integer 0 or 1; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`: signed 64-bit integer; every value<br>`U64`: signed integer through i64::MAX, unsigned integer above it; every value<br>`I64`: signed 64-bit integer; every value<br>`F32`: double, widened from F32; finite values; NaN and infinities are refused<br>`F64`: double; finite values; NaN and infinities are refused<br>`STRING`: UTF-8 bytes; every value<br>`BYTES`: original octets; every value<br>`DATETIME`: MySQL datetime in microseconds; whole microseconds; finer values are refused<br>`DURATION`: refused when the statement is created: no MySQL column holds a DURATION losslessly |
 | VALUES held in a list (recursive JSON text) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, through the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: JSON string; every value<br>`BYTES`: padded base64 JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; every value<br>`DURATION`: refused when the statement is created: no JSON value holds a DURATION losslessly |
 
 See the [MYSQL TABLE capability and mirror reference](connector-capabilities.md#mysql-table-emit).
@@ -4462,6 +4464,8 @@ as a read-only server (1290).
 
 The connector binds the following exact Plexus types through MySQL's binary protocol. Nullable
 values bind as SQL `NULL`. The target table must already exist and provide compatible columns.
+For a MySQL `DATETIME(6)` column, the native datetime parameter holds the UTC calendar fields of
+the Plexus instant; MySQL `DATETIME` itself has no time zone.
 
 | Plexus type | Bound representation |
 | --- | --- |
@@ -4471,7 +4475,7 @@ values bind as SQL `NULL`. The target table must already exist and provide compa
 | `F32`, `F64` | Double; MySQL holds no NaN or infinite double, so such a value refuses its row |
 | `STRING` | UTF-8 bytes |
 | `BYTES` | The original octets |
-| `DATETIME` | RFC 3339 timestamp bytes with nanosecond precision where needed |
+| `DATETIME` | Native MySQL datetime at whole-microsecond precision; a finer value refuses its row |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
 | `ARRAY`, `VEC` | JSON text, recursively; byte elements use padded base64 and datetime elements use RFC 3339 strings; null elements become JSON `null`, and a NaN or infinite element, which JSON cannot carry, refuses its row |
 

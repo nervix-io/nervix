@@ -4723,10 +4723,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__bounded_encoding_properties__bolero_bounded_encodings_are_the_exact_bytes_within_max_size/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "codec-bounded-encodings"
-invariant = "Under limits one byte short of, at, one byte past and anywhere around an encoding, every bounded row encoding, batch member and batch container of a generated schemaful codec is the complete unbounded encoding exactly when it fits and otherwise oversize naming the limit, and a container frames exactly its members' own encodings as a JSON array, a definite-length CBOR array or one Avro block, at 24, 64 and 256 members as at the counts a batch reaches."
+invariant = "Bounded schemaful row encodings, members and containers fit exactly under their byte limits and otherwise report oversize. Containers frame their members as a JSON array, a definite-length CBOR array or one Avro block, including at 24, 64 and 256 members. At the exact limit and one byte below, a JAQ JSON or CBOR sequence counts every byte, carries each member's own encoding in order and decodes every generated row."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
@@ -5018,6 +5018,36 @@ package = "nervix-connector-postgres"
 random_iterations = 256
 source = "crates/connectors/postgres/src/table/tests.rs"
 test = "table::tests::bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/bindings/__fuzz__/table__bindings__tests__bolero_native_scalar_bindings_preserve_all_values/corpus"
+domain_version = 1
+features = []
+id = "postgres-native-scalar-bindings"
+invariant = "Every native scalar mapping preserves the selected values in order, including nulls, float bits, UTF-8, arbitrary bytea octets and signed whole-microsecond UTC timestamps, and binds one SQLx argument per column."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/bindings/tests.rs"
+test = "table::bindings::tests::bolero_native_scalar_bindings_preserve_all_values"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/bindings/__fuzz__/table__bindings__tests__bolero_native_nested_bindings_preserve_shape_and_elements/corpus"
+domain_version = 1
+features = []
+id = "postgres-native-nested-bindings"
+invariant = "A null list, an empty list and rectangular nested lists keep their distinct validity, full element ranges, strides, order and every bytea element or null. Full and subdivided writes both bind the value and shape arguments."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/bindings/tests.rs"
+test = "table::bindings::tests::bolero_native_nested_bindings_preserve_shape_and_elements"
 test_target = "lib"
 
 [[target]]
@@ -5578,7 +5608,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mysql/src/table/__fuzz__/table__tests__bolero_mysql_insert_measure_matches_binary_parameters/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "mysql-insert-measures"
 invariant = "A bounded MySQL insert measures its complete quoted statement and the bytes the driver's binary encoder writes for its parameters, for every nonempty row range, null pattern, member rotation and conflict action."
