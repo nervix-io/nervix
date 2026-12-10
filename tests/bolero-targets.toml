@@ -5007,6 +5007,36 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/bindings/__fuzz__/table__bindings__tests__bolero_native_scalar_bindings_preserve_all_values/corpus"
+domain_version = 1
+features = []
+id = "postgres-native-scalar-bindings"
+invariant = "Every native scalar mapping preserves the selected values in order, including nulls, float bits, UTF-8, arbitrary bytea octets and signed whole-microsecond UTC timestamps, and binds one SQLx argument per column."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/bindings/tests.rs"
+test = "table::bindings::tests::bolero_native_scalar_bindings_preserve_all_values"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/bindings/__fuzz__/table__bindings__tests__bolero_native_nested_bindings_preserve_shape_and_elements/corpus"
+domain_version = 1
+features = []
+id = "postgres-native-nested-bindings"
+invariant = "A null list, an empty list and rectangular nested lists keep their distinct validity, full element ranges, strides, order and every bytea element or null. Full and subdivided writes both bind the value and shape arguments."
+manifest = "Cargo.toml"
+max_input_bytes = 128
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/bindings/tests.rs"
+test = "table::bindings::tests::bolero_native_nested_bindings_preserve_shape_and_elements"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert/corpus"
 domain_version = 1
 features = []
