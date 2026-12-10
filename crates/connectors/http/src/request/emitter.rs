@@ -72,8 +72,8 @@ use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
     ClientPlaces, DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost,
     EmitterHttpRequest, EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, PooledClientLease,
-    RustlsClientConfigProvider, physical_time::actual_utc_now,
+    EmitterWriteError, Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
+    PooledClientLease, RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
 use nervix_models::{
@@ -190,6 +190,9 @@ pub struct HttpRequestEmitter {
     timeout: Duration,
     redirects: Redirects,
     proxy: Option<DeclaredProxy>,
+    /// The HTTP/2 receive windows its client sets, which bound the response data the server may
+    /// send before the emitter drops the response.
+    http2_windows: Http2Windows,
 }
 
 trait HttpStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -346,6 +349,10 @@ impl HttpRequestEmitter {
         .change_context(EmitterOpenError::InvalidConfiguration {
             connector: HTTP_EMITTER,
         })?;
+        let http2_windows = Http2Windows::read(&config.config, ConnectorKind::Http.keyword())
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: HTTP_EMITTER,
+            })?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
@@ -366,6 +373,7 @@ impl HttpRequestEmitter {
             timeout: transport.timeout,
             redirects: transport.redirects,
             proxy,
+            http2_windows,
         })
     }
 
@@ -467,7 +475,7 @@ impl HttpRequestEmitter {
             established.version,
             RequestForm::Direct,
         )?;
-        Self::exchange(established, prepared).await
+        Self::exchange(established, prepared, self.http2_windows).await
     }
 
     /// TLS for an `https` proxy; then, for an `https` target, a tunnel through the proxy, TLS for
@@ -493,7 +501,7 @@ impl HttpRequestEmitter {
                 established.version,
                 RequestForm::Direct,
             )?;
-            return Self::exchange(established, prepared).await;
+            return Self::exchange(established, prepared, self.http2_windows).await;
         }
         let form = RequestForm::Forwarded {
             authorization: proxy.authorization(),
@@ -505,7 +513,7 @@ impl HttpRequestEmitter {
             to_proxy.version,
             form,
         )?;
-        Self::exchange(to_proxy, prepared).await
+        Self::exchange(to_proxy, prepared, self.http2_windows).await
     }
 
     /// Sends `request` over `connection` with hyper and returns its complete final head. hyper
@@ -516,6 +524,7 @@ impl HttpRequestEmitter {
     async fn exchange(
         connection: Established,
         request: Request<Full<Bytes>>,
+        windows: Http2Windows,
     ) -> HttpAttemptResult<FinalResponse> {
         let io = TokioIo::new(connection.stream);
         match connection.version {
@@ -529,6 +538,8 @@ impl HttpRequestEmitter {
                 let tasks = ConnectionTasks::default();
                 let _ends_tasks_with_exchange = tasks.exchange.clone().drop_guard();
                 let (mut sender, driver) = http2::Builder::new(tasks)
+                    .initial_stream_window_size(windows.stream)
+                    .initial_connection_window_size(windows.connection)
                     .handshake(io)
                     .await
                     .map_err(|error| Report::new(error).change_context(HttpAttemptError::Send))?;

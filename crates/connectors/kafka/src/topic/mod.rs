@@ -77,8 +77,8 @@ use nervix_connector::{
 };
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, KafkaTopicName,
-    Timestamp,
+    ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigPresence, ConnectorKind,
+    ConnectorOutcome, ExternalErrorCode, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::oneshot,
@@ -128,6 +128,29 @@ const LONGEST_MESSAGE_TIMEOUT_MILLIS: u32 = i32::MAX.unsigned_abs();
     )
 )]
 const NANOS_PER_MILLI: u32 = 1_000_000;
+
+/// Applies the shared and use-specific entries the host prepared, followed by the missing driver
+/// defaults from the same declaration. The defaults record librdkafka's current byte bounds.
+fn driver_config(entries: &[ClientConfigEntry], block: ClientConfigBlock) -> ClientConfig {
+    let mut config = ClientConfig::new();
+    for entry in entries {
+        config.set(&entry.key, &entry.value);
+    }
+    let schema = ConnectorKind::Kafka
+        .client()
+        .assured("the Kafka connector declares a configured client")
+        .config;
+    for key in schema.keys() {
+        if key.owner == ClientConfigOwner::Driver
+            && (key.block == ClientConfigBlock::Global || key.block == block)
+            && let ClientConfigPresence::Defaulted(default) = key.presence
+            && config.get(key.name).is_none()
+        {
+            config.set(key.name, default);
+        }
+    }
+    config
+}
 
 /// The native queue byte limit, expressed by librdkafka in kibibytes.
 const QUEUE_CAPACITY_PROPERTY: &str = "queue.buffering.max.kbytes";
@@ -786,10 +809,7 @@ impl KafkaTopicEmitter {
         entries: &[ClientConfigEntry],
         mode: BrokerPublishingMode,
     ) -> EmitterStartResult<ClientConfig> {
-        let mut config = ClientConfig::new();
-        for entry in entries {
-            config.set(&entry.key, &entry.value);
-        }
+        let mut config = driver_config(entries, ClientConfigBlock::Emitter);
         config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);
@@ -1692,6 +1712,31 @@ mod tests {
             .expect("the client entries pass through");
 
         assert_eq!(config.get("delivery.timeout.ms"), Some("300000"));
+    }
+
+    /// A producer is created with its queue's byte bound set explicitly: the client's own value,
+    /// or librdkafka 2.12.1's declared default. A consumer's prefetch bounds are left out.
+    #[test]
+    fn a_producer_sets_its_queue_byte_bound_explicitly_and_keeps_the_clients_own() {
+        let defaults = KafkaTopicEmitter::producer_config(
+            &[entry("bootstrap.servers", "127.0.0.1:9092")],
+            BrokerPublishingMode::NoAck,
+        )
+        .expect("the client entries pass through");
+        assert_eq!(defaults.get("queue.buffering.max.kbytes"), Some("1048576"));
+        assert_eq!(defaults.get("queued.max.messages.kbytes"), None);
+        let configured = KafkaTopicEmitter::producer_config(
+            &[
+                entry("bootstrap.servers", "127.0.0.1:9092"),
+                entry("queue.buffering.max.kbytes", "4096"),
+            ],
+            BrokerPublishingMode::NoAck,
+        )
+        .expect("the client entries pass through");
+        assert_eq!(configured.get("queue.buffering.max.kbytes"), Some("4096"));
+        let (capacity, _) = KafkaTopicEmitter::producer_limits(&configured)
+            .unwrap_or_else(|error| panic!("librdkafka accepts the queue bound: {error:?}"));
+        assert_eq!(capacity.get(), 4096 * 1024);
     }
 
     #[test]

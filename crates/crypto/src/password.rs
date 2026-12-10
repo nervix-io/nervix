@@ -46,7 +46,10 @@ mod tests {
             b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
             b"passwordPASSWORDpassword",
         );
-        assert_eq!(faster_hex::hex_string(&digest), "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71115b59f9e60cd9532fa33e0f75aefe30225c583a186cd82bd4daea9724a3d3b8");
+        assert_eq!(
+            faster_hex::hex_string(&digest),
+            "8c0511f4c6e597c6ac6315d8f0362e225f3c501495ba23b868c005174dc4ee71115b59f9e60cd9532fa33e0f75aefe30225c583a186cd82bd4daea9724a3d3b8"
+        );
         assert!(verify(
             iterations,
             b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
@@ -63,8 +66,14 @@ mod tests {
     #[test]
     fn short_password_known_answers_cover_the_iteration_boundary() {
         for (count, expected) in [
-            (1, "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce"),
-            (2, "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e"),
+            (
+                1,
+                "867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f050235d7d68b1da55e63f73b60a57fce",
+            ),
+            (
+                2,
+                "e1d9c16aa681708a45f5c7c4e215ceb66e011a2e9f0040713f18aefdb866d53cf76cab2868a39b9f7840edce4fef5a82be67335c77a6068e04112754f27ccf4e",
+            ),
         ] {
             let count = NonZeroU32::new(count).assured("the two known-answer counts are positive");
             let digest = derive(count, b"salt", b"password");

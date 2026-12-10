@@ -588,7 +588,8 @@ async fn bolero_otel_emitter_plan() {
                 ("protocol", protocol),
                 ("timeout_ms", "1000"),
             ]);
-            let batch = generator.entropy().flag().then(|| EmitterBatchPolicy {
+            // An OTEL emitter always declares its BATCH.
+            let batch = EmitterBatchPolicy {
                 max_messages: BatchMessageLimit::try_from(
                     u32::from(generator.entropy().byte()) + 1,
                 )
@@ -596,7 +597,7 @@ async fn bolero_otel_emitter_plan() {
                 max_size: format!("{}KiB", u16::from(generator.entropy().byte()) + 1)
                     .parse()
                     .assured("one to 256 KiB is a valid batch limit"),
-            });
+            };
             let scope = generator
                 .entropy()
                 .flag()

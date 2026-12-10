@@ -61,9 +61,9 @@ one payload.
 | `SQS QUEUE` | Optional | One SQS message body, also bounded by the declared 1 MiB maximum |
 | `SYSLOG COLLECTOR` | Optional | One encoded payload/frame |
 | `SENTRY EVENT` | Optional; requires a batch transformation | One event in its one-event Sentry envelope |
-| `OTEL LOGS` | Optional | One uncompressed protobuf Export request |
-| `OTEL TRACES` | Optional | One uncompressed protobuf Export request |
-| `OTEL METRICS` | Optional | One uncompressed protobuf Export request |
+| `OTEL LOGS` | Required | One uncompressed protobuf Export request |
+| `OTEL TRACES` | Required | One uncompressed protobuf Export request |
+| `OTEL METRICS` | Required | One uncompressed protobuf Export request |
 | `CLICKHOUSE TABLE` | Required | One insert's uncompressed `JSONEachRow` body |
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
@@ -73,9 +73,9 @@ one payload.
 | `HTTP REQUEST` | Unavailable | One request per source record; collection and flush still apply |
 
 Omitting an optional clause preserves that entity's ordinary publication shape. Message emitters
-keep one payload per eligible record; OTEL keeps an Export request per pending Arrow carrier;
-Iceberg keeps its ordinary Parquet rollover target. Native driver grouping and commit behavior
-remain in force. Required database and client policies are explicit even when their count is one.
+keep one payload per eligible record; Iceberg keeps its ordinary Parquet rollover target. Native
+driver grouping and commit behavior remain in force. Required database, client and OTEL policies
+are explicit even when their count is one.
 The generated [Connector Capabilities](./connector-capabilities.md) reference owns the complete
 per-entity modes, declared limits and reasons.
 
