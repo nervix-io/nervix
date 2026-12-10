@@ -14,6 +14,7 @@ shuttle = ["nervix-execution/shuttle", "nervix-primitives/shuttle"]
 
 [dependencies]
 arch-into = { workspace = true }
+async-trait = { workspace = true }
 bytes = { workspace = true }
 error-stack = { workspace = true }
 flatbuffers = { workspace = true }

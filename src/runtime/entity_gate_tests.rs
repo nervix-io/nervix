@@ -1297,7 +1297,7 @@ fn emitter_entity_pause_gates_every_input_relay() {
                     labels: Default::default(),
                     name: named("emitter"),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 },
             )),
             input_relay("source_a"),

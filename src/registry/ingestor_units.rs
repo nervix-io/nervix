@@ -3,7 +3,7 @@
 //! Layer: decisions.
 //! - **Owns.** Capability, offset-mode and partition-structure validation, and the resulting unit
 //!   set and corresponding relay units.
-//! - **Depends on.** Semantic Models, shared branch resolution and registry errors.
+//! - **Depends on.** Semantic Models, shared parametrization resolution and registry errors.
 //! - **Must not know.** Tasks, locks, connector drivers or node-local execution.
 
 #![cfg_attr(
@@ -40,13 +40,13 @@ pub(crate) enum IngestorInstancingError {
     #[error("{entity} INSTANCES PER TRANSPORT PARTITION requires OFFSET BY DOMAIN")]
     KafkaOffsets { entity: IngestorEntityKind },
     #[error(
-        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch partition \
-         structure"
+        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer \
+         partition structure"
     )]
     MissingConstruction,
     #[error(
-        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one branch partition \
-         structure; route to '{relay}' differs"
+        "INSTANCES PER TRANSPORT PARTITION requires constructing routes to one parametrizer \
+         partition structure; route to '{relay}' differs"
     )]
     DifferentStructure { relay: RelayName },
 }

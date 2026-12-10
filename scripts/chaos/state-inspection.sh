@@ -44,10 +44,22 @@ inspection_statement() {
     return 1
 }
 
+# Prints the typed refusal a WASM read reported in ERRORS, its stderr. A JSON Lines read refused
+# after it wrote records reports the refusal there, after them, beside the report of the failed
+# command and any unrelated events, which are not answers.
+inspection_stderr_refusal() {
+    local errors="$1"
+    jq -cR 'fromjson? | objects | select(.outcome == "rejected")' "${errors}" 2>/dev/null || true
+}
+
 # Reads FAMILY through HOST with optional CLAUSES and writes the normalized observation, labeled
-# READ_PHASE, to OUTPUT.json. The transcript stays in OUTPUT.txt and the answer in
-# OUTPUT.document.json. A refusal is an observation like a page; an answer the normalizer cannot
-# read ends the controller, because it is neither product state nor a product refusal.
+# READ_PHASE, to OUTPUT.json. The CLI's stdout stays in OUTPUT.txt, its stderr in OUTPUT.stderr and
+# the answer in OUTPUT.document.json. The answer comes from stdout alone: Docker keeps no order
+# between the two streams, so in one merged transcript the report a refused read prints on stderr
+# could land anywhere in the answer. Only a WASM read refused after it wrote records reports its
+# typed refusal on stderr, after them, and the answer takes that refusal from there. A refusal is an
+# observation like a page; an answer the normalizer cannot read ends the controller, because it is
+# neither product state nor a product refusal.
 inspection_read() {
     local family="$1"
     local host="$2"
@@ -67,20 +79,22 @@ inspection_read() {
     else
         text+=" FORMAT JSON;"
     fi
-    rm -f "${output}.txt" "${output}.document.json" "${output}.json" "${output}.reader-error.txt"
+    rm -f "${output}.txt" "${output}.stderr" "${output}.document.json" "${output}.json" \
+        "${output}.reader-error.txt"
     local previous_host="${cli_host}"
     local status=0
     local started finished
     started="$(epoch_ms)"
     cli_host="${host}"
-    domain_cli_command "${text}" >"${output}.txt" 2>&1 || status=$?
+    domain_cli_command "${text}" "${output}.stderr" >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     finished="$(epoch_ms)"
-    # Separate the typed answer from the administration container's progress and diagnostics.
     if [[ "${family}" == wasm ]]; then
-        sed -n '/^{.*}$/p' "${output}.txt" \
-            | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' \
-                >"${output}.document.json" 2>/dev/null || : >"${output}.document.json"
+        {
+            sed -n '/^{.*}$/p' "${output}.txt"
+            inspection_stderr_refusal "${output}.stderr"
+        } | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' \
+            >"${output}.document.json" 2>/dev/null || : >"${output}.document.json"
     else
         sed -n '/^{/,$p' "${output}.txt" | jq -c -n 'input' >"${output}.document.json" 2>/dev/null \
             || : >"${output}.document.json"
@@ -112,7 +126,8 @@ inspection_round() {
 }
 
 # Writes the incarnation of every live node, as DESCRIBE CLUSTER answers through HOST, to
-# OUTPUT.json, and is true when it names every node in the remaining arguments.
+# OUTPUT.json, and is true when it names every node in the remaining arguments. The answer is read
+# from the CLI's stdout in OUTPUT.txt, apart from its stderr in OUTPUT.stderr.
 inspection_cluster_incarnations() {
     local host="$1"
     local output="$2"
@@ -120,7 +135,7 @@ inspection_cluster_incarnations() {
     local previous_host="${cli_host}"
     local status=0
     cli_host="${host}"
-    cli_command 'DESCRIBE CLUSTER;' >"${output}.txt" 2>&1 || status=$?
+    cli_command 'DESCRIBE CLUSTER;' "${output}.stderr" >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     ((status == 0)) || return 1
     jq -Rn '
@@ -221,7 +236,7 @@ inspection_outage_join() {
     local entry
     for entry in "${inspection_families[@]}"; do
         [[ -s "${dir}/${entry%%|*}.json" ]] \
-            || stateful_fail controller "the outage read of ${entry%%|*} left no observation; see ${dir}/${entry%%|*}.txt"
+            || stateful_fail controller "the outage read of ${entry%%|*} left no observation; see ${dir}/${entry%%|*}.txt and .stderr"
     done
 }
 

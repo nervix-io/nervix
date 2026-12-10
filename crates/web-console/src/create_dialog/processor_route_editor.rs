@@ -2,9 +2,9 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser route order, reingestor branch choices, construction and flush controls
-//!   until each route is complete, showing only the construction and flush controls the family's
-//!   route contract admits.
+//! - **Owns.** Browser route order, reingestor parametrization choices, construction and flush
+//!   controls until each route is complete, showing only the construction and flush controls the
+//!   family's route contract admits.
 //! - **Depends on.** Shared route drafts, typed choices, the ordered construction editors and the
 //!   shared error arm editor.
 //! - **Must not know.** Data-plane routing, buffering, or error execution.
@@ -107,7 +107,7 @@ pub(super) fn ProcessorRouteEditor(
     section.into_any()
 }
 
-/// The active route's branch and its branch key assignments, for the families whose routes choose one.
+/// The active route's parametrization and its branch key assignments, for the families whose routes choose one.
 #[component]
 fn ProcessorRouteParametrizeditor(
     family: ProcessorFamily,
@@ -144,11 +144,11 @@ fn ProcessorRouteParametrizeditor(
                 <ChoiceGroup class_name="create-processor-route-parametrizer" label="Route parametrizer"
                     control=ChoiceControl::ProcessorRouteParametrizer signals=signals request_tx=request_tx
                     session_generation=session_generation show_detail=true />
-                <div class="create-processor-branch-assignments">
+                <div class="create-processor-key-assignments">
                     <ChoiceGroup class_name="create-processor-branch-fields" label="Add branch key assignment"
                         control=ChoiceControl::ProcessorBranchField signals=signals request_tx=request_tx
                         session_generation=session_generation show_detail=true />
-                    <ProcessorAssignmentRows family=family area=AssignmentArea::Branch signals=signals />
+                    <ProcessorAssignmentRows family=family area=AssignmentArea::Key signals=signals />
                 </div>
             </Show>
         </Show>

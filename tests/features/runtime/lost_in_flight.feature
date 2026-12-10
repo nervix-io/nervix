@@ -48,8 +48,9 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}', 'max_message_size' = '16777216'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_ingest_addr}}'
+      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
@@ -140,8 +141,9 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}', 'max_message_size' = '16777216'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_ingest_addr}}'
+      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
@@ -229,8 +231,9 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}', 'max_message_size' = '16777216'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_ingest_addr}}'
+      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '16777216' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec

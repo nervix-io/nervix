@@ -164,14 +164,14 @@ fn each_store_declares_the_values_its_representation_cannot_hold() {
         Ok(StorePrecision::Finite)
     );
 
-    // JSONEachRow holds no non-finite number at either level.
+    // ClickHouse's native floats preserve non-finite values at either level.
     assert_eq!(
         refused(&CLICKHOUSE_STORE_ENCODINGS, &float),
-        Ok(StorePrecision::Finite)
+        Ok(StorePrecision::Exact)
     );
     assert_eq!(
         refused(&CLICKHOUSE_STORE_ENCODINGS, &floats),
-        Ok(StorePrecision::Finite)
+        Ok(StorePrecision::Exact)
     );
 
     // BSON keeps every float, whole milliseconds and the signed 64-bit range, at every depth.

@@ -752,7 +752,7 @@ fn emitting_nodes() -> Vec<NodeSchedule> {
             labels: Default::default(),
             name: named("emitter"),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         })),
         scheduled_model(nervix_models::Model::Relay(CreateRelay {
             labels: Default::default(),

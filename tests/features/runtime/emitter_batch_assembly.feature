@@ -1,6 +1,6 @@
 Feature: Emitter payload assembly across Arrow carriers
   A batching emitter packs compatible rows from successive carriers of one source relay and
-  branch. Metadata boundaries, another named branch and the two payload limits divide
+  branch. Metadata boundaries, a branch of another parametrization and the two payload limits divide
   the stream without changing its source order.
 
   @emitter_batch_assembly

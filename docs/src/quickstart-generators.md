@@ -25,8 +25,8 @@ watermarks — ingestion time works out of the box in an unpaced domain
 
 A generator declares exactly one materialized relay and reads it through the
 `relay_state.<relay>.<field>` namespace. Its routes are set-only and, unlike windows, **do**
-require a flush policy. Branch identity is node-wide: the generator, its materialized relay, and
-its output relay must share the exact branch.
+require a flush policy. Parametrization is node-wide: the generator, its materialized relay, and
+its output relay must share the exact parametrization.
 
 ```plexus
 CREATE SCHEMA order_heartbeat (

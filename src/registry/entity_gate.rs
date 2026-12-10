@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use ahash::HashSet;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    ClusterNodeName, ConcreteBranchCoverage, DomainSchedule, EntityGateTargets, ImpactGateBoundary,
+    BranchCoverage, ClusterNodeName, DomainSchedule, EntityGateTargets, ImpactGateBoundary,
     ImpactNodeCoverage, Model, ModelKind, NodeRef, NodeUnitRef, RelayName, ScheduledDomain,
     ScheduledNode,
 };
@@ -152,15 +152,15 @@ pub(crate) fn scheduled_impact_coverage(node: &ScheduledNode) -> ImpactNodeCover
         model => model_parametrization(model).and_then(|selection| selection.parametrizer_ref()),
     };
     let branches = match declared_parametrizer {
-        Some(parametrizer) => ConcreteBranchCoverage::AllOfParametrizer {
+        Some(parametrizer) => BranchCoverage::AllOfParametrizer {
             parametrizer: parametrizer.clone(),
         },
         None if node.resolved_parametrization.is_some()
             && matches!(node.kind(), ModelKind::Emitter | ModelKind::Reingestor) =>
         {
-            ConcreteBranchCoverage::All
+            BranchCoverage::All
         }
-        None => ConcreteBranchCoverage::Unparametrized,
+        None => BranchCoverage::Unparametrized,
     };
     ImpactNodeCoverage::execution(identity, branches)
 }

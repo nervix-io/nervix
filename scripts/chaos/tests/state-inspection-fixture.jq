@@ -22,7 +22,7 @@ def section($name; $rows):
     ($rows[0].fields | to_entries) as $schema
     | {name: $name,
        schema: {fields: [$schema[] | field(.key; .value)],
-                branch: {name: "chaos_state_branch", fields: [field("branch_name"; "alpha")]}},
+                parametrization: {parametrizer: "chaos_state_branch", fields: [field("branch_name"; "alpha")]}},
        frames: [$rows | group_by(.branch)[] | {branch_key: [(.[0].branch | cell)],
                 rows: [.[] | [.fields | to_entries[] | .value | cell]]}],
        omitted_rows: 0, watermarks: null};

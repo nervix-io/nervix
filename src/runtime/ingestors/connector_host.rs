@@ -25,8 +25,8 @@ use nervix_connector::{
     UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
-use nervix_models::ConnectorEvent;
+use nervix_execution::{Executor, HeldLine};
+use nervix_models::{ConnectorEvent, HeldMemoryHolder};
 use nervix_primitives::sync::{CancellationToken, DropGuard, blocking::OnceLock};
 
 use super::super::*;
@@ -209,6 +209,15 @@ impl IngestorHostServices for RuntimeIngestorConnectorServices {
 
     fn executor(&self) -> Executor {
         self.runtime.executor().clone()
+    }
+
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        Some(
+            self.runtime
+                .executor()
+                .held_memory()
+                .line(HeldMemoryHolder::Ingest),
+        )
     }
 
     fn dns(&self) -> Option<DnsResolver> {

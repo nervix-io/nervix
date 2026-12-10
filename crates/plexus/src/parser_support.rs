@@ -192,11 +192,16 @@ pub fn kw<'src>(
     iden: Identifier,
 ) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     let label: &'static str = iden.into();
+    unlabelled_kw(iden).labelled(label).boxed()
+}
+
+/// Reads an explicit keyword without offering it in completion before it is written.
+pub(crate) fn unlabelled_kw<'src>(
+    iden: Identifier,
+) -> impl Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone {
     select! {
         Token::Word(Word::KnownWord { iden: got, .. }) if got == iden => ()
     }
-    .labelled(label)
-    .boxed()
 }
 
 /// The shared rendering choice for read-only inspection statements.

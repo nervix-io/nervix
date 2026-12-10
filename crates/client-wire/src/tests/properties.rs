@@ -121,7 +121,7 @@ impl<'a> WireValues<'a> {
     /// A row schema of generated fields, parametrized by a generated key when `parametrized`.
     pub(super) fn row_schema(&mut self, parametrized: bool) -> RowSchema {
         let fields = self.arbitrary.schema_fields(0);
-        let branch = if parametrized {
+        let parametrization = if parametrized {
             Some(
                 RowParametrization::new(self.arbitrary.name(), self.arbitrary.schema_fields(1))
                     .assured("a generated branch key has at least one field"),
@@ -129,7 +129,10 @@ impl<'a> WireValues<'a> {
         } else {
             None
         };
-        RowSchema { fields, branch }
+        RowSchema {
+            fields,
+            parametrization,
+        }
     }
 
     pub(super) fn redirect(&mut self) -> LeaderRedirect {

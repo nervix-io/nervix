@@ -65,7 +65,7 @@ pub enum IngestorInstancingCapability {
     /// A fixed count of instances, which compete for the same source.
     Instances,
     /// A fixed count, or `INSTANCES PER TRANSPORT PARTITION`: one instance per partition of the
-    /// constructed branch, with the transport's partitions dealt among them.
+    /// parametrizer its routes parametrize by, with the transport's partitions dealt among them.
     PerTransportPartition,
 }
 
@@ -85,8 +85,8 @@ impl IngestorInstancingCapability {
 }
 
 /// The intake units an instance-capable ingestor declares. Fixed counts retain their full-width
-/// positive count; the transport-partition form takes the constructed branch's partition count
-/// and deals the transport's partitions among its instances.
+/// positive count; the transport-partition form takes the constructed parametrizer's partition
+/// count and deals the transport's partitions among its instances.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IngestorInstances {
     Count(NonZeroU64),
@@ -653,7 +653,7 @@ pub struct IngestorEntityCapabilities {
     pub events: crate::DeclaredEvents,
     /// The instancing forms its intake can honor.
     pub instancing: IngestorInstancingCapability,
-    /// External partition provenance available to inherited branch routes.
+    /// External partition provenance available to inherited parametrizer routes.
     pub external_partitions: IngestorExternalPartitions,
     /// How its messages carry the transport headers that `read_header` and `read_headers` read,
     /// or `None` where they carry none.

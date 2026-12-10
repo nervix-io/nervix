@@ -16,8 +16,8 @@ use nervix_connector::{
     UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
-use nervix_models::{ConnectorEvent, DeclaredEvents};
+use nervix_execution::{Executor, HeldLine};
+use nervix_models::{ConnectorEvent, DeclaredEvents, HeldMemoryHolder};
 use nervix_primitives::sync::{
     Arc, CancellationToken, StdArc,
     atomic::{AtomicU64, Ordering},
@@ -251,6 +251,12 @@ impl IngestorHostServices for FakeIngestorHost {
             .as_ref()
             .assured("an execution-using fixture supplies its executor")
             .clone()
+    }
+
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.executor
+            .as_ref()
+            .map(|executor| executor.held_memory().line(HeldMemoryHolder::Ingest))
     }
 
     fn dns(&self) -> Option<DnsResolver> {

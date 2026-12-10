@@ -64,9 +64,10 @@ restore_seed_guest_state() {
 # deployment's replica count confirmed, written to OUTPUT.
 restore_guest_checkpoints_committed() {
     local output="$1"
-    # A refused read (an owner failing over, a deadline) fails the command and is sampled again.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' >"${output%.json}.txt" 2>&1 \
-        || return 1
+    # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
+    # records come from the CLI's stdout alone, apart from its stderr.
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_padded STATE FORMAT JSONL;' "${output%.json}.stderr" \
+        >"${output%.json}.txt" || return 1
     sed -n '/^{.*}$/p' "${output%.json}.txt" \
         | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     # One page must list every branch entry, so a continuation means entries were left unread.

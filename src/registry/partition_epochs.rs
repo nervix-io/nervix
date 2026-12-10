@@ -1,10 +1,10 @@
-//! The partition epoch every branch of a domain's next schedule takes.
+//! The partition epoch every parametrizer of a domain's next schedule takes.
 //!
 //! Layer: decisions.
 //!
-//! - **Owns.** Deciding each branch's partition epoch from the schedule in force and the branch
-//!   declarations of the next one, the units a transition keeps scheduled for keys placed under
-//!   the previous count, and whether a branch is still in such a transition.
+//! - **Owns.** Deciding each parametrizer's partition epoch from the schedule in force and the
+//!   parametrizer declarations of the next one, the units a transition keeps scheduled for keys
+//!   placed under the previous count, and whether a parametrizer is still in such a transition.
 //! - **Depends on.** Scheduled vocabulary, parametrizations and the active graph's nodes.
 //! - **Must not know.** Runtime tasks, how a key moves between units, how a transition is observed
 //!   or when it retires.
@@ -24,9 +24,9 @@ use nervix_models::{
 
 use crate::registry::graph::ActiveNode;
 
-/// The partition epoch each branch of a domain's next schedule takes, decided from the schedule in
-/// force: a branch whose count is unchanged keeps its epoch, and one whose count changed begins the
-/// next epoch with a transition from the count its keys were placed by.
+/// The partition epoch each parametrizer of a domain's next schedule takes, decided from the
+/// schedule in force: a parametrizer whose count is unchanged keeps its epoch, and one whose count
+/// changed begins the next epoch with a transition from the count its keys were placed by.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct PartitionEpochs {
     epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
@@ -42,7 +42,7 @@ impl PartitionEpochs {
         if snapshot
             .epochs
             .iter()
-            .any(|(branch, epoch)| declared.get(branch) != Some(&epoch.partitions))
+            .any(|(parametrizer, epoch)| declared.get(parametrizer) != Some(&epoch.partitions))
         {
             return None;
         }
@@ -52,10 +52,11 @@ impl PartitionEpochs {
         })
     }
 
-    /// Decides the epoch of every branch `declared` names against `existing`, the schedule in
-    /// force, or none for a domain that has no schedule yet. A changed branch in `keyed`, whose
-    /// entities keep state per key, begins a transition from its previous count; any other changed
-    /// branch begins its next epoch settled, since none of its keys has state to move.
+    /// Decides the epoch of every parametrizer `declared` names against `existing`, the schedule in
+    /// force, or none for a domain that has no schedule yet. A changed parametrizer in `keyed`,
+    /// whose entities keep state per key, begins a transition from its previous count; any other
+    /// changed parametrizer begins its next epoch settled, since none of its keys has state to
+    /// move.
     pub(crate) fn decide(
         existing: Option<&ScheduledDomain>,
         declared: &BTreeMap<ParametrizerName, ResolvedParametrizerPartitions>,
@@ -65,49 +66,49 @@ impl PartitionEpochs {
     ) -> Self {
         let models = existing.map(|existing| &existing.schedule);
         let mut epochs = BTreeMap::new();
-        for (branch, partitions) in declared {
+        for (parametrizer, partitions) in declared {
             let recorded = match models {
-                Some(schedule) => schedule.partition_epochs.get(branch),
+                Some(schedule) => schedule.partition_epochs.get(parametrizer),
                 None => None,
             };
             let in_force = match (recorded, models) {
                 (Some(epoch), _) => Some(epoch.partitions),
-                (None, Some(schedule)) => scheduled_branch_partitions(schedule, branch),
+                (None, Some(schedule)) => scheduled_parametrizer_partitions(schedule, parametrizer),
                 (None, None) => None,
             };
-            let decided =
-                match in_force {
-                    // A branch the schedule in force does not declare begins with its first count.
-                    None if partitions.is_inherited() => Some(ParametrizerPartitionEpoch {
-                        number: PartitionEpochNumber::FIRST,
-                        partitions: *partitions,
-                        transition: None,
-                    }),
-                    None => None,
-                    Some(count)
-                        if count == *partitions
-                            && !changed_sources.contains(branch)
-                            && models.is_none_or(|schedule| {
-                                schedule.partition_topology.parametrizers.get(branch)
-                                    == topology.parametrizers.get(branch)
-                            }) =>
-                    {
-                        recorded.cloned()
-                    }
-                    Some(count) if keyed.contains(branch) => Some(
-                        ParametrizerPartitionEpoch::changed(recorded, count, *partitions),
-                    ),
-                    Some(_) => Some(ParametrizerPartitionEpoch::settled_change(
-                        recorded,
-                        *partitions,
-                    )),
-                };
+            let decided = match in_force {
+                // A parametrizer the schedule in force does not declare begins with its first
+                // count.
+                None if partitions.is_inherited() => Some(ParametrizerPartitionEpoch {
+                    number: PartitionEpochNumber::FIRST,
+                    partitions: *partitions,
+                    transition: None,
+                }),
+                None => None,
+                Some(count)
+                    if count == *partitions
+                        && !changed_sources.contains(parametrizer)
+                        && models.is_none_or(|schedule| {
+                            schedule.partition_topology.parametrizers.get(parametrizer)
+                                == topology.parametrizers.get(parametrizer)
+                        }) =>
+                {
+                    recorded.cloned()
+                }
+                Some(count) if keyed.contains(parametrizer) => Some(
+                    ParametrizerPartitionEpoch::changed(recorded, count, *partitions),
+                ),
+                Some(_) => Some(ParametrizerPartitionEpoch::settled_change(
+                    recorded,
+                    *partitions,
+                )),
+            };
             if let Some(decided) = decided {
-                epochs.insert(branch.clone(), decided);
+                epochs.insert(parametrizer.clone(), decided);
             }
         }
         let mut retained = BTreeMap::new();
-        for (branch, epoch) in &epochs {
+        for (parametrizer, epoch) in &epochs {
             if epoch.transition.is_none() {
                 continue;
             }
@@ -115,7 +116,7 @@ impl PartitionEpochs {
             if let Some(existing) = existing {
                 for placed in existing.nodes() {
                     if placed.node.keeps_state_per_key()
-                        && placed.node.partition_parametrizer() == Some(branch)
+                        && placed.node.partition_parametrizer() == Some(parametrizer)
                     {
                         units.extend(
                             placed
@@ -129,13 +130,14 @@ impl PartitionEpochs {
                 }
             }
             if !units.is_empty() {
-                retained.insert(branch.clone(), units);
+                retained.insert(parametrizer.clone(), units);
             }
         }
         Self { epochs, retained }
     }
 
-    /// The units every node `branch` branches keeps scheduled beyond its current count's units.
+    /// The units every node `parametrizer` parametrizes keeps scheduled beyond its current count's
+    /// units.
     pub(crate) fn holding_units(&self, parametrizer: &ParametrizerName) -> Vec<Unit> {
         if let Some(units) = self.retained.get(parametrizer) {
             return units.iter().copied().collect();
@@ -147,14 +149,14 @@ impl PartitionEpochs {
     }
 
     /// Every unit `node` is scheduled as: the units of its current layout, then, for a node that
-    /// keeps state per key, the units its branch's transition keeps for keys placed under the
+    /// keeps state per key, the units its parametrizer's transition keeps for keys placed under the
     /// previous count.
     pub(crate) fn scheduled_units(&self, node: &ActiveNode) -> Vec<Unit> {
         let mut units = node.placement_units();
         if node.config.keeps_state_per_key()
-            && let Some(branch) = node.partition_parametrizer()
+            && let Some(parametrizer) = node.partition_parametrizer()
         {
-            units.extend(self.holding_units(branch));
+            units.extend(self.holding_units(parametrizer));
         }
         units
     }
@@ -164,9 +166,9 @@ impl PartitionEpochs {
     }
 }
 
-/// The count `branch` was placed by when `schedule` was decided, read from its declaration, or
-/// none when `schedule` does not declare the branch.
-fn scheduled_branch_partitions(
+/// The count `parametrizer` placed its keys by when `schedule` was decided, read from its
+/// declaration, or none when `schedule` does not declare the parametrizer.
+fn scheduled_parametrizer_partitions(
     schedule: &DomainSchedule,
     parametrizer: &ParametrizerName,
 ) -> Option<ResolvedParametrizerPartitions> {
@@ -205,7 +207,7 @@ mod tests {
     }
 
     fn parametrizer(name: &str) -> ParametrizerName {
-        ParametrizerName::parse(name).assured("test branch names are valid")
+        ParametrizerName::parse(name).assured("test parametrizer names are valid")
     }
 
     fn schedule_declaring(name: &str, count: u16) -> ScheduledDomain {
@@ -243,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_without_keyed_state_begins_its_next_epoch_settled() {
+    fn a_parametrizer_without_keyed_state_begins_its_next_epoch_settled() {
         let existing = schedule_declaring("by_tenant", 8);
         let decided = PartitionEpochs::decide(
             Some(&existing),
@@ -263,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_without_a_schedule_in_force_records_no_epoch() {
+    fn a_parametrizer_without_a_schedule_in_force_records_no_epoch() {
         let decided = PartitionEpochs::decide(
             None,
             &declared("by_tenant", 4),
@@ -276,7 +278,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unchanged_count_keeps_the_branch_in_its_first_epoch() {
+    fn an_unchanged_count_keeps_the_parametrizer_in_its_first_epoch() {
         let existing = schedule_declaring("by_tenant", 4);
         let decided = PartitionEpochs::decide(
             Some(&existing),
