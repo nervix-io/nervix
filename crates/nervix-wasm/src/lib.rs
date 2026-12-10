@@ -2204,14 +2204,22 @@ impl CompiledWasmProcessor {
         let required = self.instance_pre.module().resources_required();
         let pages = required.max_initial_memory_size.unwrap_or(0);
         let slots = required.max_initial_table_size.unwrap_or(0);
-        // Saturation is the meaning here: a size past what a u64 counts is no less impossible to
-        // charge than u64::MAX bytes.
+        // A 64-bit memory or table can declare more than a u64 byte count holds. Saturation is the
+        // meaning of each step: such a guest is no less impossible to charge than u64::MAX bytes.
+        let memory_bytes = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "an initial memory past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            pages.saturating_mul(WASM_PAGE_BYTES)
+        );
+        let table_bytes = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "an initial table past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            slots.saturating_mul(TABLE_SLOT_BYTES.arch_into())
+        );
         nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
-            "an initial size past a u64 byte count is as impossible to charge as u64::MAX bytes",
-            pages
-                .saturating_mul(WASM_PAGE_BYTES)
-                .saturating_add(slots.saturating_mul(TABLE_SLOT_BYTES.arch_into()))
+            "a guest past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            memory_bytes.saturating_add(table_bytes)
         )
     }
 

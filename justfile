@@ -1563,6 +1563,18 @@ test-wasm-guest-memory *args: build-web-console wasm-processor-guests download-o
     cargo test --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/wasm_guest_memory.feature "$@"
 
+# Measure the WASM guest memory charge through the configured compiler cache: the WASM host's unit
+# and integration tests, the server's WASM owner tests with an ownership move's restore proof, and
+# the public scenario that holds every node's state-read memory full.
+coverage-wasm-guest-memory output: coverage-clean-profiles build-web-console wasm-processor-guests download-onnxruntime
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo llvm-cov --no-report --package nervix-wasm --lib --tests
+    cargo llvm-cov --no-report --package nervix-server --features testing --lib -- runtime::wasm runtime::state_replication::wasm_processor_state
+    cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/runtime/wasm_guest_memory.feature") }} --retry 0
+    cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }}
+
 # Verify every processor/emitter acknowledgement clause through public CREATE and SHOW CREATE.
 [positional-arguments]
 test-acknowledgement-clauses *args: generate-test-onnx download-onnxruntime build-web-console wasm-processor-guests build-test-cli

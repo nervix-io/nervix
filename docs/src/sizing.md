@@ -110,13 +110,13 @@ of a materialized relay, as each reopens them after a restart or a move: about t
 the rows' columns, and up to about a kilobyte for each row. A window's columns include the values
 its aggregates read. Windows and partitions that reopen together take turns, so it need not hold
 more than one of them at a time.
+[Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
+explains what each class admits.
 
 On a node that runs WASM processors, the `state_read` pool also holds the linear memory and table of
 every guest the node's branches keep live at once, for as long as each lives. Size it for them beside
 the reads: a guest that finds no room waits and holds its branch's input back, and a guest larger
 than the whole pool fails. See [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node).
-[Bounded Execution And Transient Memory](capacity-planning.md#bounded-execution-and-transient-memory)
-explains what each class admits.
 
 The limits of single operations, the bounds a node accepts from its peers, the client credit and
 the memory-pressure watermarks follow from the same memory:

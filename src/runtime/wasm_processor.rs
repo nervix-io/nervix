@@ -331,6 +331,12 @@ pub(super) struct WasmLiveInstance {
 }
 
 impl WasmCompiledBranchProcessor {
+    /// The bytes a fresh guest of this module holds before its first call: its memory's initial
+    /// pages and its table's initial slots.
+    pub(super) fn initial_guest_bytes(&self) -> u64 {
+        self.compiled.initial_guest_bytes()
+    }
+
     /// Instantiates and initializes one branch guest of this module, hands it `saved` when the
     /// branch has saved state, and reports a failure under the lifecycle stage it happened at.
     ///

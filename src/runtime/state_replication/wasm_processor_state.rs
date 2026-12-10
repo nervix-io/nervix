@@ -19,6 +19,86 @@
 
 use super::*;
 
+/// What proving that one branch's saved guest state restores needs besides the copy: the module the
+/// guest is instantiated from, its limits and configuration, and the domain time its operations read.
+struct WasmRestoreProof<'a> {
+    compiled: &'a WasmCompiledBranchProcessor,
+    module: WasmBranchModule,
+    limits: nervix_models::WasmProcessorLimits,
+    init: WasmBranchInit,
+    execution_now: Timestamp,
+}
+
+impl WasmRestoreProof<'_> {
+    /// Proves that the copy `read_copy` reads back, `copy_length` bytes of one branch's saved guest
+    /// state, restores into a fresh guest of the proof's module, and discards the guest.
+    ///
+    /// The guest draws its memory from a share of `executor`'s state-read memory. The proof takes
+    /// that share while it holds nothing, and only then reads the copy, which `read_copy` charges
+    /// to restore metadata. Every operation takes the two classes in that order, so the proof never
+    /// waits for state-read room while it holds the copy. The first share holds the module's
+    /// initial memory and table and the copy, which the guest receives into its own memory. A guest
+    /// that grows past its share is refused inside it; the proof then gives everything back and
+    /// runs again within the share it found missing, so the share only grows, up to the whole
+    /// class. Both charges are released when the proof returns.
+    async fn run<Read, Copy>(
+        self,
+        executor: &Executor,
+        copy_length: u64,
+        mut read_copy: Read,
+    ) -> OwnershipHandoffResult<()>
+    where
+        Read: FnMut() -> Copy,
+        Copy: Future<
+            Output = error_stack::Result<
+                (PersistedRuntimeStateEntry, nervix_execution::Reservation),
+                RuntimePersistenceError,
+            >,
+        >,
+    {
+        let Self {
+            compiled,
+            module,
+            limits,
+            init,
+            execution_now,
+        } = self;
+        let restore = || OwnershipHandoffError::WasmRestore {
+            processor: module.processor.clone(),
+        };
+        let mut share = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
+            compiled.initial_guest_bytes().saturating_add(copy_length)
+        );
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let allowance = executor
+                .reserve_allowance(MemoryClass::StateRead, share)
+                .await
+                .change_context_lazy(restore)?;
+            let (snapshot, _charge) = read_copy().await.change_context_lazy(restore)?;
+            let saved = RestorableGuestState::of_snapshot(&snapshot);
+            let proved = compiled
+                .instantiate_branch(
+                    &allowance,
+                    module.clone(),
+                    limits,
+                    init.clone(),
+                    execution_now,
+                    saved,
+                )
+                .await;
+            if let Some(needed) = allowance.allowance_shortfall(MemoryClass::StateRead) {
+                share = needed;
+                continue;
+            }
+            proved.change_context_lazy(restore)?;
+            return Ok(());
+        }
+    }
+}
+
 impl Runtime {
     /// Wait until every assigned replica has installed the branch lifecycle that authorizes a
     /// branch checkpoint. A reset uses this before offering its first guest checkpoint, so a
@@ -211,13 +291,6 @@ impl Runtime {
             if placement.state.kind() != RuntimeStateKind::WasmProcessor {
                 continue;
             }
-            // Proving the save restores reads it back from the store under one charge of its
-            // exact length, released before the next branch.
-            let (snapshot, _charge) = self
-                .read_prepared_copy(placement, copy)
-                .await
-                .change_context_lazy(restore)?;
-            let snapshot = &snapshot;
             let init = WasmBranchInit {
                 domain_name: domain.as_str().to_string(),
                 domain_type: "runtime".to_string(),
@@ -231,18 +304,25 @@ impl Runtime {
                     .map(|(relay, schema)| schema.wasm_processor_schema(relay.as_str().to_string()))
                     .collect(),
             };
-            let execution_now = domain_clock.snapshot().change_context_lazy(restore)?.now();
             let module = WasmBranchModule {
                 processor: scheduled.identifier.clone(),
                 branch: placement.branch_key.clone(),
                 resource: pinned.clone(),
                 file: file.clone(),
             };
-            let saved = RestorableGuestState::of_snapshot(snapshot);
-            compiled
-                .instantiate_branch(self.executor(), module, *limits, init, execution_now, saved)
-                .await
-                .change_context_lazy(restore)?;
+            let execution_now = domain_clock.snapshot().change_context_lazy(restore)?.now();
+            let proof = WasmRestoreProof {
+                compiled: &compiled,
+                module,
+                limits: *limits,
+                init,
+                execution_now,
+            };
+            proof
+                .run(self.executor(), copy.length(), || {
+                    self.read_prepared_copy(placement, copy)
+                })
+                .await?;
         }
         Ok(())
     }
@@ -413,5 +493,182 @@ impl Runtime {
             ReplicatedState::WasmProcessor(state.clone()),
         );
         Ok(state)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nervix_execution::{CapacityWaits, Executor, MemoryClass};
+    use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+    use nervix_wasm::{WasmProcessorSchema, WasmRuntime, WasmRuntimeConfig};
+    use nonzero_ext::nonzero;
+
+    use super::*;
+
+    /// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
+    /// emitting anything.
+    fn guest(load: &str) -> String {
+        format!(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
+                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
+                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
+                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
+                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
+                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
+                (func (export "nervix_flush") (result i32) i32.const 0)
+                (func (export "nervix_read_emit") (result i32) i32.const 0)
+                (func (export "nervix_dump_state") (result i32) i32.const 0)
+                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
+                (func (export "nervix_reset_state") (result i32) i32.const 0)
+                (func (export "nervix_describe_state") (result i32) i32.const 0)
+                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
+                (func (export "nervix_global_error_len") (result i32) i32.const 0)
+                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
+            )
+            "#
+        )
+    }
+
+    async fn compiled(executor: &Executor, wat: String) -> WasmCompiledBranchProcessor {
+        let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
+            .assured("the default WASM runtime configures");
+        let compiled = runtime
+            .compile_processor(executor, wat)
+            .await
+            .assured("the fixture module compiles");
+        WasmCompiledBranchProcessor {
+            compiled: Arc::new(compiled),
+        }
+    }
+
+    /// The proof of one unparametrized branch of `compiled`.
+    fn proof(compiled: &WasmCompiledBranchProcessor) -> WasmRestoreProof<'_> {
+        WasmRestoreProof {
+            compiled,
+            module: WasmBranchModule {
+                processor: ModelName::parse("counting_guest").assured("a literal name"),
+                branch: None,
+                resource: ResourceId::new(
+                    DomainName::parse("events").assured("a literal domain"),
+                    ResourceName::parse("counting_guest").assured("a literal name"),
+                    1,
+                ),
+                file: "guest.wasm".to_string(),
+            },
+            limits: nervix_models::WasmProcessorLimits {
+                max_fuel: nonzero!(1_000_000u64),
+                max_memory_bytes: nonzero!(16_777_216u64),
+                max_table_elements: 0,
+            },
+            init: WasmBranchInit {
+                domain_name: "events".to_string(),
+                domain_type: "runtime".to_string(),
+                branch_key: None,
+                input_schema: WasmProcessorSchema {
+                    name: "counts".to_string(),
+                    fields: Vec::new(),
+                },
+                output_schemas: Vec::new(),
+            },
+            execution_now: Timestamp::from_unix_nanos(0),
+        }
+    }
+
+    /// One branch's saved guest state, as the store keeps it.
+    fn saved_copy() -> PersistedRuntimeStateEntry {
+        PersistedRuntimeStateEntry {
+            lsm: 3,
+            payload: b"saved counters".to_vec(),
+        }
+    }
+
+    /// Reads `copy` back as the store does, under one restore metadata charge of its length, and
+    /// counts the reads in `reads`.
+    async fn read_copy(
+        executor: &Executor,
+        copy: &PersistedRuntimeStateEntry,
+        reads: &AtomicU64,
+    ) -> error_stack::Result<
+        (PersistedRuntimeStateEntry, nervix_execution::Reservation),
+        RuntimePersistenceError,
+    > {
+        reads.fetch_add(1, Ordering::Relaxed);
+        let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
+        let charge = executor
+            .reserve(MemoryClass::RestoreMetadata, length)
+            .await
+            .change_context(RuntimePersistenceError::StorageAdmission)?;
+        Ok((copy.clone(), charge))
+    }
+
+    #[nervix_primitives::test]
+    async fn a_restore_proof_waits_for_its_guest_memory_before_it_holds_the_copy() {
+        let executor = Executor::default();
+        let waits = CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let compiled = compiled(&executor, guest("i32.const 0")).await;
+        let copy = saved_copy();
+        let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
+        let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
+        let full = executor
+            .try_reserve(MemoryClass::StateRead, capacity)
+            .assured("an idle class holds its whole capacity");
+        let reads = AtomicU64::new(0);
+
+        let mut proved = std::pin::pin!(proof(&compiled).run(&reporting, length, || {
+            read_copy(&reporting, &copy, &reads)
+        }));
+        nervix_primitives::select! {
+            biased;
+            _ = &mut proved => panic!("a proof the class has no room for must wait"),
+            () = waits.began() => {}
+        }
+
+        assert_eq!(
+            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            0,
+            "a proof waiting for state-read room holds no restore metadata"
+        );
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            0,
+            "the copy is read only after the share"
+        );
+        drop(full);
+        proved.await.expect("the saved state restores");
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+        assert_eq!(
+            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            0
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_restore_proof_whose_guest_outgrows_its_share_runs_again_within_a_larger_one() {
+        let executor = Executor::default();
+        let compiled = compiled(&executor, guest("i32.const 4 memory.grow drop i32.const 0")).await;
+        let copy = saved_copy();
+        let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
+        let reads = AtomicU64::new(0);
+
+        proof(&compiled)
+            .run(&executor, length, || read_copy(&executor, &copy, &reads))
+            .await
+            .expect("the saved state restores within the larger share");
+
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            2,
+            "a guest that grew past its share is restored again within a larger one"
+        );
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+        assert_eq!(
+            executor.memory(MemoryClass::RestoreMetadata).reserved_bytes,
+            0
+        );
     }
 }

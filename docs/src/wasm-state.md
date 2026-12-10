@@ -119,10 +119,12 @@ never has an unparametrized instance.
 The committed schedule gives each processor one owner and zero or more replicas. The owner runs
 every branch's instance and is the only node that checkpoints guest state. A replica holds durable
 copies of the owner's checkpoints. An ownership move for an active domain runs a guest at the
-destination to prove it can restore a checkpoint. A passive revision for a stopped domain carries
-the complete validated checkpoint inventory and preserves its guest saves without executing guest
-callbacks or reading domain time. The guest validates the save when `START` installs the running
-revision. A stopped clock is not a missing-checkpoint outcome and cannot justify a state reset.
+destination to prove it can restore a checkpoint, charged to the destination's state-read memory like
+every guest ([Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node)). A passive
+revision for a stopped domain carries the complete validated checkpoint inventory and preserves its
+guest saves without executing guest callbacks or reading domain time. The guest validates the save
+when `START` installs the running revision. A stopped clock is not a missing-checkpoint outcome
+and cannot justify a state reset.
 The control plane, the inspection, and the diagnostics and logs of a branch's guest name a branch
 by its fingerprint, a fixed-size digest of the canonical branch-key text, never by its field
 values.

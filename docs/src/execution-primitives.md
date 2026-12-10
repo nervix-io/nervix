@@ -196,9 +196,11 @@ guest lives. Its charge follows the sizes Wasmtime reports, from the initial one
 each growth, which is charged before Wasmtime performs it. A growth the class has no room for waits
 inside the guest's call while the guest keeps what it holds: the guest cannot finish without the
 memory, and a callback has made nothing visible before it returns. A guest the whole class could
-never hold is refused at once. A state inspection's scratch guest instead draws its memory from the
-render's share (`Executor::reserve_allowance`), which the render takes before its data-path permit
-and takes again, larger, when the guest outgrows it. See
+never hold is refused at once. A guest created only to be discarded draws its memory from a share
+instead (`Executor::reserve_allowance`), which it takes again, larger, when the guest outgrows it.
+A state inspection's render takes its share before its data-path permit. The guest an ownership move
+or forced recovery restores to prove a copy takes its share before it reads the copy into restore
+metadata, the order every operation takes those two classes in. See
 [Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
 
 A snapshot decoder already holds its encoded input under bulk admission, so it never queues for its

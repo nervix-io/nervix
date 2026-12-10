@@ -279,6 +279,29 @@ struct WasmRenderShare {
     first_share: u64,
 }
 
+impl WasmRenderShare {
+    /// The share a render of a `compiled` guest that restores a checkpoint of `restored_bytes`
+    /// starts with. It holds the checkpoint the render keeps, the module's initial memory and
+    /// table, and the checkpoint again in the guest's own memory, which receives it whole through
+    /// its buffer before it restores it.
+    fn of(compiled: &CompiledWasmProcessor, restored_bytes: u64) -> Self {
+        let checkpoint_twice = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
+            restored_bytes.saturating_add(restored_bytes)
+        );
+        let first_share = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
+            checkpoint_twice.saturating_add(compiled.initial_guest_bytes())
+        );
+        Self {
+            restored_bytes,
+            first_share,
+        }
+    }
+}
+
 impl WasmRenderJob {
     /// Runs the render `job` makes behind the node's data-path semaphore, within an allowance of
     /// `executor`'s state-read memory that holds the checkpoint and the scratch guest's memory.
@@ -726,11 +749,6 @@ impl Runtime {
                 restored_revision,
             ))
         };
-        let first_share = nervix_primitives::expect_lint!(
-            nervix::clamped_arithmetic,
-            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
-            restored_bytes.saturating_add(compiled.initial_guest_bytes())
-        );
         let job = |allowance: Executor| WasmRenderJob {
             compiled: Arc::clone(&compiled),
             executor: allowance,
@@ -744,10 +762,7 @@ impl Runtime {
         };
         WasmRenderJob::run_within_allowance(
             self.executor(),
-            WasmRenderShare {
-                restored_bytes,
-                first_share,
-            },
+            WasmRenderShare::of(&compiled, restored_bytes),
             job,
             admission_failure,
             execution_failure,
@@ -1162,12 +1177,7 @@ mod tests {
         let restored_bytes = u64::try_from(state.bytes().len())
             .assured("a fixture checkpoint's length fits u64")
             .max(1);
-        let share = WasmRenderShare {
-            restored_bytes,
-            first_share: restored_bytes
-                .checked_add(compiled.initial_guest_bytes())
-                .assured("a fixture guest's initial memory fits u64"),
-        };
+        let share = WasmRenderShare::of(&compiled, restored_bytes);
         let deadline = Instant::now() + budget;
         let job = |allowance: nervix_execution::Executor| {
             attempts.fetch_add(1, Ordering::Relaxed);

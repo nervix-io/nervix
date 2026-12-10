@@ -100,10 +100,17 @@ waits. A guest whose linear memory and table together would exceed the whole poo
 charged, so it fails at once instead of waiting: `ON GLOBAL ERROR` handles it like an exhausted limit,
 and Nervix discards that branch's instance.
 
-The scratch guest a state inspection renders is charged too. The render takes its share of
-state-read memory, for the checkpoint and the module's initial memory and table, before it takes its
-data-path permit. A scratch guest that grows past that share runs the render again within a larger
-one, so a permit never waits for memory.
+The scratch guests Nervix creates only to discard them are charged too, each from a share of
+state-read memory it takes before anything else, so none waits for state-read room while it holds
+other memory:
+
+- A state inspection's render takes its share before its data-path permit, for the checkpoint, the
+  module's initial memory and table, and room for the checkpoint in the guest's own memory.
+- The guest a planned ownership move or a forced recovery restores at the destination, to prove each
+  checkpoint restores, takes its share before it reads the checkpoint back from the store. The share
+  holds the module's initial memory and table and the checkpoint.
+
+A scratch guest that grows past its share runs again within a larger one.
 
 Fuel, memory or table exhaustion is handled by the processor's node-wide `ON GLOBAL ERROR` policy.
 Nervix discards that branch's trapped guest instance; later work instantiates a replacement
