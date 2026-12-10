@@ -7,25 +7,19 @@
 //! - **Depends on.** The production PULL ingestor on a loopback socket and the scripted peer.
 //! - **Must not know.** The driver's decoder.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    num::NonZeroUsize,
-    time::Duration,
-};
+use std::{net::SocketAddr, num::NonZeroUsize, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector_fake::FakeIngestorHost;
-use nervix_primitives::{net::TcpListener, select, time::timeout};
+use nervix_primitives::{select, time::timeout};
 
-use super::*;
+use super::{
+    property_ingestor::{FRAME_OVERHEAD, PropertyIngestor},
+    *,
+};
 use crate::scripted_peer::ScriptedPeer;
 
 /// The client's `max_message_size` in every case: room for a peer's `READY` and a few frames.
 const MAX_MESSAGE_SIZE: u64 = 1024;
-
-/// What each frame counts towards `max_message_size` beyond its bytes, as the ZeroMQ manual states
-/// it.
-const FRAME_OVERHEAD: u64 = 32;
 
 /// How long a case waits for its message, or for the ingestor to close its peer's connection.
 const BOUND: Duration = Duration::from_secs(10);
@@ -142,67 +136,6 @@ impl Message {
     }
 }
 
-/// One bound PULL ingestor that every case sends a message to from a peer of its own.
-struct Fixture {
-    runtime: nervix_primitives::runtime::Runtime,
-    ingestor: std::cell::RefCell<ZeroMqPullIngestor>,
-    host: IngestorHost,
-    at: SocketAddr,
-}
-
-impl Fixture {
-    fn bound() -> Self {
-        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .assured("property runtime opens");
-        let host = FakeIngestorHost::default().host();
-        let (ingestor, at) = runtime.block_on(async {
-            let holder = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
-                .await
-                .assured("loopback has a free port");
-            let at = holder
-                .local_addr()
-                .assured("a bound listener has an address");
-            drop(holder);
-            let plan = ZeroMqPullIngestorPlan::new(vec![
-                ClientConfigEntry {
-                    key: "addr".to_string(),
-                    value: format!("tcp://{at}"),
-                },
-                ClientConfigEntry {
-                    key: "bind".to_string(),
-                    value: "true".to_string(),
-                },
-                ClientConfigEntry {
-                    key: "max_message_size".to_string(),
-                    value: MAX_MESSAGE_SIZE.to_string(),
-                },
-            ]);
-            let mut ingestor = ZeroMqPullIngestor::open(plan, &host, 0)
-                .await
-                .assured("the plan is valid");
-            ingestor
-                .resume(&host)
-                .await
-                .assured("the free loopback port binds");
-            (ingestor, at)
-        });
-        Self {
-            runtime,
-            ingestor: std::cell::RefCell::new(ingestor),
-            host,
-            at,
-        }
-    }
-
-    fn check(&self, message: &Message) {
-        let mut ingestor = self.ingestor.borrow_mut();
-        self.runtime
-            .block_on(message.check(&mut ingestor, &self.host, self.at));
-    }
-}
-
 #[test]
 fn bolero_a_peer_message_is_read_only_within_max_message_size() {
     assert_eq!(
@@ -212,11 +145,13 @@ fn bolero_a_peer_message_is_read_only_within_max_message_size() {
     );
     // A case that panics fails the property, so no later case relies on what it left behind, and
     // every case sends from a peer of its own.
-    let fixture = std::panic::AssertUnwindSafe(Fixture::bound());
+    let ingestor = std::panic::AssertUnwindSafe(PropertyIngestor::bound(MAX_MESSAGE_SIZE));
 
     bolero::check!()
         .with_iterations(256)
         .with_max_len(64)
         .with_type::<Message>()
-        .for_each(|message| fixture.check(message));
+        .for_each(|message| {
+            ingestor.run(async |ingestor, host, at| message.check(ingestor, host, at).await);
+        });
 }
