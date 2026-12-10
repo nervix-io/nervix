@@ -38,7 +38,7 @@ use flatbuffers::{Allocator, FlatBufferBuilder};
 use guest_proposals::{GUEST_WASM_FEATURES, RELAXED_SIMD_DETERMINISTIC};
 pub use guest_proposals::{RefusedWasmProposal, RefusedWasmProposals};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
 use nervix_models::{ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
@@ -59,7 +59,7 @@ pub use settings::{
 use thiserror::Error;
 use wasmtime::{
     Caller, Config, Engine, Instance, InstancePre, Linker, Memory, Module, OptLevel,
-    ResourceLimiter, Store, Trap, TypedFunc, WasmFeatures,
+    ResourceLimiterAsync, Store, Trap, TypedFunc, WasmFeatures,
 };
 
 const ENV_MODULE: &str = "env";
@@ -123,6 +123,35 @@ pub const GUEST_TABLES: u32 = 1;
     )
 )]
 const BRANCH_STORE_INSTANCES: usize = 1;
+
+/// The memory class a guest's linear memory and table are charged to.
+///
+/// A guest keeps its memory between calls for as long as its instance lives, so it is charged as
+/// the state it is. Node Memory 06 of EPIC: Node memory and CPU moves the growth of state to the
+/// node's total and removes this class.
+const GUEST_MEMORY_CLASS: MemoryClass = MemoryClass::StateRead;
+
+/// The host memory one slot of a guest's table holds.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "Wasmtime's ResourceLimiter contract keeps one pointer for each table element, \
+                  and the WASM Processor Guests chapter charges each slot one pointer"
+    )
+)]
+const TABLE_SLOT_BYTES: usize = size_of::<usize>();
+
+/// The bytes of one WebAssembly page, the unit a module states its memory's initial size in.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the WebAssembly core specification fixes a page at 64 KiB, and the guest \
+                  contract refuses the custom page sizes that would change it"
+    )
+)]
+const WASM_PAGE_BYTES: u64 = 65_536;
 
 /// Why the Wasmtime engine could not start, or why a module could not be compiled and linked.
 ///
@@ -259,6 +288,8 @@ pub enum WasmGuestCallError {
         growth: u64,
         export: Option<&'static str>,
     },
+    #[error("the node refused to charge the wasm guest's memory")]
+    MemoryRefused { export: Option<&'static str> },
     #[error("wasm export '{export}' trapped: {trap}")]
     Trap { export: &'static str, trap: Trap },
     #[error("failed to call wasm export '{export}'")]
@@ -328,13 +359,27 @@ impl WasmGuestCallError {
         })
     }
 
-    /// Classifies a failed call of `export`: an exhausted limit, a trap the guest raised, or a call
-    /// the host could not complete.
+    /// The refusal of the guest's memory a guest call ended in, when `source` is one, with the
+    /// refusal's whole report beneath; otherwise `source` back.
+    fn memory_refused(
+        export: Option<&'static str>,
+        source: wasmtime::Error,
+    ) -> std::result::Result<Report<Self>, wasmtime::Error> {
+        let refused = source.downcast::<GuestMemoryRefused>()?;
+        Ok(refused.0.change_context(Self::MemoryRefused { export }))
+    }
+
+    /// Classifies a failed call of `export`: an exhausted limit, memory the node refused, a trap
+    /// the guest raised, or a call the host could not complete.
     fn call(
         limits: WasmProcessorLimits,
         export: &'static str,
         source: wasmtime::Error,
     ) -> Report<Self> {
+        let source = match Self::memory_refused(Some(export), source) {
+            Ok(refused) => return refused,
+            Err(source) => source,
+        };
         if let Some(cause) = Self::limit_exceeded(limits, Some(export), &source) {
             return Report::new(cause).attach(source);
         }
@@ -349,6 +394,10 @@ impl WasmGuestCallError {
     }
 
     fn instantiation(limits: WasmProcessorLimits, source: wasmtime::Error) -> Report<Self> {
+        let source = match Self::memory_refused(None, source) {
+            Ok(refused) => return refused,
+            Err(source) => source,
+        };
         match Self::limit_exceeded(limits, None, &source) {
             Some(cause) => Report::new(cause).attach(source),
             None => Report::new(Self::Instantiate(source)),
@@ -363,7 +412,8 @@ impl WasmGuestCallError {
             | Self::ErrorCode { export, .. } => Some(*export),
             Self::FuelExhausted { export, .. }
             | Self::MemoryLimitExceeded { export, .. }
-            | Self::TableLimitExceeded { export, .. } => *export,
+            | Self::TableLimitExceeded { export, .. }
+            | Self::MemoryRefused { export } => *export,
             Self::InvalidEmission => Some("nervix_read_emit"),
             Self::Instantiate(_)
             | Self::ResetFuel { .. }
@@ -457,6 +507,7 @@ impl WasmGuestReportExt for Report<WasmGuestError> {
                 WasmGuestCallError::FuelExhausted { .. }
                     | WasmGuestCallError::MemoryLimitExceeded { .. }
                     | WasmGuestCallError::TableLimitExceeded { .. }
+                    | WasmGuestCallError::MemoryRefused { .. }
             )
         )
     }
@@ -506,13 +557,56 @@ struct GuestTableLimitExceeded {
     limit: u64,
 }
 
-/// What one branch store's guest may allocate: `MAX MEMORY` bytes of linear memory and
-/// `MAX TABLE ELEMENTS` table slots, from the initial sizes Wasmtime asks for at instantiation
-/// through every later growth, in exactly one instance with at most one memory and one table.
+/// Why the node refused to charge a guest's memory.
+#[derive(Debug, Error)]
+enum GuestMemoryRefusal {
+    /// The guest would hold more than its whole memory class, which no wait could make room for.
+    #[error(
+        "the guest's {memory_bytes} bytes of linear memory and {table_slots} table slots exceed \
+         the whole {class} memory class of {capacity} bytes"
+    )]
+    BeyondClass {
+        memory_bytes: u64,
+        table_slots: u64,
+        class: &'static str,
+        capacity: u64,
+    },
+    /// The memory class refused the charge.
+    #[error("the {class} memory class refused the guest's growth")]
+    Refused { class: &'static str },
+}
+
+/// A guest's growth the node refused to charge, carried through the trap Wasmtime raises for the
+/// growth with the whole report of the refusal.
+#[derive(Debug)]
+struct GuestMemoryRefused(Report<GuestMemoryRefusal>);
+
+impl std::fmt::Display for GuestMemoryRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for GuestMemoryRefused {}
+
+/// What one branch store's guest may allocate, and what it is charged for.
+///
+/// The guest may hold `MAX MEMORY` bytes of linear memory and `MAX TABLE ELEMENTS` table slots,
+/// from the initial sizes Wasmtime asks for at instantiation through every later growth, in exactly
+/// one instance with at most one memory and one table. Everything it holds is charged to the
+/// node's [`GUEST_MEMORY_CLASS`] for as long as the store lives: a growth is charged before
+/// Wasmtime performs it, and waits in the guest's call until the class has room for it.
 #[derive(Debug)]
 struct GuestResourceLimiter {
     max_memory_bytes: usize,
     max_table_elements: u64,
+    executor: Executor,
+    /// The charge for the guest's linear memory: the size Wasmtime last asked to grow it to.
+    memory: Reservation,
+    /// The charge for the guest's table, one pointer for each slot.
+    table: Reservation,
+    /// The slots `table` is charged for.
+    table_slots: u64,
 }
 
 // `memory_growing` reads the size of the memory being grown as every byte of linear memory the
@@ -521,27 +615,122 @@ const _: () = assert!(GUEST_MEMORIES == 1);
 const _: () = assert!(GUEST_TABLES == 1);
 
 impl GuestResourceLimiter {
-    fn new(limits: WasmProcessorLimits) -> Self {
+    fn new(limits: WasmProcessorLimits, executor: &Executor) -> Self {
         Self {
             max_memory_bytes: limits.max_memory_bytes.get().arch_into(),
             max_table_elements: limits.max_table_elements,
+            executor: executor.clone(),
+            memory: executor.charge_nothing(GUEST_MEMORY_CLASS),
+            table: executor.charge_nothing(GUEST_MEMORY_CLASS),
+            table_slots: 0,
         }
+    }
+
+    /// Charges the guest's linear memory for exactly `bytes`, the size Wasmtime asked to grow it
+    /// to, beside the table the guest keeps.
+    async fn charge_memory(&mut self, bytes: u64) -> Result<(), GuestMemoryRefused> {
+        let table_bytes = self.table.bytes();
+        let beyond = |capacity| GuestMemoryRefusal::BeyondClass {
+            memory_bytes: bytes,
+            table_slots: self.table_slots,
+            class: GUEST_MEMORY_CLASS.as_str(),
+            capacity,
+        };
+        let charge = Self::charge_to(&self.executor, &mut self.memory, bytes, table_bytes, beyond);
+        charge.await
+    }
+
+    /// Charges the guest's table for exactly `slots`, the size Wasmtime asked to grow it to,
+    /// beside the linear memory the guest keeps.
+    async fn charge_table(&mut self, slots: u64) -> Result<(), GuestMemoryRefused> {
+        let memory_bytes = self.memory.bytes();
+        let beyond = |capacity| GuestMemoryRefusal::BeyondClass {
+            memory_bytes,
+            table_slots: slots,
+            class: GUEST_MEMORY_CLASS.as_str(),
+            capacity,
+        };
+        // A table so large that its pointers outgrow a byte count also outgrows every class.
+        let Some(bytes) = slots.checked_mul(TABLE_SLOT_BYTES.arch_into()) else {
+            let capacity = self.executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+            return Err(GuestMemoryRefused(Report::new(beyond(capacity))));
+        };
+        let charge = Self::charge_to(&self.executor, &mut self.table, bytes, memory_bytes, beyond);
+        charge.await?;
+        self.table_slots = slots;
+        Ok(())
+    }
+
+    /// Sets `held`, one of the guest's two charges, to exactly `target` bytes while the guest keeps
+    /// `beside` bytes in its other charge.
+    ///
+    /// The charge follows the size Wasmtime reports at each growth rather than a running total of
+    /// growths: Wasmtime fails some growths without asking first, and a total rolled back on such
+    /// a failure could take back a growth that stood. A growth Wasmtime fails after it was charged
+    /// keeps its charge until the next growth sets the charge to the true size again, or the
+    /// store is dropped.
+    ///
+    /// What the charge lacks waits for room in the class, in the guest's call, while the guest
+    /// keeps everything it holds: a guest cannot finish its call without the memory it asks for,
+    /// and a growth happens before the call makes anything visible. A target the whole class
+    /// could never hold beside the other charge is refused at once instead of waiting forever.
+    async fn charge_to(
+        executor: &Executor,
+        held: &mut Reservation,
+        target: u64,
+        beside: u64,
+        beyond: impl FnOnce(u64) -> GuestMemoryRefusal,
+    ) -> Result<(), GuestMemoryRefused> {
+        let charged = held.bytes();
+        if target <= charged {
+            if target < charged {
+                let whole = std::mem::replace(held, executor.charge_nothing(GUEST_MEMORY_CLASS));
+                let (kept, released) = whole
+                    .split(target)
+                    .verified("the target was checked to be below what the charge holds");
+                *held = kept;
+                drop(released);
+            }
+            return Ok(());
+        }
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let needed = u128::from(target)
+            .checked_add(u128::from(beside))
+            .assured("two u64 byte counts add up within u128");
+        if needed > u128::from(capacity) {
+            return Err(GuestMemoryRefused(Report::new(beyond(capacity))));
+        }
+        let additional = target
+            .checked_sub(charged)
+            .verified("the target was checked to be above what the charge holds");
+        let refused = || GuestMemoryRefusal::Refused {
+            class: GUEST_MEMORY_CLASS.as_str(),
+        };
+        let extra = executor
+            .reserve(GUEST_MEMORY_CLASS, additional)
+            .await
+            .change_context_lazy(refused)
+            .map_err(GuestMemoryRefused)?;
+        let whole = std::mem::replace(held, executor.charge_nothing(GUEST_MEMORY_CLASS));
+        *held = whole.merge(extra).assured(
+            "both charges come from this limiter's executor and class, and the class holds them \
+             together",
+        );
+        Ok(())
     }
 }
 
-impl ResourceLimiter for GuestResourceLimiter {
-    fn memory_growing(
+#[async_trait::async_trait]
+impl ResourceLimiterAsync for GuestResourceLimiter {
+    async fn memory_growing(
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         // A guest holds at most one linear memory, so the size Wasmtime reports for the memory
-        // being grown is every byte of linear memory the guest holds. Admission reads that size
-        // instead of keeping a running total: Wasmtime fails some growths without asking first,
-        // such as one a memory of one-byte pages cannot represent, and a total rolled back on
-        // failure could then subtract a growth that stood. A permitted growth that Wasmtime fails
-        // afterwards leaves the size unchanged, so nothing needs undoing.
+        // being grown is every byte of linear memory the guest holds, and both the limit and the
+        // charge read that size.
         let growth = desired
             .checked_sub(current)
             .assured("wasmtime only asks to grow a memory to a size at or above its current one");
@@ -552,21 +741,25 @@ impl ResourceLimiter for GuestResourceLimiter {
                 limit: self.max_memory_bytes,
             }));
         }
+        // Wasmtime fails a growth past the memory's own declared maximum whatever the limiter
+        // answers, so such a growth takes no charge and never waits for room.
+        if let Some(maximum) = maximum
+            && desired > maximum
+        {
+            return Ok(false);
+        }
+        self.charge_memory(desired.arch_into()).await?;
         Ok(true)
     }
 
-    fn table_growing(
+    async fn table_growing(
         &mut self,
         current: usize,
         desired: usize,
-        _maximum: Option<usize>,
+        maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         // A guest holds at most one table, so the size Wasmtime reports for the table being grown
-        // is every slot the guest holds. Admission reads that size instead of keeping a running
-        // total: Wasmtime fails some growths without asking first, such as one whose new size
-        // overflows, and a total rolled back on failure could then subtract a growth that stood.
-        // A permitted growth that Wasmtime fails afterwards leaves the size unchanged, so nothing
-        // needs undoing.
+        // is every slot the guest holds, and both the limit and the charge read that size.
         let growth = desired
             .checked_sub(current)
             .assured("wasmtime only asks to grow a table to a size at or above its current one");
@@ -578,6 +771,14 @@ impl ResourceLimiter for GuestResourceLimiter {
                 limit: self.max_table_elements,
             }));
         }
+        // Wasmtime fails a growth past the table's own declared maximum whatever the limiter
+        // answers, so such a growth takes no charge and never waits for room.
+        if let Some(maximum) = maximum
+            && desired > maximum
+        {
+            return Ok(false);
+        }
+        self.charge_table(desired_elements).await?;
         Ok(true)
     }
 
@@ -1871,10 +2072,11 @@ struct BranchStore {
 impl BranchStore {
     fn new(
         limits: WasmProcessorLimits,
+        executor: &Executor,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
     ) -> Self {
         Self {
-            resource_limiter: GuestResourceLimiter::new(limits),
+            resource_limiter: GuestResourceLimiter::new(limits, executor),
             timeout_requests: Vec::new(),
             next_timeout_handle: 1,
             emitted_batch_sender,
@@ -1948,19 +2150,25 @@ pub struct CompiledWasmProcessor {
 impl CompiledWasmProcessor {
     /// Instantiates and initializes the guest for a branch. When `restored_state` holds saved state,
     /// it restores the guest too. A failure names the operation that failed.
+    ///
+    /// The guest's linear memory and table are charged to `executor`'s memory for as long as the
+    /// returned guest lives, from the initial sizes on: instantiating waits until the class has room
+    /// for them, and so does every later growth, in the call that grows.
     pub async fn instantiate_branch(
         &self,
+        executor: &Executor,
         limits: WasmProcessorLimits,
         init: WasmBranchInit,
         context: WasmExecutionContext,
         restored_state: Option<&[u8]>,
     ) -> StackResult<BranchWasmGuest, WasmGuestError> {
-        self.instantiate_branch_with_emitter(limits, init, context, restored_state, None)
+        self.instantiate_branch_with_emitter(executor, limits, init, context, restored_state, None)
             .await
     }
 
     pub async fn instantiate_branch_with_emitter(
         &self,
+        executor: &Executor,
         limits: WasmProcessorLimits,
         init: WasmBranchInit,
         context: WasmExecutionContext,
@@ -1970,7 +2178,7 @@ impl CompiledWasmProcessor {
         let instantiation = INVOCATION_NOW
             .scope(
                 context.now(),
-                self.instantiate_store(limits, emitted_batch_sender),
+                self.instantiate_store(executor, limits, emitted_batch_sender),
             )
             .await;
         let mut branch = match instantiation {
@@ -1989,13 +2197,43 @@ impl CompiledWasmProcessor {
         Ok(branch)
     }
 
+    /// The bytes a fresh guest of this module holds before its first call: its memory's initial
+    /// pages and its table's initial slots. A module whose initial sizes outgrow a byte count gets
+    /// `u64::MAX`, more than any memory class holds.
+    pub fn initial_guest_bytes(&self) -> u64 {
+        let required = self.instance_pre.module().resources_required();
+        let pages = required.max_initial_memory_size.unwrap_or(0);
+        let slots = required.max_initial_table_size.unwrap_or(0);
+        // A 64-bit memory or table can declare more than a u64 byte count holds. Saturation is the
+        // meaning of each step: such a guest is no less impossible to charge than u64::MAX bytes.
+        let memory_bytes = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "an initial memory past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            pages.saturating_mul(WASM_PAGE_BYTES)
+        );
+        let table_bytes = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "an initial table past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            slots.saturating_mul(TABLE_SLOT_BYTES.arch_into())
+        );
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a guest past a u64 byte count is as impossible to charge as u64::MAX bytes",
+            memory_bytes.saturating_add(table_bytes)
+        )
+    }
+
     async fn instantiate_store(
         &self,
+        executor: &Executor,
         limits: WasmProcessorLimits,
         emitted_batch_sender: Option<mpsc::UnboundedSender<WasmEnvelope>>,
     ) -> StackResult<BranchWasmGuest, WasmGuestCallError> {
-        let mut store = Store::new(&self.engine, BranchStore::new(limits, emitted_batch_sender));
-        store.limiter(|state| &mut state.resource_limiter);
+        let mut store = Store::new(
+            &self.engine,
+            BranchStore::new(limits, executor, emitted_batch_sender),
+        );
+        store.limiter_async(|state| &mut state.resource_limiter);
         store.set_fuel(limits.max_fuel.get()).map_err(|source| {
             Report::new(WasmGuestCallError::ResetFuel {
                 limit: limits.max_fuel,
@@ -2123,7 +2361,8 @@ impl BranchWasmGuest {
 
     /// Settles a guest callback that reports failure through its return code and the global-error
     /// channel. A reason on that channel explains the failure better than the code or the trap it
-    /// ended in, so it wins over both unless an execution limit ended the call.
+    /// ended in, so it wins over both unless an execution limit ended the call or the node refused
+    /// the guest's memory.
     async fn settle_callback(
         &mut self,
         export: &'static str,
@@ -2132,6 +2371,10 @@ impl BranchWasmGuest {
         let code = match call_result {
             Ok(code) => code,
             Err(source) => {
+                let source = match WasmGuestCallError::memory_refused(Some(export), source) {
+                    Ok(refused) => return Err(refused),
+                    Err(source) => source,
+                };
                 if let Some(cause) =
                     WasmGuestCallError::limit_exceeded(self.limits, Some(export), &source)
                 {
@@ -3338,6 +3581,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -3575,6 +3819,7 @@ mod tests {
             .expect("module should compile");
         compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits,
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -3648,6 +3893,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -3917,7 +4163,13 @@ mod tests {
             .await
             .expect("module should compile");
         let mut branch = compiled
-            .instantiate_branch(limits(), init(), test_execution_context(), None)
+            .instantiate_branch(
+                &Executor::default(),
+                limits(),
+                init(),
+                test_execution_context(),
+                None,
+            )
             .await
             .expect("branch must instantiate");
 
@@ -4025,6 +4277,7 @@ mod tests {
             .expect("module should compile");
         compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4145,6 +4398,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4176,6 +4430,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4207,6 +4462,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4241,6 +4497,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4272,6 +4529,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4319,6 +4577,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4378,6 +4637,7 @@ mod tests {
             .expect("module should compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4405,6 +4665,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4448,6 +4709,7 @@ mod tests {
             .expect("module should compile");
         let error = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4487,6 +4749,7 @@ mod tests {
             .expect("module should compile");
         let error = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),
@@ -4569,6 +4832,7 @@ mod tests {
         );
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4638,6 +4902,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 string_passthrough_init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4701,6 +4966,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 shared_generated_init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4770,6 +5036,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4852,6 +5119,7 @@ mod tests {
 
         let mut owner = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4886,6 +5154,7 @@ mod tests {
 
         let mut replacement = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(2_345)),
@@ -4924,6 +5193,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -4978,6 +5248,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5031,6 +5302,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5100,6 +5372,7 @@ mod tests {
             .expect("guest module must compile");
         let mut owner = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5122,6 +5395,7 @@ mod tests {
 
         let mut replacement = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(5_678)),
@@ -5171,6 +5445,7 @@ mod tests {
             .expect("guest module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5221,6 +5496,7 @@ mod tests {
             .expect("guest module must compile");
         let mut owner = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5248,6 +5524,7 @@ mod tests {
 
         let mut replacement = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(5_678)),
@@ -5287,6 +5564,7 @@ mod tests {
             .expect("guest module must compile");
         let mut owner = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1_234)),
@@ -5307,6 +5585,7 @@ mod tests {
 
         let error = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 other_branch,
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(5_678)),
@@ -5441,11 +5720,11 @@ mod tests {
         let right_context = WasmExecutionContext::new(Timestamp::from_unix_nanos(200));
 
         let mut left = compiled
-            .instantiate_branch(limits(), init(), left_context, None)
+            .instantiate_branch(&Executor::default(), limits(), init(), left_context, None)
             .await
             .expect("left branch must instantiate");
         let mut right = compiled
-            .instantiate_branch(limits(), init(), right_context, None)
+            .instantiate_branch(&Executor::default(), limits(), init(), right_context, None)
             .await
             .expect("right branch must instantiate");
 
@@ -5494,7 +5773,7 @@ mod tests {
         drop(left);
         let fresh_context = WasmExecutionContext::new(Timestamp::from_unix_nanos(2_000_100));
         let mut fresh = compiled
-            .instantiate_branch(limits(), init(), fresh_context, None)
+            .instantiate_branch(&Executor::default(), limits(), init(), fresh_context, None)
             .await
             .expect("the fresh branch must instantiate");
         assert!(fresh.timeout_requests().is_empty());
@@ -5524,6 +5803,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(100)),
@@ -5561,7 +5841,7 @@ mod tests {
             .expect("module must compile");
         let first_context = WasmExecutionContext::new(Timestamp::from_unix_nanos(700));
         let mut branch = compiled
-            .instantiate_branch(limits(), init(), first_context, None)
+            .instantiate_branch(&Executor::default(), limits(), init(), first_context, None)
             .await
             .expect("branch must instantiate");
         branch
@@ -5575,7 +5855,13 @@ mod tests {
 
         let restored_context = WasmExecutionContext::new(Timestamp::from_unix_nanos(900));
         let mut restored = compiled
-            .instantiate_branch(limits(), init(), restored_context, Some(&state))
+            .instantiate_branch(
+                &Executor::default(),
+                limits(),
+                init(),
+                restored_context,
+                Some(&state),
+            )
             .await
             .expect("restored branch must instantiate");
         let restored_state = restored
@@ -5595,7 +5881,7 @@ mod tests {
             .expect("module must compile");
         let context = test_execution_context();
         let mut branch = compiled
-            .instantiate_branch(limits(), init(), context, None)
+            .instantiate_branch(&Executor::default(), limits(), init(), context, None)
             .await
             .expect("branch must instantiate");
         branch
@@ -5634,6 +5920,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let mut branch = compiled
             .instantiate_branch_with_emitter(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5708,6 +5995,7 @@ mod tests {
         };
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 configured_limits,
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5744,6 +6032,7 @@ mod tests {
         };
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 configured_limits,
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5781,6 +6070,7 @@ mod tests {
         };
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 configured_limits,
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5823,6 +6113,7 @@ mod tests {
 
         let error = compiled
             .instantiate_branch(
+                &Executor::default(),
                 configured_limits,
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5861,6 +6152,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -5982,6 +6274,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -6068,6 +6361,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 limits(),
                 init(),
                 WasmExecutionContext::new(Timestamp::from_unix_nanos(1)),
@@ -6107,6 +6401,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 WasmProcessorLimits {
                     max_table_elements: 7,
                     ..limits()
@@ -6152,6 +6447,7 @@ mod tests {
 
         let error = compiled
             .instantiate_branch(
+                &Executor::default(),
                 WasmProcessorLimits {
                     max_table_elements: 0,
                     ..limits()
@@ -6218,6 +6514,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 WasmProcessorLimits {
                     max_table_elements: 7,
                     ..limits()
@@ -6270,6 +6567,7 @@ mod tests {
             .expect("module must compile");
         let mut branch = compiled
             .instantiate_branch(
+                &Executor::default(),
                 WasmProcessorLimits {
                     max_table_elements: 9,
                     ..limits()
@@ -6634,8 +6932,11 @@ mod tests {
                 memory.size))
     "#;
 
-    #[test]
-    fn max_memory_holds_through_growths_wasmtime_fails_without_asking() {
+    /// Neither the limit nor the charge keeps a running total of growths, so a growth Wasmtime
+    /// fails without asking takes back nothing that stood: after them the memory is held to
+    /// `MAX MEMORY` and charged for exactly its size, and dropping the store returns the charge.
+    #[nervix_primitives::test]
+    async fn max_memory_and_its_charge_hold_through_growths_wasmtime_fails_without_asking() {
         // The guest contract refuses one-byte pages, and they are the only memories for which
         // Wasmtime 49 fails a growth without asking the limiter, so this engine enables them to
         // drive the limiter through that path.
@@ -6644,22 +6945,28 @@ mod tests {
         let engine = Engine::new(&config).expect("an engine with one-byte pages must start");
         let module = Module::new(&engine, ONE_BYTE_PAGES_GROWING_WASM)
             .expect("the growing guest must compile with one-byte pages enabled");
+        let executor = Executor::default();
         let mut store = Store::new(
             &engine,
-            GuestResourceLimiter::new(WasmProcessorLimits {
-                max_memory_bytes: nonzero!(65_536u64),
-                ..limits()
-            }),
+            GuestResourceLimiter::new(
+                WasmProcessorLimits {
+                    max_memory_bytes: nonzero!(65_536u64),
+                    ..limits()
+                },
+                &executor,
+            ),
         );
-        store.limiter(|limiter| limiter);
-        let instance =
-            Instance::new(&mut store, &module, &[]).expect("an empty memory instantiates");
+        store.limiter_async(|limiter| limiter);
+        let instance = Instance::new_async(&mut store, &module, &[])
+            .await
+            .expect("an empty memory instantiates");
         let grow = instance
             .get_typed_func::<i32, i32>(&mut store, "grow_past_failures")
             .expect("the guest exports grow_past_failures");
 
         let error = grow
-            .call(&mut store, 32)
+            .call_async(&mut store, 32)
+            .await
             .expect_err("32 growths of 4 KiB do not fit a MAX MEMORY of 64 KiB");
 
         let exceeded = error
@@ -6673,6 +6980,13 @@ mod tests {
             .get_memory(&mut store, "memory")
             .expect("the guest exports its memory");
         assert_eq!(memory.data_size(&store), 65_536);
+        assert_eq!(
+            executor.memory(GUEST_MEMORY_CLASS).reserved_bytes,
+            65_536,
+            "the guest's memory is charged for exactly its size"
+        );
+        drop(store);
+        assert_eq!(executor.memory(GUEST_MEMORY_CLASS).reserved_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -6696,5 +7010,490 @@ mod tests {
         assert_eq!(snapshot.bulk_cpu.admitted, 1);
         assert_eq!(snapshot.bulk_cpu.completed, 1);
         assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
+    }
+
+    /// A guest with one page of linear memory and a table of one slot, whose batch callback grows
+    /// its memory by one page and then its table by one slot.
+    const GROWING_GUEST_WASM: &str = r#"
+        (module
+            (memory (export "memory") 1)
+            (table $slots 1 funcref)
+            (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
+            (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
+            (func (export "nervix_process_batch") (param i32 i32) (result i32)
+                (drop (memory.grow (i32.const 1)))
+                (drop (table.grow $slots (ref.null func) (i32.const 1)))
+                i32.const 0)
+            (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
+            (func (export "nervix_flush") (result i32) i32.const 0)
+            (func (export "nervix_read_emit") (result i32) i32.const 0)
+            (func (export "nervix_dump_state") (result i32) i32.const 0)
+            (func (export "nervix_load_state") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_reset_state") (result i32) i32.const 0)
+            (func (export "nervix_describe_state") (result i32) i32.const 0)
+        )
+    "#;
+
+    /// The host memory `slots` table slots are charged for.
+    fn table_bytes(slots: u64) -> u64 {
+        let slot: u64 = TABLE_SLOT_BYTES.arch_into();
+        slots
+            .checked_mul(slot)
+            .expect("a test table's bytes fit a u64")
+    }
+
+    /// What `executor`'s guest memory class holds now.
+    fn guest_memory_charged(executor: &Executor) -> u64 {
+        executor.memory(GUEST_MEMORY_CLASS).reserved_bytes
+    }
+
+    /// Takes every byte the guest memory class of `executor` has free, for as long as the returned
+    /// charge lives.
+    fn fill_guest_memory_class(executor: &Executor) -> Reservation {
+        let memory = executor.memory(GUEST_MEMORY_CLASS);
+        let free = memory
+            .capacity_bytes
+            .checked_sub(memory.reserved_bytes)
+            .expect("a class never holds more than its capacity");
+        executor
+            .try_reserve(GUEST_MEMORY_CLASS, free)
+            .expect("a class grants the room it has free at once")
+    }
+
+    #[nervix_primitives::test]
+    async fn a_guest_is_charged_for_its_memory_and_table_for_as_long_as_it_lives() {
+        let executor = Executor::default();
+        let compiled = runtime()
+            .compile_processor(&executor, GROWING_GUEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&executor, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        assert_eq!(
+            guest_memory_charged(&executor),
+            WASM_PAGE_BYTES + table_bytes(1),
+            "instantiation charges the initial page and slot"
+        );
+
+        guest
+            .process_batch_in_context(b"grow", test_execution_context())
+            .await
+            .expect("the growths fit the class");
+
+        assert_eq!(
+            guest_memory_charged(&executor),
+            2 * WASM_PAGE_BYTES + table_bytes(2),
+            "every growth is charged"
+        );
+        drop(guest);
+        assert_eq!(
+            guest_memory_charged(&executor),
+            0,
+            "dropping the guest returns its whole charge"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_growth_waits_in_its_call_until_the_class_has_room() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let compiled = runtime()
+            .compile_processor(&executor, GROWING_GUEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        let full = fill_guest_memory_class(&executor);
+
+        {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                _ = &mut call => panic!("a growth the class has no room for must wait"),
+                () = waits.began() => {}
+            }
+            drop(full);
+            call.await
+                .expect("the growth proceeds once the class has room for it");
+        }
+
+        assert_eq!(
+            guest.memory.data_size(&guest.store),
+            131_072,
+            "the waiting growth succeeded rather than failing"
+        );
+        assert_eq!(
+            guest_memory_charged(&executor),
+            2 * WASM_PAGE_BYTES + table_bytes(2)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_table_growth_waits_for_room_and_is_charged_a_pointer_for_each_slot() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let wasm = TABLE_GROWING_WASM.replace("i32.const 1000000", "i32.const 3");
+        let compiled = runtime()
+            .compile_processor(&executor, wasm)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        let full = fill_guest_memory_class(&executor);
+
+        {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                _ = &mut call => panic!("a table growth the class has no room for must wait"),
+                () = waits.began() => {}
+            }
+            drop(full);
+            call.await
+                .expect("the table growth proceeds once the class has room for it");
+        }
+
+        assert_eq!(
+            guest_memory_charged(&executor),
+            WASM_PAGE_BYTES + table_bytes(4)
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn a_new_guest_waits_until_the_class_has_room_for_its_initial_memory() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let compiled = runtime()
+            .compile_processor(&executor, GROWING_GUEST_WASM)
+            .await
+            .expect("module must compile");
+        let full = fill_guest_memory_class(&executor);
+
+        let guest = {
+            let mut instantiation = std::pin::pin!(compiled.instantiate_branch(
+                &reporting,
+                limits(),
+                init(),
+                test_execution_context(),
+                None
+            ));
+            nervix_primitives::select! {
+                biased;
+                _ = &mut instantiation => panic!("a guest the class has no room for must wait"),
+                () = waits.began() => {}
+            }
+            drop(full);
+            instantiation
+                .await
+                .expect("the guest instantiates once the class has room for it")
+        };
+
+        assert_eq!(
+            guest_memory_charged(&executor),
+            WASM_PAGE_BYTES + table_bytes(1)
+        );
+        drop(guest);
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_guest_the_whole_class_could_never_hold_fails_at_once() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let pages = capacity
+            .checked_div(WASM_PAGE_BYTES)
+            .and_then(|pages| pages.checked_add(1))
+            .expect("one page past the class fits a u64");
+        let memory_bytes = pages
+            .checked_mul(WASM_PAGE_BYTES)
+            .expect("the guest's memory fits a u64");
+        let wasm = MEMORY_GROWING_WASM.replace(
+            r#"(memory (export "memory") 2)"#,
+            &format!(r#"(memory (export "memory") {pages})"#),
+        );
+        let compiled = runtime()
+            .compile_processor(&executor, wasm)
+            .await
+            .expect("module must compile");
+        let limits = WasmProcessorLimits {
+            max_memory_bytes: NonZeroU64::new(memory_bytes).expect("the guest's memory is nonzero"),
+            ..limits()
+        };
+
+        let failure = {
+            let mut instantiation = std::pin::pin!(compiled.instantiate_branch(
+                &reporting,
+                limits,
+                init(),
+                test_execution_context(),
+                None
+            ));
+            nervix_primitives::select! {
+                biased;
+                result = &mut instantiation => result.expect_err(
+                    "no class could hold a guest larger than the whole class"
+                ),
+                () = waits.began() => panic!("a guest no wait could make room for must not wait"),
+            }
+        };
+
+        assert!(
+            matches!(
+                call_failure(&failure, WasmGuestOperation::Instantiation),
+                WasmGuestCallError::MemoryRefused { export: None }
+            ),
+            "unexpected refusal: {failure:?}"
+        );
+        assert!(failure.is_resource_limit_exceeded());
+        let refusal = failure
+            .downcast_ref::<GuestMemoryRefusal>()
+            .expect("the refusal stays beneath the failure");
+        assert!(
+            matches!(
+                refusal,
+                GuestMemoryRefusal::BeyondClass {
+                    memory_bytes: refused,
+                    table_slots: 0,
+                    capacity: whole,
+                    ..
+                } if *refused == memory_bytes && *whole == capacity
+            ),
+            "unexpected refusal: {refusal:?}"
+        );
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_callback_whose_growth_the_whole_class_could_never_hold_fails_at_once() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let pages = capacity
+            .checked_div(WASM_PAGE_BYTES)
+            .expect("a class holds whole pages");
+        let wasm = MEMORY_GROWING_WASM.replace(
+            r#"(memory (export "memory") 2)"#,
+            &format!(r#"(memory (export "memory") {pages})"#),
+        );
+        let compiled = runtime()
+            .compile_processor(&executor, wasm)
+            .await
+            .expect("module must compile");
+        let max_memory_bytes = capacity
+            .checked_add(WASM_PAGE_BYTES)
+            .expect("one page past the class fits a u64");
+        let limits = WasmProcessorLimits {
+            max_memory_bytes: NonZeroU64::new(max_memory_bytes)
+                .expect("the guest's memory is nonzero"),
+            ..limits()
+        };
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits, init(), test_execution_context(), None)
+            .await
+            .expect("a guest the whole class holds instantiates");
+
+        let failure = {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                result = &mut call => result.expect_err(
+                    "no class could hold a guest grown past the whole class"
+                ),
+                () = waits.began() => panic!("a growth no wait could make room for must not wait"),
+            }
+        };
+
+        assert!(
+            matches!(
+                call_failure(&failure, WasmGuestOperation::BatchProcessing),
+                WasmGuestCallError::MemoryRefused {
+                    export: Some("nervix_process_batch")
+                }
+            ),
+            "unexpected refusal: {failure:?}"
+        );
+        assert!(failure.is_resource_limit_exceeded());
+        drop(guest);
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_table_the_whole_class_could_never_hold_is_refused_naming_its_slots() {
+        let executor = Executor::default();
+        let limits = WasmProcessorLimits {
+            max_table_elements: u64::MAX,
+            ..limits()
+        };
+        let mut limiter = GuestResourceLimiter::new(limits, &executor);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let slot_bytes: u64 = TABLE_SLOT_BYTES.arch_into();
+        let slots = capacity
+            .checked_div(slot_bytes)
+            .and_then(|slots| slots.checked_add(1))
+            .expect("one slot past the class fits a u64");
+
+        let refusal = limiter
+            .table_growing(0, slots.arch_into(), None)
+            .await
+            .expect_err("no wait could make room for a table larger than the whole class");
+        let refused = refusal
+            .downcast_ref::<GuestMemoryRefused>()
+            .expect("the limiter refuses with the class's refusal");
+        assert!(
+            matches!(
+                refused.0.current_context(),
+                GuestMemoryRefusal::BeyondClass {
+                    memory_bytes: 0,
+                    table_slots,
+                    capacity: whole,
+                    ..
+                } if *table_slots == slots && *whole == capacity
+            ),
+            "unexpected refusal: {refused:?}"
+        );
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("{slots} table slots exceed the whole")),
+            "the refusal names the table's slots: {refusal}"
+        );
+
+        // A table whose pointers alone outgrow a byte count is refused the same way.
+        let refusal = limiter
+            .table_growing(0, usize::MAX, None)
+            .await
+            .expect_err("no class could hold a table whose pointers outgrow a byte count");
+        let refused = refusal
+            .downcast_ref::<GuestMemoryRefused>()
+            .expect("the limiter refuses with the class's refusal");
+        assert!(
+            matches!(
+                refused.0.current_context(),
+                GuestMemoryRefusal::BeyondClass { .. }
+            ),
+            "unexpected refusal: {refused:?}"
+        );
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn the_charge_returns_to_the_reported_size_after_a_growth_wasmtime_failed_itself() {
+        let executor = Executor::default();
+        let mut limiter = GuestResourceLimiter::new(limits(), &executor);
+        let one_page: usize = WASM_PAGE_BYTES.arch_into();
+        let two_pages = one_page.checked_mul(2).expect("two pages fit a usize");
+        let three_pages = one_page.checked_mul(3).expect("three pages fit a usize");
+
+        // Wasmtime asks to grow the guest's one page to three, which charges three pages, and
+        // then fails that growth itself, so the guest still holds one page.
+        let permitted = limiter
+            .memory_growing(one_page, three_pages, None)
+            .await
+            .expect("three pages fit the class");
+        assert!(permitted);
+        assert_eq!(guest_memory_charged(&executor), 3 * WASM_PAGE_BYTES);
+
+        // The next growth starts from the page the guest holds, and the charge follows its size.
+        let permitted = limiter
+            .memory_growing(one_page, two_pages, None)
+            .await
+            .expect("two pages fit the class");
+        assert!(permitted);
+        assert_eq!(guest_memory_charged(&executor), 2 * WASM_PAGE_BYTES);
+
+        drop(limiter);
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_growth_past_the_memorys_own_maximum_fails_without_a_charge_or_a_wait() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let wasm = MEMORY_GROWING_WASM.replace(
+            r#"(memory (export "memory") 2)"#,
+            r#"(memory (export "memory") 2 2)"#,
+        );
+        let compiled = runtime()
+            .compile_processor(&executor, wasm)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        let full = fill_guest_memory_class(&executor);
+
+        let outputs = {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                result = &mut call => result.expect(
+                    "a growth the memory's own maximum refuses fails in the guest, which carries on"
+                ),
+                () = waits.began() => panic!("a growth no room could make succeed must not wait"),
+            }
+        };
+
+        assert!(outputs.is_empty(), "the guest emits nothing");
+        assert_eq!(guest.memory.data_size(&guest.store), 131_072);
+        drop(full);
+        assert_eq!(
+            guest_memory_charged(&executor),
+            2 * WASM_PAGE_BYTES,
+            "the refused growth took no charge"
+        );
+    }
+
+    #[nervix_primitives::test]
+    async fn dropping_a_call_that_waits_for_room_gives_up_its_place_and_its_guest_charge() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let compiled = runtime()
+            .compile_processor(&executor, GROWING_GUEST_WASM)
+            .await
+            .expect("module must compile");
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits(), init(), test_execution_context(), None)
+            .await
+            .expect("the guest instantiates");
+        let full = fill_guest_memory_class(&executor);
+
+        {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                _ = &mut call => panic!("a growth the class has no room for must wait"),
+                () = waits.began() => {}
+            }
+        }
+        drop(guest);
+
+        assert!(!waits.is_waiting(), "the dropped call waits no longer");
+        drop(full);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        executor
+            .try_reserve(GUEST_MEMORY_CLASS, capacity)
+            .expect("no charge and no place in line outlives the dropped guest");
     }
 }

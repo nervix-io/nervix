@@ -24529,6 +24529,38 @@ async fn when_held_window_processor_partition_install_is_released(
         .release_processor_partition_install(&processor);
 }
 
+/// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
+/// than that waits until the scenario releases the hold.
+fn hold_memory_on_every_node(
+    world: &ScenarioWorld,
+    class: nervix_execution::MemoryClass,
+    room: &str,
+) {
+    let room = expand_placeholders(world, room);
+    let room = room.parse::<u64>().unwrap_or_else(|error| {
+        panic!(
+            "the free {} memory '{room}' must be bytes: {error}",
+            class.as_str()
+        )
+    });
+    for node_id in world.cluster().node_ids() {
+        world.fault_injection.hold_memory_leaving_room_on(
+            &crate::common::cluster::node_name(&node_id),
+            class,
+            room,
+        );
+    }
+}
+
+/// Return the `class` memory the scenario held on every node.
+fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::MemoryClass) {
+    for node_id in world.cluster().node_ids() {
+        world
+            .fault_injection
+            .release_memory_on(&crate::common::cluster::node_name(&node_id), class);
+    }
+}
+
 /// Hold every byte of bulk memory on every node but `room`, so a charge that needs more room than
 /// that waits until the scenario releases the hold.
 #[when(expr = "bulk memory on every node keeps only {string} bytes free")]
@@ -24536,28 +24568,30 @@ async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
     world: &mut ScenarioWorld,
     room: String,
 ) {
-    let room = expand_placeholders(world, &room);
-    let room = room
-        .parse::<u64>()
-        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
-    for node_id in world.cluster().node_ids() {
-        world.fault_injection.hold_memory_leaving_room_on(
-            &crate::common::cluster::node_name(&node_id),
-            nervix_execution::MemoryClass::Bulk,
-            room,
-        );
-    }
+    hold_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk, &room);
 }
 
 /// Return the bulk memory the scenario held on every node.
 #[when("bulk memory on every node is released")]
 async fn when_bulk_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    for node_id in world.cluster().node_ids() {
-        world.fault_injection.release_memory_on(
-            &crate::common::cluster::node_name(&node_id),
-            nervix_execution::MemoryClass::Bulk,
-        );
-    }
+    release_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk);
+}
+
+/// Hold every byte of state-read memory on every node but `room`, the memory a WASM guest's
+/// linear memory and table are charged to, so a guest that needs more room than that waits until
+/// the scenario releases the hold.
+#[when(expr = "state-read memory on every node keeps only {string} bytes free")]
+async fn when_state_read_memory_on_every_node_keeps_only_bytes_free(
+    world: &mut ScenarioWorld,
+    room: String,
+) {
+    hold_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead, &room);
+}
+
+/// Return the state-read memory the scenario held on every node.
+#[when("state-read memory on every node is released")]
+async fn when_state_read_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
+    release_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead);
 }
 
 /// Waits until each node has reported its bulk memory class reserving exactly what the scenario
