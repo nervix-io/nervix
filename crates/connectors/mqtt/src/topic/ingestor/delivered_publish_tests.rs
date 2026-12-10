@@ -300,6 +300,7 @@ impl PublishCase {
             correlation_data: self.correlation_data.clone().map(Bytes::from),
             message_expiry_interval: self.message_expiry,
             user_properties,
+            subscription_identifiers: vec![usize::from(self.qos) + 1],
             ..PublishProperties::default()
         })
     }
@@ -331,6 +332,37 @@ fn bolero_delivered_publishes_hand_over_their_declared_row_and_user_properties()
                 Some(properties) => properties.user_properties.clone(),
                 None => Vec::new(),
             };
+
+            // Admission copies the binary fields, and moves the decoded property allocations.
+            // Use the sizes before that operation as the reference for its retained buffer.
+            let queued_publish = published.clone();
+            let mut expected_bytes = queued_publish.topic.len() + queued_publish.payload.len();
+            if let Some(properties) = queued_publish.properties.as_ref() {
+                expected_bytes +=
+                    properties.user_properties.capacity() * std::mem::size_of::<(String, String)>();
+                expected_bytes +=
+                    properties.subscription_identifiers.capacity() * std::mem::size_of::<usize>();
+                expected_bytes += properties
+                    .user_properties
+                    .iter()
+                    .map(|(name, value)| name.capacity() + value.capacity())
+                    .sum::<usize>();
+                if let Some(value) = properties.response_topic.as_ref() {
+                    expected_bytes += value.capacity();
+                }
+                if let Some(value) = properties.content_type.as_ref() {
+                    expected_bytes += value.capacity();
+                }
+                if let Some(value) = properties.correlation_data.as_ref() {
+                    expected_bytes += value.len();
+                }
+            }
+            let queued =
+                IngestorPacket::classify(queued_publish, AckMode::Manual, default_admission());
+            assert_eq!(
+                queued.allocated_bytes(),
+                u64::try_from(expected_bytes).assured("a generated packet's allocations fit u64")
+            );
 
             let message = delivered(published);
 

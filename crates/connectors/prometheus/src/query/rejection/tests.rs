@@ -211,6 +211,7 @@ fn bolero_refusals_keep_their_words_and_the_outcome_declared_for_them() {
                 status,
                 body: refusal.body.bytes(),
                 backoff_hint: hint,
+                _held_body: None,
             };
             let (expected, outcome) = refusal.expected(status);
 
