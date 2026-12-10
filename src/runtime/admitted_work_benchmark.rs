@@ -22,8 +22,8 @@ use nervix_models::{
     BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
     CreateCodec, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef, DomainPace,
     DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy, EmitterName, FieldName,
-    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat,
-    SchemaDefinition, SchemaName, Timestamp,
+    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat, SchemaDefinition,
+    SchemaName, Timestamp,
 };
 
 use super::{

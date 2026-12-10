@@ -21,7 +21,7 @@ Feature: MySQL emission
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER to_mysql FROM readings TO mysql_client TABLE 'native_values_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -32,8 +32,7 @@ Feature: MySQL emission
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
           SET tenant = input.tenant, id = input.id, error_class = error.class,
-              error_operation = error.operation, error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_operation = error.operation, error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
