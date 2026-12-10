@@ -1505,8 +1505,11 @@ owns: validation and the connector read the one TLS policy through the same decl
 a missing, repeated or undeclared choice is a value-free refusal before storage. The TLS files are
 conditioned on `sslmode=verify-full` in that schema. Before commit, sqlx's offline parser refuses a
 value it cannot read for an option it knows, such as `port`, and ignores an option it does not
-know, logging a warning that names it. The driver fills what the URL leaves out from the node's
-environment, its `PG*` variables and password file, and under `verify-full` trusts its bundled
+know, logging a warning that names it. Offline validation and pool setup use the same options
+builder. URL and driver parsing failures keep their original types beneath the configuration
+context. Public configuration messages use safe details without quoting the address or its
+credentials. The driver fills what the URL leaves out from the node's environment, its `PG*`
+variables and password file, and under `verify-full` trusts its bundled
 `webpki-roots` set together with the certificates in `tls_ca_file`; the connector applies the
 client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Its `verify_entity`
 reads the table and the declared type of every mapped column, and the connector keeps those types
@@ -5523,12 +5526,14 @@ boundaries and distinguishes preparation from delivery and driver attempts.
 
 The compiler failure-contract gate reads exact source-owned outcome classifications at the
 contract's payload preparation and Sentry's override of it, Kafka's `ACK TIMEOUT` conversion,
-Postgres's mapped-column refusal, and MongoDB's value and document refusals. A value BSON cannot
-hold is rejected with its record position and safe field path, and an oversized document with its
-record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and field names
-no MongoDB document can hold, fail the whole publish. Infrastructure and batch failures return
-contextual reports. [Errors And Diagnostics](errors-and-diagnostics.md) owns the compiler
-classification contract; these annotations do not change acknowledgement or retry policy.
+Postgres's per-record array-shape refusal, and MongoDB's value and document refusals. A value BSON
+cannot hold is rejected with its record position and safe field path, and an oversized document
+with its record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and
+field names no MongoDB document can hold, fail the whole publish. Postgres detects an unsupported
+type before binding any rows and retains the typed column refusal beneath the publish failure.
+Infrastructure and batch failures return contextual reports.
+[Errors And Diagnostics](errors-and-diagnostics.md) owns the compiler classification contract.
+Acknowledgement and retry policy remain with their runtime owners.
 
 Each ingestor unit opens its connector before registration, so a failed unit start leaves no running
 intake for that unit; its sibling units retain their own lifecycles. An invalid emitter declaration

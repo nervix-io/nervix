@@ -34,3 +34,4 @@ url = { workspace = true }
 [dev-dependencies]
 bolero = { workspace = true }
 nervix-connector-fake = { workspace = true }
+nervix-test-environment = { workspace = true }

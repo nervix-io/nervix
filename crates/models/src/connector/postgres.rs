@@ -46,7 +46,13 @@ use crate::{
 configured_client!(Postgres: pooled, config CLIENT_CONFIG, CreateClientPostgres => PostgresConfigEntry);
 
 /// The client key that holds the connection URL.
-const ADDRESS: &str = "addr";
+pub const POSTGRES_ADDRESS_KEY: &str = "addr";
+
+/// The PostgreSQL client address and the parts Nervix validates before invoking the driver.
+pub const POSTGRES_DRIVER_URL: DriverUrl = DriverUrl {
+    schemes: &["postgres", "postgresql"],
+    owned: &[PostgresSslMode::QUERY_OPTION],
+};
 
 /// How long one pool checkout may take, in milliseconds, where a client leaves
 /// `pool_acquire_timeout_ms` out. The client schema holds this default as `CONFIG` text and the
@@ -82,13 +88,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     const VERIFY_FULL: &str = PostgresSslMode::VERIFY_FULL;
     ClientConfigSchema::new(
         &[
-            K::required(
-                ADDRESS,
-                V::DriverUrl(DriverUrl {
-                    schemes: &["postgres", "postgresql"],
-                    owned: &[PostgresSslMode::QUERY_OPTION],
-                }),
-            ),
+            K::required(POSTGRES_ADDRESS_KEY, V::DriverUrl(POSTGRES_DRIVER_URL)),
             K::defaulted(
                 "pool_acquire_timeout_ms",
                 V::Milliseconds,
@@ -98,9 +98,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
             K::defaulted("pool_test_before_acquire", V::Boolean, "true"),
             K::TIMEOUT,
-            K::TLS_CA.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
-            K::TLS_CERT.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
-            K::TLS_KEY.only_for_query(ADDRESS, OPTION, VERIFY_FULL),
+            K::TLS_CA.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
+            K::TLS_CERT.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
+            K::TLS_KEY.only_for_query(POSTGRES_ADDRESS_KEY, OPTION, VERIFY_FULL),
         ],
         &[],
         &[],
@@ -132,7 +132,7 @@ impl PostgresSslMode {
 
     /// The policy `address` selects, read through the declared option as validation reads it.
     pub fn of_address(address: &Url) -> Result<Self, Report<ClientConfigSchemaError>> {
-        let spelling = Self::QUERY_OPTION.value_in(ADDRESS, address)?;
+        let spelling = Self::QUERY_OPTION.value_in(POSTGRES_ADDRESS_KEY, address)?;
         let mode = spelling
             .parse()
             .assured("the option offers exactly this policy's variant names");

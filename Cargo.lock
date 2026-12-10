@@ -7499,6 +7499,7 @@ dependencies = [
  "nervix-connector-fake",
  "nervix-models",
  "nervix-primitives",
+ "nervix-test-environment",
  "sqlx",
  "thiserror 2.0.21",
  "tracing",

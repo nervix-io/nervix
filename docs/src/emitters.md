@@ -1293,7 +1293,7 @@ command, and the wire-protocol header. The measured size is exact, and a write o
 `MAX SIZE` bytes is sent. A candidate that measures more is halved, and its first half is measured
 again while the rest returns to the front of the next candidate. A row whose own write still
 measures more follows the error arms with class `limit`, operation `encode`, and a message
-naming the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`.
+naming the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
 The rows around it are written.
 
 The destination's own limits bound every write too. A MySQL statement binds at most 65,535
@@ -4230,18 +4230,18 @@ rows when the SQLSTATE's class is `21` (cardinality violation), `22` (data excep
 a value its column cannot read) or `23` (integrity constraint violation, such as a `NOT NULL`,
 `CHECK`, unique or foreign-key violation), and writes its rows again one at a time. A row Postgres
 still refuses on its own follows the error arms, named by its SQLSTATE only, such as
-`Postgres rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
+`POSTGRES rejected record with SQLSTATE 23505`, because the server's message can quote a value; its
 `error.external_code` is that SQLSTATE.
 A setup Postgres refuses is a misconfiguration: a refused login (class `28`), a database, schema,
 table or column that does not exist (`3D000`, `3F000`, `42P01`, `42703`) and a missing privilege
 (`42501`). The emitter keeps the rows, `DESCRIBE EMITTER` shows it as misconfigured, such as
-`misconfigured: Postgres request failed with SQLSTATE 42501` or
+`misconfigured: POSTGRES request failed with SQLSTATE 42501` or
 `misconfigured: table 'events' does not exist`, and it retries at its `RETRY POLICY` maximum delay
 until the operator repairs the setup; its `GIVE UP AFTER` still applies.
 Every other answer leaves the insert's rows unresolved for `RETRY POLICY` as a transient publish
 failure: a lost connection (class `08`), a rolled-back transaction (`40`), a server short of
 resources (`53`), an operator's intervention or an expired `timeout_ms` (`57`), and any other
-SQLSTATE, such as `Postgres request failed with SQLSTATE 42P10`. A failure no retry cures until the
+SQLSTATE, such as `POSTGRES request failed with SQLSTATE 42P10`. A failure no retry cures until the
 table or the statement changes is retried the same way, such as a conflict target no unique index
 matches (`42P10`) or a value mapped to a generated column (`428C9`).
 
