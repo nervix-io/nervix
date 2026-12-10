@@ -1775,7 +1775,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX ARMS BMAX";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX ARMS CCFG";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

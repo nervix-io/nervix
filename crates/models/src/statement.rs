@@ -1377,7 +1377,7 @@ macro_rules! declare_models {
                 }
             }
 
-            pub(crate) fn client_config_mut(&mut self) -> Option<&mut Vec<ClientConfigEntry>> {
+            pub(crate) fn client_config_mut(&mut self) -> Option<&mut crate::ClientConfig> {
                 match self {
                     $(Self::$Variant(model) => declare_models!(@client_config $Kind model),)+
                 }

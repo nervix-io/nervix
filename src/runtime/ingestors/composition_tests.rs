@@ -397,7 +397,7 @@ async fn a_broker_unit_opens_its_global_index_independently() {
                 labels: Default::default(),
                 name: named("broker"),
                 mount: None,
-                config: vec![],
+                config: vec![].into(),
             }),
         ),
     );

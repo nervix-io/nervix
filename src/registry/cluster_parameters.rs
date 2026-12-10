@@ -489,7 +489,8 @@ mod tests {
                         key: "secret.payload".to_string(),
                         value: value.to_string(),
                     },
-                ],
+                ]
+                .into(),
             });
             validate_model_parameters(&domain, [&model, &client], &parameters(1, minimum_bytes))
                 .assured("every known byte fits the captured policy");
@@ -532,7 +533,8 @@ mod tests {
                     key: "timeout_ms".to_string(),
                     value: "5000".to_string(),
                 },
-            ],
+            ]
+            .into(),
         });
         for models in [vec![&model], vec![&model, &client]] {
             validate_model_parameters(&domain, models, &parameters(1, 5)).assured(

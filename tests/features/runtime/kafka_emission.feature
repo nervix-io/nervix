@@ -291,10 +291,8 @@ Feature: Kafka emission
         TO queue_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT small_queue CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'queue.buffering.max.messages' = '2',
-        'linger.ms' = '200'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'queue.buffering.max.messages' = '2', 'linger.ms' = '200' };
       CREATE KAFKA TOPIC EMITTER queue_output FROM queue_events
         TO small_queue TOPIC 'small_queue_{{test_id}}'
           MODE ACK PARALLEL MAX 8 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -747,9 +745,8 @@ Feature: Kafka emission
         'bootstrap.servers' = '{{kafka_addr}}'
       };
       CREATE KAFKA CLIENT kafka_sink CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'queue.buffering.max.messages' = '1'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } EMITTER { 'queue.buffering.max.messages' = '1' };
       CREATE KAFKA TOPIC INGESTOR kafka_notifications
       FROM kafka_ingress TOPIC 'stale_copy_in_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'stale_copy_group_{{test_id}}' START AT EARLIEST
@@ -898,9 +895,8 @@ Feature: Kafka emission
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'linger.ms' = '120000'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'linger.ms' = '120000' };
       CREATE KAFKA TOPIC EMITTER held_output FROM held_events
         TO lingering_kafka TOPIC 'held_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s

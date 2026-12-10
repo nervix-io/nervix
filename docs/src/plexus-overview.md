@@ -868,38 +868,60 @@ is not acknowledged; no arm is tried for that second failure. What a node's own 
 belong to a route and is delivered at once, without a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
-`CREATE HTTP CLIENT`. Configuration remains an ordered key-value block. A client may mount a
-resource for file-backed settings such as TLS material:
+`CREATE HTTP CLIENT`. Put the settings every use shares in `CONFIG`. Put settings that apply
+to receiving, sending, or querying in the optional `INGESTOR`, `EMITTER`, or `QUERY` block.
+An entity reads `CONFIG` and its own block. A client may mount a resource for settings that
+read files, such as TLS material.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG {
-    '<key>' = '<value>'
-  };
+  CONFIG { '<key>' = '<value>' [, ...] }
+  [INGESTOR { '<key>' = '<value>' [, ...] }]
+  [EMITTER { '<key>' = '<value>' [, ...] }]
+  [QUERY { '<key>' = '<value>' [, ...] }];
 ```
+
+A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
+the same broker address and reply size limit.
+
+```plexus
+CREATE KAFKA CLIENT kafka_main
+  CONFIG { 'bootstrap.servers' = 'localhost:9092', 'receive.message.max.bytes' = '100000000' }
+  INGESTOR { 'fetch.max.bytes' = '10485760' }
+  EMITTER { 'queue.buffering.max.kbytes' = '1024' };
+```
+
+The [client key reference](connector-capabilities.md#clients) shows each key's block
+and readers. Nervix refuses misplaced keys and refuses a binding whose client configuration is
+missing a required key or supplies a key the entity cannot read. Only a connector that declares
+query settings accepts `QUERY`. A driver property in a connector's declared pass-through
+namespace goes to the driver for the block that contains it.
 
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
 `ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and effective CONFIG,
-marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>` preserves
-authored configuration. Both inspection commands redact confidential values.
+without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
+settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
+preserves the blocks and their authored settings. Both inspection commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual `CONFIG` entries on a named client.
+Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
+blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-reader' };
+ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+  INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
 Each supplied key replaces its value or adds the entry if the key was absent. The client keeps every
 other setting, along with its connector, name, labels, resource mount, pool bounds and request limit. Write each
-key at most once. Nervix checks the resulting configuration against the same rules as
-`CREATE <CONNECTOR> CLIENT`. A rejected change leaves the stored client definition in effect.
+key at most once in the settings any single use receives. Nervix checks the resulting configuration
+and the entities that already use it before saving. A rejected change leaves the stored client
+definition in effect.
 
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 

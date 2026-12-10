@@ -147,32 +147,31 @@ its bound. TLS verifies the original host from `addr`, whichever address accepte
 new sender after a failure resolves again, so an expired answer can be replaced without restarting
 the node.
 
-Every key means one thing, and belongs to the side that reads it:
+Write shared settings in `CONFIG`. Put listener settings in `INGESTOR` and collector settings
+in `EMITTER`. A client can serve both entities when its shared settings fit both.
 
-| Config key | Read by | Required | Meaning |
+| Config key | Block | Required | Meaning |
 | --- | --- | --- | --- |
-| `protocol` | Both | Yes | `udp`, `tcp`, or `tls` |
-| `addr` | Both | Yes | `host:port`. A listener's bind address, which must be a literal IP address and port; a collector's destination, which may be a name |
-| `framing` | Both | No | TCP or TLS only: `octet-counting` or `non-transparent`, and only `octet-counting` over TLS. A collector writes `octet-counting` without it; a TCP listener reads each frame's own framing without it |
-| `connect_timeout_ms` | Both | No | For a collector, positive whole milliseconds opening a new sender may take, name resolution, address attempts and TLS included; for a listener, TLS only, how long each accepted connection's TLS handshake may take. Defaults to 30 seconds |
-| `tls_cert_file` | Both | TLS listener | TLS only: a listener's server certificate, or a collector's optional client certificate |
-| `tls_key_file` | Both | TLS listener | TLS only: the private key paired with `tls_cert_file` |
-| `max_message_size` | Listener | No | The most bytes one message may hold; defaults to `131072` |
-| `max_connections` | Listener | TCP or TLS listener | TCP or TLS only: the most connections the listener holds at once on each node. A connection beyond it is accepted and closed at once, and its sender retries by its own rules. It has no default: an operator writes it. A collector refuses it, so a TCP or TLS client a listener reads cannot also serve a collector |
-| `idle_timeout_ms` | Listener | No | TCP or TLS only: positive whole milliseconds an accepted connection may send nothing while the listener reads it before the listener closes it; unbounded when omitted |
-| `tls_client_ca_file` | Listener | No | TLS only: the authority client certificates must chain to, which turns on client-certificate verification |
-| `timeout_ms` | Collector | No | Positive whole milliseconds writing and flushing one frame may take; unbounded when omitted |
-| `tls_ca_file` | Collector | No | TLS only: a server trust root |
+| `protocol` | `CONFIG` | Yes | `udp`, `tcp`, or `tls` |
+| `addr` | `CONFIG` | Yes | `host:port`. A listener binds a literal IP address and port. A collector's destination may be a name |
+| `framing` | `CONFIG` | No | TCP permits `octet-counting` and `non-transparent`. TLS uses `octet-counting`. A collector defaults to `octet-counting`. A TCP listener reads each frame's own framing when omitted |
+| `connect_timeout_ms` | `CONFIG` | No | Positive whole milliseconds. A collector spends this time opening a sender, including name resolution, address attempts and TLS. A TLS listener limits each accepted connection's TLS handshake. Defaults to 30 seconds |
+| `tls_cert_file` | `CONFIG` | TLS listener | The listener's TLS server certificate or the collector's optional TLS client certificate |
+| `tls_key_file` | `CONFIG` | TLS listener | The TLS private key paired with `tls_cert_file` |
+| `max_message_size` | `INGESTOR` | No | The most bytes one message may hold. Defaults to `131072` |
+| `max_connections` | `INGESTOR` | TCP or TLS listener | The connection limit per node. The listener accepts and immediately closes additional connections. The sender retries by its own rules. The operator supplies the limit without a default |
+| `idle_timeout_ms` | `INGESTOR` | No | A TCP or TLS listener closes a connection after this many silent milliseconds while reading. Omitting it leaves the wait unbounded |
+| `tls_client_ca_file` | `INGESTOR` | No | TLS client certificates must chain to this authority when it is supplied |
+| `timeout_ms` | `EMITTER` | No | Positive whole milliseconds for writing and flushing one frame. Omitting it leaves the wait unbounded |
+| `tls_ca_file` | `EMITTER` | No | A TLS server trust root |
 
 The generated [SYSLOG client reference](connector-capabilities.md#syslog-client) states the same
 keys from the client declaration.
 
-The client alone cannot know its side, so the statement that binds it checks the keys that side
-reads: `CREATE SYSLOG LISTENER INGESTOR` and `ALTER SYSLOG LISTENER INGESTOR ... SET FROM` or
-`SET CLIENT` for a listener, `CREATE SYSLOG COLLECTOR EMITTER` and
-`ALTER SYSLOG COLLECTOR EMITTER ... SET CLIENT` for a collector, and the transaction that replaces a
-client its entities reference with `DROP CLIENT` and `CREATE SYSLOG CLIENT`. A key only the other
-side reads refuses the statement, naming the key and the side that reads it.
+A listener uses `CONFIG` and `INGESTOR`. A collector uses `CONFIG` and `EMITTER`.
+Nervix checks those settings when an entity binds to a client and whenever that client's settings
+change. For example, changing a bound listener's client from `udp` to `tcp` requires an
+`INGESTOR` connection limit in the resulting configuration.
 
 TLS file paths use normal client resource mounts. For example:
 
@@ -181,12 +180,11 @@ CREATE SYSLOG CLIENT syslog_tls
   MOUNT syslog_identity VERSION 1
   CONFIG {
     'protocol' = 'tls',
-    'max_connections' = '64',
     'addr' = '0.0.0.0:6514',
     'tls_cert_file' = '{{ syslog_identity }}/server.crt',
-    'tls_key_file' = '{{ syslog_identity }}/server.key',
-    'tls_client_ca_file' = '{{ syslog_identity }}/clients-ca.crt'
-  };
+    'tls_key_file' = '{{ syslog_identity }}/server.key'
+  }
+  INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_identity }}/clients-ca.crt' };
 ```
 
 For a TLS listener, `tls_cert_file` and `tls_key_file` are both required. Supplying

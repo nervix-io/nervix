@@ -203,7 +203,7 @@ fn bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration() 
                 max_requests: None,
                 name: declared.client.clone(),
                 mount: None,
-                config: head.config.clone(),
+                config: head.config.clone().into(),
             });
 
             let plan = EmitterStartPlan::decide(

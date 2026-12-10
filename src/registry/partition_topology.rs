@@ -206,7 +206,10 @@ pub(crate) fn source_specs(
                     client: PartitionSourceClient {
                         name: client.name.clone(),
                         mount: client.mount.clone(),
-                        config: client.config.clone(),
+                        config: client
+                            .config
+                            .entries_for(nervix_models::ClientConfigBlock::Ingestor)
+                            .into_owned(),
                     },
                 })
             }
@@ -221,7 +224,10 @@ pub(crate) fn source_specs(
                     client: PartitionSourceClient {
                         name: client.name.clone(),
                         mount: client.mount.clone(),
-                        config: client.config.clone(),
+                        config: client
+                            .config
+                            .entries_for(nervix_models::ClientConfigBlock::Ingestor)
+                            .into_owned(),
                     },
                 })
             }
@@ -644,7 +650,7 @@ mod tests {
             labels: Default::default(),
             name: named("pulsar_broker"),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         });
         [
             schema("row"),

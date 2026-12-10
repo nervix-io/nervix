@@ -602,7 +602,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             labels: Default::default(),
             name: named(identifier_raw),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         }),
         ModelKind::Schema => Model::Schema(CreateSchema {
             labels: Default::default(),

@@ -638,7 +638,8 @@ mod tests {
                                     key: "client_id".to_string(),
                                     value: "fixed-client".to_string(),
                                 },
-                            ],
+                            ]
+                            .into(),
                         })),
                         scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
                             labels: Default::default(),

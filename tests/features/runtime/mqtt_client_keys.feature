@@ -185,9 +185,8 @@ Feature: MQTT client credentials, identity, keep-alive and admitted publish size
       CREATE RELAY padded_records SCHEMA padded UNPARAMETRIZED;
       CREATE MQTT CLIENT mqtt_main CONFIG {
         'addr' = '{{mqtt_addr}}',
-        'client_id' = 'nervix-packet-size-{{test_id}}',
-        'max_packet_size' = '32768'
-      };
+        'client_id' = 'nervix-packet-size-{{test_id}}'
+      } INGESTOR { 'max_packet_size' = '32768' };
       CREATE MQTT TOPIC INGESTOR mqtt_padded
       FROM mqtt_main TOPIC 'padded_{{test_id}}' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 200ms
       ON QUIESCE DROP DECODE USING padded_codec

@@ -257,11 +257,10 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.crt'
-        };
+        } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR invalid_syslog_intake
         FROM invalid_syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -355,12 +354,10 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt'
-        };
+          'tls_key_file' = '{{ syslog_tls }}/tls.key'
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -407,9 +404,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '1',
           'addr' = '{{syslog_ingest_addr}}'
-        };
+        } INGESTOR { 'max_connections' = '1' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -471,10 +467,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
-          'addr' = '{{syslog_ingest_addr}}',
-          'max_message_size' = '4096'
-        };
+          'addr' = '{{syslog_ingest_addr}}'
+        } INGESTOR { 'max_connections' = '64', 'max_message_size' = '4096' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -530,9 +524,8 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
-        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
-      };
+      } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -585,9 +578,8 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED CAPACITY 4;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
-        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
-      };
+      } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -641,9 +633,8 @@ Feature: Syslog support
       CREATE RELAY syslog_events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
-        'max_connections' = '64',
         'addr' = '{{syslog_ingest_addr}}'
-      };
+      } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -699,9 +690,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}'
-        };
+        } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -757,10 +747,9 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'framing' = 'octet-counting'
-        };
+        } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -812,10 +801,9 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'framing' = 'non-transparent'
-        };
+        } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -864,10 +852,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
-          'addr' = '{{syslog_ingest_addr}}',
-          'max_message_size' = '512'
-        };
+          'addr' = '{{syslog_ingest_addr}}'
+        } INGESTOR { 'max_connections' = '64', 'max_message_size' = '512' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -929,12 +915,10 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt'
-        };
+          'tls_key_file' = '{{ syslog_tls }}/tls.key'
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -996,11 +980,10 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key'
-        };
+        } INGESTOR { 'max_connections' = '64' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -1057,12 +1040,10 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt'
-        };
+          'tls_key_file' = '{{ syslog_tls }}/tls.key'
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -1126,13 +1107,11 @@ Feature: Syslog support
         MOUNT syslog_tls VERSION 1
         CONFIG {
           'protocol' = 'tls',
-          'max_connections' = '64',
           'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt',
           'connect_timeout_ms' = '1000'
-        };
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -1189,10 +1168,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'tcp',
-          'max_connections' = '64',
-          'addr' = '{{syslog_ingest_addr}}',
-          'idle_timeout_ms' = '1000'
-        };
+          'addr' = '{{syslog_ingest_addr}}'
+        } INGESTOR { 'max_connections' = '64', 'idle_timeout_ms' = '1000' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND
@@ -1246,9 +1223,8 @@ Feature: Syslog support
       CREATE SYSLOG CLIENT syslog_listener
         CONFIG {
           'protocol' = 'udp',
-          'addr' = '{{syslog_ingest_addr}}',
-          'max_message_size' = '512'
-        };
+          'addr' = '{{syslog_ingest_addr}}'
+        } INGESTOR { 'max_message_size' = '512' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND

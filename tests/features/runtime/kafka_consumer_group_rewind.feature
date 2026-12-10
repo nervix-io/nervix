@@ -104,10 +104,8 @@ Feature: Kafka consumer-group rewinds across a rebalance
       CREATE WIRE JSON CODEC floor_codec FROM WIRE SCHEMA floor_wire TO SCHEMA floor_event;
       CREATE RELAY floor_records SCHEMA floor_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT floor_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR floor_ingestor
         FROM floor_kafka TOPIC 'floor_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'floor_group_{{test_id}}' START AT LATEST

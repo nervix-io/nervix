@@ -46,7 +46,10 @@ configured_client!(Redis: pooled, config CLIENT_CONFIG, CreateClientRedis => Red
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    use crate::{
+        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind,
+    };
     ClientConfigSchema::new(
         &[
             K::required("addr", V::DriverAddress),
@@ -55,7 +58,12 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "600000"),
             K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
             K::optional("subscription_buffer_messages", V::PositiveInteger),
-            K::TIMEOUT.read_by_emitters(),
+            K::TIMEOUT.in_block(
+                ClientConfigBlock::Emitter,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(
+                    EmitterEntityKind::Redis(RedisEmitterEntity::PubSub),
+                )]),
+            ),
             K::TLS_CA,
             K::TLS_CERT,
             K::TLS_KEY,

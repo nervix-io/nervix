@@ -65,6 +65,26 @@ fn client_config() -> Vec<ClientConfigEntry> {
     }]
 }
 
+#[test]
+fn an_emitter_plan_receives_only_its_block_and_shared_settings() {
+    let key = |name: &str, value: &str| ClientConfigEntry {
+        key: name.to_string(),
+        value: value.to_string(),
+    };
+    let shared = key("bootstrap.servers", "127.0.0.1:9092");
+    let producer_setting = key("compression.type", "gzip");
+    let config = ClientConfig {
+        global: vec![shared.clone()],
+        ingestor: Some(vec![key("fetch.max.bytes", "10485760")]),
+        emitter: Some(vec![producer_setting.clone()]),
+        ..ClientConfig::default()
+    };
+    let client = named("broker");
+    let planned = EmitterClientSpec::declared(&client, &client, None, &config)
+        .expect("the emitter binds to the named client");
+    assert_eq!(planned.config.entries, [shared, producer_setting]);
+}
+
 fn http_client_config(endpoint: &str) -> Vec<ClientConfigEntry> {
     vec![
         ClientConfigEntry {
@@ -143,7 +163,7 @@ fn iceberg_catalog() -> Model {
         labels: Default::default(),
         name: named("catalog"),
         mount: client_mount(),
-        config: client_config(),
+        config: client_config().into(),
     })
 }
 
@@ -267,7 +287,7 @@ impl EmitterKind {
                     max_requests: None,
                     name: client(),
                     mount: client_mount(),
-                    config: http_client_config("https://orders.example.com:8443"),
+                    config: http_client_config("https://orders.example.com:8443").into(),
                 }),
                 catalog_client: None,
             },
@@ -290,7 +310,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -313,7 +333,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -336,7 +356,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -360,7 +380,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -384,7 +404,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -407,7 +427,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -429,7 +449,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -453,7 +473,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -478,7 +498,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -501,7 +521,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -529,7 +549,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -556,7 +576,7 @@ impl EmitterKind {
                     max_requests: None,
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -582,7 +602,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -608,7 +628,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -636,7 +656,7 @@ impl EmitterKind {
                     name: client(),
                     pool: pool_bounds(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: None,
             },
@@ -646,7 +666,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -656,7 +676,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -666,7 +686,7 @@ impl EmitterKind {
                     labels: Default::default(),
                     name: client(),
                     mount: client_mount(),
-                    config: client_config(),
+                    config: client_config().into(),
                 }),
                 catalog_client: Some(iceberg_catalog()),
             },
@@ -1029,7 +1049,7 @@ fn an_http_client_without_an_origin_endpoint_is_not_planned() {
             max_requests: None,
             name: named("upstream"),
             mount: None,
-            config,
+            config: config.into(),
         });
 
         let error = case
@@ -1540,7 +1560,7 @@ fn reports_a_client_model_registered_under_another_name() {
         labels: Default::default(),
         name: named("different"),
         mount: None,
-        config: Vec::new(),
+        config: Default::default(),
     });
 
     let error = case

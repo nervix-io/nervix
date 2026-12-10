@@ -660,9 +660,8 @@ Feature: Graceful shutdown
           UNPARAMETRIZED
           FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT lingering_kafka CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'linger.ms' = '120000'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } EMITTER { 'linger.ms' = '120000' };
       CREATE KAFKA TOPIC EMITTER held_output FROM held_events
         TO lingering_kafka TOPIC 'held_shutdown_out_{{test_id}}' MODE NO ACK
           RETRY POLICY BACKOFF 100ms MAX 5s
@@ -918,9 +917,8 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA refused_stop_wire TO SCHEMA refused_stop_event;
       CREATE RELAY refused_stop_records SCHEMA refused_stop_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT refused_stop_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '10000'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '10000' };
       CREATE KAFKA TOPIC INGESTOR refused_stop_ingestor
         FROM refused_stop_kafka TOPIC 'refused_stop_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'refused_stop_group_{{test_id}}' START AT EARLIEST

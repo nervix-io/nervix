@@ -31,8 +31,9 @@ Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry p
 ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
 answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
 each action does, which answers reject rows, and client connection settings.
-`DESCRIBE CLIENT <name>` shows effective defaults and configured values;
-`SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+`DESCRIBE CLIENT <name>` shows configured values and defaults by block.
+`SHOW CREATE CLIENT <name>` preserves authored blocks. Both redact secrets. Put shared settings
+in `CONFIG` and use-specific settings in the sibling block the connector declares.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
@@ -984,9 +985,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`. A `REDIS` client's `timeout_ms`, read only by its emitters, bounds
-  Redis's answer to each `PING` and `PUBLISH` of the command pool, 500 ms when omitted; raise it for
-  a server that can be slow to answer, and see `Emitters` → `Redis Pub/Sub`.
+  omitted one `(default)`. In a `REDIS` client's `EMITTER` block, `timeout_ms` bounds Redis's answer
+  to each `PING` and `PUBLISH` of the command pool, with a default of 500 ms. See `Emitters` →
+  `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the

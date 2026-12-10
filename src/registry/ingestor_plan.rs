@@ -25,15 +25,16 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    AckWindow, ClientConfigEntry, ClientEndpointContract, ClientName, ClientProducerIngestor,
-    ClientProducerPolicy, ClientResourceMount, ClusterNodeName, CodecName, CreateClientKafka,
-    CreateClientMqtt, CreateClientNats, CreateClientPulsar, CreateClientWebsockets, CreateIngestor,
-    CreateSchema, DomainName, EndpointIngestMode, EndpointName, FieldName, FieldScope, FlushPolicy,
-    HttpEndpointIngestor, HttpIngestor, HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode,
-    IngestTimestampSource, IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName,
-    MqttIngestor, MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor,
-    NodePlacement, PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
+    AckWindow, ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientEndpointContract,
+    ClientName, ClientProducerIngestor, ClientProducerPolicy, ClientResourceMount, ClusterNodeName,
+    CodecName, CreateClientKafka, CreateClientMqtt, CreateClientNats, CreateClientPulsar,
+    CreateClientWebsockets, CreateIngestor, CreateSchema, DomainName, EndpointIngestMode,
+    EndpointName, FieldName, FieldScope, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
+    HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode, IngestTimestampSource,
+    IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName, MqttIngestor,
+    MqttTopicIngestor, NatsIngestor, NatsStreamIngestor, NatsSubjectIngestor, NodePlacement,
+    PrometheusIngestor, PulsarIngestor, PulsarTopicIngestor, RabbitMqIngestor,
     RabbitMqQueueIngestor, RedisIngestor, RedisPubSubIngestor, ResolvedParametrization,
     SchemaField, SchemaName, SqsIngestor, SqsQueueIngestor, SyslogIngestor, SyslogListenerIngestor,
     Unit, WebsocketsConnectionIngestor, WebsocketsEndpointIngestor, WebsocketsIngestor,
@@ -118,7 +119,7 @@ impl IngestorClientSpec {
         expected: &ClientName,
         resolved: &ClientName,
         mount: Option<&ClientResourceMount>,
-        config: &[ClientConfigEntry],
+        config: &ClientConfig,
     ) -> Result<Self, Report<EntrypointPlanError>> {
         if expected != resolved {
             return Err(Report::new(EntrypointPlanError::InputIdentityMismatch {
@@ -129,7 +130,7 @@ impl IngestorClientSpec {
         }
         Ok(Self {
             mount: mount.cloned(),
-            config: config.to_vec(),
+            config: config.entries_for(ClientConfigBlock::Ingestor).into_owned(),
         })
     }
 }
@@ -1405,6 +1406,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_ingestor_plan_receives_only_its_block_and_shared_settings() {
+        let key = |name: &str, value: &str| ClientConfigEntry {
+            key: name.to_string(),
+            value: value.to_string(),
+        };
+        let shared = key("bootstrap.servers", "127.0.0.1:9092");
+        let consumer_setting = key("allow.auto.create.topics", "false");
+        let config = ClientConfig {
+            global: vec![shared.clone()],
+            ingestor: Some(vec![consumer_setting.clone()]),
+            emitter: Some(vec![key("compression.type", "gzip")]),
+            ..ClientConfig::default()
+        };
+        let client = named("broker");
+        let planned =
+            IngestorClientSpec::resolved(&named("reader"), &client, &client, None, &config)
+                .expect("the ingestor binds to the named client");
+        assert_eq!(planned.config, [shared, consumer_setting]);
+    }
+
     /// The subscription the Pulsar fixture reads, which its ingestor owns.
     fn pulsar_subscription() -> nervix_models::PulsarSubscription {
         nervix_models::PulsarSubscription {
@@ -1441,7 +1463,7 @@ mod tests {
                 max_requests: None,
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Http(HttpIngestorStartPlan::Request(
                 HttpRequestIngestorStartPlan {
@@ -1476,7 +1498,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Kafka(KafkaIngestorStartPlan::Topic(
                 KafkaTopicIngestorStartPlan {
@@ -1510,7 +1532,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Pulsar(PulsarIngestorStartPlan::Topic(
                 PulsarTopicIngestorStartPlan {
@@ -1543,7 +1565,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Mqtt(MqttIngestorStartPlan::Topic(
                 MqttTopicIngestorStartPlan {
@@ -1574,7 +1596,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Nats(NatsIngestorStartPlan::Subject(
                 NatsSubjectIngestorStartPlan {
@@ -1609,7 +1631,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::RabbitMq(RabbitMqIngestorStartPlan::Queue(
                 RabbitMqQueueIngestorStartPlan {
@@ -1639,7 +1661,7 @@ mod tests {
                 name: named("upstream"),
                 pool: pool_bounds(),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Redis(RedisIngestorStartPlan::PubSub(
                 RedisPubSubIngestorStartPlan {
@@ -1667,7 +1689,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Prometheus(PrometheusIngestorStartPlan::Query(
                 PrometheusQueryIngestorStartPlan {
@@ -1693,7 +1715,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::ZeroMq(ZeroMqIngestorStartPlan::Pull(
                 ZeroMqPullIngestorStartPlan { client: client() },
@@ -1723,7 +1745,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Sqs(SqsIngestorStartPlan::Queue(
                 SqsQueueIngestorStartPlan {
@@ -1782,7 +1804,7 @@ mod tests {
                 name: named("upstream"),
                 mount: None,
                 signaling_protocol: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Connection(
                 WebsocketsConnectionIngestorStartPlan {
@@ -1807,7 +1829,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("upstream"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             plan: IngestorConnectorPlan::Syslog(SyslogIngestorStartPlan::Listener(
                 SyslogListenerIngestorStartPlan { client: client() },
@@ -1865,7 +1887,7 @@ mod tests {
             name: named("upstream"),
             mount: None,
             signaling_protocol: Some(named("handshake")),
-            config: Vec::new(),
+            config: Default::default(),
         });
         domain_models(case.source, client)
     }
@@ -2209,7 +2231,7 @@ mod tests {
             max_requests: None,
             name: named("different"),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         })
     )]
     #[case::endpoint(

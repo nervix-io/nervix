@@ -59,7 +59,8 @@ pub(in crate::registry) fn sample_transport_model(name: &str) -> Model {
         config: vec![KafkaConfigEntry {
             key: "bootstrap.servers".to_string(),
             value: "localhost:9092".to_string(),
-        }],
+        }]
+        .into(),
     })
 }
 
@@ -414,7 +415,8 @@ pub(in crate::registry) fn syslog_client(name: &str) -> Model {
                 key: "protocol".to_string(),
                 value: "udp".to_string(),
             },
-        ],
+        ]
+        .into(),
     })
 }
 
