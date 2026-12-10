@@ -1809,6 +1809,26 @@ union WasmStateRecordBody { WasmStateReadStarted, WasmStateUnitRecord, WasmState
 /// follows the last record, including when the read's deadline stopped the records early.
 table WasmStateRecord { body: WasmStateRecordBody (required); }
 
+/// One scheduled replica of an inferencer unit and the newest revision it reported.
+table InferencerReplicaFacts { node: string (required); replicated_revision: ulong = null; }
+/// What an inferencer unit's owner reports of the state the unit carries.
+table InferencerUnitFacts { branches: ulong; state_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
+/// A unit's state summary: its counts, an inferencer unit's facts, or the typed refusal that takes
+/// their place when the unit's owner cannot answer.
+union DescribeUnitResult { StateInspectionCounts, InferencerUnitFacts, StateInspectionRefused }
+/// The first record of a streamed DESCRIBE: the entity, its statement's zero-based index, how many
+/// units will report, and the lines of the description that need no owner.
+table DescribeStarted { entity: DomainNodeInspectionEntity (required); statement: ulong; unit_count: ulong; lines: [string] (required); }
+/// One unit's summary, sent as soon as its owner answers, with the lines a reader prints for it.
+table DescribeUnitRecord { unit: PlacementUnit (required); owner: string; result: DescribeUnitResult (required); lines: [string] (required); }
+/// The metrics lines the entity's owners reported.
+table DescribeMetricsRecord { lines: [string] (required); }
+union DescribeRecordBody { DescribeStarted, DescribeUnitRecord, DescribeMetricsRecord }
+/// One independently readable part of an outstanding DESCRIBE, in the order its parts became
+/// ready. Its terminal CommandOutcome follows the last record and carries the complete
+/// description, units in unit order.
+table DescribeRecord { body: DescribeRecordBody (required); }
+
 enum NodeUndetectedReason : ubyte { NotReported, LibraryUnavailable, DriverUnavailable, QueryFailed, DeadlineExpired, DetectionFailed, ExceedsRecordBound }
 enum NodeCudaRegistration : ubyte { Registered, NotInLibrary, RegistrationFailed }
 table NodeUndetected { reason: NodeUndetectedReason = null; }
@@ -2742,7 +2762,8 @@ union ReplyBody {
   SettleEmitterBatchOutcome,
   CloseEmitterOutcome,
   RequestProgress,
-  WasmStateRecord
+  WasmStateRecord,
+  DescribeRecord
 }
 
 table Reply {
