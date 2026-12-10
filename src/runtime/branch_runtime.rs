@@ -291,6 +291,7 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
     pub(super) ingestor: &'a IngestorName,
     pub(super) template: &'a BranchTemplate,
     pub(super) domain_clock: &'a DomainClock,
+    pub(super) enforced_stop: Option<&'a watch::Receiver<Option<RouteStop>>>,
 }
 
 struct BranchDispatchCompletion {
@@ -1964,6 +1965,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         if inputs.is_empty() {
             return;
@@ -1990,7 +1992,8 @@ impl BranchExecutionRuntime {
             }
         };
 
-        for message in inputs {
+        let mut inputs = inputs.into_iter();
+        while let Some(message) = inputs.next() {
             nervix_primitives::task::consume_budget().await;
             let key = message.batch.key.clone();
             let owned_incarnation = match (template.parametrizer.as_ref(), key.as_ref()) {
@@ -2008,29 +2011,69 @@ impl BranchExecutionRuntime {
                             // current owner to place the key instead of rejecting the batch
                             // solely because the previous owner's view was removed.
                             let request = runtime_handle.next_branch_place_request();
+                            let mut stop_rx = enforced_stop.cloned();
+                            let mut stop_ref = stop_rx.as_mut();
                             loop {
-                                match runtime_handle
-                                    .place_entrypoint_branch(
+                                let result = nervix_primitives::select! {
+                                    result = runtime_handle.place_entrypoint_branch(
                                         domain,
                                         parametrizer,
                                         branch_key,
                                         accepted_at,
                                         request,
-                                    )
-                                    .await
-                                {
-                                    Ok(incarnation) => break Some(incarnation),
-                                    Err(error) => {
+                                    ) => Some(result),
+                                    () = wait_for_enforced_route_stop(&mut stop_ref) => None,
+                                };
+                                match result {
+                                    Some(Ok(incarnation))
+                                        if !stop_ref.as_deref().is_some_and(|rx| {
+                                            *rx.borrow() == Some(RouteStop::Now)
+                                        }) =>
+                                    {
+                                        break Some(incarnation);
+                                    }
+                                    Some(Err(error)) => {
                                         runtime_handle.events().report_error(format!(
                                             "branch place for '{}' in domain '{}' will retry: \
                                              {error:#}",
                                             ingestor.as_str(),
                                             domain.as_str(),
                                         ));
-                                        nervix_primitives::time::sleep(
-                                            runtime_handle.branch_follow_retry_interval(),
-                                        )
-                                        .await;
+                                        nervix_primitives::select! {
+                                            () = nervix_primitives::time::sleep(
+                                                runtime_handle.branch_follow_retry_interval()
+                                            ) => {},
+                                            () = wait_for_enforced_route_stop(&mut stop_ref) => {},
+                                        }
+                                    }
+                                    Some(Ok(_)) | None => {
+                                        if let Err(error) = runtime_handle
+                                            .withdraw_entrypoint_branch(
+                                                domain,
+                                                parametrizer,
+                                                branch_key,
+                                                request,
+                                            )
+                                            .await
+                                        {
+                                            runtime_handle.events().report_error(format!(
+                                                "branch place withdrawal for '{}' in domain '{}' \
+                                                 failed: {error:#}",
+                                                ingestor.as_str(),
+                                                domain.as_str(),
+                                            ));
+                                        }
+                                        for ack in &message.batch.acks {
+                                            ack.no_ack(ENFORCED_ROUTE_STOP);
+                                        }
+                                        lanes.release(message.admission);
+                                        for pending in inputs {
+                                            for ack in &pending.batch.acks {
+                                                ack.no_ack(ENFORCED_ROUTE_STOP);
+                                            }
+                                            lanes.release(pending.admission);
+                                        }
+                                        return;
                                     }
                                 }
                             }
@@ -2196,6 +2239,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         let key = completion.key.clone();
         let admission = completion.admission;
@@ -2220,6 +2264,7 @@ impl BranchExecutionRuntime {
                 ingestor,
                 template,
                 domain_clock,
+                enforced_stop,
             },
             instances,
             vec![next],
@@ -2346,6 +2391,7 @@ impl BranchExecutionRuntime {
             ingestor,
             template,
             domain_clock,
+            enforced_stop,
         } = context;
         let mut lanes = BranchDispatchLanes::new(
             runtime_handle
@@ -2361,6 +2407,7 @@ impl BranchExecutionRuntime {
                 ingestor,
                 template,
                 domain_clock,
+                enforced_stop,
             },
             instances,
             admitted,
@@ -2377,6 +2424,7 @@ impl BranchExecutionRuntime {
                     ingestor,
                     template,
                     domain_clock,
+                    enforced_stop,
                 },
                 instances,
                 &mut lanes,
@@ -2427,6 +2475,7 @@ impl BranchExecutionRuntime {
             )
         )]
         let task = nervix_primitives::task::spawn(async move {
+            let stop_observer = stop_rx.clone();
             let domain_clock = match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "this task or branch transition attaches its retained domain clock before \
@@ -2677,6 +2726,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             &mut instances,
                             &mut lanes,
@@ -2696,6 +2746,7 @@ impl BranchExecutionRuntime {
                                         ingestor: &ingestor,
                                         template: &template,
                                         domain_clock: &domain_clock,
+                                        enforced_stop: Some(&stop_observer),
                                     },
                                     &mut instances,
                                     &mut lanes,
@@ -2714,6 +2765,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             &mut instances,
                             vec![admitted],
@@ -2738,6 +2790,7 @@ impl BranchExecutionRuntime {
                                 ingestor: &ingestor,
                                 template: &template,
                                 domain_clock: &domain_clock,
+                                enforced_stop: Some(&stop_observer),
                             },
                             stop,
                             &mut input,

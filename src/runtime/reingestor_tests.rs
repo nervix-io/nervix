@@ -501,6 +501,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 ingestor: &named("tenant_partition"),
                 template: &template,
                 domain_clock: &domain_clock,
+                enforced_stop: None,
             },
             &mut instances,
             prepared,
