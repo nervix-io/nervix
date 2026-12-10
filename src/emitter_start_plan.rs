@@ -31,20 +31,20 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{ParsedRetryPolicy, ResolvedClientConfig, optional_client_config_value};
 use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
-    ClientConfigEntry, ClientConsumerEmitter, ClientEmitter, ClientName, ClientPoolBounds,
-    ClientResourceMount, ConnectorKind, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy,
-    EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
-    EmitterValueMapping, Expression, FieldName, HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin,
-    HttpRequestEmitter, HttpRequestHeader, HttpTarget, IcebergCatalog, IcebergEmitter,
-    IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal,
-    LostInFlightAction, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos,
-    MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter,
-    NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter,
-    PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
-    RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy,
-    RouteConstruction, SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter,
-    SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter,
-    ZeroMqPushEmitter, parse_duration_text,
+    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter,
+    ClientName, ClientPoolBounds, ClientResourceMount, ConnectorKind, CreateEmitter,
+    EmitterBatchLegality, EmitterBatchPolicy, EmitterDeclaration, EmitterEntity, EmitterEntityKind,
+    EmitterEntityModel, EmitterRetryPolicy, EmitterValueMapping, Expression, FieldName,
+    HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin, HttpRequestEmitter, HttpRequestHeader,
+    HttpTarget, IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter,
+    KafkaEmitter, KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter,
+    MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
+    MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
+    OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
+    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
+    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
+    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
+    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -346,7 +346,7 @@ impl EmitterClientSpec<DeclaredClientConfig> {
         expected: &ClientName,
         name: &ClientName,
         mount: Option<&ClientResourceMount>,
-        entries: &[ClientConfigEntry],
+        entries: &ClientConfig,
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if expected != name {
             return Err(Report::new(EmitterStartPlanError::ClientIdentityMismatch {
@@ -358,7 +358,7 @@ impl EmitterClientSpec<DeclaredClientConfig> {
             name: name.clone(),
             config: DeclaredClientConfig {
                 mount: mount.cloned(),
-                entries: entries.to_vec(),
+                entries: entries.entries_for(ClientConfigBlock::Emitter).into_owned(),
             },
         })
     }
@@ -891,7 +891,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 Model::ClientHttp(client),
             ) => {
                 let (method, target) =
-                    Self::decide_http_request_head(request, &emitter.body, &client.config)?;
+                    Self::decide_http_request_head(request, &emitter.body, &client.config.global)?;
                 EmitterConnectorPlan::Http(HttpEmitterPlan::Request(HttpRequestEmitterPlan {
                     client: EmitterClientSpec::declared(
                         expected,

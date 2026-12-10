@@ -62,8 +62,12 @@ configured_client!(Syslog: unpooled, config CLIENT_CONFIG, CreateClientSyslog =>
 /// is refused with the client; the `client` module holds what one side demands of the rest.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
-        ClientConfigFile as F, ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V,
+        ClientConfigBlock::{Emitter, Ingestor},
+        ClientConfigFile as F, ClientConfigKey as K, ClientConfigReaders, ClientConfigSchema,
+        ClientConfigValue as V,
     };
+    const LISTENER: ClientConfigReaders = ClientConfigReaders::Only(&[LISTENER_CONFIG_ENTITY]);
+    const COLLECTOR: ClientConfigReaders = ClientConfigReaders::Only(&[COLLECTOR_CONFIG_ENTITY]);
     ClientConfigSchema::new(
         &[
             K::required("addr", V::HostPort),
@@ -72,26 +76,34 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
                 .only_for_choice("protocol", STREAM_PROTOCOLS),
             K::IDLE_TIMEOUT
                 .only_for_choice("protocol", STREAM_PROTOCOLS)
-                .read_by_ingestors(),
+                .in_block(Ingestor, LISTENER),
             K::required("max_connections", V::PositiveInteger)
-                .exactly_for_choice("protocol", STREAM_PROTOCOLS)
-                .read_by_ingestors(),
-            K::defaulted("max_message_size", V::PositiveInteger, "131072").read_by_ingestors(),
+                .only_for_choice("protocol", STREAM_PROTOCOLS)
+                .in_block(Ingestor, LISTENER),
+            K::defaulted("max_message_size", V::PositiveInteger, "131072")
+                .in_block(Ingestor, LISTENER),
             K::required("protocol", V::Choice(SYSLOG_PROTOCOLS)),
-            K::TIMEOUT.read_by_emitters(),
+            K::TIMEOUT.in_block(Emitter, COLLECTOR),
             K::TLS_CA
                 .only_for_choice("protocol", TLS_PROTOCOL)
-                .read_by_emitters(),
+                .in_block(Emitter, COLLECTOR),
             K::TLS_CERT.only_for_choice("protocol", TLS_PROTOCOL),
             K::optional("tls_client_ca_file", V::File(F::CertificateAuthority))
                 .only_for_choice("protocol", TLS_PROTOCOL)
-                .read_by_ingestors(),
+                .in_block(Ingestor, LISTENER),
             K::TLS_KEY.only_for_choice("protocol", TLS_PROTOCOL),
         ],
         &[],
         &[],
     )
 };
+
+const LISTENER_CONFIG_ENTITY: crate::ClientConfigEntity = crate::ClientConfigEntity::Ingestor(
+    crate::IngestorEntityKind::Syslog(SyslogIngestorEntity::Listener),
+);
+const COLLECTOR_CONFIG_ENTITY: crate::ClientConfigEntity = crate::ClientConfigEntity::Emitter(
+    crate::EmitterEntityKind::Syslog(SyslogEmitterEntity::Collector),
+);
 
 #[cfg_attr(
     nervix_lint,
@@ -572,31 +584,31 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
-    use crate::{ClientConfigReaders, CreateClientSyslog};
+    use crate::{ClientConfigBlock, CreateClientSyslog};
 
     #[test]
     fn client_declares_which_side_reads_each_key() {
-        let readers: Vec<(&str, ClientConfigReaders)> = CreateClientSyslog::<u64>::DECLARATION
+        let readers: Vec<(&str, ClientConfigBlock)> = CreateClientSyslog::<u64>::DECLARATION
             .config
             .keys()
             .iter()
-            .map(|key| (key.name, key.readers))
+            .map(|key| (key.name, key.block))
             .collect();
         assert_eq!(
             readers,
             vec![
-                ("addr", ClientConfigReaders::Every),
-                ("connect_timeout_ms", ClientConfigReaders::Every),
-                ("framing", ClientConfigReaders::Every),
-                ("idle_timeout_ms", ClientConfigReaders::Ingestors),
-                ("max_connections", ClientConfigReaders::Ingestors),
-                ("max_message_size", ClientConfigReaders::Ingestors),
-                ("protocol", ClientConfigReaders::Every),
-                ("timeout_ms", ClientConfigReaders::Emitters),
-                ("tls_ca_file", ClientConfigReaders::Emitters),
-                ("tls_cert_file", ClientConfigReaders::Every),
-                ("tls_client_ca_file", ClientConfigReaders::Ingestors),
-                ("tls_key_file", ClientConfigReaders::Every),
+                ("addr", ClientConfigBlock::Global),
+                ("connect_timeout_ms", ClientConfigBlock::Global),
+                ("framing", ClientConfigBlock::Global),
+                ("idle_timeout_ms", ClientConfigBlock::Ingestor),
+                ("max_connections", ClientConfigBlock::Ingestor),
+                ("max_message_size", ClientConfigBlock::Ingestor),
+                ("protocol", ClientConfigBlock::Global),
+                ("timeout_ms", ClientConfigBlock::Emitter),
+                ("tls_ca_file", ClientConfigBlock::Emitter),
+                ("tls_cert_file", ClientConfigBlock::Global),
+                ("tls_client_ca_file", ClientConfigBlock::Ingestor),
+                ("tls_key_file", ClientConfigBlock::Global),
             ]
         );
     }

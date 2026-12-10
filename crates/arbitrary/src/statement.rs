@@ -701,7 +701,16 @@ impl Arbitrary<'_> {
                             value: self.string(),
                         });
                     }
-                    AlterClientOperation::SetConfig(config)
+                    let block = if self.entropy.flag() {
+                        nervix_models::ClientConfigBlock::Ingestor
+                    } else if self.entropy.flag() {
+                        nervix_models::ClientConfigBlock::Emitter
+                    } else {
+                        nervix_models::ClientConfigBlock::Global
+                    };
+                    let mut patch = nervix_models::ClientConfig::default();
+                    *patch.block_mut(block) = config;
+                    AlterClientOperation::SetConfig(patch)
                 };
                 Statement::AlterClient(AlterClient { client, operation })
             }

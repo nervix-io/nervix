@@ -464,6 +464,10 @@ impl PlannedMutations {
         });
         candidates.into_iter().map(|(_, model)| model).collect()
     }
+
+    pub(crate) fn candidate_model(&self, node: &NodeRef) -> Option<&Model> {
+        self.domain_state.models.get(node)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

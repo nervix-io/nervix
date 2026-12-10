@@ -1015,6 +1015,7 @@ fn client_vhost_and_endpoint_forms_render_every_transport_and_typed_reference_co
         assert!(pooled.contains("create-client-version"));
         signals.client.update(|draft| {
             draft.config.push(ClientConfigDraft {
+                block: Default::default(),
                 key: "password".to_string(),
                 value: "hidden-value".to_string(),
                 secret: false,
@@ -1077,6 +1078,7 @@ fn client_vhost_and_endpoint_submissions_use_current_models_and_mask_secrets() {
             draft.name = "external_http".to_string();
             draft.set_transport(ClientTransport::Http);
             draft.config.push(ClientConfigDraft {
+                block: Default::default(),
                 key: "password".to_string(),
                 value: "private-value".to_string(),
                 secret: false,

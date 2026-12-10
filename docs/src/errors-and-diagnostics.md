@@ -1273,8 +1273,8 @@ them from the client's effective entries and checks them again: an invalid value
 pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection. The
-client's `timeout_ms`, which only its emitters read, is refused at `CREATE CLIENT` on the same
-terms; the pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
+client's `EMITTER` block takes `timeout_ms` under the same validation rule at `CREATE CLIENT`.
+The pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
 with `RedisCommandPoolError::InvalidTimeout` above the `ClientConfigError::InvalidDeadline` that
 names the key.
 

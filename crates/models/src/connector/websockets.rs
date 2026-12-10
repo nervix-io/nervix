@@ -77,7 +77,7 @@ pub struct CreateClientWebsockets<Version = u64> {
     pub name: ClientName,
     pub mount: Option<ClientResourceMount<Version>>,
     pub signaling_protocol: Option<SignalingProtocolName>,
-    pub config: Vec<ClientConfigEntry>,
+    pub config: crate::ClientConfig,
 }
 
 pub type WebsocketsConfigEntry = ClientConfigEntry;
