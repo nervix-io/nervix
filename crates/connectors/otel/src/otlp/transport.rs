@@ -36,7 +36,7 @@ use super::{
     OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelTransport,
     OtelTransportOutcome,
     grpc_response::{CollectorStatus, ExportChannel},
-    publish_failure,
+    http_retry_after, publish_failure,
     refusal::{OtlpAnswer, OtlpStatus},
 };
 
@@ -219,14 +219,9 @@ impl OtelTransport {
         };
         let status = response.status();
         if !status.is_success() {
-            // The wait a `Retry-After` asks for, which only a transient answer honours.
-            let hint = BackoffHint::retry_after(
-                response.headers(),
-                nervix_connector::physical_time::actual_utc_now(),
-            );
             return OtelTransportOutcome::Answered(OtlpAnswer {
                 status: OtlpStatus::Http(status),
-                hint,
+                hint: http_retry_after(response.headers()),
             });
         }
         let body = match response.bytes().await {

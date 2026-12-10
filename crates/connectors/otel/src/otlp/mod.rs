@@ -521,6 +521,11 @@ fn publish_failure(reason: impl std::fmt::Display) -> Report<EmitterWriteError> 
     Report::new(EmitterWriteError::Publish { connector: OTEL }).attach_printable(reason.to_string())
 }
 
+/// Interprets the receiver's `Retry-After` using UTC at the point the answer arrives.
+fn http_retry_after(headers: &HeaderMap) -> Option<BackoffHint> {
+    BackoffHint::retry_after(headers, nervix_connector::physical_time::actual_utc_now())
+}
+
 /// A failed export the host retries, carrying the back-off hint the receiver stated with it, if
 /// any.
 fn publish_failure_after(
