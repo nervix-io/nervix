@@ -1753,7 +1753,7 @@ mod tests {
             for (property, declared) in [
                 ("enable.idempotence", "false"),
                 ("max.in.flight.requests.per.connection", "1000000"),
-                ("message.send.max.retries", "2147483647"),
+                ("retries", "2147483647"),
                 ("retry.backoff.ms", "100"),
             ] {
                 assert_eq!(
@@ -1774,9 +1774,9 @@ mod tests {
         let entries = [
             entry("bootstrap.servers", "127.0.0.1:9092"),
             entry("enable.idempotence", "true"),
-            entry("request.required.acks", "-1"),
+            entry("acks", "-1"),
             entry("max.in.flight.requests.per.connection", "5"),
-            entry("message.send.max.retries", "10"),
+            entry("retries", "10"),
             entry("retry.backoff.ms", "250"),
         ];
 
