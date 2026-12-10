@@ -92,8 +92,8 @@ pub enum MySqlConflictAction {
 pub const MYSQL_MAX_PLACEHOLDERS: usize = 65_535;
 
 /// How an insert binds each mapped value as a binary-protocol parameter. MySQL holds no NaN or
-/// infinite double, so such a value is refused; a list binds as recursive JSON text. No MySQL
-/// column holds a `DURATION` losslessly.
+/// infinite double, so such a value is refused; a list binds as recursive JSON text. MySQL's
+/// datetime parameter holds whole microseconds. No MySQL column holds a `DURATION` losslessly.
 pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
     use StoreEncoding as E;
     use StoreScalar as S;
@@ -121,9 +121,9 @@ pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
             ScalarEncoding::new(S::Bytes, E::exact("original octets")),
             ScalarEncoding::new(
                 S::Datetime,
-                E::exact(
-                    "RFC 3339 timestamp bytes with every nanosecond digit; the column keeps its \
-                     own precision",
+                E::narrowed(
+                    "MySQL datetime in microseconds",
+                    StorePrecision::WholeMicroseconds,
                 ),
             ),
             ScalarEncoding::new(

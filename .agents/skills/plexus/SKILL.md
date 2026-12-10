@@ -635,9 +635,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
 - Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
-  a value its store does not hold exactly refuses its row (for example a `DATETIME` finer than a
-  MongoDB millisecond), so write the conversion, such as `date_trunc('millisecond', input.at)`, and
-  route the store's `validation` errors with the emitter's error arms.
+  a value its store does not hold exactly refuses its row (for example a top-level `DATETIME`
+  finer than a MySQL microsecond or a `DATETIME` finer than a MongoDB millisecond), so write the
+  conversion, such as
+  `date_trunc('microsecond', input.at)` for MySQL, and route the store's `validation` errors with
+  the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
