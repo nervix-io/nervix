@@ -127,6 +127,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
+    [window-terminal]='window-results negative-acknowledgements emitter-failures'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -246,6 +247,9 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-result ]]; then
                 record_count=180
                 overall_timeout=600
+            elif [[ "${scenario}" == window-terminal ]]; then
+                record_count=180
+                overall_timeout=1800
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
                 record_count=1000
@@ -514,7 +518,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result) ;;
+    correlator-comparison | window-result | window-terminal) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -565,7 +569,7 @@ case "${stateful_partitions}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -879,7 +883,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1704,8 +1708,9 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
-        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result ]]; then
-            # These runs take no fault or outage. An expected failure is part of their reproduction.
+        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal ]]; then
+            # These runs take no option beyond their records; window-terminal's restart is part of
+            # the scenario. An expected failure is part of their reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${node_count}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -1883,7 +1888,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2677,6 +2682,8 @@ elif [[ "${scenario}" == correlator-comparison ]]; then
 elif [[ "${scenario}" == window-result ]]; then
     scenario_topics=(chaos_window_ack_input chaos_window_no_ack_input chaos_window_totals
         chaos_window_ratios chaos_window_failures)
+elif [[ "${scenario}" == window-terminal ]]; then
+    scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then
@@ -3059,6 +3066,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=window-result-scenario.sh
         source "${script_dir}/window-result-scenario.sh"
         run_window_result
+    elif [[ "${scenario}" == window-terminal ]]; then
+        # shellcheck source=window-terminal-scenario.sh
+        source "${script_dir}/window-terminal-scenario.sh"
+        run_window_terminal
     elif [[ "${node_settings_scenario}" == true ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"

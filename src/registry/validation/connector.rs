@@ -18,17 +18,17 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_jaq::StatefulJaqProgram;
 use nervix_models::{
-    Assignment, AssignmentTarget, ClientConfigEntry, ClientConfigSide, ClientDeadline,
-    ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec, CreateEmitter,
-    CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName, EmitterEntity,
-    EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm, EnvelopeClauseKind,
-    EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode, HttpEmitter, HttpMethod,
-    HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter,
-    IngestTimestampSource, IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite,
-    Model, ModelIndex, ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind,
-    OtelMetricsEmitter, ParseAsType, ProcessorOutput, PropertyType, RelayName, RouteConstruction,
-    SQS_DELAY_MAXIMUM, SchemaField, SchemaName, SignalingWireFormat, SqsEmitter, SqsQueueEmitter,
-    SqsQueueName, VhostName, parse_duration_text,
+    Assignment, AssignmentTarget, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry,
+    ClientDeadline, ClientIngestMode, CodecBatchContainer, CreateClientHttp, CreateCodec,
+    CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
+    EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
+    EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope, HttpBodyMode,
+    HttpEmitter, HttpMethod, HttpOrigin, IcebergCatalogProperties, IcebergStorageBackend,
+    IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
+    IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex, ModelKind, ModelName, NodeRef,
+    OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter, ParseAsType, ProcessorOutput,
+    PropertyType, RelayName, RouteConstruction, SQS_DELAY_MAXIMUM, SchemaField, SchemaName,
+    SignalingWireFormat, SqsEmitter, SqsQueueEmitter, SqsQueueName, VhostName, parse_duration_text,
 };
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
@@ -229,9 +229,7 @@ fn validate_client_ingest_mode(
     Ok(())
 }
 
-/// Holds the client an ingestor reads through to the keys its side reads and to what its entity
-/// demands. The client alone cannot know its side, so this runs wherever a graph binds it, which
-/// is every `CREATE` and every alteration.
+/// Holds an ingestor's shared and receive settings to the entity's requirements on each change.
 pub(in crate::registry) fn validate_ingestor_client(
     domain: &DomainName,
     identifier: &ModelName,
@@ -247,11 +245,17 @@ pub(in crate::registry) fn validate_ingestor_client(
         kind: source.kind(),
         client: client.name.clone(),
     };
-    client
-        .validate_side(ClientConfigSide::Ingestor)
+    let entity = ClientConfigEntity::Ingestor(source.kind());
+    let entries = client.config.entries_for(entity.block());
+    let schema = client.schema();
+    schema
+        .validate_entity_readers(&entries, entity)
         .change_context_lazy(context)?;
     source
-        .validate_client_config(client.config)
+        .validate_client_config(&entries)
+        .change_context_lazy(context)?;
+    schema
+        .validate_entity_requirements(&entries, entity)
         .change_context_lazy(context)
 }
 
@@ -272,17 +276,23 @@ pub(in crate::registry) fn validate_emitter_client(
         kind: emitter.connector.kind(),
         client: client.name.clone(),
     };
-    client
-        .validate_side(ClientConfigSide::Emitter)
+    let kind = emitter.connector.kind();
+    let entity = ClientConfigEntity::Emitter(kind);
+    let entries = client.config.entries_for(entity.block());
+    let schema = client.schema();
+    schema
+        .validate_entity_readers(&entries, entity)
         .change_context_lazy(context)?;
     // Whether a write over the client's transport can break partway decides whether the emitter
     // must say what happens to the messages it wrote, and is judged on the complete result of
     // every change, a SET CLIENT or a client replaced in the same transaction included.
-    let kind = emitter.connector.kind();
     let publishing = emitter.connector.publishing();
     let chosen = |key: &str| -> Option<String> {
-        let value = client.literal_value(key)?;
-        Some(value.to_string())
+        let entry = entries.iter().find(|entry| entry.key == key)?;
+        if entry.value.contains("{{") {
+            return None;
+        }
+        Some(entry.value.clone())
     };
     match kind.capabilities().lost_in_flight.check(
         kind,
@@ -290,7 +300,9 @@ pub(in crate::registry) fn validate_emitter_client(
         publishing.retry_policy().lost_in_flight,
         &chosen,
     ) {
-        Ok(()) => Ok(()),
+        Ok(()) => schema
+            .validate_entity_requirements(&entries, entity)
+            .change_context_lazy(context),
         Err(refusal) => Err(Report::new(refusal).change_context(context())),
     }
 }
@@ -1290,6 +1302,7 @@ pub(in crate::registry) fn validate_http_emitter_client(
     let entry = |key: &str| {
         client
             .config
+            .global
             .iter()
             .find(|entry| entry.key.eq_ignore_ascii_case(key))
             .map(|entry| entry.value.as_str())
@@ -2207,7 +2220,8 @@ pub(in crate::registry) fn validate_iceberg_client_pairing(
     else {
         return Ok(());
     };
-    IcebergCatalogProperties::pair(backend, storage, &catalog_model.config).change_context_lazy(
+    let catalog_settings = catalog_model.config.entries_for(ClientConfigBlock::Emitter);
+    IcebergCatalogProperties::pair(backend, storage, &catalog_settings).change_context_lazy(
         || RegistryError::EmitterClientPairing {
             domain: domain.clone(),
             identifier: identifier.clone(),

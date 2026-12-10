@@ -7499,6 +7499,7 @@ dependencies = [
  "nervix-connector-fake",
  "nervix-models",
  "nervix-primitives",
+ "nervix-test-environment",
  "sqlx",
  "thiserror 2.0.21",
  "tracing",
@@ -15606,7 +15607,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=924bb1da86bcc6ed623524835527baa132706f14#924bb1da86bcc6ed623524835527baa132706f14"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=ba134a1df44410f6feebffe346aabfec570baf94#ba134a1df44410f6feebffe346aabfec570baf94"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

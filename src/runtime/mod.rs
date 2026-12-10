@@ -271,9 +271,10 @@ mod force_flush;
 mod forced_recovery_decision;
 mod generator;
 mod held_batches;
+mod held_rows_journal;
 mod inferencer;
 mod inferencer_admission;
-pub(crate) use inferencer::probe_onnx_runtime;
+pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
@@ -335,6 +336,10 @@ mod partition_holdings;
 mod partition_retirement;
 mod planning;
 mod pooled_emitter_clients;
+#[cfg(any(test, feature = "benchmarks"))]
+#[doc(hidden)]
+pub mod processor_branch_benchmark;
+mod processor_branch_events;
 mod processor_branch_restore;
 mod processor_branch_task;
 mod processor_output;
@@ -452,10 +457,11 @@ pub(crate) use client_ingestor::{
     ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
-    CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
-    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorSide,
-    CorrelatorTimeoutContext, compile_correlator_where_program, correlate_incoming_message,
-    enqueue_correlator_output, evaluate_correlator_output_batch, handle_correlator_timeout_action,
+    CorrelatorBranchState, CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
+    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorPendingMessage,
+    CorrelatorSide, CorrelatorTimeoutContext, compile_correlator_where_program,
+    correlate_incoming_message, enqueue_correlator_output, evaluate_correlator_output_batch,
+    handle_correlator_timeout_action,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -550,6 +556,7 @@ use force_flush::{
     IngestorAckRootTrackers,
 };
 use generator::{GeneratorTask, GeneratorTaskSpec};
+use held_rows_journal::{HeldEntry, HeldRowsJournal, HeldRowsSnapshot};
 use inferencer_state::ReplicatedInferencerState;
 use ingest_decoding::{
     BatchDecoding, BatchPayload, DecodeEvent, PayloadDecodeFailure, decode_whole_payload,
@@ -641,14 +648,14 @@ use processor_output::{
     flush_due_processor_outputs, pending_output_batches_by_key,
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
-use processor_state_inspection::{
-    BranchStateCopy, BranchStateRead, HandledEvents, HeldReordererRow, HeldRowsBudget,
-    SelectedStateBranches, answer_branch_state, held_row_bytes,
-};
 pub(crate) use processor_state_inspection::{
     BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
     ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
     ProcessorStateSelection, ReplyMemory,
+};
+use processor_state_inspection::{
+    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
+    SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -657,16 +664,15 @@ use processor_template::{
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    CorrelatorBranchState, CorrelatorPendingMessage, FilterMapPlan, IngestorRouteTemplate,
-    JunctionFlushContext, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
-    PlannedMessageError, PlannedSidecar, ProcessorCompileError, ProcessorLiveStateError,
-    ProcessorMaterializedError, ProcessorPlanRevision, ProcessorUnitRevision, ProgramName,
-    PublishedProcessorPlan, RelayProcessorNode, RelayProcessorOperationNode,
-    RelayProcessorOperationTemplate, RelayProcessorOutputNode, RelayProcessorOutputTemplate,
-    RelayProcessorOutputsNode, RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
-    RelayProcessorTemplate, ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder,
-    WasmAckContext, WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WindowBounds,
-    WindowFlushContext,
+    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, PlannedGeneralError,
+    PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError, PlannedSidecar,
+    ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
+    ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
+    RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
+    RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
+    RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
+    ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext, WasmAckMap,
+    WasmCompiledBranchProcessor, WasmFlushContext, WindowBounds, WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -813,13 +819,14 @@ pub(crate) use window_archive::{
     WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, evaluate_window_arguments,
-    flush_ready_window_processor, message_timestamp, snapshot_window_processor_live_state,
-    window_next_deadline,
+    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    WindowRecoveries, WindowResultRoots, evaluate_window_arguments, flush_ready_window_processor,
+    message_timestamp, publish_window_processor_live_state, window_next_deadline,
 };
+pub(crate) use window_state::WindowCopy;
 use window_state::{
     LinearHistogramDelayedRemovalSnapshot, ReplicatedWindowProcessorState,
-    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot,
+    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot, WindowSavePace,
 };
 
 #[cfg(test)]
@@ -854,6 +861,9 @@ pub use window_accumulator::benchmark as window_sketch_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use window_accumulator::collection_benchmark as window_collection_benchmark;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub use window_accumulator::row_admission_benchmark as window_row_admission_benchmark;
 mod published_processor_state_inspection;
 mod window_archive;
 #[cfg(test)]

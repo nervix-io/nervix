@@ -167,7 +167,6 @@ impl ConnectionFailureReason {
             | TransportError::RelayRejected(_) => Self::Handshake,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::RelayBoundsRefused(_)
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
             TransportError::ShuttingDown => Self::Closed,
@@ -196,7 +195,6 @@ impl StreamResetReason {
             | TransportError::ConnectionSetupTimeout { .. } => Self::Deadline,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::PayloadTooLarge { .. }
             | TransportError::BulkReceiveWindowRefused { .. }
             | TransportError::RelayBoundsRefused(_)

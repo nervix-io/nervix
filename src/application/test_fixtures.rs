@@ -107,7 +107,7 @@ impl SessionServiceImpl {
             request,
             subscriptions,
             &admission,
-            &mut super::command_result::discard_wasm_state_record,
+            &mut super::command_result::discard_command_record,
         )
         .await
         .verified("no test cancels the admission it created above")
@@ -601,7 +601,7 @@ fn model_of_kind(identifier_raw: &str, kind: ModelKind) -> Model {
             labels: Default::default(),
             name: named(identifier_raw),
             mount: None,
-            config: Vec::new(),
+            config: Default::default(),
         }),
         ModelKind::Schema => Model::Schema(CreateSchema {
             labels: Default::default(),

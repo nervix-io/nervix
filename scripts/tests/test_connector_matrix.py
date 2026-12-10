@@ -24,7 +24,8 @@ def declarations():
             "payload": ["payload.bytes: U64"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
-                        "names_meaning": "a name matches only itself", "values": None},
+                        "names_meaning": "a name matches only itself", "values": None,
+                        "value_reading": None},
             "host": {"every_node": False, "drive": "reads",
                      "runs": ["the host reads one batch after another",
                               "unacknowledged intake flushes once its ingest group is full or idle",
@@ -50,7 +51,8 @@ def declarations():
             "modes": ["NO_ACK RETRY POLICY BACKOFF 1s MAX 30s"],
             "headers": {"layout": "ordered_repeats", "names": "exact",
                         "layout_meaning": "every header in the order it was written",
-                        "names_meaning": "a name matches only itself", "values": None},
+                        "names_meaning": "a name matches only itself", "values": None,
+                        "value_reading": None},
             "instancing": "INSTANCES <count> | INSTANCES PER PARTITION",
             "batch": "optional", "batch_maximum": None, "frame_limits": None,
             "body": "ENCODE USING <codec>", "batch_transformation": False,
@@ -73,7 +75,7 @@ def declarations():
         "clients": [{"kind": "KAFKA", "pool": "unpooled", "config_owner": "driver", "options": [],
                      "keys": [{"name": "sasl.password", "presence": "optional", "type": "string",
                                "owner": "driver; best effort", "confidential": True, "file": "none",
-                               "readers": "every"}],
+                               "block": "CONFIG", "readers": None}],
                      "namespaces": ["all driver property names"], "reserved": ["group.id"],
                      "statement_keys": [], "secret_keys": None, "aliases": [],
                      "stripped_prefix": None, "constraints": []}],
@@ -233,40 +235,30 @@ class ConnectorMatrixTests(unittest.TestCase):
         self.assertIn("`group.id` is set by a statement: write OFFSET BY CONSUMER GROUP on the ingestor.",
                       matrix.render_matrix(surface, reasons()))
 
-    def test_keys_one_side_reads_name_the_entities_of_that_side(self):
+    def test_scoped_keys_name_their_block_and_actual_entities(self):
         surface = declarations()
         key = surface["clients"][0]["keys"][0]
         surface["clients"][0]["keys"] = [
-            {**key, "name": "framing", "readers": "emitters"},
-            {**key, "name": "max_message_size", "readers": "ingestors"},
-            {**key, "name": "protocol", "readers": "every"},
-            {**key, "name": "retries", "readers": "emitters"},
-            {**key, "name": "timeout_ms", "readers": "emitters"},
+            {**key, "name": "fetch.max.bytes", "block": "INGESTOR",
+             "readers": [{"side": "ingest", "entity": "KAFKA TOPIC"}]},
+            {**key, "name": "queue.buffering.max.kbytes", "block": "EMITTER",
+             "readers": [{"side": "emit", "entity": "KAFKA TOPIC"}]},
+            {**key, "name": "receive.message.max.bytes"},
         ]
-        # An entity of the same connector that references an endpoint reads none of the client's keys.
-        surface["ingest"].append({**surface["ingest"][0], "entity": "KAFKA LISTENER",
-                                  "reference": "Kafka endpoint", "client": None})
-        notes = {**reasons(), "KAFKA LISTENER": {"mirror": reasons()["KAFKA TOPIC"]["mirror"]}}
-        text = matrix.render_matrix(surface, notes)
-        self.assertIn("Only its `KAFKA TOPIC` ingestors read `max_message_size`. "
-                      "Only its `KAFKA TOPIC` emitters read `framing`, `retries` and `timeout_ms`. "
-                      "Every entity that references the client reads its other keys.", text)
-        self.assertNotIn("`protocol`.", text)
-        self.assertNotIn("`KAFKA LISTENER` ingestors", text)
+        text = matrix.render_matrix(surface, reasons())
+        self.assertIn("| `fetch.max.bytes` | `INGESTOR` | `KAFKA TOPIC` ingestor |", text)
+        self.assertIn("| `queue.buffering.max.kbytes` | `EMITTER` | `KAFKA TOPIC` emitter |", text)
+        self.assertIn("| `receive.message.max.bytes` | `CONFIG` | every use of this block |", text)
 
-        surface["clients"][0]["keys"] = [{**key, "readers": "every"}]
-        self.assertNotIn("Only its", matrix.render_matrix(surface, notes))
-
-    def test_a_key_for_a_side_without_entities_is_refused(self):
+    def test_a_key_with_an_incompatible_reader_is_refused(self):
         surface = declarations()
-        surface["emit"][0]["client"] = None
-        surface["clients"][0]["keys"][0]["readers"] = "emitters"
-        with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` is read only by emitters, "
-                                                "but no KAFKA emitter references the client"):
+        key = surface["clients"][0]["keys"][0]
+        key["block"] = "INGESTOR"
+        key["readers"] = [{"side": "emit", "entity": "KAFKA TOPIC"}]
+        with self.assertRaisesRegex(ValueError, "declares an incompatible reader"):
             matrix.render_matrix(surface, reasons())
-        surface = declarations()
-        surface["clients"][0]["keys"][0]["readers"] = "everyone"
-        with self.assertRaisesRegex(ValueError, "KAFKA client: `sasl.password` declares unknown readers 'everyone'"):
+        key["readers"] = [{"side": "ingest", "entity": "KAFKA LISTENER"}]
+        with self.assertRaisesRegex(ValueError, "declares an incompatible reader"):
             matrix.render_matrix(surface, reasons())
 
     def test_a_row_store_states_what_it_holds_at_the_top_level_and_in_a_list(self):
@@ -364,7 +356,7 @@ class ConnectorMatrixTests(unittest.TestCase):
         surface["emit"][0]["headers"] = {
             "layout": "last_wins", "names": "lowercase",
             "layout_meaning": "one value per name", "names_meaning": "names are lowercased",
-            "values": None}
+            "values": None, "value_reading": None}
         headers = matrix.header_models_table(surface)
         self.assertIn("| `last_wins`, lowercase names | None | `KAFKA TOPIC` | one value per name; "
                       "names are lowercased |", headers)
@@ -387,7 +379,7 @@ class ConnectorMatrixTests(unittest.TestCase):
             "layout": "last_wins", "names": "exact",
             "layout_meaning": "every header in the order it was written",
             "names_meaning": "a name matches only itself",
-            "values": "STRING as String; I64 as Number; BYTES as Binary"}
+            "values": "STRING as String; I64 as Number; BYTES as Binary", "value_reading": None}
         headers = matrix.header_models_table(surface)
         self.assertIn("| `last_wins`, exact names | `KAFKA TOPIC` | None |", headers)
         self.assertIn("| `last_wins`, exact names; STRING as String; I64 as Number; BYTES as Binary "
@@ -396,6 +388,19 @@ class ConnectorMatrixTests(unittest.TestCase):
                       headers)
         self.assertIn("| `KAFKA TOPIC` | `last_wins`, exact names; STRING as String; I64 as Number; "
                       "BYTES as Binary |", matrix.side_headers(surface, "emit"))
+
+    def test_header_value_reading_is_shown_for_only_the_side_that_declares_it(self):
+        surface = declarations()
+        value_reading = "A null value reads as an empty string."
+        surface["ingest"][0]["headers"]["value_reading"] = value_reading
+
+        groups = matrix.header_models_table(surface)
+        self.assertIn("| `ordered_repeats`, exact names | `KAFKA TOPIC` | None |", groups)
+        self.assertIn("| `ordered_repeats`, exact names | None | `KAFKA TOPIC` |", groups)
+        self.assertEqual(groups.count(value_reading), 1)
+        self.assertIn(value_reading, matrix.side_headers(surface, "ingest"))
+        self.assertNotIn(value_reading, matrix.side_headers(surface, "emit"))
+        self.assertEqual(matrix.render_matrix(surface, reasons()).count(value_reading), 1)
 
     def test_each_absence_and_mirror_requires_a_nonempty_reason(self):
         for field in reasons()["KAFKA TOPIC"]:

@@ -77,8 +77,8 @@ use nervix_connector::{
 };
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalErrorCode, KafkaTopicName,
-    Timestamp,
+    ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigPresence, ConnectorKind,
+    ConnectorOutcome, ExternalErrorCode, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::oneshot,
@@ -97,8 +97,6 @@ pub use settings::{
 };
 use thiserror::Error;
 use tracing::warn;
-
-const KAFKA: &str = "kafka";
 
 /// The librdkafka property that bounds how long the producer keeps trying to deliver a record it
 /// took, its own retries included, under the one name a Kafka client accepts for it.
@@ -130,6 +128,29 @@ const LONGEST_MESSAGE_TIMEOUT_MILLIS: u32 = i32::MAX.unsigned_abs();
     )
 )]
 const NANOS_PER_MILLI: u32 = 1_000_000;
+
+/// Applies the shared and use-specific entries the host prepared, followed by the missing driver
+/// defaults from the same declaration. The defaults record librdkafka's current byte bounds.
+fn driver_config(entries: &[ClientConfigEntry], block: ClientConfigBlock) -> ClientConfig {
+    let mut config = ClientConfig::new();
+    for entry in entries {
+        config.set(&entry.key, &entry.value);
+    }
+    let schema = ConnectorKind::Kafka
+        .client()
+        .assured("the Kafka connector declares a configured client")
+        .config;
+    for key in schema.keys() {
+        if key.owner == ClientConfigOwner::Driver
+            && (key.block == ClientConfigBlock::Global || key.block == block)
+            && let ClientConfigPresence::Defaulted(default) = key.presence
+            && config.get(key.name).is_none()
+        {
+            config.set(key.name, default);
+        }
+    }
+    config
+}
 
 /// The native queue byte limit, expressed by librdkafka in kibibytes.
 const QUEUE_CAPACITY_PROPERTY: &str = "queue.buffering.max.kbytes";
@@ -175,7 +196,7 @@ impl Deref for KafkaProducer {
 /// and flushes for up to 500 milliseconds so their reports are served, and librdkafka joins its
 /// threads last.
 impl NativeClient for KafkaProducer {
-    const DESTRUCTION: &'static str = "destroying a retired Kafka producer";
+    const ROLE: &'static str = "producer";
 }
 
 /// Resolves once the producer it was created with is destroyed.
@@ -238,10 +259,14 @@ enum KafkaProducerStanding {
 /// sequence, or when the broker does not let it write idempotently at all. An ended producer takes
 /// no record any more. librdkafka gives back the records it queued, and answers the ones it sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("librdkafka ended the {KAFKA} producer for good: {code}")]
+#[error("librdkafka ended the {connector} producer for good: {code}", connector = ConnectorKind::Kafka)]
 struct KafkaProducerEnded {
     code: RDKafkaErrorCode,
 }
+
+#[derive(Debug, Error)]
+#[error("{connector} producer dropped the record without a delivery report", connector = ConnectorKind::Kafka)]
+struct KafkaDeliveryReportDropped;
 
 /// The end of a producer, with librdkafka's own account of it.
 struct KafkaProducerEnd {
@@ -272,7 +297,11 @@ impl KafkaProducerEnd {
 
     /// How the emitter describes the end.
     fn description(&self) -> String {
-        format!("kafka producer ended for good: {}", self.reason)
+        format!(
+            "{} producer ended for good: {}",
+            ConnectorKind::Kafka,
+            self.reason
+        )
     }
 
     /// `failure`, the failure of a publish whose producer ended this way, as the emitter reports
@@ -280,11 +309,13 @@ impl KafkaProducerEnd {
     /// ended it with, where one did.
     fn explain(self, failure: Report<EmitterWriteError>) -> Report<EmitterWriteError> {
         let failed = match self.outcome() {
-            ConnectorOutcome::Misconfiguration => {
-                EmitterWriteError::Misconfigured { connector: KAFKA }
-            }
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Kafka.keyword(),
+            },
             ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
-                EmitterWriteError::Publish { connector: KAFKA }
+                EmitterWriteError::Publish {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }
             }
         };
         let description = self.description();
@@ -300,11 +331,13 @@ impl KafkaProducerEnd {
     /// answered `records` of the records it sent.
     fn unanswered(self, records: u64) -> Report<EmitterLifecycleError> {
         let failed = match self.outcome() {
-            ConnectorOutcome::Misconfiguration => {
-                EmitterLifecycleError::ResumeMisconfigured { connector: KAFKA }
-            }
+            ConnectorOutcome::Misconfiguration => EmitterLifecycleError::ResumeMisconfigured {
+                connector: ConnectorKind::Kafka.keyword(),
+            },
             ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
-                EmitterLifecycleError::Resume { connector: KAFKA }
+                EmitterLifecycleError::Resume {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }
             }
         };
         let description = format!(
@@ -321,7 +354,7 @@ impl KafkaProducerEnd {
 /// Why a Kafka emitter keeps a producer librdkafka ended for now: destroying it would give up
 /// records it sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-#[error("the ended {KAFKA} producer awaits the answers to {records} records it sent")]
+#[error("the ended {connector} producer awaits the answers to {records} records it sent", connector = ConnectorKind::Kafka)]
 struct KafkaProducerUnanswered {
     records: u64,
 }
@@ -457,9 +490,9 @@ enum KafkaProducerStartError {
 /// Why a full native queue could not provide a place after every current-window answer settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 enum KafkaQueueWaitError {
-    #[error("{KAFKA} producer queue did not admit the record within ACK TIMEOUT {}", humantime::format_duration(*.timeout))]
+    #[error("{connector} producer queue did not admit the record within ACK TIMEOUT {}", humantime::format_duration(*.timeout), connector = ConnectorKind::Kafka)]
     TimedOut { timeout: Duration },
-    #[error("ACK TIMEOUT {} for {KAFKA} producer queue admission is past the monotonic clock's range", humantime::format_duration(*.timeout))]
+    #[error("ACK TIMEOUT {} for {connector} producer queue admission is past the monotonic clock's range", humantime::format_duration(*.timeout), connector = ConnectorKind::Kafka)]
     DeadlineOutOfRange { timeout: Duration },
 }
 
@@ -561,9 +594,10 @@ struct KafkaCreateTime {
 enum KafkaCreateTimeError {
     /// The millisecond that contains the timestamp is not after the Unix epoch.
     #[error(
-        "{KAFKA} record timestamp {} precedes {}, the earliest time a {KAFKA} record carries",
+        "{connector} record timestamp {} precedes {}, the earliest time a {connector} record carries",
         .timestamp.to_rfc3339(),
-        KafkaCreateTime::FIRST.timestamp().to_rfc3339()
+        KafkaCreateTime::FIRST.timestamp().to_rfc3339(),
+        connector = ConnectorKind::Kafka
     )]
     BeforeFirstMillisecond { timestamp: Timestamp },
 }
@@ -629,7 +663,7 @@ impl Future for KafkaAnswer {
 impl KafkaTopicEmitter {
     fn destination_partition(source: u64, count: NonZeroU32) -> i32 {
         i32::try_from(source % u64::from(count.get()))
-            .assured("Kafka exposes at most i32::MAX partitions")
+            .assured("native destination partition counts fit i32")
     }
 }
 
@@ -733,7 +767,9 @@ impl KafkaTopicEmitter {
     fn invalid_configuration(error: KafkaError) -> Report<EmitterOpenError> {
         let description = error.to_string();
         Report::new(error)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: KAFKA })
+            .change_context(EmitterOpenError::InvalidConfiguration {
+                connector: ConnectorKind::Kafka.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -751,9 +787,10 @@ impl KafkaTopicEmitter {
         // answered it with a code.
         Some(record.over_destination_limit(
             format!(
-                "{KAFKA} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
+                "{connector} record payload is {bytes} bytes, exceeding {QUEUE_CAPACITY_PROPERTY} \
                  capacity {} bytes",
                 self.queue_capacity_bytes,
+                connector = ConnectorKind::Kafka,
             ),
             None,
         ))
@@ -772,10 +809,7 @@ impl KafkaTopicEmitter {
         entries: &[ClientConfigEntry],
         mode: BrokerPublishingMode,
     ) -> EmitterStartResult<ClientConfig> {
-        let mut config = ClientConfig::new();
-        for entry in entries {
-            config.set(&entry.key, &entry.value);
-        }
+        let mut config = driver_config(entries, ClientConfigBlock::Emitter);
         config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);
@@ -785,7 +819,9 @@ impl KafkaTopicEmitter {
             Err(error) => {
                 let description = error.to_string();
                 return Err(Report::new(error)
-                    .change_context(EmitterOpenError::InvalidConfiguration { connector: KAFKA })
+                    .change_context(EmitterOpenError::InvalidConfiguration {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
                     .attach_printable(description));
             }
         };
@@ -808,7 +844,9 @@ impl KafkaTopicEmitter {
                 let refused = refused.change_context(KafkaProducerStartError::RetirementAdmission);
                 let description = format!("{refused:#}");
                 return Err(refused
-                    .change_context(EmitterOpenError::Initialize { connector: KAFKA })
+                    .change_context(EmitterOpenError::Initialize {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
                     .attach_printable(description));
             }
         };
@@ -827,7 +865,9 @@ impl KafkaTopicEmitter {
             Err(error) => {
                 let description = error.to_string();
                 Err(Report::new(error)
-                    .change_context(EmitterOpenError::Initialize { connector: KAFKA })
+                    .change_context(EmitterOpenError::Initialize {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
                     .attach_printable(description))
             }
         }
@@ -854,7 +894,8 @@ impl KafkaTopicEmitter {
                 topic = %self.topic,
                 code = ?end.ended.code,
                 reason = %end.reason,
-                "librdkafka ended the Kafka producer for good; opening another one"
+                "librdkafka ended the {} producer for good; opening another one",
+                ConnectorKind::Kafka
             );
             self.producer = None;
             self.preparation.standing = KafkaProducerStanding::OnTrial;
@@ -866,7 +907,9 @@ impl KafkaTopicEmitter {
         let created =
             Self::create_producer(&self.preparation.config, self.preparation.executor.clone())
                 .await
-                .change_context(EmitterLifecycleError::Resume { connector: KAFKA })?;
+                .change_context(EmitterLifecycleError::Resume {
+                    connector: ConnectorKind::Kafka.keyword(),
+                })?;
         self.preparation.destruction = Some(created.destruction);
         self.producer = Some(created.producer);
         Ok(EmitterResume::Ready)
@@ -974,7 +1017,7 @@ impl KafkaTopicEmitter {
         partitions: Option<u32>,
     ) -> PerRecordOutcome<EmitterRecordId> {
         let mut window: ConfirmationWindow<KafkaAnswer> =
-            ConfirmationWindow::new(KAFKA, settings, records.len());
+            ConfirmationWindow::new(ConnectorKind::Kafka.keyword(), settings, records.len());
         for record in records {
             nervix_primitives::task::consume_budget().await;
             if let Some(rejected) = self.queue_size_rejection(&record) {
@@ -1104,7 +1147,9 @@ impl KafkaTopicEmitter {
         let description = failure.to_string();
         Report::new(error)
             .change_context(failure)
-            .change_context(EmitterWriteError::Publish { connector: KAFKA })
+            .change_context(EmitterWriteError::Publish {
+                connector: ConnectorKind::Kafka.keyword(),
+            })
             .attach_printable(description)
     }
 
@@ -1190,7 +1235,7 @@ impl KafkaTopicEmitter {
                 })
             }
             Ok(KafkaDeliveryReport::Failed(error)) => {
-                let description = format!("kafka delivery failed: {error}");
+                let description = format!("{} delivery failed: {error}", ConnectorKind::Kafka);
                 let code = Self::broker_code(&error);
                 let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
                 let mut failure = Report::new(error).change_context(context);
@@ -1200,15 +1245,20 @@ impl KafkaTopicEmitter {
                 Err(failure.attach_printable(description))
             }
             Err(dropped) => Err(Report::new(dropped)
-                .change_context(EmitterWriteError::Publish { connector: KAFKA })
-                .attach_printable("kafka producer dropped the record without a delivery report")),
+                .change_context(EmitterWriteError::Publish {
+                    connector: ConnectorKind::Kafka.keyword(),
+                })
+                .attach_printable(KafkaDeliveryReportDropped)),
         }
     }
 
     /// The failure that ends a publish whose record the producer refused to take for a reason
     /// that is not the record's own, such as a full producer queue.
     fn refused_hand_over(error: KafkaError) -> Report<EmitterWriteError> {
-        let description = format!("kafka producer refused the record: {error}");
+        let description = format!(
+            "{} producer refused the record: {error}",
+            ConnectorKind::Kafka
+        );
         let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
         Report::new(error)
             .change_context(context)
@@ -1217,11 +1267,13 @@ impl KafkaTopicEmitter {
 
     fn unresolved_write(outcome: ConnectorOutcome) -> EmitterWriteError {
         match outcome {
-            ConnectorOutcome::Misconfiguration => {
-                EmitterWriteError::Misconfigured { connector: KAFKA }
-            }
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                connector: ConnectorKind::Kafka.keyword(),
+            },
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
-                EmitterWriteError::Publish { connector: KAFKA }
+                EmitterWriteError::Publish {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }
             }
         }
     }
@@ -1340,7 +1392,7 @@ impl EmitterLifecycle for KafkaTopicEmitter {
             return Ok(EmitterFinish::Flushed);
         }
         Err(Report::new(EmitterFinishError::Unsent {
-            connector: KAFKA,
+            connector: ConnectorKind::Kafka.keyword(),
             records,
         }))
     }
@@ -1352,7 +1404,7 @@ impl RecordEmitter for KafkaTopicEmitter {
         let Some(producer) = &self.producer else {
             let mut outcome = PerRecordOutcome::with_capacity(records.len());
             outcome.fail(Report::new(EmitterWriteError::NotInitialized {
-                connector: KAFKA,
+                connector: ConnectorKind::Kafka.keyword(),
             }));
             return outcome;
         };
@@ -1407,9 +1459,13 @@ mod tests {
     use nervix_connector::{
         AckConfirmation, BrokerPublishingMode, BrokerVerdict, EmitterOpenError, EmitterWriteError,
     };
-    use nervix_models::{ClientConfigEntry, ExternalErrorCode};
+    use nervix_execution::Executor;
+    use nervix_models::{ClientConfigEntry, ConnectorKind, ExternalErrorCode};
     use nervix_primitives::sync::oneshot;
-    use rdkafka::error::{KafkaError, RDKafkaErrorCode};
+    use rdkafka::{
+        config::ClientConfig,
+        error::{KafkaError, RDKafkaErrorCode},
+    };
 
     use super::{
         KafkaDeliveryReport, KafkaMessageTimeout, KafkaMessageTimeoutError, KafkaTopicEmitter,
@@ -1502,12 +1558,14 @@ mod tests {
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: "kafka" }
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Kafka.keyword()
+            }
         );
         assert_eq!(failure.downcast_ref::<KafkaError>(), Some(&error));
         assert_eq!(
             description(&failure),
-            Some(format!("kafka delivery failed: {error}"))
+            Some(format!("KAFKA delivery failed: {error}"))
         );
         assert_eq!(
             failure.downcast_ref::<ExternalErrorCode>(),
@@ -1546,7 +1604,9 @@ mod tests {
         };
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: "kafka" }
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Kafka.keyword()
+            }
         );
         assert!(
             failure
@@ -1556,7 +1616,7 @@ mod tests {
         );
         assert_eq!(
             description(&failure),
-            Some("kafka producer dropped the record without a delivery report".to_string())
+            Some("KAFKA producer dropped the record without a delivery report".to_string())
         );
     }
 
@@ -1568,12 +1628,14 @@ mod tests {
 
         assert_eq!(
             failure.current_context(),
-            &EmitterWriteError::Publish { connector: "kafka" }
+            &EmitterWriteError::Publish {
+                connector: ConnectorKind::Kafka.keyword()
+            }
         );
         assert_eq!(failure.downcast_ref::<KafkaError>(), Some(&error));
         assert_eq!(
             description(&failure),
-            Some(format!("kafka producer refused the record: {error}"))
+            Some(format!("KAFKA producer refused the record: {error}"))
         );
     }
 
@@ -1652,6 +1714,31 @@ mod tests {
         assert_eq!(config.get("delivery.timeout.ms"), Some("300000"));
     }
 
+    /// A producer is created with its queue's byte bound set explicitly: the client's own value,
+    /// or librdkafka 2.12.1's declared default. A consumer's prefetch bounds are left out.
+    #[test]
+    fn a_producer_sets_its_queue_byte_bound_explicitly_and_keeps_the_clients_own() {
+        let defaults = KafkaTopicEmitter::producer_config(
+            &[entry("bootstrap.servers", "127.0.0.1:9092")],
+            BrokerPublishingMode::NoAck,
+        )
+        .expect("the client entries pass through");
+        assert_eq!(defaults.get("queue.buffering.max.kbytes"), Some("1048576"));
+        assert_eq!(defaults.get("queued.max.messages.kbytes"), None);
+        let configured = KafkaTopicEmitter::producer_config(
+            &[
+                entry("bootstrap.servers", "127.0.0.1:9092"),
+                entry("queue.buffering.max.kbytes", "4096"),
+            ],
+            BrokerPublishingMode::NoAck,
+        )
+        .expect("the client entries pass through");
+        assert_eq!(configured.get("queue.buffering.max.kbytes"), Some("4096"));
+        let (capacity, _) = KafkaTopicEmitter::producer_limits(&configured)
+            .unwrap_or_else(|error| panic!("librdkafka accepts the queue bound: {error:?}"));
+        assert_eq!(capacity.get(), 4096 * 1024);
+    }
+
     #[test]
     fn a_producer_leaves_topic_creation_to_librdkafka_and_the_client() {
         for mode in [
@@ -1711,7 +1798,7 @@ mod tests {
             for (property, declared) in [
                 ("enable.idempotence", "false"),
                 ("max.in.flight.requests.per.connection", "1000000"),
-                ("message.send.max.retries", "2147483647"),
+                ("retries", "2147483647"),
                 ("retry.backoff.ms", "100"),
             ] {
                 assert_eq!(
@@ -1732,9 +1819,9 @@ mod tests {
         let entries = [
             entry("bootstrap.servers", "127.0.0.1:9092"),
             entry("enable.idempotence", "true"),
-            entry("request.required.acks", "-1"),
+            entry("acks", "-1"),
             entry("max.in.flight.requests.per.connection", "5"),
-            entry("message.send.max.retries", "10"),
+            entry("retries", "10"),
             entry("retry.backoff.ms", "250"),
         ];
 
@@ -1785,11 +1872,32 @@ mod tests {
             };
             assert_eq!(
                 failure.current_context(),
-                &EmitterOpenError::InvalidConfiguration { connector: "kafka" }
+                &EmitterOpenError::InvalidConfiguration {
+                    connector: ConnectorKind::Kafka.keyword()
+                }
             );
             assert!(failure.contains::<KafkaError>());
             assert!(format!("{failure:#}").contains("queue.buffering.max.kbytes"));
         }
+    }
+
+    #[nervix_primitives::test]
+    async fn a_producer_initialization_failure_uses_the_connector_keyword() {
+        let mut config = ClientConfig::new();
+        config.set("queue.buffering.max.kbytes", "0");
+
+        let Err(failure) = KafkaTopicEmitter::create_producer(&config, Executor::default()).await
+        else {
+            panic!("librdkafka refuses a zero queue capacity");
+        };
+
+        assert_eq!(
+            failure.current_context(),
+            &EmitterOpenError::Initialize {
+                connector: ConnectorKind::Kafka.keyword(),
+            }
+        );
+        assert!(failure.contains::<KafkaError>());
     }
 
     #[test]
@@ -1802,7 +1910,9 @@ mod tests {
 
         assert_eq!(
             error.current_context(),
-            &EmitterOpenError::InvalidConfiguration { connector: "kafka" }
+            &EmitterOpenError::InvalidConfiguration {
+                connector: ConnectorKind::Kafka.keyword()
+            }
         );
         assert_eq!(
             error.downcast_ref::<KafkaMessageTimeoutError>(),

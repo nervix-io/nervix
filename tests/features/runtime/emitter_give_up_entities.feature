@@ -183,7 +183,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TO otel_down
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'body' = input.id }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
@@ -199,7 +199,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
             'end_time' = now(),
             'status_code' = 'OK'
           }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;
@@ -209,7 +209,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           SUM MONOTONIC DELTA
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'start_time' = now(), 'value' = 1 }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation
         ON GENERAL ERROR LOG;

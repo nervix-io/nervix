@@ -138,14 +138,16 @@ fn a_cadence_waits_exactly_what_its_policy_says_and_returns_to_its_start() {
     assert_eq!(cadence.wait().after(&transient), SHORT.backoff);
     assert_eq!(cadence.wait().after_failed_batch(), SHORT.backoff);
     assert_eq!(
-        cadence.take_wait().after(&misconfigured),
-        SHORT.max_backoff,
-        "only an operator repairs a misconfiguration, so it waits MAX from the first failure"
+        [(); 4].map(|()| cadence.take_wait().after(&misconfigured)),
+        millis([10, 20, 40, 40]),
+        "a misconfiguration follows the same growing retry policy"
     );
+    cadence.reset();
+    assert_eq!(cadence.take_wait().after(&misconfigured), SHORT.backoff);
     assert_eq!(
         cadence.wait().after(&transient),
         Duration::from_millis(20),
-        "a misconfiguration is a failure like any other, so the wait after it has grown"
+        "the wait after a misconfiguration grows from BACKOFF"
     );
 }
 
@@ -616,7 +618,7 @@ async fn a_paced_ingestor_reopens_on_the_reconnect_policy_until_a_poll_succeeds(
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_misconfigured_poll_waits_the_longest_wait_and_is_a_failure_of_the_cadence() {
+async fn a_misconfigured_poll_starts_at_backoff_and_is_a_failure_of_the_cadence() {
     let (mut connector, observations) = scripted();
     connector.failure_loses_transport = true;
     connector.resume_results = VecDeque::from([
@@ -636,10 +638,13 @@ async fn a_misconfigured_poll_waits_the_longest_wait_and_is_a_failure_of_the_cad
     assert_eq!(
         failures,
         [
-            (ConnectorOutcome::Misconfiguration, Duration::from_secs(30)),
+            (
+                ConnectorOutcome::Misconfiguration,
+                Duration::from_millis(250)
+            ),
             transient(500),
         ],
-        "the poll waits MAX, and the failure after it has the grown wait"
+        "the poll waits BACKOFF, and the failure after it has the grown wait"
     );
     let record = observations.lock();
     assert_eq!(record.paced_polls.len(), 2);

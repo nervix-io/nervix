@@ -190,8 +190,8 @@ Feature: HTTP REQUEST emitter response classification
       | cluster_size | status | error_field     | failure                                | retry_gap | retry_backoff | attempt_outcome |
       | 1            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 3            | 401    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
-      | 1            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
-      | 3            | 403    | misconfigured   | authentication or authorization status | 1s        | 1s            | misconfigured   |
+      | 1            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
+      | 3            | 403    | misconfigured   | authentication or authorization status | 200ms     | 250ms         | misconfigured   |
       | 1            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 3            | 407    | transient error | authentication or authorization status | 200ms     | 250ms         | transient       |
       | 1            | 408    | transient error | retryable status                       | 200ms     | 250ms         | transient       |

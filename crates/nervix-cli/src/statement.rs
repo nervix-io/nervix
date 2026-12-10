@@ -178,9 +178,19 @@ impl StatementRunner {
         let cancellation = CancellationToken::new();
         let wait = OperationWait::default();
         let observed = wait.clone();
+        // A streamed DESCRIBE writes each part as soon as it arrives, so the final reply, which
+        // repeats the whole description, is not printed again once a part was shown.
+        let streamed = Arc::new(AtomicBool::new(false));
+        let shown = streamed.clone();
         let execution = execution
             .clone()
-            .with_wait_observer(move |waiting| observed.observe(&waiting));
+            .with_wait_observer(move |waiting| observed.observe(&waiting))
+            .with_describe_records(move |record| {
+                shown.store(true, Ordering::Release);
+                for line in record.lines() {
+                    emit_terminal_line(line.clone());
+                }
+            });
         let mut running =
             std::pin::pin!(client.execute_prepared_with_cancellation(&execution, &cancellation));
         let result = nervix_primitives::select! {
@@ -214,6 +224,9 @@ impl StatementRunner {
             Ok(outcome) => outcome,
             Err(report) => return self.command_failed(report),
         };
+        if streamed.load(Ordering::Acquire) && outcome.succeeded() {
+            return Ok(RunEnd::of_command(&outcome.disposition));
+        }
         Ok(self.print_command_outcome(&outcome, query))
     }
 

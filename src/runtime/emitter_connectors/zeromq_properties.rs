@@ -88,7 +88,7 @@ fn bolero_zeromq_push_plan_keeps_socket_settings_in_order() {
                 labels: Default::default(),
                 name: declared.client.clone(),
                 mount: None,
-                config: entries.clone(),
+                config: entries.clone().into(),
             });
             let EmitterConnectorPlan::ZeroMq(ZeroMqEmitterPlan::Push(plan)) =
                 planned(&emitter, &client)

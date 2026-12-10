@@ -604,7 +604,7 @@ impl PublishedWindow {
         let refused = window.admit(vec![latencies], &[1, 2]).await;
         assert!(refused.is_empty(), "the window admits both rows");
         state
-            .replace_state(&window.state)
+            .replace_state(&window.state, WindowCopy::Final, WindowSavePace::Interval)
             .expect("the branch publishes its window");
         Self {
             runtime,

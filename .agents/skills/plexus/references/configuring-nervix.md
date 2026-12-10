@@ -27,7 +27,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | --- | --- |
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
-| Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| Detected node properties, GPU and ONNX Runtime availability, the FIPS image's model library policy, operator tags, and the record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | Executor workers/queues, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
@@ -53,7 +53,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MongoDB collection names and implicit creation on the first write, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
@@ -228,7 +228,9 @@ For `ZEROMQ CLIENT`, use a `tcp://host:port` or `ipc://path` address. Set `'bind
 on a socket that listens for peers and `'bind' = 'false'` on a socket that connects; omission
 also selects connect. The Boolean accepts those two values ignoring letter case. Every ZeroMQ
 client must set `max_message_size`, in bytes and without a default: a peer announcing a larger
-message, or a larger handshake frame, loses its connection before anything is reserved for it. `ZEROMQ PULL`
+message, or a larger handshake frame, loses its connection before anything is reserved for it. So
+does a peer that sends a command after its handshake, such as a heartbeat or a second `READY`, or
+a command the socket cannot parse; the socket keeps serving its other peers. `ZEROMQ PULL`
 and `ZEROMQ PUSH` both use `MODE NO ACK`; only the first received frame is ingested, with no
 transport headers or peer metadata. Messages with no frames are skipped, while additional frames
 are discarded. A PUSH publish sends one payload frame and has no receiver delivery receipt. For
@@ -346,9 +348,11 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
-  root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
-  consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
+  branch (or unparametrized source) as one payload. For JAQ JSON and CBOR, use `ON INGESTION '.'`
+  to read each object in a value sequence as a message. Use `ON EMITTING BATCH` when the receiver
+  expects one wrapper value. Choose the program for the codec's
+  [batch container](../../../../docs/src/schemas-and-codecs.md#batch-containers).
+  `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
   record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
   headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
@@ -392,9 +396,10 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
-  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
-  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+- A MongoDB emitter sends its first write without checking for a collection. MongoDB creates a
+  missing collection when it accepts an insert or upsert. Provision any validator or indexes the
+  collection needs before writing. A write answered with `NamespaceNotFound` (26) remains
+  misconfigured and retries without a lookup, starting at `RETRY POLICY`'s `BACKOFF`. `ON CONFLICT`
   names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
   Both forms upsert by equality with the target values, so back them with a unique index on
   exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
@@ -576,9 +581,9 @@ current connection, retry and deadline limits.
 - Choose Redis Pub/Sub only where losing and repeating messages is acceptable. Redis keeps nothing
   for a subscription that is closed: a disconnect, an ownership handoff, a graceful shutdown and
   intake that falls behind Redis's Pub/Sub output-buffer limit each lose what is published
-  meanwhile, and an emitter retries a `PUBLISH` answered later than the driver's 500 ms, which a
-  subscriber can then receive twice. The Redis sections of `Ingestors` and `Emitters` state each
-  window.
+  meanwhile. An emitter retries a `PUBLISH` answered after its deadline, so a subscriber can
+  receive it twice. Set `timeout_ms` in the client's `EMITTER` block to change the 500 ms default.
+  The Redis sections of `Ingestors` and `Emitters` state each window.
 - An `SQS QUEUE` ingestor uses `MODE ACK SEQUENTIAL`, or `MODE ACK PARALLEL MAX <n> BATCH TIMEOUT
   ...` with `n` at most 10, with `ON QUIESCE SUSPEND`; a rejected batch returns on its
   `RETRY POLICY`, and a queue visibility timeout shorter than `ACK TIMEOUT` can hand a message still
@@ -855,8 +860,10 @@ Choose checks relevant to the configured graph:
   materialized rows, deduplicator keys and windows. Paced mappings project downtime; normal `START`
   establishes a new generation and clears materialized state. Restored deduplicator keys expire at
   their archived first sighting plus `MAX TIME`; a window whose model or branch incarnation changed
-  starts empty and the restore warns about it. A Kafka ingestor restored with its offsets reads again
-  the rows its windows retained at the cut. `START` remains blocked until the complete state installation
+  starts empty and the restore warns about it. A window confirms each row as it admits it, so a
+  Kafka ingestor restored with its offsets reads none of a quiesced cut's retained rows again; a
+  window restored from a `WITHOUT PAUSE` archive continues without the rows it confirmed after its
+  copy, and the restore reports it. `START` remains blocked until the complete state installation
   succeeds, including after a failed restore or restart. A domain name that exists is
   refused, so copy a domain with `AS`. An archived branch key that is not a key of the branch its
   restored entity declares refuses the restore before anything changes, naming the section, entry
