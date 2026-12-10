@@ -120,7 +120,7 @@ fn planned(
         labels: Default::default(),
         name: source.client.clone(),
         mount: None,
-        config,
+        config: config.into(),
     });
     let entity = IngestorEntity::Kafka(KafkaIngestor::Topic(source));
     planned_entrypoints_for_test(domain, transport_ingestor_models(entity, client))

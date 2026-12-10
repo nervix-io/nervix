@@ -271,7 +271,7 @@ impl ComposingNode {
                         labels: Default::default(),
                         name: named("upstream"),
                         mount: None,
-                        config: Vec::new(),
+                        config: Default::default(),
                     }),
                     Model::Ingestor(CreateIngestor {
                         labels: Default::default(),
