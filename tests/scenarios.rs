@@ -25581,6 +25581,30 @@ async fn then_last_command_output_contains(world: &mut ScenarioWorld, #[step] st
     );
 }
 
+#[then(expr = "the last command output reports a reconnect backoff from {string} through {string}")]
+fn then_last_command_output_reports_backoff_in_range(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    maximum: String,
+) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    let backoff = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("reconnect backoff: "))
+        .expect("DESCRIBE must report a reconnect backoff");
+    let backoff = parse_duration_text(backoff)
+        .expect("a misconfigured connector must report a numeric reconnect backoff");
+    let minimum = parse_duration_text(&minimum).expect("step minimum must be a valid duration");
+    let maximum = parse_duration_text(&maximum).expect("step maximum must be a valid duration");
+    assert!(
+        (minimum..=maximum).contains(&backoff),
+        "reconnect backoff {backoff:?} is outside the expected {minimum:?}..={maximum:?} range"
+    );
+}
+
 /// How often a wait for a node's `DESCRIBE DOMAIN` output asks again.
 const DESCRIBE_DOMAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -32818,6 +32842,37 @@ fn mysql_table_definition(table: &str, primary_key: bool) -> String {
 #[given(expr = "MongoDB collection {string} exists")]
 async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: String) {
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+}
+
+#[given(expr = "MongoDB collection {string} is absent")]
+async fn given_mongodb_collection_is_absent(world: &mut ScenarioWorld, collection: String) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to ensure MongoDB collection is absent");
+    world.mongodb_collection = Some(prepared);
+}
+
+#[when("the MongoDB collection is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .expect("the scenario named the MongoDB collection");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to drop MongoDB collection");
 }
 
 #[given(expr = "MongoDB collection {string} with unique user id exists")]

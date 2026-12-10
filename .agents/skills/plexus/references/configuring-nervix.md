@@ -53,7 +53,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MongoDB collection names and implicit creation on the first write, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
@@ -396,9 +396,10 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
-  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
-  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+- A MongoDB emitter sends its first write without checking for a collection. MongoDB creates a
+  missing collection when it accepts an insert or upsert. Provision any validator or indexes the
+  collection needs before writing. A write answered with `NamespaceNotFound` (26) remains
+  misconfigured and retries without a lookup, starting at `RETRY POLICY`'s `BACKOFF`. `ON CONFLICT`
   names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
   Both forms upsert by equality with the target values, so back them with a unique index on
   exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See

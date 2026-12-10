@@ -959,8 +959,8 @@ A connector reports through the contract's own contexts and keeps its integratio
 them. `IngestorError` names the connector and the failed operation or reports a setup problem
 through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
 the host distinguish setup problems from transient failures. The host keeps unresolved work,
-publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the maximum
-retry delay from the first failure. A transient failure uses the ordinary retry schedule.
+publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the same
+growing retry delay from `BACKOFF` to `MAX` as a transient failure.
 `GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
 everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
 with the count of records the client still held, and `Flush` when the client failed while it sent
@@ -1593,7 +1593,7 @@ instance look its queue up again before its next request, a lookup that names th
 outcome declarations recognize both the query-compatible KMS code, such as
 `KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
 the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
-invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+invalid configured credential makes the host retry from `BACKOFF`, growing the delay to `MAX`.
 The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
 and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
 None of the failures to reach the service is a record rejection, and none acknowledges input. An
@@ -2780,9 +2780,10 @@ delivered, and every other document stays unresolved. A write concern the deploy
 satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
 undoes the documents the server applied, so the retry carries only the rest. MongoDB command
-codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
-the writer check it before more work is sent. The typed driver cause keeps the external code
-when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection, and the
+writer retries unresolved records without checking the collection first. The typed driver cause
+keeps the external code when MongoDB supplied one. Operator diagnostics omit the driver's
+free-form response text.
 An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
@@ -2794,8 +2795,8 @@ request. It holds the members for error delivery across an interrupted drain. An
 over either OTLP transport, takes
 the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
 nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
-the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
-EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+the status as its code. A misconfiguration is retried on the emitter's growing retry cadence, and
+`DESCRIBE EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
 record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
 several records names none of them, so the emitter divides the request into one request for each
 record, and only a record the receiver refuses alone is rejected; a `413` for several records is

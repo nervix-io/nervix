@@ -821,8 +821,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
   when the user would rather handle the rows than wait. Never write it on an ingestor's retry
   policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
-  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
-  configured maximum from the first failure. Read [Giving
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries from
+  `BACKOFF`, growing the delay up to the configured `MAX`. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
 - Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
   the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
