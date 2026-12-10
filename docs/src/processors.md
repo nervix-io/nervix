@@ -555,10 +555,10 @@ downstream refuses no input row and makes no source send anything again. `ATTACH
 windows produce results the same way.
 
 No failure after admission empties a window. A publication of the live window that fails keeps
-every row, is reported as an `INTERNAL` error through the processor's general error policy and is
+every row, is reported as an `INTERNAL` error that names no row, so no error rule handles it, and is
 tried again at the next publication. A single result that fails is handled by its route's error
 rules, as above, and the window steps as after any result. A window that cannot compute its
-results at all reports the failure through the same policy and keeps its rows. Only the eviction
+results at all reports the failure the same way and keeps its rows. Only the eviction
 or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
 
 A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in

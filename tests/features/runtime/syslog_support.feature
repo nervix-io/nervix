@@ -417,8 +417,7 @@ Feature: Syslog support
         TO syslog_events
           INHERIT message
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION syslog_events_subscription TO syslog_events;
       START;
       """

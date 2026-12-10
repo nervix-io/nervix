@@ -2502,7 +2502,7 @@ aggregate argument is an `evaluation` error.
 
 No failure after a reading enters the window empties it, because the window confirmed the reading
 as it admitted it. A publication of the live window that fails keeps every reading, is reported as
-an `internal` error through the processor's general error policy and is tried again at the next
+an `internal` error that names no row, so no error rule handles it, and is tried again at the next
 publication, and a window that cannot compute its results at all reports the failure the same way
 and keeps its readings.
 

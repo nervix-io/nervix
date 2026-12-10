@@ -1348,7 +1348,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/stop_cuts__bolero_listed_stop_cuts_read_as_one_count_for_each_entity_and_kind/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "models-stop-cut-lists"
 invariant = "Cuts listed in any order, repeated or of nothing, read directly and from JSON as one count for each entity and kind, the sum of its entries."
@@ -2263,7 +2263,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 49
+domain_version = 50
 features = []
 id = "client-replies"
 invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
@@ -2833,7 +2833,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/branch_state__tests__bolero_branch_state_descriptors_preserve_every_field/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "backup-branch-state-descriptors"
 invariant = "Current deduplicator and window descriptors preserve every identity, schema and model digest, typed branch value, revision, incarnation, sequence, watermark, group count and delayed histogram removal."
@@ -3313,7 +3313,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_window_snapshots_restore_every_retained_row_and_typed_state/corpus"
-domain_version = 12
+domain_version = 13
 features = []
 id = "runtime-window-snapshots"
 invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing."
@@ -3373,7 +3373,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_malformed_window_snapshots_fail_typed/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "runtime-window-snapshots-malformed"
 invariant = "A sealed window damaged once, and arbitrary bytes behind the snapshot magic, free every decoding allocation and fail to open with the snapshot's typed failure, open nothing for the branch lifetime, or open a window that seals to a payload which opens and seals back to the same bytes."
@@ -6679,7 +6679,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/command_reports/__fuzz__/command_reports__tests__bolero_command_reports_keep_every_entity_kind_count_node_and_request/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "client-wire-command-reports"
 invariant = "A typed command outcome preserves every dropped entity with every discarded kind and full-width count, every unreported node, and a stop's domain, ending, enforcing request and every node's reported or unreported cuts, beside each other or alone."
@@ -6709,7 +6709,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-python/src/__fuzz__/tests__command_reports__bolero_command_reports_reach_python_complete/corpus"
-domain_version = 6
+domain_version = 7
 features = []
 id = "client-python-command-reports"
 invariant = "Every entity, kind, full-width count, node, ending, request, cut and reason of both reports reads back from the Python classes as its exact name and value."

@@ -1446,7 +1446,7 @@ Feature: Window processor runtime behavior
         MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR pairing FROM metrics
         WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1525,7 +1525,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collecting FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1617,7 +1617,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1691,7 +1691,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR archived_window FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries

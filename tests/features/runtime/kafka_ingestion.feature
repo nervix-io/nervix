@@ -155,8 +155,7 @@ Feature: Kafka ingestion
         TO bounded_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC EMITTER kafka_bounded_forward
         FROM bounded_events
         ATTACHED
@@ -164,8 +163,7 @@ Feature: Kafka ingestion
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING bounded_event_codec
         INHERIT ALL
-        FLUSH EACH 500ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB;
       START;
       """
     And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "bounded_input_{{test_id}}"
