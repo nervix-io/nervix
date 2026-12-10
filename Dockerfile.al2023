@@ -72,7 +72,6 @@ ARG SYSBENCH_SHA256
 ARG SONIC_PARALLELISM
 ARG SONIC_TARGET_CPUS
 ARG NERVIX_DIAGNOSTIC_SELECTION
-ARG NERVIX_LOCAL_BUILD
 ARG KACHE_S3_BUCKET
 ARG KACHE_S3_REGION
 ARG KACHE_S3_ENDPOINT
@@ -293,6 +292,11 @@ ENV RUSTC_WRAPPER=kache
 ENV KACHE_AUTO_RECOVER_MIN_FREE_BYTES=68719476736
 ENV KACHE_CACHE_EXECUTABLES=true
 ENV KACHE_REMOTE_KEY_LISTING=false
+
+# Declared here rather than with the other arguments, so that a local build shares every
+# toolchain layer above with the image builds: a declared argument enters the cache key of each
+# later RUN.
+ARG NERVIX_LOCAL_BUILD
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
