@@ -852,7 +852,8 @@ fn sqs_fifo_group_is_validated_at_emitter_creation() {
                             key: "secret_access_key".to_string(),
                             value: "fixture-secret".to_string(),
                         },
-                    ],
+                    ]
+                    .into(),
                 }),
             ],
         )
@@ -1204,7 +1205,8 @@ fn mqtt_instances_greater_than_one_are_valid() {
                 config: vec![nervix_models::MqttConfigEntry {
                     key: "addr".to_string(),
                     value: "mqtt://localhost:1883".to_string(),
-                }],
+                }]
+                .into(),
             }),
             relay("notifications", "event_schema"),
             Model::Ingestor(CreateIngestor {
@@ -2237,7 +2239,8 @@ fn sentry_emitter_rejects_http_client() {
                             key: "timeout_ms".to_string(),
                             value: "5000".to_string(),
                         },
-                    ],
+                    ]
+                    .into(),
                 }),
                 relay("notifications", "event_schema"),
                 Model::Emitter(sentry_emitter),
@@ -2369,7 +2372,7 @@ fn an_iceberg_emitter_rejects_a_catalog_client_of_another_connector() {
                     labels: Default::default(),
                     name: named("lake"),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
                 client_model("catalog"),
                 relay("notifications", "event_schema"),
@@ -2431,7 +2434,8 @@ fn a_prometheus_client_is_created_only_with_a_config_its_source_can_use() {
                     key: (*key).to_string(),
                     value: (*value).to_string(),
                 })
-                .collect(),
+                .collect::<Vec<_>>()
+                .into(),
         })
     };
 

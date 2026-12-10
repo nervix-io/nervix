@@ -39,7 +39,7 @@ fn collector(lost_in_flight: Option<LostInFlightAction>) -> CreateEmitter {
 
 /// The collector's client `forwarder` over `protocol`.
 fn forwarder(protocol: &str) -> Model {
-    let mut config = vec![
+    let mut config = nervix_models::ClientConfig::from(vec![
         ClientConfigEntry {
             key: "protocol".to_string(),
             value: protocol.to_string(),
@@ -48,12 +48,14 @@ fn forwarder(protocol: &str) -> Model {
             key: "addr".to_string(),
             value: "127.0.0.1:6514".to_string(),
         },
-    ];
+    ]);
     if protocol == "tls" {
-        config.push(ClientConfigEntry {
-            key: "tls_ca_file".to_string(),
-            value: "/certificates/ca.pem".to_string(),
-        });
+        config
+            .block_mut(nervix_models::ClientConfigBlock::Emitter)
+            .push(ClientConfigEntry {
+                key: "tls_ca_file".to_string(),
+                value: "/certificates/ca.pem".to_string(),
+            });
     }
     Model::ClientSyslog(CreateClientSyslog {
         labels: Default::default(),

@@ -301,12 +301,13 @@ also offers connection-wide ACCEPT DATA, failure matchers, and the handshake tim
 preview and command preserve the order and raw program text. Both forms use the existing durable
 command dispatcher and retain rejected drafts, transaction positions, and reconnect handling.
 
-A client form offers every current transport as a typed selection. Connector `CONFIG` remains an
-ordered key/value editor whose key hints come from the selected connector's declaration. Switching
-connectors refreshes those hints. The server validates the declared key schema before admission;
-the [Connector Capabilities](./connector-capabilities.md) tables describe required keys, types and
-delegated namespaces. Accepted keys and values are passed to the connector unchanged; the form
-does not provision external services, topics, buckets, tables, or other objects. Redis, Postgres,
+A client form offers every current transport as a typed selection. Its settings editor gives each
+row a block. Choose `CONFIG` for shared settings, or the block for receiving, sending or querying
+when the connector offers it. Key hints follow the selected connector and block. A recognized
+key selects the block its declaration requires. Nervix validates the settings before saving them.
+The [Connector Capabilities](./connector-capabilities.md) tables list where keys belong, which
+entities read them, and what values they accept. Provision external services, topics, buckets,
+tables and other objects before connecting. Redis, Postgres,
 MySQL, and MongoDB clients require explicit minimum and maximum pool sizes. A client may mount an
 existing resource and a completed version. A WebSocket client may select a configured signaling
 protocol. Switching transports clears transport-specific configuration and signaling choices;
