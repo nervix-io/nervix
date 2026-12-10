@@ -143,8 +143,8 @@ Feature: Syslog listener transport metadata
         'protocol' = 'tls',
         'addr' = '{{syslog_ingest_addr}}',
         'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-        'tls_key_file' = '{{ syslog_tls }}/tls.key'<client_authority>
-      } INGESTOR { 'max_connections' = '64' };
+        'tls_key_file' = '{{ syslog_tls }}/tls.key'
+      } INGESTOR { 'max_connections' = '64'<client_authority> };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM metadata_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING payload_json
         TO events INHERIT ALL
