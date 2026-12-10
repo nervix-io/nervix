@@ -245,6 +245,32 @@ write_statuses node-1 "${tmp_dir}/schedule-failed.txt"
 relocate_leader_loss_settled "${tmp_dir}/failed-recovery" \
     || fail 'a unit whose state recovery failed kept the cluster from settling, which would hide it from the round'
 
+# A round's relocations off the leader wait until every record of the rounds before it reached the
+# outputs: both sources committed through their topics' ends, the output topic holds two records
+# per record each source sent, and the window topic one result per pair of them.
+(
+    declare -A stub_end=([chaos_move_acked_input]=2000 [chaos_move_unacked_input]=2000
+        [chaos_move_output]=4000 [chaos_move_windows]=2000)
+    declare -A stub_committed=([chaos_move_acked_input]=2000 [chaos_move_unacked_input]=2000)
+    topic_end_offset() { printf '%s\n' "${stub_end[$1]}"; }
+    burst_load_committed() { printf '%s\n' "${stub_committed[$2]}"; }
+    relocate_leader_loss_delivered_through 2 || fail 'two delivered rounds were not seen delivered'
+    relocate_leader_loss_delivered_through 0 || fail 'the first round waited for records no round sent'
+    stub_end[chaos_move_windows]=1999
+    expect_status 'a missing window result keeps the next round waiting' 1 relocate_leader_loss_delivered_through 2
+    stub_end[chaos_move_windows]=2000
+    stub_end[chaos_move_output]=3999
+    expect_status 'a missing output keeps the next round waiting' 1 relocate_leader_loss_delivered_through 2
+    stub_end[chaos_move_output]=4000
+    stub_committed[chaos_move_unacked_input]=1999
+    expect_status 'a source behind its topic end keeps the next round waiting' 1 relocate_leader_loss_delivered_through 2
+    stub_committed[chaos_move_unacked_input]=2000
+    stub_end[chaos_move_acked_input]=3000
+    stub_committed[chaos_move_acked_input]=3000
+    relocate_leader_loss_delivered_through 2 \
+        || fail 'records of the round under way kept the rounds before it from being seen delivered'
+) || fail 'the delivery of the rounds before a round was misjudged'
+
 # Placement off the leader: every unit of every domain on node-1, and the window processor away from
 # the deduplicator's node-3, move onto node-3 through node-3, one RELOCATE per domain, and the
 # acknowledged ingestor's move off the leader ends and reopens the lifetime of its counters.

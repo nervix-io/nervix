@@ -577,6 +577,11 @@ relocate_leader_loss_round() {
     wait_for "settled cluster before round ${round}" "${relocate_leader_loss_settle_bound}" \
         relocate_leader_loss_settled "${round_dir}/before" \
         || relocate_leader_loss_fail product "the cluster did not settle before round ${round}; see relocate-leader-loss/round-${round}/before"
+    # The moves that take every unit off this round's leader run with no record in flight: a relay
+    # moved while a delivery to it is still on its way is not what this scenario judges.
+    wait_for "every record of the rounds before round ${round} delivered" "${relocate_leader_loss_settle_bound}" \
+        relocate_leader_loss_delivered_through "$((round - 1))" \
+        || relocate_leader_loss_fail product "the records of the rounds before round ${round} did not all reach the output and window topics within ${relocate_leader_loss_settle_bound}s"
     local leader
     leader="$(<"${round_dir}/before/leader.txt")"
     relocate_leader_loss_leader="${leader}"
@@ -696,6 +701,23 @@ relocate_leader_loss_round() {
         "$(jq -r '.kill.after_request_ms' <<<"$(tail -n 1 "${case_dir}/rounds.ndjson")")" \
         "${relocate_leader_loss_reached}" "${owners_after}"
     relocate_leader_loss_round_settled="${settled}"
+}
+
+# True once both sources committed through their topic's end and every record of the first ROUNDS
+# rounds reached the output topic, with the window result of every pair of them: a round sends
+# RECORDS from each source, so it adds twice that many outputs and RECORDS window results.
+relocate_leader_loss_delivered_through() {
+    local rounds="$1"
+    local acked_end unacked_end acked_committed unacked_committed output_end windows_end
+    acked_end="$(topic_end_offset chaos_move_acked_input)" || return 1
+    unacked_end="$(topic_end_offset chaos_move_unacked_input)" || return 1
+    acked_committed="$(burst_load_committed chaos_move_acked chaos_move_acked_input)" || return 1
+    unacked_committed="$(burst_load_committed chaos_move_unacked chaos_move_unacked_input)" || return 1
+    output_end="$(topic_end_offset "${relocate_leader_loss_output_topic}")" || return 1
+    windows_end="$(topic_end_offset "${relocate_leader_loss_window_topic}")" || return 1
+    ((acked_committed == acked_end && unacked_committed == unacked_end)) || return 1
+    ((output_end >= rounds * 2 * relocate_leader_loss_records)) || return 1
+    ((windows_end >= rounds * relocate_leader_loss_records))
 }
 
 # True once both sources committed through their topic's end and neither output has moved for three
