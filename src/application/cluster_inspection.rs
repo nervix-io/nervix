@@ -151,7 +151,7 @@ fn section(
                 sensitive: false,
             })
             .collect(),
-        branch: None,
+        parametrization: None,
     };
     let columns = ArrowRowBatch::new(&schema, batch)
         .assured("the Row schema derives from these exact Arrow columns");

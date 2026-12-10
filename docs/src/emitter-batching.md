@@ -64,7 +64,7 @@ one payload.
 | `OTEL LOGS` | Required | One uncompressed protobuf Export request |
 | `OTEL TRACES` | Required | One uncompressed protobuf Export request |
 | `OTEL METRICS` | Required | One uncompressed protobuf Export request |
-| `CLICKHOUSE TABLE` | Required | One insert's uncompressed `JSONEachRow` body |
+| `CLICKHOUSE TABLE` | Required | One insert's uncompressed binary body, including its column names and types |
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |
@@ -105,7 +105,7 @@ nothing for its error route, and `FLUSH IMMEDIATE` releases every carrier as bef
 
 For codec-backed batching, the packer walks released carriers in arrival order and selected rows
 in source order. A candidate can span successive carriers only while the source relay, exact
-named and branch, destination/key, ordered headers, ordering group and envelope agree.
+parametrizer and branch, destination/key, ordered headers, ordering group and envelope agree.
 A SYSLOG member must also share its header apart from timestamp. A rejection or incompatible
 member seals the current run. The packer never skips a boundary to combine later compatible rows.
 Input queues each retain their order, but different ready inputs can interleave at the emitter;

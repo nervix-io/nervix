@@ -699,13 +699,13 @@ impl std::fmt::Display for BranchKeyFingerprint {
 )]
 #[serde(tag = "kind", rename_all = "SCREAMING_SNAKE_CASE")]
 #[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum ConcreteBranchCoverage {
+pub enum BranchCoverage {
     /// Every concrete execution of the logical node participates. This is used when the node's
-    /// own configuration already carries its declared branch identity.
+    /// own configuration already carries its parametrization.
     All,
     /// The node has no branch key and its sole unparametrized execution participates.
     Unparametrized,
-    /// Every current and subsequently appearing concrete key of this declared branch participates.
+    /// Every current and subsequently appearing key of this parametrizer participates.
     AllOfParametrizer { parametrizer: ParametrizerName },
     /// Only the named concrete keys participate.
     Selected {
@@ -721,7 +721,7 @@ pub enum ConcreteBranchCoverage {
     },
 }
 
-impl ConcreteBranchCoverage {
+impl BranchCoverage {
     pub fn selected(
         parametrizer: ParametrizerName,
         keys: impl IntoIterator<Item = BranchKeyFingerprint>,
@@ -737,7 +737,7 @@ impl ConcreteBranchCoverage {
 /// One logical node and the branch executions covered by an impact.
 ///
 /// Configuration-only nodes carry `None`; an execution node always carries an explicit coverage
-/// value, including [`ConcreteBranchCoverage::Unparametrized`].
+/// value, including [`BranchCoverage::Unparametrized`].
 #[derive(
     Debug,
     Clone,
@@ -754,7 +754,7 @@ impl ConcreteBranchCoverage {
 )]
 pub struct ImpactNodeCoverage {
     pub node: NodeRef,
-    pub branches: Option<ConcreteBranchCoverage>,
+    pub branches: Option<BranchCoverage>,
 }
 
 impl ImpactNodeCoverage {
@@ -765,7 +765,7 @@ impl ImpactNodeCoverage {
         }
     }
 
-    pub fn execution(node: NodeRef, branches: ConcreteBranchCoverage) -> Self {
+    pub fn execution(node: NodeRef, branches: BranchCoverage) -> Self {
         Self {
             node,
             branches: Some(branches),
@@ -773,7 +773,7 @@ impl ImpactNodeCoverage {
     }
 
     pub fn all_executions(node: NodeRef) -> Self {
-        Self::execution(node, ConcreteBranchCoverage::All)
+        Self::execution(node, BranchCoverage::All)
     }
 }
 
@@ -794,7 +794,7 @@ impl ImpactNodeCoverage {
 )]
 pub struct ImpactGateBoundary {
     pub relay: RelayName,
-    pub branches: ConcreteBranchCoverage,
+    pub branches: BranchCoverage,
 }
 
 #[derive(
@@ -1945,7 +1945,7 @@ mod impact_report_tests {
         );
         let largest = crate::ResolvedParametrizerPartitions::Direct(std::num::NonZeroU16::MAX);
         let crate::UnitKind::Partition(partition) = largest.unit_of(seed).kind() else {
-            panic!("a branch of many partitions places a key in one of them");
+            panic!("a parametrizer of many partitions places a key in one of them");
         };
         assert!(partition < u32::from(u16::MAX));
     }
@@ -2012,11 +2012,11 @@ mod impact_report_tests {
         let relay = named::<RelayName>("events");
         let boundary = ImpactGateBoundary {
             relay: relay.clone(),
-            branches: ConcreteBranchCoverage::Unparametrized,
+            branches: BranchCoverage::Unparametrized,
         };
         let relay_node = ImpactNodeCoverage::execution(
             NodeRef::new(ModelKind::Relay, relay),
-            ConcreteBranchCoverage::Unparametrized,
+            BranchCoverage::Unparametrized,
         );
         PauseRequirement::Subgraph {
             scope: QuiesceSubgraph::new(
@@ -2052,9 +2052,9 @@ mod impact_report_tests {
         let relay = NodeRef::new(ModelKind::Relay, named::<ModelName>("events"));
         let junction = NodeRef::new(ModelKind::Junction, named::<ModelName>("normalize"));
         let relay_coverage =
-            ImpactNodeCoverage::execution(relay.clone(), ConcreteBranchCoverage::Unparametrized);
+            ImpactNodeCoverage::execution(relay.clone(), BranchCoverage::Unparametrized);
         let junction_coverage =
-            ImpactNodeCoverage::execution(junction.clone(), ConcreteBranchCoverage::Unparametrized);
+            ImpactNodeCoverage::execution(junction.clone(), BranchCoverage::Unparametrized);
         let before = ImpactTopology {
             nodes: CanonicalImpactSet::new([AttributedImpactNode {
                 coverage: relay_coverage.clone(),

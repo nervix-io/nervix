@@ -1,13 +1,13 @@
-//! The control-plane side of a branch's partition transitions: answering a peer's claim, catalog
-//! and holdings requests, describing a branch's epoch, and retiring a transition once no unit holds
-//! a key outside its partition.
+//! The control-plane side of a parametrizer's partition transitions: answering a peer's claim,
+//! catalog and holdings requests, describing a parametrizer's epoch, and retiring a transition once
+//! no unit holds a key outside its partition.
 //!
 //! Layer: control plane.
 //!
 //! - **Owns.** The interconnect handler for partition-transition requests, the gathering of each
-//!   unit's move counts from every node owning a unit of a branch's keyed entities, `DESCRIBE
-//!   PARAMETRIZER` with those counts, and the leader's retirement of a transition whose holdings are
-//!   all empty.
+//!   unit's move counts from every node owning a unit of a parametrizer's keyed entities,
+//!   `DESCRIBE PARAMETRIZER` with those counts, and the leader's retirement of a transition whose
+//!   holdings are all empty.
 //! - **Depends on.** The committed schedule and its partition epochs, the interconnect, the
 //!   runtime's published holdings and claim answers, and consensus's automatic schedule commit.
 //! - **Must not know.** How a unit parks input, moves state or decides which keys it holds, and
@@ -52,7 +52,7 @@ use super::{
 mod describe_progress;
 use describe_progress::ParametrizerProgress;
 
-/// Why a branch's holdings could not be read completely.
+/// Why a parametrizer's holdings could not be read completely.
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum TransitionHoldingsError {
     #[error("node '{node}' did not answer for the units of parametrizer '{parametrizer}' it owns")]
@@ -70,7 +70,7 @@ pub(in crate::application) enum TransitionHoldingsError {
     },
 }
 
-/// What one unit of a branch's keyed entities answered about its part of the transition.
+/// What one unit of a parametrizer's keyed entities answered about its part of the transition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::application) struct UnitTransitionMoves {
     pub(in crate::application) unit: NodeUnitRef,
@@ -99,15 +99,15 @@ impl UnitTransitionMoves {
     }
 }
 
-/// What every unit of a branch's keyed entities answered, in entity and unit order, and the first
-/// failure behind a unit whose counts could not be read.
+/// What every unit of a parametrizer's keyed entities answered, in entity and unit order, and the
+/// first failure behind a unit whose counts could not be read.
 #[derive(Debug)]
-pub(in crate::application) struct BranchTransitionMoves {
+pub(in crate::application) struct TransitionMoves {
     pub(in crate::application) units: Vec<UnitTransitionMoves>,
     failure: Option<Report<TransitionHoldingsError>>,
 }
 
-impl BranchTransitionMoves {
+impl TransitionMoves {
     /// The holdings of every unit summed, or the refusal of the first unit that did not answer.
     fn totals(&self) -> Result<PartitionTransitionTotals, StateInspectionRejection> {
         let mut sum = PartitionTransitionTotals::default();
@@ -119,11 +119,11 @@ impl BranchTransitionMoves {
             sum.pending = sum
                 .pending
                 .checked_add(pending)
-                .assured("a branch's units hold fewer than 2^64 keys in all");
+                .assured("a parametrizer's units hold fewer than 2^64 keys in all");
             sum.claimed = sum
                 .claimed
                 .checked_add(counts.claimed)
-                .assured("a branch's units claim fewer than 2^64 keys in one epoch");
+                .assured("a parametrizer's units claim fewer than 2^64 keys in one epoch");
         }
         Ok(sum)
     }
@@ -258,7 +258,7 @@ impl MovesGathering {
 
     /// Every unit with its counts or refusal. A unit its owner answered without is refused as
     /// `not_ready`: it has published nothing for `epoch` yet.
-    fn finish(mut self, epoch: PartitionEpochNumber) -> BranchTransitionMoves {
+    fn finish(mut self, epoch: PartitionEpochNumber) -> TransitionMoves {
         self.units.sort_unstable_by(|a, b| a.unit.cmp(&b.unit));
         if self.failure.is_none()
             && let Some(missing) = self
@@ -272,7 +272,7 @@ impl MovesGathering {
                 epoch,
             }));
         }
-        BranchTransitionMoves {
+        TransitionMoves {
             units: self.units,
             failure: self.failure,
         }
@@ -301,13 +301,13 @@ impl SessionServiceImpl {
 
     /// The holdings of every unit of `parametrizer`'s keyed entities in `scheduled`, from the node
     /// owning each, and summed. Every unit must answer for the sum to count.
-    pub(in crate::application) async fn branch_transition_holdings(
+    pub(in crate::application) async fn transition_holdings(
         &self,
         scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
     ) -> error_stack::Result<PartitionTransitionTotals, TransitionHoldingsError> {
-        self.branch_transition_moves(scheduled, parametrizer, epoch, None)
+        self.transition_moves(scheduled, parametrizer, epoch, None)
             .await
             .complete()
     }
@@ -315,13 +315,13 @@ impl SessionServiceImpl {
     /// Asks the node owning each unit of `parametrizer`'s keyed entities in `scheduled` for the
     /// unit's counts in `epoch`, every node at once. A node that does not answer, or a unit no node runs or that has
     /// published nothing yet, leaves its units without counts and the others still answer.
-    async fn branch_transition_moves(
+    async fn transition_moves(
         &self,
         scheduled: &ScheduledDomain,
         parametrizer: &ParametrizerName,
         epoch: PartitionEpochNumber,
         mut progress: Option<&mut ParametrizerProgress<'_, '_>>,
-    ) -> BranchTransitionMoves {
+    ) -> TransitionMoves {
         let mut placed = Vec::new();
         for unit in Self::keyed_units(scheduled, parametrizer) {
             let owner = scheduled
@@ -414,11 +414,11 @@ impl SessionServiceImpl {
 }
 
 impl SessionServiceImpl {
-    /// `DESCRIBE PARAMETRIZER`: the branch's declaration, the partition epoch it executes in and, while
-    /// keys placed under its previous count may lie outside their partition, that count and how
-    /// far moving them has come. Its last line holds the parametrizer's labels, as every Model
-    /// description shows its entity's.
-    pub(in crate::application) async fn describe_branch(
+    /// `DESCRIBE PARAMETRIZER`: the parametrizer's declaration, the partition epoch it executes in
+    /// and, while keys placed under its previous count may lie outside their partition, that count
+    /// and how far moving them has come. Its last line holds the parametrizer's labels, as every
+    /// Model description shows its entity's.
+    pub(in crate::application) async fn describe_parametrizer(
         &self,
         domain: &DomainName,
         describe: DescribeParametrizer,
@@ -510,7 +510,7 @@ impl SessionServiceImpl {
                     let mut progress =
                         ParametrizerProgress::new(entity, header, max_entries, output);
                     let moves = self
-                        .branch_transition_moves(
+                        .transition_moves(
                             scheduled,
                             &describe.parametrizer,
                             epoch,
@@ -539,7 +539,7 @@ impl SessionServiceImpl {
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
     /// release or forget of one key, a catalog page of the keys one unit holds for a claimant, and
-    /// the holdings of every unit of a branch this node owns.
+    /// the holdings of every unit of a parametrizer this node owns.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -564,7 +564,7 @@ impl SessionServiceImpl {
 
 impl SessionServiceImpl {
     /// Starts the task through which the leader retires each partition transition once no unit of
-    /// its branch holds or claims a key outside its partition. It checks at the node's state
+    /// its parametrizer holds or claims a key outside its partition. It checks at the node's state
     /// snapshot interval, the cadence at which a moved key's state settles where it moved.
     pub(super) fn register_partition_transition_retirement(
         &self,
@@ -609,20 +609,20 @@ impl SessionServiceImpl {
             if committing.contains(domain) || self.inner.runtime.domain_alter_is_active(domain) {
                 continue;
             }
-            for (branch, epoch) in &scheduled.schedule.partition_epochs {
+            for (parametrizer, epoch) in &scheduled.schedule.partition_epochs {
                 nervix_primitives::task::consume_budget().await;
                 if epoch.transition.is_none() {
                     continue;
                 }
                 let holdings = match self
-                    .branch_transition_holdings(scheduled, branch, epoch.number)
+                    .transition_holdings(scheduled, parametrizer, epoch.number)
                     .await
                 {
                     Ok(holdings) => holdings,
                     Err(error) => {
                         debug!(
                             domain = domain.as_str(),
-                            branch = branch.as_str(),
+                            parametrizer = parametrizer.as_str(),
                             error = %format_args!("{error:#}"),
                             "a partition transition's holdings are not all known yet"
                         );
@@ -637,8 +637,8 @@ impl SessionServiceImpl {
                 };
                 // Every unit's owner answered that it holds no key outside its partition. Where the
                 // units are and which runs own them is part of that answer.
-                let answered = inputs.answered_by(Self::keyed_units(scheduled, branch));
-                let retired = scheduled.with_partition_transition_retired(branch);
+                let answered = inputs.answered_by(Self::keyed_units(scheduled, parametrizer));
+                let retired = scheduled.with_partition_transition_retired(parametrizer);
                 let planned = inputs.placement_change(Some(&retired));
                 let change = inputs.depending_on(planned, &answered);
                 match self
@@ -649,14 +649,14 @@ impl SessionServiceImpl {
                 {
                     Ok(()) => info!(
                         domain = domain.as_str(),
-                        branch = branch.as_str(),
+                        parametrizer = parametrizer.as_str(),
                         epoch = epoch.number.get(),
                         claimed = holdings.claimed,
                         "retired a partition transition: every key lies in its partition"
                     ),
                     Err(error) => warn!(
                         domain = domain.as_str(),
-                        branch = branch.as_str(),
+                        parametrizer = parametrizer.as_str(),
                         error = %format_args!("{error:#}"),
                         "failed to retire a partition transition; the next pass tries again"
                     ),
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn a_transition_reports_its_totals_and_every_units_counts_with_its_owner() {
-        let report = BranchTransitionMoves {
+        let report = TransitionMoves {
             units: vec![
                 moves(
                     ModelKind::Deduplicator,
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn a_unit_that_cannot_answer_reports_its_refusal_and_the_totals_are_unavailable() {
-        let report = BranchTransitionMoves {
+        let report = TransitionMoves {
             units: vec![
                 moves(
                     ModelKind::WindowProcessor,

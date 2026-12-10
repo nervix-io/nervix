@@ -142,7 +142,52 @@ pub(super) fn verify(sites: &BTreeMap<String, Site>, pinned: &BTreeSet<String>) 
     Ok(())
 }
 
-pub(super) fn verify_previous_baseline(root: &Path, current: &BTreeSet<String>) -> Result<()> {
+/// The accepted declarations with every rename the change declares applied.
+///
+/// A rename keeps the pin of a declaration whose identity changed only because the item holding it
+/// was renamed: the change removes the accepted identity and declares the new one in its place, so
+/// the set neither grows nor keeps both. A rename applies while the accepted baseline still pins
+/// its old identity. Once it has merged, the accepted baseline no longer names the old identity and
+/// the rename applies to nothing. Identities are matched by their stable form, as `added` counts
+/// them.
+pub(super) fn renamed(
+    accepted: &BTreeSet<String>,
+    current: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+) -> Result<BTreeSet<String>> {
+    let mut renamed = accepted.clone();
+    for (old, new) in renames {
+        let stable_old = stable_identity(old);
+        let Some(pinned) = accepted
+            .iter()
+            .find(|identity| stable_identity(identity) == stable_old)
+        else {
+            continue;
+        };
+        ensure!(
+            !current
+                .iter()
+                .any(|identity| stable_identity(identity) == stable_old),
+            "the debt baseline renames {old}, which the change still declares"
+        );
+        let stable_new = stable_identity(new);
+        ensure!(
+            !accepted
+                .iter()
+                .any(|identity| stable_identity(identity) == stable_new),
+            "the debt baseline renames {old} to {new}, which the accepted baseline already pins"
+        );
+        renamed.remove(pinned);
+        renamed.insert(new.clone());
+    }
+    Ok(renamed)
+}
+
+pub(super) fn verify_previous_baseline(
+    root: &Path,
+    current: &BTreeSet<String>,
+    renames: &BTreeMap<String, String>,
+) -> Result<()> {
     let merge_ref = std::env::var("GITHUB_REF")
         .is_ok_and(|value| value.starts_with("refs/pull/") && value.ends_with("/merge"));
     let revision = if merge_ref { "HEAD^1" } else { "origin/main" };
@@ -164,6 +209,7 @@ pub(super) fn verify_previous_baseline(root: &Path, current: &BTreeSet<String>) 
     // The introducing pull request is the only one whose accepted base has no branch inventory.
     if let Some(declarations) = previous.get("branch_inversion_sites") {
         let accepted: BTreeSet<String> = serde_json::from_value(declarations.clone())?;
+        let accepted = renamed(&accepted, current, renames)?;
         let added = added(current, &accepted)?;
         let mut rendered = Vec::new();
         for identity in added {

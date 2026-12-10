@@ -22,9 +22,11 @@ from it, so taking over a processor never waits for its module to compile. Each 
 still has its own Wasmtime store, linear memory, guest state, and timeout handles. Compiled code is
 shared. Mutable guest memory is not.
 
-Capacity therefore grows with the linear-memory pages dirtied by each live branch, not with a full
-copy of compiled machine code per branch; each node the processor is assigned to holds one copy.
-See [Capacity Planning For Parametrized Graphs](capacity-planning.md#per-branch-cost-structure).
+Capacity therefore grows with the linear memory and table each live branch's guest holds, not with
+a full copy of compiled machine code per branch; each node the processor is assigned to holds one
+copy. The node charges every guest's memory to its state-read memory, as
+[Guest Memory On A Node](#guest-memory-on-a-node) describes. See
+[Capacity Planning For Parametrized Graphs](capacity-planning.md#per-branch-cost-structure).
 
 WASM processor output flush is guest-controlled. `CREATE WASM PROCESSOR` does not accept `FLUSH EACH` or `FLUSH IMMEDIATE`; Nervix routes batches returned from `nervix_process_batch`, batches returned later from `nervix_on_timeout` callbacks requested by the guest, and batches released by `nervix_flush` when the host quiesces the branch, through the processor's declared `TO` clauses.
 
@@ -72,6 +74,43 @@ the guest, as WebAssembly specifies, and takes none of the ceiling.
 
 A module that defines more than one linear memory or more than one table is refused when the node
 compiles it, before any branch instantiates.
+
+### Guest Memory On A Node
+
+A node charges the linear memory and table of every live guest to its state-read memory
+(`--execution-state-read-memory-bytes`, see [Sizing A Node](sizing.md#what-memory-sizes)), the pool
+it shares with decoded materialized snapshots. A guest is charged for the size of its linear memory,
+whether or not it has written those pages, and one pointer for each slot of its table: from the
+initial sizes when the guest is created, and for every later `memory.grow` and `table.grow` before
+Wasmtime performs it. The guest keeps the charge for as long as it lives and gives it back when its
+branch ends, through `TTL`, eviction at `MAX BRANCHES` or removal, and when Nervix discards the
+instance, after a trap, a reset or a replaced processor.
+
+When the pool has no room for a guest's charge, the guest waits for it: a new guest before it is
+created, and a growing guest inside the call that grows. A callback that waits has made nothing
+visible yet, because its output is read only after it returns. Its branch takes no further input
+meanwhile, while branches whose guests already hold their memory keep running, and nothing is
+refused or lost because the pool is full. Room returns as other guests end and as materialized reads
+finish. A stop or a shutdown ends the wait as it ends the branch's other work. When every guest that
+holds the pool waits to grow, nothing frees room until a branch ends, so size the pool for the guests
+that run at once.
+
+A growth that the memory's or the table's own declared maximum refuses takes no charge and never
+waits. A guest whose linear memory and table together would exceed the whole pool could never be
+charged, so it fails at once instead of waiting: `ON GLOBAL ERROR` handles it like an exhausted limit,
+and Nervix discards that branch's instance.
+
+The scratch guests Nervix creates only to discard them are charged too, each from a share of
+state-read memory it takes before anything else, so none waits for state-read room while it holds
+other memory:
+
+- A state inspection's render takes its share before its data-path permit, for the checkpoint, the
+  module's initial memory and table, and room for the checkpoint in the guest's own memory.
+- The guest a planned ownership move or a forced recovery restores at the destination, to prove each
+  checkpoint restores, takes its share before it reads the checkpoint back from the store. The share
+  holds the module's initial memory and table and the checkpoint.
+
+A scratch guest that grows past its share runs again within a larger one.
 
 Fuel, memory or table exhaustion is handled by the processor's node-wide `ON GLOBAL ERROR` policy.
 Nervix discards that branch's trapped guest instance; later work instantiates a replacement
@@ -715,7 +754,7 @@ callback at a time, in this order:
 8. Only then does the branch run its next callback.
 
 Declare the optional input mode after `FROM` and its optional `COLLECT FOR`, before
-`USING RESOURCE`; see [Shared Input And Branch Contracts](processors.md#shared-input-and-branch-contracts).
+`USING RESOURCE`; see [Shared Input And Parametrization Contracts](processors.md#shared-input-and-parametrization-contracts).
 Only an `ATTACHED` processor, the default, holds its ingestor's acknowledgements this way. A
 `DETACHED` processor receives its input after relay fan-out has acknowledged it upstream, so no
 ingestor acknowledgement waits for its checkpoints, although its guest state is checkpointed the same
@@ -1130,6 +1169,13 @@ wasm processor 'sessionizer' application state restoration failed (branch 402383
 
 : One logical guest operation consumed its complete Wasmtime fuel budget. Raise
   `MAX FUEL` for expected work or remove an unbounded/overly expensive guest loop.
+
+`the node refused to charge the wasm guest's memory`
+
+: The guest's linear memory and table would exceed the node's whole state-read
+  memory, so no wait could make room for them. Reduce the guest's allocation or
+  `MAX MEMORY`, or raise `--execution-state-read-memory-bytes`. The cause beneath
+  names the guest's memory, its table slots and the pool's capacity.
 
 `wasm guest exceeded MAX MEMORY ...`
 

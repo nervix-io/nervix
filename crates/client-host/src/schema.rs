@@ -180,7 +180,7 @@ impl Schema {
     pub fn of_fields(fields: Vec<SchemaField>) -> Self {
         Self::new(Arc::new(RowSchema {
             fields,
-            branch: None,
+            parametrization: None,
         }))
     }
 
@@ -188,8 +188,8 @@ impl Schema {
     pub fn fields(&self, part: Part) -> &[SchemaField] {
         match part {
             Part::Rows => &self.schema.fields,
-            Part::BranchKey => match &self.schema.branch {
-                Some(branch) => branch.fields(),
+            Part::BranchKey => match &self.schema.parametrization {
+                Some(parametrization) => parametrization.fields(),
                 None => &[],
             },
         }
@@ -211,8 +211,8 @@ impl Schema {
     /// The name of the parametrizer a parametrized relay's rows belong to, or `None` for an unparametrized
     /// relay or an endpoint.
     pub fn parametrizer(&self) -> Option<&str> {
-        match &self.schema.branch {
-            Some(branch) => Some(branch.parametrizer().as_str()),
+        match &self.schema.parametrization {
+            Some(parametrization) => Some(parametrization.parametrizer().as_str()),
             None => None,
         }
     }
