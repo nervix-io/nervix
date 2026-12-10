@@ -1272,6 +1272,30 @@ impl Runtime {
         journal.record_step(EntitySwapStep::StateIdentities);
         self.install_state_identities(revision);
         if let Some(local_node_id) = local_node_id {
+            // A partition owner must read the state transferred by a committed handoff before
+            // publishing its branch table. Otherwise its initial empty table can make followers
+            // discard live branches while the transferred registry is still being activated.
+            for node in revision
+                .nodes
+                .values()
+                .filter(|node| node.kind() == ModelKind::Parametrizer)
+            {
+                self.activate_prepared_forced_ownership_recovery_state(
+                    revision,
+                    node,
+                    local_node_id,
+                    true,
+                )
+                .change_context_lazy(|| ExecutionBuildError::ActivateForcedRecoveryState {
+                    node: node.identity(),
+                })
+                .change_context_lazy(build)?;
+                self.activate_prepared_ownership_handoff_state(revision, node, local_node_id, true)
+                    .change_context_lazy(|| ExecutionBuildError::ActivateHandoffState {
+                        node: node.identity(),
+                    })
+                    .change_context_lazy(build)?;
+            }
             self.install_parametrizer_partitions(domain, revision, local_node_id)
                 .await
                 .change_context_lazy(build)?;
