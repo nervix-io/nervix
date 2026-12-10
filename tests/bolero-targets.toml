@@ -4708,10 +4708,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__bounded_encoding_properties__bolero_bounded_encodings_are_the_exact_bytes_within_max_size/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "codec-bounded-encodings"
-invariant = "Under limits one byte short of, at, one byte past and anywhere around an encoding, every bounded row encoding, batch member and batch container of a generated schemaful codec is the complete unbounded encoding exactly when it fits and otherwise oversize naming the limit, and a container frames exactly its members' own encodings as a JSON array, a definite-length CBOR array or one Avro block, at 24, 64 and 256 members as at the counts a batch reaches."
+invariant = "Bounded schemaful row encodings, members and containers fit exactly under their byte limits and otherwise report oversize. Containers frame their members as a JSON array, a definite-length CBOR array or one Avro block, including at 24, 64 and 256 members. At the exact limit and one byte below, a JAQ JSON or CBOR sequence counts every byte, carries each member's own encoding in order and decodes every generated row."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"

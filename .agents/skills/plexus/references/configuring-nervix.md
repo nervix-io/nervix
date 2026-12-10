@@ -348,9 +348,11 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
-  root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
-  consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
+  branch (or unparametrized source) as one payload. For JAQ JSON and CBOR, use `ON INGESTION '.'`
+  to read each object in a value sequence as a message. Use `ON EMITTING BATCH` when the receiver
+  expects one wrapper value. Choose the program for the codec's
+  [batch container](../../../../docs/src/schemas-and-codecs.md#batch-containers).
+  `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
   record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
   headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
