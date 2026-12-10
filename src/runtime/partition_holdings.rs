@@ -30,11 +30,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionTransitionAnswer, PartitionTransitionRequest,
-    RemoteOperationFailure, RemoteOperationSubject, UnitPartitionCounts, UnitPartitionHoldings,
+    RemoteOperationFailure, RemoteOperationSubject, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit,
+    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,

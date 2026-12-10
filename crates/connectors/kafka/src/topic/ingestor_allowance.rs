@@ -29,6 +29,7 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{IngestorError, IngestorReadHold};
+use nervix_models::ConnectorKind;
 use nervix_primitives::{
     sync::{Notify, StdArc},
     time::{Instant, sleep_until},
@@ -38,7 +39,7 @@ use rdkafka::{
     topic_partition_list::TopicPartitionList,
 };
 
-use super::{InstanceOffsetMode, KAFKA, KafkaTopicIngestor, KafkaTopicIngestorError};
+use super::{InstanceOffsetMode, KafkaTopicIngestor, KafkaTopicIngestorError};
 
 /// rust-rdkafka's stream consumer wakes every reader waiting on its stream twice per
 /// `max.poll.interval.ms`, so a reader waiting for records polls the driver at least every half
@@ -126,7 +127,9 @@ impl Wake for GroupPollWake {
 impl IngestorReadHold for KafkaTopicIngestor {
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError> {
         match self.service_held_group(until).await {
-            Err(error) => error.change_context(IngestorError::Read { connector: KAFKA }),
+            Err(error) => error.change_context(IngestorError::Read {
+                connector: ConnectorKind::Kafka.keyword(),
+            }),
             Ok(never) => match never {},
         }
     }

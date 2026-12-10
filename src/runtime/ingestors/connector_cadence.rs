@@ -20,12 +20,9 @@ use std::time::Duration;
 
 use error_stack::Report;
 use nervix_connector::{IngestorAckPolicy, IngestorError, ParsedRetryPolicy, RetryBackoffSettings};
-use nervix_models::{ConnectorOutcome, DataPlaneSettings};
+use nervix_models::DataPlaneSettings;
 
-use super::super::super::{
-    RuntimeReconnectBackoff,
-    reconnect_backoff::{connector_retry_delay, reconnect_policy},
-};
+use super::super::super::{RuntimeReconnectBackoff, reconnect_backoff::reconnect_policy};
 
 /// The one cadence an ingestor instance tries its transport again on.
 ///
@@ -63,19 +60,12 @@ impl IngestorRetryCadence {
 
     /// The wait the next failure takes, which this leaves as it is.
     pub(super) fn wait(&self) -> IngestorRetryWait {
-        IngestorRetryWait {
-            ordinary: self.backoff.next_delay(),
-            maximum: self.backoff.max_delay(),
-        }
+        IngestorRetryWait(self.backoff.next_delay())
     }
 
     /// The wait the failure at hand takes, after which the wait of the next one has grown.
     pub(super) fn take_wait(&mut self) -> IngestorRetryWait {
-        let maximum = self.backoff.max_delay();
-        IngestorRetryWait {
-            ordinary: self.backoff.take_next_delay(),
-            maximum,
-        }
+        IngestorRetryWait(self.backoff.take_next_delay())
     }
 
     /// Returns the wait to the policy's `BACKOFF`, because work succeeded.
@@ -84,27 +74,18 @@ impl IngestorRetryCadence {
     }
 }
 
-/// How long one wait of an [`IngestorRetryCadence`] lasts, which depends on what failed.
+/// How long one wait of an [`IngestorRetryCadence`] lasts, regardless of what failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct IngestorRetryWait {
-    ordinary: Duration,
-    maximum: Duration,
-}
+pub(super) struct IngestorRetryWait(Duration);
 
 impl IngestorRetryWait {
-    /// The wait after `error`: the policy's `MAX` after a misconfiguration, which only an operator
-    /// repairs, and the grown wait after every other failure.
-    pub(super) fn after(self, error: &Report<IngestorError>) -> Duration {
-        let outcome = error.current_context().outcome();
-        connector_retry_delay(
-            outcome == ConnectorOutcome::Misconfiguration,
-            self.ordinary,
-            self.maximum,
-        )
+    /// The same grown wait after any transport failure, including misconfiguration.
+    pub(super) fn after(self, _error: &Report<IngestorError>) -> Duration {
+        self.0
     }
 
     /// The wait after a batch the graph failed, which no failure of the transport explains.
     pub(super) fn after_failed_batch(self) -> Duration {
-        self.ordinary
+        self.0
     }
 }

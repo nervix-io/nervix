@@ -186,6 +186,10 @@ unit's lines as soon as its owner answers, in the order the answers arrive. Ctrl
 the lines already printed stay, the server stops asking the owners, and the CLI reports
 `cancelled: the command was not admitted, so it changed nothing`.
 
+`DESCRIBE PARAMETRIZER` shows repartition progress as each node reports. It prints the description
+first and the total keys pending and claimed once every node has answered. Ctrl-C cancels the read
+and leaves the progress already printed on screen.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 

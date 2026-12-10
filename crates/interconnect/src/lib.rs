@@ -107,7 +107,7 @@ pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionCounts, UnitPartitionHoldings,
+    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -1495,8 +1495,6 @@ pub enum TransportError {
     InvalidHandshake(String),
     #[error("peer returned HTTP status {status}: {message}")]
     RemoteRejected { status: u16, message: String },
-    #[error("the application ingress queue is full")]
-    IncomingQueueFull,
     #[error("relay transfer grant was refused: {0}")]
     RelayGrant(String),
     #[error("the receiver refused the relay grant: {0}")]
@@ -1619,7 +1617,6 @@ impl TransportError {
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
             | Self::RemoteRejected { .. }
-            | Self::IncomingQueueFull
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
             | Self::RelayBoundsRefused(_)

@@ -10,7 +10,7 @@
     nervix::context(outside, reason = "owns a testing-only count answer barrier")
 )]
 
-use nervix_models::{DomainNodeRef, Unit};
+use nervix_models::{ClusterNodeName, DomainName, DomainNodeRef, ParametrizerName, Unit};
 
 use super::{CommandPausePoint, FaultInjection};
 
@@ -37,5 +37,56 @@ impl FaultInjection {
     ) {
         self.pause_command_if_armed(CommandPausePoint::StateCountAnswer(entity, unit))
             .await;
+    }
+
+    /// Holds one owner's next holdings answer to a parametrizer inspection.
+    pub fn pause_parametrizer_holdings_answer(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        owner: &ClusterNodeName,
+    ) {
+        self.arm_command_pause(holdings_answer(domain, parametrizer, owner));
+    }
+
+    pub async fn wait_for_parametrizer_holdings_answer_pause(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        owner: &ClusterNodeName,
+    ) {
+        self.wait_for_command_pause(&holdings_answer(domain, parametrizer, owner))
+            .await;
+    }
+
+    pub fn release_parametrizer_holdings_answer_pause(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        owner: &ClusterNodeName,
+    ) {
+        self.release_command_pause(&holdings_answer(domain, parametrizer, owner));
+    }
+
+    pub(crate) async fn pause_parametrizer_holdings_answer_if_armed(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        owner: &ClusterNodeName,
+    ) {
+        self.pause_command_if_armed(holdings_answer(domain, parametrizer, owner))
+            .await;
+    }
+}
+
+fn holdings_answer(
+    domain: &DomainName,
+    parametrizer: &ParametrizerName,
+    owner: &ClusterNodeName,
+) -> CommandPausePoint {
+    CommandPausePoint::ParametrizerHoldingsAnswer {
+        domain: domain.clone(),
+        parametrizer: parametrizer.clone(),
+        owner: owner.clone(),
     }
 }

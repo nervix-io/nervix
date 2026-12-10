@@ -1669,6 +1669,7 @@ impl SessionServiceImpl {
                         | Statement::DescribeCorrelator(_)
                         | Statement::DescribeInferencer(_)
                         | Statement::DescribeRelay(_)
+                        | Statement::DescribeParametrizer(_)
                 )
             )
         });

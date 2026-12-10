@@ -42,6 +42,19 @@ impl ConfiguredDeadline {
         Self::read(entries, DeadlineKey::Timeout)
     }
 
+    /// The client's `timeout_ms`, or `default` where it leaves the key out: the deadline a
+    /// connector declares for a request or operation of a client that sets none.
+    pub fn timeout_or(
+        entries: &[nervix_models::ClientConfigEntry],
+        default: Duration,
+    ) -> ClientConfigResult<Self> {
+        let configured = Self::read(entries, DeadlineKey::Timeout)?;
+        Ok(configured.unwrap_or(Self {
+            key: DeadlineKey::Timeout,
+            bound: default,
+        }))
+    }
+
     /// The client's `connect_timeout_ms`, or [`DEFAULT_CONNECT_TIMEOUT`] where it leaves the key
     /// out: establishing a connection, name resolution, the address attempts, TLS and the
     /// protocol's own handshake included.
@@ -188,6 +201,27 @@ mod tests {
             .assured("a client without the key takes the default");
         assert_eq!(connect.key(), DeadlineKey::ConnectTimeout);
         assert_eq!(connect.bound(), DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    #[test]
+    fn a_declared_default_bounds_requests_only_where_the_client_leaves_timeout_ms_out() {
+        let declared = Duration::from_millis(500);
+        let omitted =
+            ConfiguredDeadline::timeout_or(&entries(&[("connect_timeout_ms", "250")]), declared)
+                .assured("a client without the key takes the declared default");
+        assert_eq!(omitted.key(), DeadlineKey::Timeout);
+        assert_eq!(omitted.bound(), declared);
+        let written =
+            ConfiguredDeadline::timeout_or(&entries(&[("timeout_ms", "60000")]), declared)
+                .assured("60000 ms is a valid deadline");
+        assert_eq!(written.key(), DeadlineKey::Timeout);
+        assert_eq!(written.bound(), Duration::from_secs(60));
+        let refused = ConfiguredDeadline::timeout_or(&entries(&[("timeout_ms", "0")]), declared)
+            .expect_err("a written value still keeps the deadline rule");
+        assert!(matches!(
+            refused.current_context(),
+            ClientConfigError::InvalidDeadline { key: "timeout_ms" }
+        ));
     }
 
     #[test]

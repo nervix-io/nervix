@@ -74,14 +74,8 @@ impl ActiveGraph {
         scheduled: &ScheduledDomain,
     ) -> Result<Self, Report<RegistryError>> {
         let schedule = &scheduled.schedule;
-        let models = schedule
-            .nodes
-            .values()
-            .map(|node| node.config.as_ref().clone())
-            .collect::<ModelIndex>();
-        let state = DomainState::build(&schedule.domain, &models)?;
-        state
-            .graph
+        let graph = Self::from_model_definitions(schedule)?;
+        graph
             .resolve_partition_topology(
                 &schedule.domain,
                 &schedule.partition_topology,
@@ -89,6 +83,43 @@ impl ActiveGraph {
                 None,
             )
             .map(std::borrow::Cow::into_owned)
+    }
+
+    /// Reuse the local graph when it represents the exact Models of the captured schedule.
+    /// Automatic placement must plan from those Models, including labels, even while the local
+    /// registry is still catching up. Leave topology resolution to the placement decision.
+    pub(crate) fn with_committed_models(
+        self,
+        schedule: &DomainSchedule,
+    ) -> Result<Self, Report<RegistryError>> {
+        if self.has_model_definitions(schedule) {
+            return Ok(self);
+        }
+        Self::from_model_definitions(schedule)
+    }
+
+    fn has_model_definitions(&self, schedule: &DomainSchedule) -> bool {
+        if self.indices.len() != schedule.nodes.len() {
+            return false;
+        }
+        for (node, committed) in &schedule.nodes {
+            let Some(index) = self.indices.get(node) else {
+                return false;
+            };
+            if self.graph[*index].config.as_ref() != committed.config.as_ref() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn from_model_definitions(schedule: &DomainSchedule) -> Result<Self, Report<RegistryError>> {
+        let models = schedule
+            .nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect::<ModelIndex>();
+        Ok(DomainState::build(&schedule.domain, &models)?.graph)
     }
 
     pub(in crate::registry) fn placement_plan(&self) -> PlacementPlan {
@@ -1315,6 +1346,46 @@ mod tests {
             unparametrized_ingestor, wasm_processor, window_processor, wire_schema,
         },
     };
+
+    #[test]
+    fn automatic_placement_keeps_the_committed_labels_of_a_recreated_relay() {
+        let domain = named("label_recovery");
+        let schema = schema("event");
+        let mut relay = explicitly_unparametrized_relay("events", "event");
+        *relay.labels_mut() = serde_json::from_value(serde_json::json!({
+            "generation": "first",
+            "owner": "Operations"
+        }))
+        .assured("the deleted relay's labels are valid");
+        let relay_id = relay.node_ref();
+        let models = [schema, relay].into_iter().collect();
+        let cached = DomainState::build(&domain, &models)
+            .assured("the cached graph is valid")
+            .graph;
+
+        let records = Default::default();
+        let mut committed = cached
+            .schedule_for_domain(&domain, &[], 0, None, &records)
+            .assured("the graph can be scheduled before nodes are available");
+        let recreated = committed
+            .schedule
+            .nodes
+            .get_mut(&relay_id)
+            .assured("the recreated relay has the same reference as the deleted one");
+        let labels = serde_json::from_value(serde_json::json!({ "generation": "second" }))
+            .assured("the recreated relay's labels are valid");
+        *recreated.config.labels_mut() = labels;
+
+        // The consensus snapshot has caught up, but the local graph still holds the deleted relay.
+        let graph = cached
+            .with_committed_models(&committed.schedule)
+            .assured("the committed Models form a valid graph");
+        let planned = graph
+            .schedule_for_domain(&domain, &[], 0, Some(&committed), &records)
+            .assured("automatic placement can plan from the committed graph");
+
+        assert_eq!(planned.schedule.nodes, committed.schedule.nodes);
+    }
 
     /// An external node's identity spells what names it and the side that reaches it as the
     /// vocabulary does: a configured client by its model kind, in lower case, and the applications a

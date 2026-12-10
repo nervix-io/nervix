@@ -3752,7 +3752,7 @@ No diagnostic check proves safety for an untracked path or an order the workload
 
 **Diagnostic images under external chaos.** The lane runs diagnostic nodes in a scenario binary or
 as local processes; the external chaos suite runs them as packaged containers under real process,
-pause and network faults. The `diagnostic` target of `Dockerfile.debian` builds the server of one
+pause and network faults. The `diagnostic` target of `Dockerfile.al2023` builds the server of one
 selection, `NERVIX_DIAGNOSTIC_SELECTION`, with the ordinary CLI and formatter and the
 `nervix-deadlock-report` tool, on the release image's CPU runtime. It declares the selection in its
 `io.nervix.diagnostic.selection` label, and every image, release or diagnostic, declares the revision

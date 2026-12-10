@@ -1025,9 +1025,14 @@ async fn runtime_report_chain_ingestor_resume() {
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_ready() {
+async fn a_paced_resume_refusal_grows_from_backoff_and_clears_when_ready() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
+    connector
+        .resume_results
+        .push_back(Err(Report::new(IngestorError::Misconfigured {
+            connector: "fake",
+        })));
     connector
         .resume_results
         .push_back(Err(Report::new(IngestorError::Misconfigured {
@@ -1042,7 +1047,7 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
         backoff: Duration::from_millis(5),
         max_backoff: Duration::from_secs(1),
     });
-    let expected_wait = Duration::from_secs(1);
+    let expected_wait = Duration::from_millis(5);
     let started_at = Instant::now();
     assert_eq!(
         prepare_paced_ingestor(
@@ -1068,6 +1073,33 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
         [IngestorResumeOutcome::Misconfigured]
     );
     assert_eq!(observations.lock().transient_clears, 0);
+    let second_started_at = Instant::now();
+    assert_eq!(
+        prepare_paced_ingestor(
+            &mut connector,
+            &mut host,
+            &connector_host,
+            &mut ready,
+            &mut failed_poll,
+            &mut shutdown,
+            &mut retry,
+        )
+        .await,
+        PacedIngestorAction::Restart
+    );
+    assert!(!ready);
+    assert_eq!(second_started_at.elapsed(), Duration::from_millis(10));
+    assert_eq!(
+        host.lifecycle.lock().transport_failures,
+        [
+            (ConnectorOutcome::Misconfiguration, expected_wait),
+            (
+                ConnectorOutcome::Misconfiguration,
+                Duration::from_millis(10)
+            ),
+        ]
+    );
+    assert_eq!(observations.lock().transient_clears, 0);
     assert_eq!(
         prepare_paced_ingestor(
             &mut connector,
@@ -1083,6 +1115,11 @@ async fn a_paced_resume_refusal_uses_the_full_retry_maximum_and_clears_when_read
     );
     assert!(ready);
     assert_eq!(observations.lock().transient_clears, 1);
+    assert_eq!(
+        retry.wait().after_failed_batch(),
+        Duration::from_millis(20),
+        "a successful connection alone does not reset the retry cadence"
+    );
 }
 
 /// An ingestor names the entity it reads, with what refused or interrupted its lookup. Any other
@@ -1187,7 +1224,7 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     assert_eq!(
         host.lifecycle.lock().transport_failures,
         [
-            (ConnectorOutcome::Misconfiguration, Duration::from_secs(1)),
+            (ConnectorOutcome::Misconfiguration, Duration::from_millis(5)),
             // The refusal counted as a failure, so the wait after the next one has grown.
             (ConnectorOutcome::Transient, Duration::from_millis(10)),
         ]
@@ -1215,7 +1252,10 @@ async fn a_paced_ingestor_waits_for_its_topic_before_it_can_poll() {
     assert!(!ready);
     assert_eq!(
         host.lifecycle.lock().transport_failures.last(),
-        Some(&(ConnectorOutcome::Misconfiguration, Duration::from_secs(1)))
+        Some(&(
+            ConnectorOutcome::Misconfiguration,
+            Duration::from_millis(20)
+        ))
     );
     assert!(
         observations
@@ -2397,7 +2437,7 @@ async fn every_acknowledgement_wait_is_recorded_once_before_its_positions_settle
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn a_misconfigured_acknowledgement_retries_at_the_maximum_without_losing_the_position() {
+async fn a_misconfigured_acknowledgement_retries_from_backoff_without_losing_the_position() {
     let observations = Arc::new(Mutex::new(IngestorLoopObservations::default()));
     let mut connector = empty_ingestor(observations.clone());
     connector.queued().push_back(FakeMessage::new(0, vec![7]));
@@ -2416,7 +2456,7 @@ async fn a_misconfigured_acknowledgement_retries_at_the_maximum_without_losing_t
     )
     .await;
 
-    assert_eq!(started_at.elapsed(), retry_policy().max_backoff);
+    assert_eq!(started_at.elapsed(), retry_policy().backoff);
     use IngestorSettlementOperation::{Acknowledge, Reject};
     use IngestorSettlementOutcome::{Misconfigured, Succeeded};
     assert_eq!(

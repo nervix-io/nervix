@@ -325,7 +325,13 @@ fn source_declaration(kind: IngestorEntityKind) -> IngestorDeclaration {
             reference: IngestorReferenceKind::Client(ConnectorKind::Http),
         },
         IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic) => IngestorDeclaration {
-            headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
+            headers: Some(
+                HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
+                    "Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A \
+                     null value reads as an empty string. Both keep the header in its original \
+                     position.",
+                ),
+            ),
             metadata: &[
                 ("topic", IngestorMetadataType::String),
                 ("partition", IngestorMetadataType::I32),
