@@ -208,8 +208,8 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
     DeclaredBuffer {
         holds: "Lapin's receive and send buffers, each 32 times the negotiated frame_max and \
-                allocated whole when the connection opens; frame_max is the URI's frame_max \
-                query or the broker's (RabbitMQ's default is 131,072 bytes)",
+                allocated whole when the connection opens; frame_max is the URI's frame_max query \
+                or the broker's (RabbitMQ's default is 131,072 bytes)",
         bound: BufferBound::Bounded {
             capacity: BufferCapacity::Setting("32 times frame_max each way"),
             overflow: BufferOverflow::Backpressure,

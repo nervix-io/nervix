@@ -137,9 +137,7 @@ impl WasmCallbackReporting<'_> {
     /// committed checkpoint.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the bounded guest checkpoint executor owns its generic effects"
-        )
+        nervix::dispatch(reason = "the bounded guest checkpoint executor owns its generic effects")
     )]
     pub(super) async fn complete_callback(
         self,

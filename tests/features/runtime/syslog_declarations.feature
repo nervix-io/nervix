@@ -254,17 +254,17 @@ Feature: Syslog listener and collector declarations
       """
 
     Examples:
-      | cluster_size | config                                                                       | expected                                                               | lost_in_flight           |
-      | 1            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |                          |
-      | 3            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port |                          |
-      | 1            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port | ON LOST IN FLIGHT RESEND |
-      | 3            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port | ON LOST IN FLIGHT RESEND |
-      | 1            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   | ON LOST IN FLIGHT RESEND |
-      | 3            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   | ON LOST IN FLIGHT RESEND |
-      | 1            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |                          |
-      | 3            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls   |                          |
-      | 1            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     | ON LOST IN FLIGHT RESEND |
-      | 3            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                     | ON LOST IN FLIGHT RESEND |
+      | cluster_size | config                                                                       | expected                                                                          | lost_in_flight           |
+      | 1            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port            |                          |
+      | 3            | 'protocol' = 'udp', 'addr' = 'syslog.example.test:5514'                      | invalid client config key 'addr': expected literal IP address and port            |                          |
+      | 1            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port            | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tcp', 'addr' = 'localhost:5514'                                | invalid client config key 'addr': expected literal IP address and port            | ON LOST IN FLIGHT RESEND |
+      | 1            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls              | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls              | ON LOST IN FLIGHT RESEND |
+      | 1            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls              |                          |
+      | 3            | 'protocol' = 'udp', 'addr' = '127.0.0.1:5514', 'connect_timeout_ms' = '1000' | client config key 'connect_timeout_ms' requires 'protocol' to be tls              |                          |
+      | 1            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                                | ON LOST IN FLIGHT RESEND |
+      | 3            | 'protocol' = 'tls', 'addr' = '127.0.0.1:6514'                                | missing required client config key 'tls_cert_file'                                | ON LOST IN FLIGHT RESEND |
       | 1            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514'                                | missing client config key 'max_connections', which 'protocol' tcp or tls requires | ON LOST IN FLIGHT RESEND |
       | 3            | 'protocol' = 'tcp', 'addr' = '127.0.0.1:5514'                                | missing client config key 'max_connections', which 'protocol' tcp or tls requires | ON LOST IN FLIGHT RESEND |
 

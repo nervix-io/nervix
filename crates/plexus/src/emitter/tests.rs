@@ -510,7 +510,8 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
     assert!(
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             POLICY BACKOFF 250ms MAX 30s BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON \
+             GENERAL ERROR LOG;"
         )
         .is_err()
     );
@@ -526,7 +527,8 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO ACK \
              RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             input.message} BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR \
+             LOG;"
         )
         .is_err()
     );
@@ -534,7 +536,8 @@ fn rejects_invalid_otel_emitter_clause_surfaces() {
         parse_create_emitter(
             "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
              POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB \
+             FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         )
         .is_err()
     );
@@ -816,14 +819,16 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'time' = input.time, 'body' = input.body } ATTRIBUTES { \
          'service.instance.id' = input.instance_id } RESOURCE { 'service.name' = 'checkout' } \
-         SCOPE 'nervix/logs' VERSION '1.0' ",
+         SCOPE 'nervix/logs' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL TRACES EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = \
-         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } ",
+         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } BATCH MAX \
+         MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL METRICS EMITTER emit FROM p99 TO otel_main METRIC 'request.duration' UNIT 'ms' \
          DESCRIPTION 'Request duration' HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 250ms \
          MAX 30s VALUES { 'time' = input.time, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } ",
+         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } BATCH MAX MESSAGES 100 \
+         MAX SIZE 1MiB ",
     ] {
         let source = format!("CREATE {connector} FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
         assert_canonical_emitter_roundtrip(&source, connector);
@@ -2864,9 +2869,9 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         assert_canonical_emitter_roundtrip(&batched, connector);
     }
 
+    // An OTEL emitter requires BATCH, so only ICEBERG is checked with and without it here;
+    // `otel_emitters_require_a_batch_clause` covers OTEL.
     let direct_emitters = [
-        "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
-         30s VALUES { 'time' = input.time, 'body' = input.body } ",
         "ICEBERG TABLE EMITTER emit FROM p99 TO store TABLE 'events' NAMESPACE 'Analytics.Events' \
          LOCATION 's3://bucket/events' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
          RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ",

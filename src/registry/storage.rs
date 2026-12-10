@@ -55,7 +55,8 @@ use crate::registry::{
 
 /// Why applying one alteration of a batch discards its outcome.
 /// See [`RegistryMutation::apply_alteration`].
-pub(in crate::registry) const ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS: &str = "an alteration the batch later repairs is applied against the final models, where a rejection \
+pub(in crate::registry) const ALTERATIONS_ARE_VALIDATED_ON_THE_FINAL_MODELS: &str =
+    "an alteration the batch later repairs is applied against the final models, where a rejection \
      can name the statement that caused it";
 
 #[derive(Debug, Clone, PartialEq, Eq)]

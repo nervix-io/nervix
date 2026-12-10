@@ -1595,10 +1595,9 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
             executor.charge_nothing(MemoryClass::Management),
             |_, _| "control",
         );
-        let append = lane.run(
-            executor.charge_nothing(MemoryClass::Commands),
-            |_, _| "write",
-        );
+        let append = lane.run(executor.charge_nothing(MemoryClass::Commands), |_, _| {
+            "write"
+        });
         let result = timeout(Duration::from_secs(10), async { (cpu.await, append.await) }).await;
         drop(releases);
         for job in jobs {
@@ -1668,10 +1667,9 @@ fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
         let result = timeout(Duration::from_secs(10), async {
             let connector = node.connector_blocking_permit().await;
             connector
-                .run(
-                    node.charge_nothing(MemoryClass::Commands),
-                    |_, _| "connector",
-                )
+                .run(node.charge_nothing(MemoryClass::Commands), |_, _| {
+                    "connector"
+                })
                 .await
                 .expect("the connector uses the node's own pool");
             node.run_blocking(node.charge_nothing(MemoryClass::Commands), |_, _| "files")

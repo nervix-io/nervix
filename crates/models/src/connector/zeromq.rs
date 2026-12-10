@@ -112,8 +112,8 @@ const ZEROMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const ZEROMQ_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "bytes queued for a peer: about one message and the codec's 128 KiB write mark, \
-                    since each send waits for its flush; no option bounds it",
+            holds: "bytes queued for a peer: about one message and the codec's 128 KiB write \
+                    mark, since each send waits for its flush; no option bounds it",
             bound: BufferBound::Unbounded,
         },
         DeclaredBuffer {

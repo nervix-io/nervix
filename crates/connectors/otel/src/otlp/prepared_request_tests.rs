@@ -739,8 +739,7 @@ async fn an_oversized_grpc_export_response_does_not_leave_the_request_for_retry(
         }),
     };
     let (endpoint, received) = grpc_receiver(vec![Ok(response)]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let batch = mapped_logs(&[
         Some("accepted with an oversized reply"),
         Some("next export"),
@@ -780,8 +779,7 @@ async fn a_collector_out_of_range_answer_keeps_its_code_and_can_be_retried() {
         "the collector asked the sender to retry",
     ))])
     .await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let batch = mapped_logs(&[Some("send again when the collector answers OUT_OF_RANGE")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -919,8 +917,8 @@ async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_t
 async fn a_413_for_a_request_of_several_records_misconfigures_the_emitter_by_its_batch_bound() {
     for (batch, reason) in [(
         batch_limits(2, 1024 * 1024),
-        "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: \
-             the receiver takes less than BATCH MAX SIZE 1048576B in one request",
+        "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: the \
+         receiver takes less than BATCH MAX SIZE 1048576B in one request",
     )] {
         let (endpoint, received) = http_receiver(vec![(413, Vec::new())]).await;
         let mut connector = logs_emitter(&endpoint, "http/protobuf", None, batch).await;

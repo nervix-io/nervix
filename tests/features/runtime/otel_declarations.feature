@@ -25,15 +25,15 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | statement                                    | flush                                | key             | value              | constraint                              |
+      | nodes | statement                                    | flush                                                                     | key             | value              | constraint                              |
       | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
       | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | severity_number | (25 AS I32)        | 0..=24                                  |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                                           | severity_number | (-1 AS I32)        | 0..=24                                  |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                                           | severity_number | (-1 AS I32)        | 0..=24                                  |
       | 1     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
       | 3     | CREATE OTEL LOGS EMITTER invalid FROM events | BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG | trace_id        | '0123456789abcdef' | 32 hexadecimal characters; not all zero |
-      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
-      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                      | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | 1     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                                           | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
+      | 3     | ALTER OTEL LOGS EMITTER outgoing SET         |                                                                           | span_id         | '0000000000000000' | 16 hexadecimal characters; not all zero |
 
   Scenario Outline: An OTEL <signal> emitter without BATCH is refused at CREATE on <nodes> nodes
     Given a <nodes> node nervix cluster is started
@@ -63,13 +63,13 @@ Feature: OTEL declarations
       """
 
     Examples:
-      | nodes | signal  | metric                            | values                                           |
-      | 1     | LOGS    |                                   | 'time' = input.event_ts, 'body' = input.body     |
-      | 3     | LOGS    |                                   | 'time' = input.event_ts, 'body' = input.body     |
-      | 1     | TRACES  |                                   | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 3     | TRACES  |                                   | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
-      | 1     | METRICS | METRIC 'requests' UNIT '1' GAUGE  | 'time' = input.event_ts, 'value' = input.value   |
-      | 3     | METRICS | METRIC 'requests' UNIT '1' GAUGE  | 'time' = input.event_ts, 'value' = input.value   |
+      | nodes | signal  | metric                           | values                                                                                                                           |
+      | 1     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
+      | 3     | LOGS    |                                  | 'time' = input.event_ts, 'body' = input.body                                                                                     |
+      | 1     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
+      | 3     | TRACES  |                                  | 'trace_id' = input.body, 'span_id' = input.body, 'name' = input.body, 'start_time' = input.event_ts, 'end_time' = input.event_ts |
+      | 1     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
+      | 3     | METRICS | METRIC 'requests' UNIT '1' GAUGE | 'time' = input.event_ts, 'value' = input.value                                                                                   |
 
   Scenario Outline: OTEL requires the declared severity type at CREATE on <nodes> nodes
     Given a <nodes> node nervix cluster is started

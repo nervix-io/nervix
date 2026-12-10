@@ -259,8 +259,8 @@ const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
     // candidate above it is halved, and a record that alone exceeds it is rejected.
     buffers: &[
         DeclaredBuffer {
-            holds: "one Export request while it is sent: its converted records and their \
-                    protobuf encoding, at most BATCH MAX SIZE encoded bytes",
+            holds: "one Export request while it is sent: its converted records and their protobuf \
+                    encoding, at most BATCH MAX SIZE encoded bytes",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
                 overflow: BufferOverflow::Backpressure,

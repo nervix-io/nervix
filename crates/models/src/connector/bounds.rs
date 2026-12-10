@@ -106,8 +106,8 @@ impl DeclaredBounds {
 /// connection. Over HTTP/1.1 the socket's own buffers hold the sender back.
 pub(crate) const HTTP2_RESPONSE_WINDOW: DeclaredBuffer = DeclaredBuffer {
     holds: "response data HTTP/2 flow control admits before the client reads it: \
-            http2_stream_window_bytes of each response, within http2_connection_window_bytes \
-            of its connection",
+            http2_stream_window_bytes of each response, within http2_connection_window_bytes of \
+            its connection",
     bound: BufferBound::Bounded {
         capacity: BufferCapacity::Setting("http2_stream_window_bytes"),
         overflow: BufferOverflow::Backpressure,

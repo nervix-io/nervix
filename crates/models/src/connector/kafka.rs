@@ -410,16 +410,16 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under ACK: queue.buffering.max.kbytes \
-                    (default 1048576 KiB) and queue.buffering.max.messages (default 100000)",
+            holds: "records the producer queues under ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes \
-                    (default 1048576 KiB) and queue.buffering.max.messages (default 100000)",
+            holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::FailPublish,
