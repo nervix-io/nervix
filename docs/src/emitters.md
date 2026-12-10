@@ -1955,9 +1955,9 @@ let the client write idempotently at all. Only a client whose `CONFIG` sets
 record any more, so the emitter destroys it and opens another one at its next attempt. It recovers
 by itself once the broker does, without `STOP` and `START`. Until an attempt succeeds,
 `DESCRIBE EMITTER` shows librdkafka's reason, as the transient error or, while the broker refuses
-the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`, where every attempt waits the retry
-policy's `MAX`. A record the emitter gives up meanwhile names the broker's code, such as
-`OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
+the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`. The emitter follows the
+[shared retry rule for setup failures](#failed-writes). A record the emitter gives up meanwhile
+names the broker's code, such as `OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
 
 The broker gives the new producer an id of its own, so it takes the new producer's records whatever
 it holds against the ended one, and it cannot tell that one of them is a record the ended producer
@@ -4123,8 +4123,8 @@ insert names only the mapped columns, so every other column of the row takes its
 When it opens, the emitter checks that the table and every mapped column exist and reads each
 mapped column's declared type. A missing table or column appears in `DESCRIBE EMITTER` as
 misconfigured with its name, for example `misconfigured: column 'events.action' does not exist`.
-Create the table and columns in Postgres. The emitter checks again at its `RETRY POLICY` maximum
-delay until they exist.
+Create the table and columns in Postgres. The emitter checks again on its
+[configured retry schedule for setup failures](#failed-writes) until they exist.
 
 The emitter keeps the types it read. Each insert checks those types within its own statement and
 writes its rows only if they still match. If the check finds a type has changed, the statement

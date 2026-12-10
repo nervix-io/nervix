@@ -2429,10 +2429,10 @@ The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` a
 For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
 shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
 expired, it shows
-`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance waits the longest delay in its
-retry cadence before each new attempt, starting with the first failure. A failure such as a lost
-connection, an expired deadline or an unclassified reply is transient and uses the ordinary
-schedule. See [retry cadence](#retry-cadence).
+`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance uses its
+[configured retry cadence](#retry-cadence), starting at the initial delay and growing to its
+maximum. A lost connection, an expired deadline or an unclassified reply is a transient failure
+and uses the same cadence.
 
 #### Suspension and reconnects
 
