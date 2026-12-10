@@ -73,7 +73,7 @@ fn bolero_the_plan_a_kafka_connector_opens_with_reads_back_as_its_declaration() 
                 labels: Default::default(),
                 name: declared.client.clone(),
                 mount: None,
-                config: case.config.clone(),
+                config: case.config.clone().into(),
             });
             let expected = case.declares(
                 declared.topic.clone(),

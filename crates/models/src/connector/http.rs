@@ -76,7 +76,10 @@ pub const HTTP_CLIENT_SECRET_KEY_PREFIX: &str = "secret.";
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    use crate::{
+        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
+    };
     ClientConfigSchema::new(
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
@@ -85,7 +88,12 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::HTTP2_STREAM_WINDOW,
             // A poll whose codec reads its answer value by value waits at most this long for each
             // next bytes of the answer, and requires it.
-            K::IDLE_TIMEOUT.read_by_ingestors(),
+            K::IDLE_TIMEOUT.in_block(
+                ClientConfigBlock::Ingestor,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
+                    IngestorEntityKind::Http(HttpIngestorEntity::Request),
+                )]),
+            ),
             K::optional("proxy", V::Url(&["http", "https"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
@@ -261,7 +269,9 @@ impl HttpRequestIngestor {
         }
         // A client configuration holds a few keys, each of them written in its statement.
         let idle = DeadlineKey::IdleTimeout.key();
-        if client.config.iter().any(|entry| entry.key == idle) {
+        if let Some(entries) = client.config.ingestor.as_deref()
+            && entries.iter().any(|entry| entry.key == idle)
+        {
             return Ok(());
         }
         Err(Report::new(HttpRequestAnswerError::IdleTimeoutRequired {
@@ -327,7 +337,12 @@ impl HttpRequestHeader {
                 if !CLIENT_CONFIG.is_secret(key) {
                     return None;
                 }
-                let value = &client?.config.iter().find(|entry| entry.key == *key)?.value;
+                let value = &client?
+                    .config
+                    .global
+                    .iter()
+                    .find(|entry| entry.key == *key)?
+                    .value;
                 (!value.contains("{{")).then_some(value.as_str())
             }
         }
@@ -351,7 +366,7 @@ impl HttpRequestHeader {
             HttpRequestHeaderValue::ClientSecret(key) => key,
         };
         // A client configuration holds a few keys, each of them written in its statement.
-        let Some(entry) = client.config.iter().find(|entry| entry.key == *key) else {
+        let Some(entry) = client.config.global.iter().find(|entry| entry.key == *key) else {
             return Err(Report::new(HttpRequestHeadersError::UndeclaredSecret {
                 name: self.name.clone(),
                 key: key.clone(),
@@ -1053,7 +1068,7 @@ mod tests {
             max_requests: None,
             name: ClientName::parse("source").assured("a valid client name"),
             mount: None,
-            config,
+            config: config.into(),
         }
     }
 
@@ -1396,8 +1411,13 @@ mod tests {
             "{refused}"
         );
 
+        let mut bounded = client(&[]);
+        bounded.config.ingestor = Some(vec![ClientConfigEntry {
+            key: "idle_timeout_ms".to_string(),
+            value: "1000".to_string(),
+        }]);
         polling(Vec::new())
-            .validate_answer_reading(&client(&[("idle_timeout_ms", "1000")]), &streaming)
+            .validate_answer_reading(&bounded, &streaming)
             .assured("the client bounds each silence");
         for whole in [
             jaq_codec(crate::CodecJaqFormat::Yaml, true),

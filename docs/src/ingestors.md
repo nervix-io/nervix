@@ -1836,11 +1836,15 @@ refuses each of these Nervix-owned keys, even when its value agrees with the val
 Other property names and values pass through after validation. The declared key types are checked
 first; librdkafka then checks native property names and values offline before commitment, without
 opening a consumer, producer or broker connection. An unknown property or invalid value refuses
-`CREATE KAFKA CLIENT` and names its key. For example, `'fetch.wait.max.ms' = '100'` is accepted,
-while `'message.max.bytes' = 'big'` is refused. The generated
-[Kafka client reference](connector-capabilities.md#kafka-client) lists the declared types, reserved
+`CREATE KAFKA CLIENT` and names its key. A Kafka ingestor accepts `'fetch.wait.max.ms' = '100'`
+in its client's `INGESTOR` block. The client refuses `'message.max.bytes' = 'big'` in `CONFIG`.
+The [Kafka client reference](connector-capabilities.md#kafka-client) lists the declared types, reserved
 keys, accepted driver names and defaults. A successful offline check does not establish that a
 broker is reachable, credentials work or the named topic exists.
+
+Put Kafka's consumer settings in `INGESTOR` and producer settings in `EMITTER`. Keep
+`receive.message.max.bytes` in shared `CONFIG` because it limits replies to both. A native
+property in a use-specific block goes to that use's driver.
 
 The bounds of what librdkafka holds in memory are declared keys an operator sets. A consumer
 prefetches at most `queued.max.messages.kbytes` (default `65536`, in units of 1,000 bytes) across
@@ -2900,7 +2904,8 @@ when full, which also stops its keep-alive until the ingestor reads again. See
 [MQTT ingestor connections](connector-contract.md#mqtt-ingestor-connections).
 
 Every MQTT connection advertises the full protocol framing limit of 268,435,460 bytes in its
-`CONNECT`. Nervix separately admits complete publishes of at most the client's `max_packet_size`
+`CONNECT`. Nervix separately admits complete publishes of at most the `max_packet_size` in
+the client's `INGESTOR` block, measured in
 bytes, 10,240 when omitted, including their topic, properties and framing, so the payload must
 leave room for that overhead. It drops larger publishes locally, acknowledges them when their QoS
 requires it, then counts them in `nervix_ingestor_oversized_payloads_total`, visible in

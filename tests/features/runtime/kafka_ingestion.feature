@@ -208,11 +208,8 @@ Feature: Kafka ingestion
       CREATE RELAY bounded_events SCHEMA bounded_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_bounded
         CONFIG {
-          'bootstrap.servers' = '{{kafka_addr}}',
-          'queued.max.messages.kbytes' = '1',
-          'queued.min.messages' = '1',
-          'max.partition.fetch.bytes' = '1024'
-        };
+          'bootstrap.servers' = '{{kafka_addr}}'
+        } INGESTOR { 'queued.max.messages.kbytes' = '1', 'queued.min.messages' = '1', 'max.partition.fetch.bytes' = '1024' };
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
@@ -773,10 +770,8 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA retired_event_wire TO SCHEMA retired_event;
       CREATE RELAY retired_events SCHEMA retired_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '1000'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '1000' };
       CREATE KAFKA TOPIC INGESTOR retiring_ingestor
         FROM retiring_kafka TOPIC 'retired_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'retired_group_{{test_id}}' START AT EARLIEST INSTANCES 8

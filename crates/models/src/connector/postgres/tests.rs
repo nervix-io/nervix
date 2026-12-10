@@ -194,7 +194,9 @@ fn the_client_schema_declares_the_pool_keys_with_their_defaults() {
             value,
             owner: ClientConfigOwner::Nervix,
             confidential: false,
-            readers: ClientConfigReaders::Every,
+            block: crate::ClientConfigBlock::Global,
+            readers: ClientConfigReaders::All,
+            choice: None,
         };
         assert_eq!(schema.key(name), Some(&declared));
     }

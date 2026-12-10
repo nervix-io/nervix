@@ -14,7 +14,7 @@ use std::task::Poll;
 
 use meticulous::ResultExt as _;
 use nervix_execution::Executor;
-use nervix_models::ClientName;
+use nervix_models::{ClientConfig, ClientName};
 #[cfg(not(feature = "shuttle"))]
 use nervix_primitives::{
     sync::{blocking::mpsc, oneshot},
@@ -28,7 +28,7 @@ struct InspectionFixture {
     service: TestService,
     domain: DomainName,
     name: ClientName,
-    config: [ClientConfigEntry; 2],
+    config: ClientConfig,
 }
 
 impl InspectionFixture {
@@ -38,7 +38,7 @@ impl InspectionFixture {
             domain: DomainName::parse("inspection")
                 .assured("inspection is a nonempty ASCII domain-name literal"),
             name: ClientName::parse("api").assured("api is a nonempty ASCII client-name literal"),
-            config: [
+            config: vec![
                 ClientConfigEntry {
                     key: "endpoint".into(),
                     value: "http://127.0.0.1:19080".into(),
@@ -47,7 +47,8 @@ impl InspectionFixture {
                     key: "timeout_ms".into(),
                     value: "5000".into(),
                 },
-            ],
+            ]
+            .into(),
         }
     }
 
@@ -62,6 +63,7 @@ impl InspectionFixture {
                     mount: None,
                     config: &self.config,
                 },
+                None,
             )
             .await
     }

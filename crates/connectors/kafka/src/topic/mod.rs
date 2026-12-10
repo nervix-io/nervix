@@ -77,8 +77,8 @@ use nervix_connector::{
 };
 use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
-    ClientConfigEntry, ClientConfigPresence, ConnectorKind, ConnectorOutcome, ExternalErrorCode,
-    KAFKA_PRODUCER_DEFAULTED_KEYS, KafkaTopicName, Timestamp,
+    ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigPresence, ConnectorKind,
+    ConnectorOutcome, ExternalErrorCode, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::{StdArc, oneshot},
@@ -129,29 +129,27 @@ const LONGEST_MESSAGE_TIMEOUT_MILLIS: u32 = i32::MAX.unsigned_abs();
 )]
 const NANOS_PER_MILLI: u32 = 1_000_000;
 
-/// Writes each of `keys` the client leaves out with the default the Kafka client declaration
-/// gives it, so that the bounds of what a consumer prefetches and a producer queues are set
-/// explicitly rather than left to the driver build. Only the side that reads a key is given its
-/// default: librdkafka warns about a property of the other side.
-fn set_defaulted_bounds(config: &mut ClientConfig, entries: &[ClientConfigEntry], keys: &[&str]) {
+/// Applies the shared and use-specific entries the host prepared, followed by the missing driver
+/// defaults from the same declaration. The defaults record librdkafka's current byte bounds.
+fn driver_config(entries: &[ClientConfigEntry], block: ClientConfigBlock) -> ClientConfig {
+    let mut config = ClientConfig::new();
+    for entry in entries {
+        config.set(&entry.key, &entry.value);
+    }
     let schema = ConnectorKind::Kafka
         .client()
         .assured("the Kafka connector declares a configured client")
         .config;
-    for key in keys {
-        if entries.iter().any(|entry| entry.key == *key) {
-            continue;
+    for key in schema.keys() {
+        if key.owner == ClientConfigOwner::Driver
+            && (key.block == ClientConfigBlock::Global || key.block == block)
+            && let ClientConfigPresence::Defaulted(default) = key.presence
+            && config.get(key.name).is_none()
+        {
+            config.set(key.name, default);
         }
-        let declared = schema
-            .key(key)
-            .assured("every defaulted Kafka bound is a declared client key");
-        let default = match declared.presence {
-            ClientConfigPresence::Defaulted(default) => Some(default),
-            _ => None,
-        }
-        .verified("a defaulted Kafka bound declares its default");
-        config.set(*key, default);
     }
+    config
 }
 
 /// The native queue byte limit, expressed by librdkafka in kibibytes.
@@ -807,11 +805,7 @@ impl KafkaTopicEmitter {
         entries: &[ClientConfigEntry],
         mode: BrokerPublishingMode,
     ) -> EmitterStartResult<ClientConfig> {
-        let mut config = ClientConfig::new();
-        for entry in entries {
-            config.set(&entry.key, &entry.value);
-        }
-        set_defaulted_bounds(&mut config, entries, KAFKA_PRODUCER_DEFAULTED_KEYS);
+        let mut config = driver_config(entries, ClientConfigBlock::Emitter);
         config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);

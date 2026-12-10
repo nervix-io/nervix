@@ -347,10 +347,7 @@ Feature: Declared connector client configuration
       """
     When these Plexus commands are executed on the leader node
       """
-      CREATE KAFKA CLIENT checked CONFIG {
-        'bootstrap.servers' = '127.0.0.1:9092',
-        '<key>' = '<value>'
-      };
+      CREATE KAFKA CLIENT checked CONFIG <config>;
       SHOW CREATE CLIENT checked;
       """
     Then the last command output contains
@@ -359,11 +356,11 @@ Feature: Declared connector client configuration
       """
 
     Examples:
-      | cluster_size | key                    | value | shown    |
-      | 1            | fetch.wait.max.ms      | 100   | 100      |
-      | 3            | fetch.wait.max.ms      | 100   | 100      |
-      | 1            | statistics.interval.ms | 100   | ******** |
-      | 3            | statistics.interval.ms | 100   | ******** |
+      | cluster_size | config                                                                              | key                    | shown    |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:9092' } INGESTOR { 'fetch.wait.max.ms' = '100' } | fetch.wait.max.ms      | 100      |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:9092' } INGESTOR { 'fetch.wait.max.ms' = '100' } | fetch.wait.max.ms      | 100      |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:9092', 'statistics.interval.ms' = '100' }        | statistics.interval.ms | ******** |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:9092', 'statistics.interval.ms' = '100' }        | statistics.interval.ms | ******** |
 
   Scenario Outline: A NATS client accepts its declared core write timeout
     Given a <cluster_size> node nervix cluster is started
@@ -397,18 +394,15 @@ Feature: Declared connector client configuration
       """
     When these Plexus commands fail with "invalid client config key '<key>'"
       """
-      CREATE KAFKA CLIENT checked CONFIG {
-        'bootstrap.servers' = '127.0.0.1:9092',
-        '<key>' = 'big'
-      };
+      CREATE KAFKA CLIENT checked CONFIG <config>;
       """
 
     Examples:
-      | cluster_size | key               |
-      | 1            | fetch.wait.max.ms |
-      | 3            | fetch.wait.max.ms |
-      | 1            | message.max.bytes |
-      | 3            | message.max.bytes |
+      | cluster_size | config                                                                              | key               |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:9092' } INGESTOR { 'fetch.wait.max.ms' = 'big' } | fetch.wait.max.ms |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:9092' } INGESTOR { 'fetch.wait.max.ms' = 'big' } | fetch.wait.max.ms |
+      | 1            | { 'bootstrap.servers' = '127.0.0.1:9092', 'message.max.bytes' = 'big' }             | message.max.bytes |
+      | 3            | { 'bootstrap.servers' = '127.0.0.1:9092', 'message.max.bytes' = 'big' }             | message.max.bytes |
 
   Scenario Outline: A Kafka client refuses native properties without exposing driver values
     Given a <cluster_size> node nervix cluster is started
