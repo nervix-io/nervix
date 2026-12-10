@@ -389,8 +389,75 @@ impl WireValues<'_> {
                 lines: lines.clone(),
             });
         }
-        records.push(DescribeRecord::Metrics { lines });
+        records.push(DescribeRecord::Metrics {
+            lines: lines.clone(),
+        });
+        records.extend(self.parametrizer_records(lines));
         records
+    }
+
+    fn parametrizer_records(&mut self, lines: Vec<String>) -> [crate::DescribeRecord; 5] {
+        use nervix_models::{
+            ModelKind, ModelName, NodeRef, NodeUnitRef, PartitionTransitionTotals,
+            StateInspectionRejection, Unit, UnitPartitionCounts,
+        };
+
+        use crate::{DescribeRecord, ParametrizerUnitReport};
+
+        let mut unit = |kind| {
+            NodeUnitRef::new(
+                NodeRef::new(kind, self.arbitrary.name::<ModelName>()),
+                Unit::partition(u32::from(self.arbitrary.entropy().byte())),
+            )
+        };
+        let counted = unit(ModelKind::Deduplicator);
+        let unpublished = unit(ModelKind::Relay);
+        let unowned = unit(ModelKind::WindowProcessor);
+        let counts = UnitPartitionCounts {
+            held: self.arbitrary.entropy().any_u64(),
+            claiming: self.arbitrary.entropy().any_u64(),
+            waiting: self.arbitrary.entropy().any_u64(),
+            claimed: self.arbitrary.entropy().any_u64(),
+        };
+        let totals = PartitionTransitionTotals {
+            pending: self.arbitrary.entropy().any_u64(),
+            claimed: self.arbitrary.entropy().any_u64(),
+        };
+        [
+            DescribeRecord::Details {
+                lines: lines.clone(),
+            },
+            DescribeRecord::ParametrizerOwner {
+                owner: Some(self.arbitrary.name()),
+                units: vec![
+                    ParametrizerUnitReport {
+                        unit: counted,
+                        result: Ok(counts),
+                    },
+                    ParametrizerUnitReport {
+                        unit: unpublished,
+                        result: Err(StateInspectionRejection::NotReady),
+                    },
+                ],
+                lines: [self.arbitrary.string(), self.arbitrary.string()].to_vec(),
+            },
+            DescribeRecord::ParametrizerOwner {
+                owner: None,
+                units: vec![ParametrizerUnitReport {
+                    unit: unowned,
+                    result: Err(StateInspectionRejection::OwnerUnavailable),
+                }],
+                lines: vec![self.arbitrary.string()],
+            },
+            DescribeRecord::ParametrizerTotals {
+                result: Ok(totals),
+                lines: [self.arbitrary.string(), self.arbitrary.string()],
+            },
+            DescribeRecord::ParametrizerTotals {
+                result: Err(StateInspectionRejection::NotReady),
+                lines: [self.arbitrary.string(), self.arbitrary.string()],
+            },
+        ]
     }
 }
 

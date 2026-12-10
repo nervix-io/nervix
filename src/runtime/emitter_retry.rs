@@ -533,21 +533,16 @@ pub(super) struct EmitterRetryWait {
     pub(super) hint: Option<BackoffHint>,
 }
 
-/// A misconfiguration waits the maximum from the first failed attempt. A transient failure uses
-/// the declared backoff's next step, extended to
-/// the connector's resume wait and to the honoured back-off hint, the hint only up to the retry
-/// policy's `MAX`. The declared step itself never exceeds `MAX`, so a hint can lengthen a wait to
-/// `MAX` and no further.
+/// Every failure starts with the declared backoff's first step and grows toward its maximum. A
+/// transient failure's wait is extended to the connector's resume wait and to the honoured
+/// back-off hint. The hint is capped at the retry policy's `MAX`, as is the declared step, so a
+/// hint can lengthen the wait to `MAX` and no further.
 pub(super) fn emitter_retry_wait(
     backoff: &mut RuntimeReconnectBackoff,
     error: &Report<EmitterRuntimeError>,
 ) -> EmitterRetryWait {
     let misconfigured = error.current_context().is_misconfiguration();
-    let declared = reconnect_backoff::connector_retry_delay(
-        misconfigured,
-        backoff.take_next_delay(),
-        backoff.max_delay(),
-    );
+    let declared = backoff.take_next_delay();
     if misconfigured {
         return EmitterRetryWait {
             wait: declared,
@@ -1044,18 +1039,23 @@ mod tests {
     }
 
     #[test]
-    fn a_misconfigured_destination_waits_the_maximum_from_the_first_failure() {
+    fn a_misconfigured_destination_starts_at_backoff_and_grows_to_maximum() {
         let mut backoff = backoff_with_max(Duration::from_millis(10), Duration::from_millis(100));
         let error = hinted(
             Report::new(EmitterWriteError::Misconfigured { connector: "test" }),
             Duration::from_millis(60),
         );
         assert!(error.current_context().is_misconfiguration());
-        let wait = emitter_retry_wait(&mut backoff, &error);
-        assert_eq!(wait.wait, Duration::from_millis(100));
-        assert_eq!(wait.hint, None);
-        let next = emitter_retry_wait(&mut backoff, &error);
-        assert_eq!(next, wait);
+        for expected in [10, 20, 40, 80, 100, 100] {
+            let wait = emitter_retry_wait(&mut backoff, &error);
+            assert_eq!(wait.wait, Duration::from_millis(expected));
+            assert_eq!(wait.hint, None);
+        }
+        backoff.reset();
+        assert_eq!(
+            emitter_retry_wait(&mut backoff, &error).wait,
+            Duration::from_millis(10)
+        );
     }
 
     #[test]

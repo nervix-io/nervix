@@ -1218,7 +1218,11 @@ A delivery proceeds as follows:
    a sender that is slow to send the body keeps its grant. The sender transmits the exact Arrow IPC
    body over the relay pool and names the grant and both process epochs.
 6. The receiver reads exactly the granted length under the reservation, records body receipt, and
-   places the work in its bounded application queue. The HTTP/2 body response confirms receipt by
+   places the work in its bounded application queue. A body that finds that queue full waits for a
+   place in it, as a one-way control frame does, and its stream holds the sender back meanwhile; the
+   application drains the queue without waiting on the transport. The sender's cancellation or
+   reset ends the wait, and the body is then not admitted. Only a queue the application has closed,
+   or a node that stops admitting, refuses the body. The HTTP/2 body response confirms receipt by
    the receiving process only.
 7. The application lane validates the body's Arrow IPC stream, which must hold a schema message
    of the field types Nervix carries, one uncompressed record batch that declares the field nodes

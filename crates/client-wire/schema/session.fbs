@@ -1823,7 +1823,34 @@ table DescribeStarted { entity: DomainNodeInspectionEntity (required); statement
 table DescribeUnitRecord { unit: PlacementUnit (required); owner: string; result: DescribeUnitResult (required); lines: [string] (required); }
 /// The metrics lines the entity's owners reported.
 table DescribeMetricsRecord { lines: [string] (required); }
-union DescribeRecordBody { DescribeStarted, DescribeUnitRecord, DescribeMetricsRecord }
+/// Further description lines when the whole description needs more than one record.
+table DescribeDetailsRecord { lines: [string] (required); }
+/// The facts reported by one unit during a change to the parametrizer's partition count.
+table ParametrizerUnitCounts { held: ulong; claiming: ulong; waiting: ulong; claimed: ulong; }
+union ParametrizerUnitResult { ParametrizerUnitCounts, StateInspectionRefused }
+table DescribeParametrizerUnit { node: NodeRef (required); unit: PlacementUnit (required); result: ParametrizerUnitResult (required); }
+/// A node's answer, or one consecutive piece of it. An absent owner reports unassigned units.
+table DescribeParametrizerOwner {
+  owner: string;
+  units: [DescribeParametrizerUnit] (required);
+  lines: [string] (required);
+}
+table ParametrizerKeyTotals { pending: ulong; claimed: ulong; }
+union ParametrizerTotalsResult { ParametrizerKeyTotals, StateInspectionRefused }
+/// The totals, or their refusal, once every unit has reported.
+table DescribeParametrizerTotals {
+  result: ParametrizerTotalsResult (required);
+  pending_line: string (required);
+  claimed_line: string (required);
+}
+union DescribeRecordBody {
+  DescribeStarted,
+  DescribeUnitRecord,
+  DescribeMetricsRecord,
+  DescribeDetailsRecord,
+  DescribeParametrizerOwner,
+  DescribeParametrizerTotals
+}
 /// One independently readable part of an outstanding DESCRIBE, in the order its parts became
 /// ready. Its terminal CommandOutcome follows the last record and carries the complete
 /// description, units in unit order.

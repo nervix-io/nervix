@@ -158,7 +158,10 @@ Feature: A DESCRIBE summary streams each unit's state as its owner answers, with
       partition 0: rows: 0
       """
     When physical time passes for "3s"
-    Then the background DESCRIBE has streamed no line starting with "partition 1:"
+    # The description already shows placement. The held owner controls the state counts.
+    Then the background DESCRIBE has streamed no line starting with "partition 1: branches:"
+    And the background DESCRIBE has streamed no line starting with "partition 1: rows:"
+    And the background DESCRIBE has streamed no line starting with "partition 1: state bytes:"
     When the count answer hold of partition 1 of RELAY "events" is released
     Then within "30s" the background DESCRIBE completes with every unit in order
       """

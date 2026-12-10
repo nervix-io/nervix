@@ -223,7 +223,7 @@ class ImageTests(unittest.TestCase):
     """The image builds the console with the same pinned CLI, offline."""
 
     def test_every_image_console_build_runs_trunk_offline_with_the_pinned_cli(self) -> None:
-        dockerfile = (ROOT / "Dockerfile.debian").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "Dockerfile.al2023").read_text(encoding="utf-8")
         self.assertIn("COPY scripts/wasm_bindgen.py ./scripts/wasm_bindgen.py", dockerfile)
         builds = [line for line in dockerfile.splitlines() if "trunk build" in line]
         self.assertTrue(builds)

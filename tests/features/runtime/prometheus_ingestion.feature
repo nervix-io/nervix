@@ -505,7 +505,7 @@ Feature: Prometheus ingestion
       server back-off: -
       """
     And HTTP receiver "api" eventually receives at least 2 requests
-    And HTTP receiver "api" request 2 arrived at least "4s" after request 1
+    And HTTP receiver "api" request 2 arrived at least "<first_retry_min>" after request 1
     When HTTP receiver "api" answers unscripted requests with 'respond 200; body {"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[0,"8.5"]}]}}'
     Then within "60s" the relay subscription receives a payload
       """
@@ -517,11 +517,11 @@ Feature: Prometheus ingestion
       """
 
     Examples:
-      | cluster_size | refusal                                                                                                            | failure                                                                                                |
-      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
-      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              |
-      | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
-      | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up |
+      | cluster_size | refusal                                                                                                            | failure                                                                                                | first_retry_min |
+      | 1            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              | 200ms           |
+      | 3            | 401; body Unauthorized                                                                                             | Prometheus query failed with HTTP status 401 Unauthorized                                              | 200ms           |
+      | 1            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up | 800ms           |
+      | 3            | 403; header Retry-After: 1; body {"status":"error","errorType":"unavailable","error":"the tenant may not read up"} | Prometheus rejected query 'up' with HTTP status 403 Forbidden: unavailable: the tenant may not read up | 800ms           |
 
   # Each of these answers says that the query was not answered now, and nothing about the setup: the
   # words the API declares, a word only another server that answers the same API writes, and a page

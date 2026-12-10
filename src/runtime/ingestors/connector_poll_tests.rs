@@ -580,3 +580,58 @@ async fn an_answer_read_whole_for_a_pause_counts_once_its_buffer_holds_it() {
     .await;
     fixture.finish().await;
 }
+
+/// A poll's messages read whole that a pause retains count once in the node's line for ingest:
+/// each intake batch hands the pause buffer the count it took off the poll's hold, and once the
+/// pause ends and the batches are replayed and their rows delivered, they leave the line.
+#[nervix_primitives::test]
+async fn a_polls_batches_a_pause_retains_count_once_in_the_ingest_line() {
+    let mut fixture = UnfoldingDomain::start().await;
+    let memory = fixture.runtime.executor().held_memory().clone();
+    let (_shutdown_tx, shutdown) = watch::channel(false);
+    let quiesce = held_quiesce_control(
+        &fixture,
+        IngestQuiesceMode::Buffer {
+            max_size: "64B".to_string(),
+            overflow: IngestQuiesceOverflow::DropNewest,
+        },
+    );
+    quiesce.engage(IngestorQuiesceCause::EntityHold);
+    let mut host = fixture.host(quiesce.clone(), shutdown, PACED_INTAKE).await;
+
+    let intake = host.intake_poll(poll_of_users(2), NonZeroUsize::MIN).await;
+    assert!(
+        matches!(
+            intake,
+            Ok(PollIntake {
+                entered: false,
+                arriving: None
+            })
+        ),
+        "the pause retains both of the poll's batches: {intake:?}"
+    );
+    assert_eq!(
+        ingest_bytes(&memory),
+        26,
+        "the pause buffer holds both batches' 13 bytes, and they count once"
+    );
+
+    quiesce.release(IngestorQuiesceCause::EntityHold);
+    for batch in 1..=2 {
+        let replayed = host.replay_buffered().await;
+        assert!(
+            matches!(replayed, Ok(true)),
+            "the retained batch {batch} is replayed: {replayed:?}"
+        );
+        host.flush()
+            .await
+            .expect("the group holding the replayed batch flushes");
+    }
+    assert_eq!(fixture.delivered_user_ids(2).await, user_ids(1..=2));
+    eventually(
+        "the line gives back the retained batches once their rows are delivered",
+        || ingest_bytes(&memory) == 0,
+    )
+    .await;
+    fixture.finish().await;
+}

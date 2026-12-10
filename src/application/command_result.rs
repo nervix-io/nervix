@@ -19,17 +19,19 @@
     )
 )]
 
-use std::ops::Range;
+use std::{num::NonZeroUsize, ops::Range};
 
 use arch_into::ArchInto as _;
+use nervix_client_wire::DescribeRecord;
 use nervix_consensus::{
     CommandExecutionDiagnostic, CommandExecutionRequestConflict, DiagnosticSpan,
     TransactionDiagnostic,
 };
 use nervix_models::{
-    BackupArchiveSummary, ClusterNodeName, DropReport, NodeServiceUrl, ResourceDescription,
-    RestoreReport, StopReport, TransactionInspection, TransactionOperationAdmission,
-    TransactionPreviewIdentity, TransactionStatus,
+    BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
+    ResourceDescription, RestoreReport, StateInspectionRejection, StopReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 
 /// What became of a command, or of one statement of a multi-statement command.
@@ -191,6 +193,90 @@ pub(in crate::application) fn discard_command_record(
     _deadline: Option<nervix_primitives::time::Instant>,
 ) -> futures_util::future::BoxFuture<'static, Result<(), nervix_models::StateInspectionRejection>> {
     Box::pin(std::future::ready(Ok(())))
+}
+
+/// Writes DESCRIBE records under the command's request and outside any time limit.
+pub(in crate::application) struct DescribeRecordWriter<'output, 'command> {
+    output: &'output mut CommandRecordOutput<'command>,
+    open: bool,
+}
+
+impl<'output, 'command> DescribeRecordWriter<'output, 'command> {
+    pub(in crate::application) fn new(output: &'output mut CommandRecordOutput<'command>) -> Self {
+        Self { output, open: true }
+    }
+
+    async fn send(&mut self, record: DescribeRecord) -> Result<(), StateInspectionRejection> {
+        (self.output)(CommandRecord::Describe(record), None).await
+    }
+
+    pub(in crate::application) async fn write(&mut self, record: DescribeRecord) {
+        if self.open && self.send(record).await.is_err() {
+            self.open = false;
+        }
+    }
+
+    /// Writes the description header before any owner records. A session with a small collection
+    /// or transfer limit can still receive its lines in separate records.
+    pub(in crate::application) async fn start_bounded(
+        &mut self,
+        entity: DomainNodeRef,
+        unit_count: u64,
+        lines: Vec<String>,
+        max_entries: NonZeroUsize,
+    ) {
+        if lines.len() <= max_entries.get() {
+            let started = DescribeRecord::Started {
+                entity: entity.clone(),
+                statement: 0,
+                unit_count,
+                lines: lines.clone(),
+            };
+            match self.send(started).await {
+                Ok(()) => return,
+                Err(StateInspectionRejection::ReplyTooLarge) => {}
+                Err(_) => {
+                    self.open = false;
+                    return;
+                }
+            }
+        }
+        self.write(DescribeRecord::Started {
+            entity,
+            statement: 0,
+            unit_count,
+            lines: Vec::new(),
+        })
+        .await;
+        self.write_chunks(&lines, max_entries, |chunk| DescribeRecord::Details {
+            lines: chunk.to_vec(),
+        })
+        .await;
+    }
+
+    /// Sends consecutive pieces of one result. The entry limit bounds the first attempt.
+    /// If the encoded bytes still exceed the transfer limit, the session rejects the record
+    /// before queuing any frames. Try again from the same entry with a smaller piece.
+    pub(in crate::application) async fn write_chunks<T>(
+        &mut self,
+        mut remaining: &[T],
+        max_entries: NonZeroUsize,
+        make_record: impl Fn(&[T]) -> DescribeRecord,
+    ) {
+        let mut limit = max_entries.get();
+        while self.open && !remaining.is_empty() {
+            nervix_primitives::task::consume_budget().await;
+            let count = remaining.len().min(limit);
+            let (chunk, rest) = remaining.split_at(count);
+            match self.send(make_record(chunk)).await {
+                Ok(()) => remaining = rest,
+                Err(StateInspectionRejection::ReplyTooLarge) if count > 1 => {
+                    limit = count.div_ceil(2);
+                }
+                Err(_) => self.open = false,
+            }
+        }
+    }
 }
 
 /// The outcome of one session command.

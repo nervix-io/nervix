@@ -2955,6 +2955,15 @@ in unit order, so a client that ignores the records loses nothing. Such a `DESCR
 limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
 admission. The records' lines are a presentation; a client reads the typed facts.
 
+During a repartition, `DESCRIBE PARAMETRIZER` sends `DescribeStarted` for the parametrizer and
+`DescribeParametrizerOwner` records for the nodes that answer. `DescribeDetailsRecord` carries
+additional description lines when the header needs more than one record. Each unit has its entity reference,
+placement unit, and four movement counts or a typed refusal. Units without an owner report
+`owner_unavailable`. A node's units arrive together when they fit in one record. An oversized
+answer arrives in consecutive records for that same owner, each within the session limits.
+`DescribeParametrizerTotals` carries the complete totals or their typed refusal after the owner
+records. The terminal message gives the complete report in entity and partition order.
+
 A `SHOW WASM PROCESSOR ... STATE` read delivers typed `WasmStateRecord` responses under the
 command's request ID before its one terminal `CommandOutcome`. `WasmStateReadStarted` gives the
 domain node, the zero-based statement index, unit count, presentation and the pinned module's

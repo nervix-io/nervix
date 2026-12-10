@@ -389,10 +389,7 @@ Feature: NATS ingestion
       """
       misconfigured: NATS stream 'absent_{{test_id}}' does not exist
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
     Examples:

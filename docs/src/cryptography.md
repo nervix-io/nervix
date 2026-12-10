@@ -730,7 +730,7 @@ A host running another operating system gets no claim until a written confirmati
 ### The Path To A Claim
 
 At the recheck of 2026-12-08 no Nervix image may claim the validated module, and
-`just fips-module-release` names four reasons for each of the CPU images for linux/amd64 and
+`just fips-module-release` names three reasons for each of the CPU images for linux/amd64 and
 linux/arm64 and the CUDA image for linux/amd64:
 
 - No certificate lists a source free of CVE-2026-134056. Certificate #5596 lists AWS-LC FIPS 4.0.0
@@ -739,13 +739,91 @@ linux/arm64 and the CUDA image for linux/amd64:
   manifest pins exactly that source: AWS revalidating a fixed 4.x version, or certifying an AWS-LC 5
   source that carries the fix (the AWS-LC 5 module in NIST's review comes from a snapshot older
   than the fix).
-- The images run Debian 13, which #5596 does not list; they move to Amazon Linux 2023.
 - No build enables the FIPS module.
 - No image evidence exists.
 
 Each image follows the same path: a certified source, Amazon Linux 2023, a FIPS build that records
 its evidence and a recheck before each release. The CUDA image adds its runtime libraries to its
 evidence and its host's NVIDIA driver to each deployment's.
+
+## FIPS Release Security Services
+
+A qualifying image needs evidence for the operations it can actually perform. The
+[module claim](#fips-module-claims) identifies the module, its source and its certificate.
+`tests/fips-services.toml` records the service dispositions required for the image claim. Each
+entry names the owner, the relevant sources, the scope to exercise and the reason for the
+disposition. This covers native and indirect operations as well as calls through
+`nervix-crypto`.
+
+During qualification, the reviewer traces every enabled configuration from the source and the
+locked build graph to the packaged executables, every server dispatch payload, linked native
+objects and objects observed at runtime. For an approved operation, retain the service, the
+parameters and the module's executed service indication where it is exposed. For a refused
+mode, retain the typed refusal and exercise the boundary far enough to show that it stopped the
+operation before its effect. For a non-security or unreachable operation, retain the call path
+or build and configuration evidence that justifies the classification. A checksum with a
+documented non-security purpose needs no approved-service indication.
+
+For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
+ships it. Observe the native dependencies the providers load as well as the main model library.
+The FIPS server refuses a configured replacement path before it opens the library. A successful
+run must still identify the actual packaged bytes and the provider libraries from the image
+identified by its digest. Mounted replacements for image files fall outside the reviewed
+deployment. See [Detected node properties](node-settings.md#detected-properties).
+
+For storage, follow the installed provider through key wrapping, authentication tags, key
+derivation and restart. Review any newly reachable seal or open path through node recovery,
+ciphertext backup and restore, and any external key service. Check IV generation and uniqueness
+per key against the exact module security policy. The deterministic nonce construction currently
+in the storage sealer differs from the approved non-TLS encryption path described in section
+2.7 of the [AWS-LC 4 security policy](https://csrc.nist.gov/CSRC/media/projects/cryptographic-module-validation-program/documents/security-policies/140sp5596.pdf#page=20).
+When a production caller makes that operation reachable, the release review needs evidence of
+an approved service or an exercised refusal before it can take effect.
+
+### Release evidence
+
+Collect the evidence while building and exercising the candidate. Use one subdirectory per
+target named by the module manifest. Use the same `target`, `revision` and `digest` in every TOML
+record. The release job supplies the expected candidate revision and image digests independently
+of the records.
+
+| File | What to record |
+| --- | --- |
+| `image.toml` | The existing [module image record](#releases), with every cryptographic server payload and tool |
+| `source-review.txt` | The exact revision and reviewed source paths from shipped entry points to the operation, including the configuration that can reach it |
+| `cargo-build-graph.toml` | One `[[executable]]` per packaged Rust executable or dispatch payload. Give its image `path`, locked `packages` as `name version` strings, its actual `features`, and an `evidence` attachment for the build graph. Keep the target-specific normal and build dependencies from the build, including the native build inputs. |
+| `native-linkage.toml` | One `[[object]]` per executable or native object examined. Give its canonical image `path`, file `sha256`, `kind` (`rust-executable`, `native-executable` or `library`), resolved direct dependency paths in `links`, and identified `security_backends`. Attach the ELF and static linkage inspection in `evidence`. |
+| `runtime-loads.toml` | One `[[run]]` per exercised `executable` and `configuration`, with an `evidence` attachment and the path and file `sha256` of each mapped object in `[[run.object]]`. Use the running image, including provider registration, to capture loads that do not appear in ELF dependencies. |
+| `operations.toml` | Apply every inventory `id` in `[[operation]]` and record its `outcome` and `evidence`. Approved entries name the `service`, `indicator` and observed `parameters`. Refused entries name the typed `refusal` and record whether it completed `before_effect`. |
+| `review.toml` | The `reviewer`, `review` link, `reviewed_on` and `expires_on` dates. Record each observed native backend by `name` with its inventoried `operations` and supporting `evidence` in `[[backend]]`. Record the exact input hashes in `[sha256]` and the SHA-256 of each cited attachment in `[artifacts]`, keyed by its relative path. |
+
+Attach the sanitized build graph, ELF inspection, loaded-image observations and operation
+results under `artifacts/` in each candidate directory. An `evidence` reference names one of
+those files or `source-review.txt` and can include a section after `#`. Inspect the native
+symbols and resolved dependencies on the build artifacts. Use the shipped executables on the
+target host for the load and operation observations. AWS-LC's
+[service indicator](https://aws.github.io/aws-lc/service_indicator.h.html) pertains to the
+invoked service, so record the indication for the operation and its parameters together.
+
+`just fips-service-evidence-hashes <candidate-directory>` prints the hashes of the evidence
+records and inventory for the reviewer. `just fips-services-release` checks all targets by
+default and requires an independently selected digest for each.
+
+```bash
+just fips-services-release "$release_date" "$candidate_revision" "$evidence_dir" \
+  --image "cpu-linux-amd64=$cpu_amd64_digest" \
+  --image "cpu-linux-arm64=$cpu_arm64_digest" \
+  --image "cuda-linux-amd64=$cuda_amd64_digest"
+```
+
+The service check compares the normalized reports and the reviewed attachments, including the
+file hashes of loaded libraries. Review establishes the reachability and security purpose of a
+call path. The check requires that review for the selected image and refuses changed evidence,
+missing executables, unaccounted native backends or operations, unapproved service indications,
+and expired reviews. A change that adds or changes a security operation updates its inventory
+entry in the same PR. The release reviewer rechecks the affected paths on the new candidate and
+records a new scope and expiration. Candidate evidence and review artifacts stay with release
+qualification.
 
 ## Guarantees, Limits And Evidence
 
@@ -808,6 +886,7 @@ Its evidence:
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |
 | The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` property |
 | The FIPS module manifest and the claims it decides | `just validate-fips-module` in `just validate` and CI's checks: the manifest against `Cargo.lock`, the crate's bundled commit and each target's Dockerfile stage, and the positive and negative manifest, image and host fixtures of `scripts/tests/test_fips_module.py`; `just fips-module-release` and `just fips-module-deployment` |
+| FIPS security-service evidence | `just validate-fips-module` runs the inventory check and the positive and negative artifact fixtures of `scripts/tests/test_fips_services.py`. Run `just fips-services-release` against the reviewed artifacts of the exact release candidate. |
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.

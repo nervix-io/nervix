@@ -471,7 +471,7 @@ impl BufferedIngestMetadata {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -486,6 +486,9 @@ pub(in crate::runtime) struct BufferedIngestPayload {
     /// Row-aligned with `payloads`.
     pub(super) metadata: Vec<BufferedIngestMetadata>,
     observed_at: Timestamp,
+    /// The bytes' count in the node's line for ingest, kept since their ingestor read them whole.
+    /// It goes wherever the bytes go, and the pause buffer that retains them takes it over.
+    count: Option<nervix_execution::HeldBytes>,
 }
 
 impl BufferedIngestPayload {
@@ -498,6 +501,7 @@ impl BufferedIngestPayload {
             payloads: vec![Bytes::copy_from_slice(payload)],
             metadata: vec![metadata],
             observed_at,
+            count: None,
         }
     }
 
@@ -515,6 +519,7 @@ impl BufferedIngestPayload {
             payloads,
             metadata,
             observed_at,
+            count: None,
         }
     }
 

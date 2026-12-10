@@ -1174,7 +1174,7 @@ Feature: Kafka emission
       """
     Then within "30s" the active session observes a server error containing
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
 
     And node "{{unsent_owner}}" observability metric "nervix_emitter_finishes_total" with labels eventually equals 1
@@ -1272,7 +1272,7 @@ Feature: Kafka emission
     When client "owner" attempts to commit its transaction
     Then the last command error contains
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
     And transaction "{{swap_transaction}}" eventually has state "FAILED"
     Examples:
@@ -1432,8 +1432,8 @@ Feature: Kafka emission
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "seq":4 | "error_code":"validation" | "operation":"publish" | "error_message":"kafka record timestamp 1970-01-01T00:00:00.000999999Z precedes 1970-01-01T00:00:00.001Z
-      "seq":5 | "error_code":"validation" | "operation":"publish" | "error_message":"kafka record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z
+      "seq":4 | "error_code":"validation" | "operation":"publish" | "error_message":"KAFKA record timestamp 1970-01-01T00:00:00.000999999Z precedes 1970-01-01T00:00:00.001Z
+      "seq":5 | "error_code":"validation" | "operation":"publish" | "error_message":"KAFKA record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z
       """
     And within "30s" the observed broker receives exactly these timed messages
       | payload                                                    | created at               |
@@ -1825,7 +1825,7 @@ Feature: Kafka emission
       """
     Then within "60s" DESCRIBE EMITTER "ended" on the leader node contains
       """
-      transient error: kafka producer ended for good: ProduceRequest for ended_{{test_id}} [0]
+      transient error: KAFKA producer ended for good: ProduceRequest for ended_{{test_id}} [0]
       """
     And the last command output owner is saved as placeholder "kafka_owner"
     When http payload is posted to host "ended-{{test_id}}.example.com" path "/events"
@@ -1910,7 +1910,7 @@ Feature: Kafka emission
       """
     Then within "60s" DESCRIBE EMITTER "refused" on the leader node contains
       """
-      misconfigured: kafka producer ended for good: Failed to acquire idempotence PID from broker
+      misconfigured: KAFKA producer ended for good: Failed to acquire idempotence PID from broker
       """
     And the last command output contains
       """
@@ -2005,7 +2005,7 @@ Feature: Kafka emission
       """
     Then the last command output contains
       """
-      misconfigured: kafka producer ended for good: Failed to acquire idempotence PID from broker
+      misconfigured: KAFKA producer ended for good: Failed to acquire idempotence PID from broker
       """
     And the last command output contains
       """

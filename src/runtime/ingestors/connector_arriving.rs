@@ -275,9 +275,9 @@ impl RuntimeIngestorHost {
             mut body,
         } = answer;
         let mut whole = Vec::new();
-        // The answer's bytes are held, undecoded, from their arrival until the quiesce control
-        // took the answer in: the pause buffer counts what it retains, and a payload it lets
-        // through is counted while it waits to be decoded.
+        // The answer's bytes count, undecoded, from their arrival, and the answer carries their
+        // count into the quiesce control: the pause buffer that retains it takes the count over,
+        // and an answer it lets through carries it while it waits to be decoded.
         let mut counted = self.held_payloads.hold(0);
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -314,10 +314,10 @@ impl RuntimeIngestorHost {
         }
         let bytes = whole.len();
         let metadata = BufferedIngestMetadata::polled(metadata.retained(bytes), headers);
-        let payload = BufferedIngestPayload::batch(vec![(whole, metadata)], actual_utc_now());
+        let payload = BufferedIngestPayload::batch(vec![(whole, metadata)], actual_utc_now())
+            .counted_by(counted);
         // A paced ingestor's transport needs no service between polls.
         let entered = self.intake_unacknowledged_payload(payload, None).await?;
-        drop(counted);
         Ok(ArrivingIntake {
             entered,
             end: ArrivingAnswerEnd::Read { bytes },
