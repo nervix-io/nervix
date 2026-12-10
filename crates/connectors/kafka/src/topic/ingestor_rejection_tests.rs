@@ -23,7 +23,8 @@ use nervix_connector::{
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ExternalPartitionAssignment, IngestStartPosition, KafkaTopicName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ExternalPartitionAssignment, IngestStartPosition,
+    KafkaTopicName, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -37,7 +38,7 @@ use rdkafka::{
 };
 
 use super::{
-    DomainStart, KAFKA, KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorError,
+    DomainStart, KafkaGroupCommit, KafkaTopicIngestor, KafkaTopicIngestorError,
     KafkaTopicIngestorOffsetMode, KafkaTopicIngestorPlan, ScheduledPartitions,
     commit_tests::{READ_DEADLINE, cluster, host_on, plan as group_plan, publish, read_positions},
     rejection::RejectionFloors,
@@ -714,7 +715,9 @@ async fn a_domain_offset_ingestor_whose_host_keeps_no_domain_offsets_fails_to_op
     };
     assert_eq!(
         *error.current_context(),
-        IngestorError::Open { connector: KAFKA }
+        IngestorError::Open {
+            connector: ConnectorKind::Kafka.keyword(),
+        }
     );
     assert_eq!(
         error.downcast_ref::<HostServiceError>(),

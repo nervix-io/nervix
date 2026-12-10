@@ -59,8 +59,8 @@ fn the_refusal_names_the_timestamp_and_the_earliest_record_time() {
 
     assert_eq!(
         refusal.to_string(),
-        "kafka record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z, the \
-         earliest time a kafka record carries"
+        "KAFKA record timestamp 1969-12-31T23:59:59.999Z precedes 1970-01-01T00:00:00.001Z, the \
+         earliest time a KAFKA record carries"
     );
 }
 

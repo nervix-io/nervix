@@ -5044,6 +5044,24 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
 }
 
+#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
+async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
+    let replacement = std::env::var("ORT_DYLIB_PATH")
+        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
+    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
+    let options = [
+        ServerProcessOption::Environment {
+            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
+            value: "1".to_owned(),
+        },
+        ServerProcessOption::Environment {
+            variable: "ORT_DYLIB_PATH".to_owned(),
+            value: replacement,
+        },
+    ];
+    start_ready_server_process(world, &options).await;
+}
+
 /// Starts the scenario's server process without waiting for it to accept commands, for a
 /// scenario about a process that is expected to exit during startup.
 async fn start_server_process_without_waiting(
