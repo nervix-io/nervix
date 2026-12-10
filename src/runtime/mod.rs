@@ -672,7 +672,8 @@ use processors::{
     RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
     RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
     ReorderKeyPart, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext, WasmAckMap,
-    WasmCompiledBranchProcessor, WasmFlushContext, WindowBounds, WindowFlushContext,
+    WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
+    WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -820,8 +821,8 @@ pub(crate) use window_archive::{
 };
 use window_processor::{
     WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
-    WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor,
-    message_timestamp, publish_window_processor_live_state, window_next_deadline,
+    WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor, message_timestamp,
+    publish_window_processor_live_state, window_next_deadline,
 };
 pub(crate) use window_state::WindowCopy;
 use window_state::{

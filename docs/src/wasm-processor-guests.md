@@ -440,6 +440,11 @@ If any of these exports exists, all three must exist. After host calls into the 
 
 The guest decides lineage; the host performs the actual ACK/NACK operation. Tokens are host-local hot-path capabilities. They are valid only while the current host instance is alive, and they are never persisted.
 
+A row whose `tokens` are empty carries no input, as a summary a guest emits on a timeout after
+confirming its inputs itself does. Nervix starts a new acknowledgement for it, as it does for a
+window's result: nothing upstream waits for its outcome, and a domain drain counts it only while it
+is in motion.
+
 Each routed output retains its own sidecar because routes may carry different
 row lineage or terminal decisions. The host counts carried token uses across
 all routed outputs in the callback, so fan-out completes the original input ACK
@@ -795,7 +800,11 @@ checkpoint was confirmed by. What that means differs for guest state, for the in
   node resets the branch.
 - **Ingestor replay.** An input whose acknowledgement is withheld — its checkpoint failed, its node
   stopped first, or the guest still buffers it — is redelivered by an ingestor with acknowledgements
-  and lost by one without. The state the branch continues from can already reflect a redelivered
+  and lost by one without. Only the branch's live instance can decide an input its guest holds, so
+  when the branch ends — it is evicted, stopped, handed to another node, rebuilt or replaced — every
+  input its guest still holds is answered as not processed at once, naming the processor and the
+  branch, and such an ingestor sends it again without waiting for anything else to let go of it. The
+  state the branch continues from can already reflect a redelivered
   input: a guest counts buffered input as it accepts it, a checkpoint that failed at its replicas
   stays on the owner's storage, and a replica can hold a checkpoint whose acknowledgement it sent too
   late. A guest therefore applies a redelivered input again unless it recognizes the input itself.
@@ -907,9 +916,10 @@ Emit every buffered output group during this call; the host drains them with `ne
 exactly as it does after a timeout, and a flush that emitted output is completed by a
 [checkpoint](#checkpoints-and-acknowledgements) like any other callback. A flush that emits nothing
 decides no input, so no checkpoint follows it. A guest that keeps input past `nervix_flush` leaves
-it unacknowledged until the branch resumes, so a guest that buffers between calls must release that
-buffer here instead of waiting for more input or for its next timeout. A guest that never buffers
-can return success without emitting.
+it unacknowledged until the branch resumes; a branch that ends instead answers that input as not
+processed, and an ingestor with acknowledgements sends it again. A guest that buffers between calls
+must therefore release that buffer here instead of waiting for more input or for its next timeout. A
+guest that never buffers can return success without emitting.
 
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
 the host pauses intake at the relay gate, asks the guest to flush, checkpoints it, and restores that

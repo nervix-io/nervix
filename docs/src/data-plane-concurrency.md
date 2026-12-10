@@ -1860,7 +1860,8 @@ its park: a message whose dependency is still absent returns to its queue with t
 the re-evaluation publishes no progress and makes no share active. A window holds no share to park:
 it completes each row's acknowledgement as it admits the row, and each window result starts a new
 root on the domain's root tracker, as a generator's row does, which nothing waits on and which a
-drain counts only while it is in motion.
+drain counts only while it is in motion. A WASM guest's output row that carries no input starts its
+root the same way, from the tracker its branch resolved once when it was created.
 Remote ACK progress publishes a monotonic sequence with the root's parked handoff state. An
 upstream remote share follows that state, and its root publishes the resulting transition farther
 upstream. A delayed progress event cannot reactivate a newer parked state. Terminal ACK resolution
@@ -1879,7 +1880,10 @@ shares, and trackers are volatile hot-path state and are never persisted.
 A WASM branch holds back the success of the inputs a guest callback decided with one more attached
 share per input. The branch task owns those shares for the length of the callback's checkpoint and
 resolves them itself: it releases them when the checkpoint completes and negatively acknowledges
-them when it fails. Holding them needs no lock and no shared registry.
+them when it fails. Holding them needs no lock and no shared registry. The inputs the guest has not
+decided yet stay with the branch, which owns their shares alone; only its instance can decide them,
+so dropping them with the branch answers each one negatively, once, with the reason, whichever way
+the branch ended.
 
 A share a node forwarded to another node with a relay delivery is one row of its delivery's
 correlation at a fixed routing position, kept under that position's short guard with its admission
