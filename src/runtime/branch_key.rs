@@ -53,6 +53,14 @@ fn field_name_bytes(length: usize) -> Option<u64> {
 /// datetime's RFC 3339 writer can hold its 32-byte first buffer beside its 64-byte grown buffer;
 /// a duration's at most 39-byte literal grows from 32 to 64 bytes at most. Strings and lists are
 /// borrowed and written without a second representation.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the largest scalar writer holds its 32-byte first buffer beside its 64-byte \
+                  grown buffer while rendering one branch-key field"
+    )
+)]
 pub(in crate::runtime) const KEY_CONVERSION_TRANSIENT_BYTES: u64 =
     REMOTE_DATETIME_WRITER_CAPACITY + REMOTE_DATETIME_TEXT_CAPACITY;
 
