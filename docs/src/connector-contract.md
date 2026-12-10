@@ -859,11 +859,13 @@ it. `bb8` holds the connections within `POOL SIZE MAX`, and the host owns the no
 the pool and the lease each emitter borrows through, as the
 [pooled-client service](#the-pooled-client-service) describes. `bb8` tests every connection it hands
 to a checkout with the manager's `PING`, its `test_on_check_out` default, inside the checkout's
-`connect_timeout_ms`, and closes one that fails it. The manager sets up each connection with the
-driver's defaults, so every command on a command connection, that `PING` and each
-`PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
-publish as transient, and its retry can deliver a message Redis already published a second time. A
-pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
+`connect_timeout_ms`, and closes one that fails it. The manager sets each connection's response
+timeout to the client's `timeout_ms`, read through `ConfiguredDeadline::timeout_or` with the
+vocabulary's `DEFAULT_REDIS_COMMAND_TIMEOUT` of 500 ms where the client leaves it out, so every
+command on a command connection, that `PING` and each `PUBLISH`, waits that long for its answer. A
+late `PUBLISH` answer fails the publish as transient with the deadline leading its report, the
+driver's timeout beneath it, and its retry can deliver a message Redis already published a second
+time. A pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` from the vocabulary's client schema, whose
 defaults are 10 and 30 minutes: it closes a connection idle that long, the ones it keeps for
 `POOL SIZE MIN` included, and a connection that old when a publish returns it or while it is idle,
@@ -1986,7 +1988,8 @@ the `write_header` calls of one record become on the published message.
 | --- | --- | --- | --- |
 | `last_wins`, exact names | `SQS QUEUE` | `PULSAR TOPIC` | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included |
 | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | None | `SQS QUEUE` | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
-| `ordered_repeats`, exact names | `KAFKA TOPIC`, `PULSAR TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | `KAFKA TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| `ordered_repeats`, exact names | `PULSAR TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | `KAFKA TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| `ordered_repeats`, exact names | `KAFKA TOPIC` | None | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | `repeats_by_name`, lowercase names | `HTTP REQUEST`, `HTTP ENDPOINT`, `WEBSOCKETS CONNECTION`, `WEBSOCKETS ENDPOINT` | None | every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | `sorted_by_name`, exact names | `RABBITMQ QUEUE` | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 <!-- connector-matrix:headers:end -->
@@ -2847,7 +2850,10 @@ prepares its own client during `open` and first contacts the broker during `resu
 The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
 if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
 whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
-The next resume rejoins using the connected client and its retained partition selection.
+The next resume rejoins using the connected client and its retained partition selection. A close
+that fails, on suspension or on the ingestor's own close, reports the driver's error beneath the
+ingestor's `Close` failure; the ingestor lets that consumer go either way, so the next resume joins
+again.
 
 Nervix can finish applying the graph while the ingestor waits for the broker. A failed connection
 or join appears in the ingestor's transient status, and the host retries the resume at its configured

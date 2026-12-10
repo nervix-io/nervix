@@ -95,9 +95,8 @@ fn a_model_that_keeps_every_value_has_no_replaced_write() {
     for layout in [HeaderLayout::OrderedRepeats, HeaderLayout::RepeatsByName] {
         for names in HeaderNames::iter() {
             let model = HeaderModel {
-                layout,
                 names,
-                values: HeaderValues::Text,
+                ..HeaderModel::exact(layout)
             };
             assert_eq!(
                 model.replaced_write(writes(&["route", "route", "Route"])),
@@ -125,6 +124,20 @@ fn a_model_displays_its_layout_and_names_and_every_layout_and_names_states_a_mea
     for names in HeaderNames::iter() {
         assert!(meanings.insert(names.meaning()), "{names:?}");
     }
+}
+
+#[test]
+fn a_value_reading_rule_preserves_the_header_models_matching_and_value_type() {
+    let plain = HeaderModel::exact(HeaderLayout::OrderedRepeats);
+    let rule = "A null value reads as an empty string.";
+    let documented = plain.with_value_reading(rule);
+
+    assert_eq!(plain.value_reading, None);
+    assert_eq!(documented.value_reading, Some(rule));
+    assert_eq!(documented.layout, plain.layout);
+    assert_eq!(documented.names, plain.names);
+    assert_eq!(documented.values, plain.values);
+    assert_eq!(documented.to_string(), plain.to_string());
 }
 
 /// Values typed the way a transport with string, number and binary values types them.
@@ -209,9 +222,8 @@ impl GeneratedHeaders {
         let layouts: Vec<_> = HeaderLayout::iter().collect();
         let names: Vec<_> = HeaderNames::iter().collect();
         HeaderModel {
-            layout: layouts[usize::from(self.layout) % layouts.len()],
             names: names[usize::from(self.names) % names.len()],
-            values: HeaderValues::Text,
+            ..HeaderModel::exact(layouts[usize::from(self.layout) % layouts.len()])
         }
     }
 

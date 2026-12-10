@@ -105,10 +105,20 @@ fn both_topic_directions_share_the_topic_rule_and_the_client() {
 fn records_carry_ordered_repeated_headers_and_their_log_position() {
     let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
     let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
-    let headers = Some(HeaderModel::exact(HeaderLayout::OrderedRepeats));
+    let ordered = HeaderModel::exact(HeaderLayout::OrderedRepeats);
+    let read = ingest
+        .headers
+        .assured("Kafka topic ingestors declare a header model");
 
-    assert_eq!(ingest.headers, headers);
-    assert_eq!(emit.headers, headers);
+    assert_eq!(read.layout, ordered.layout);
+    assert_eq!(read.names, ordered.names);
+    assert_eq!(read.values, ordered.values);
+    let rule = read
+        .value_reading
+        .assured("Kafka declares how its header values are converted to text");
+    assert!(rule.contains("each invalid sequence with U+FFFD"));
+    assert!(rule.contains("A null value reads as an empty string."));
+    assert_eq!(emit.headers, Some(ordered));
     assert_eq!(
         ingest.metadata.fields(),
         [

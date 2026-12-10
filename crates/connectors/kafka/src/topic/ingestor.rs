@@ -88,8 +88,6 @@ use tracing::debug;
 
 use super::outcomes::{ingestor_outcome, names_missing_topic};
 
-const KAFKA: &str = "kafka";
-
 /// How one Kafka ingestor records the offsets it has accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KafkaTopicIngestorOffsetMode {
@@ -343,7 +341,7 @@ pub enum KafkaTopicIngestorError {
         connector = ConnectorKind::Kafka
     )]
     RetirementAdmission,
-    #[error("failed to initialize Kafka consumer")]
+    #[error("failed to initialize {connector} consumer", connector = ConnectorKind::Kafka)]
     Initialize,
     #[error("failed to receive from {connector} topic '{topic}'", connector = ConnectorKind::Kafka)]
     Receive { topic: String },
@@ -356,52 +354,53 @@ pub enum KafkaTopicIngestorError {
         accepted_generation: u64,
         observed_generation: u64,
     },
-    #[error("failed to subscribe to Kafka topic '{topic}'")]
+    #[error("failed to subscribe to {connector} topic '{topic}'", connector = ConnectorKind::Kafka)]
     Subscribe { topic: String },
-    #[error("failed to build Kafka offset commit for topic '{topic}' partition {partition}")]
+    #[error("failed to build {connector} offset commit for topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     BuildOffsetCommit { topic: String, partition: i32 },
-    #[error("Kafka did not commit the offsets of consumer group '{group}'")]
+    #[error("{connector} did not commit the offsets of consumer group '{group}'", connector = ConnectorKind::Kafka)]
     CommitOffset { group: String },
-    #[error("Kafka offset commit task for consumer group '{group}' failed")]
+    #[error("{connector} offset commit task for consumer group '{group}' failed", connector = ConnectorKind::Kafka)]
     CommitTask { group: String },
     #[error(
-        "Kafka consumer group '{group}' did not answer an offset commit within {}",
-        humantime::format_duration(*deadline)
+        "{connector} consumer group '{group}' did not answer an offset commit within {}",
+        humantime::format_duration(*deadline),
+        connector = ConnectorKind::Kafka
     )]
     CommitUnanswered { group: String, deadline: Duration },
-    #[error("failed to build Kafka assignment for topic '{topic}' partition {partition}")]
+    #[error("failed to build {connector} assignment for topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     BuildAssignment { topic: String, partition: i32 },
-    #[error("failed to assign Kafka partitions for topic '{topic}'")]
+    #[error("failed to assign {connector} partitions for topic '{topic}'", connector = ConnectorKind::Kafka)]
     Assign { topic: String },
-    #[error("failed to clear Kafka partition assignment for topic '{topic}'")]
+    #[error("failed to clear {connector} partition assignment for topic '{topic}'", connector = ConnectorKind::Kafka)]
     Unassign { topic: String },
-    #[error("failed to fetch Kafka metadata for topic '{topic}'")]
+    #[error("failed to fetch {connector} metadata for topic '{topic}'", connector = ConnectorKind::Kafka)]
     FetchMetadata { topic: String },
-    #[error("Kafka partition inspection task failed")]
+    #[error("{connector} partition inspection task failed", connector = ConnectorKind::Kafka)]
     InspectPartitions,
-    #[error("Kafka returned no metadata for topic '{topic}'")]
+    #[error("{connector} returned no metadata for topic '{topic}'", connector = ConnectorKind::Kafka)]
     MissingMetadata { topic: String },
     /// Nervix provisions nothing in Kafka, so a consumer reports a topic the broker does not have
     /// rather than letting the broker create it.
     #[error("{connector} topic '{topic}' does not exist", connector = ConnectorKind::Kafka)]
     MissingTopic { topic: String },
-    #[error("failed to build Kafka timestamp query for topic '{topic}' partition {partition}")]
+    #[error("failed to build {connector} timestamp query for topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     BuildTimestampQuery { topic: String, partition: i32 },
-    #[error("failed to resolve Kafka offsets by timestamp for topic '{topic}'")]
+    #[error("failed to resolve {connector} offsets by timestamp for topic '{topic}'", connector = ConnectorKind::Kafka)]
     ResolveTimestampOffsets { topic: String },
-    #[error("failed to fetch Kafka watermarks for topic '{topic}' partition {partition}")]
+    #[error("failed to fetch {connector} watermarks for topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     FetchWatermarks { topic: String, partition: i32 },
-    #[error("unsupported Kafka domain offset for topic '{topic}' partition {partition}")]
+    #[error("unsupported {connector} domain offset for topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     UnsupportedDomainOffset { topic: String, partition: i32 },
-    #[error("failed to seek Kafka topic '{topic}' partition {partition}")]
+    #[error("failed to seek {connector} topic '{topic}' partition {partition}", connector = ConnectorKind::Kafka)]
     Seek { topic: String, partition: i32 },
-    #[error("failed to read the Kafka partition assignment for topic '{topic}'")]
+    #[error("failed to read the {connector} partition assignment for topic '{topic}'", connector = ConnectorKind::Kafka)]
     ReadAssignment { topic: String },
-    #[error("Kafka topic '{topic}' partition {partition} returned the maximum offset")]
+    #[error("{connector} topic '{topic}' partition {partition} returned the maximum offset", connector = ConnectorKind::Kafka)]
     OffsetOverflow { topic: String, partition: i32 },
     #[error("{connector} topic '{topic}' partition {partition} has no offset before its minimum offset", connector = ConnectorKind::Kafka)]
     OffsetUnderflow { topic: String, partition: i32 },
-    #[error("Kafka batch timeout exceeds the monotonic clock range")]
+    #[error("{connector} batch timeout exceeds the monotonic clock range", connector = ConnectorKind::Kafka)]
     BatchDeadline,
 }
 
@@ -545,12 +544,14 @@ impl fmt::Display for KafkaTimestampMillis {
         if self.0 < 0 {
             write!(
                 formatter,
-                "the Kafka timestamp {distance} milliseconds before the Unix epoch"
+                "the {connector} timestamp {distance} milliseconds before the Unix epoch",
+                connector = ConnectorKind::Kafka
             )
         } else {
             write!(
                 formatter,
-                "the Kafka timestamp {distance} milliseconds after the Unix epoch"
+                "the {connector} timestamp {distance} milliseconds after the Unix epoch",
+                connector = ConnectorKind::Kafka
             )
         }
     }
@@ -725,11 +726,16 @@ impl IngestorConnector for KafkaTopicIngestor {
             } = plan;
             Box::pin(async move {
                 let config = offset_mode.consumer_config(&entries);
-                let control = KafkaControl::new(&config, host.executor())
-                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                let control = KafkaControl::new(&config, host.executor()).change_context(
+                    IngestorError::Open {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )?;
                 let consumer = KafkaConsumerHandle::create(&config, host.executor())
                     .await
-                    .change_context(IngestorError::Open { connector: KAFKA })?;
+                    .change_context(IngestorError::Open {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })?;
                 let (offset_mode, allowance_hold) = match offset_mode {
                     KafkaTopicIngestorOffsetMode::ConsumerGroup {
                         group_id,
@@ -741,8 +747,11 @@ impl IngestorConnector for KafkaTopicIngestor {
                         // A consumer-group member services its group whenever the host holds its
                         // reads back: for its read allowance, and while a payload it read waits for
                         // a data-path permit.
-                        let hold = KafkaAllowanceHold::new(&config)
-                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        let hold = KafkaAllowanceHold::new(&config).change_context(
+                            IngestorError::Open {
+                                connector: ConnectorKind::Kafka.keyword(),
+                            },
+                        )?;
                         let mode = InstanceOffsetMode::ConsumerGroup {
                             group_id,
                             commit,
@@ -752,9 +761,10 @@ impl IngestorConnector for KafkaTopicIngestor {
                         (mode, Some(hold))
                     }
                     KafkaTopicIngestorOffsetMode::Domain { group_id: _ } => {
-                        let offsets = host
-                            .domain_offsets()
-                            .change_context(IngestorError::Open { connector: KAFKA })?;
+                        let offsets =
+                            host.domain_offsets().change_context(IngestorError::Open {
+                                connector: ConnectorKind::Kafka.keyword(),
+                            })?;
                         (InstanceOffsetMode::Domain { offsets }, None)
                     }
                 };
@@ -791,10 +801,14 @@ impl IngestorConnector for KafkaTopicIngestor {
     async fn suspend(&mut self) -> IngestorResult<()> {
         self.finish_allowance_poll()
             .await
-            .change_context(IngestorError::Suspend { connector: KAFKA })?;
+            .change_context(IngestorError::Suspend {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         self.finish_unadmitted_partition()
             .await
-            .change_context(IngestorError::Suspend { connector: KAFKA })?;
+            .change_context(IngestorError::Suspend {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         match &self.offset_mode {
             InstanceOffsetMode::ConsumerGroup {
                 group_id, commit, ..
@@ -802,11 +816,16 @@ impl IngestorConnector for KafkaTopicIngestor {
                 .commits
                 .leave_group(&self.control, &self.consumer, group_id, *commit)
                 .await
-                .change_context(IngestorError::Suspend { connector: KAFKA }),
-            InstanceOffsetMode::Domain { .. } => self
-                .clear_assignment()
-                .await
-                .change_context(IngestorError::Suspend { connector: KAFKA }),
+                .change_context(IngestorError::Suspend {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }),
+            InstanceOffsetMode::Domain { .. } => {
+                self.clear_assignment()
+                    .await
+                    .change_context(IngestorError::Suspend {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
+            }
         }
     }
 
@@ -821,7 +840,12 @@ impl IngestorConnector for KafkaTopicIngestor {
                 })
                 .await
                 .map_err(|failure| {
-                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                    ingestor_failure(
+                        failure,
+                        IngestorError::Resume {
+                            connector: ConnectorKind::Kafka.keyword(),
+                        },
+                    )
                 })?;
             if let Some(hold) = &mut self.allowance_hold {
                 hold.subscribed();
@@ -848,10 +872,14 @@ impl IngestorConnector for KafkaTopicIngestor {
     async fn close(&mut self) -> IngestorResult<()> {
         self.finish_allowance_poll()
             .await
-            .change_context(IngestorError::Close { connector: KAFKA })?;
+            .change_context(IngestorError::Close {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         self.finish_unadmitted_partition()
             .await
-            .change_context(IngestorError::Close { connector: KAFKA })?;
+            .change_context(IngestorError::Close {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         match &self.offset_mode {
             InstanceOffsetMode::ConsumerGroup {
                 group_id, commit, ..
@@ -859,11 +887,16 @@ impl IngestorConnector for KafkaTopicIngestor {
                 .commits
                 .leave_group(&self.control, &self.consumer, group_id, *commit)
                 .await
-                .change_context(IngestorError::Close { connector: KAFKA }),
-            InstanceOffsetMode::Domain { .. } => self
-                .clear_assignment()
-                .await
-                .change_context(IngestorError::Close { connector: KAFKA }),
+                .change_context(IngestorError::Close {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }),
+            InstanceOffsetMode::Domain { .. } => {
+                self.clear_assignment()
+                    .await
+                    .change_context(IngestorError::Close {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    })
+            }
         }
     }
 }
@@ -895,7 +928,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         if let Some(error) = self.pending_read_error.take() {
             return Err(ingestor_failure(
                 error,
-                IngestorError::Read { connector: KAFKA },
+                IngestorError::Read {
+                    connector: ConnectorKind::Kafka.keyword(),
+                },
             ));
         }
         if self
@@ -912,7 +947,12 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 });
             };
             resumed.map_err(|failure| {
-                ingestor_failure(failure, IngestorError::Read { connector: KAFKA })
+                ingestor_failure(
+                    failure,
+                    IngestorError::Read {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )
             })?;
         }
         let first = match &mut self.offset_mode {
@@ -948,15 +988,24 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
             }
         };
         let first = first
-            .map_err(|failure| ingestor_failure(failure, IngestorError::Read { connector: KAFKA }))?
+            .map_err(|failure| {
+                ingestor_failure(
+                    failure,
+                    IngestorError::Read {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )
+            })?
             .detach();
         // A read that hands over a record has just polled the driver; a failed read may have
         // failed before it polled, so it leaves the hold's last recorded poll as it was.
         if let Some(hold) = &mut self.allowance_hold {
             hold.polled();
         }
-        let first = KafkaTopicIngestorMessage::from_message(first)
-            .change_context(IngestorError::Read { connector: KAFKA })?;
+        let first =
+            KafkaTopicIngestorMessage::from_message(first).change_context(IngestorError::Read {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         let mut messages = Vec::with_capacity(request.max_messages.get());
         messages.push(first);
         if request.max_messages == NonZeroUsize::MIN {
@@ -1012,7 +1061,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         self.finish_allowance_poll()
             .await
-            .change_context(IngestorError::Acknowledge { connector: KAFKA })?;
+            .change_context(IngestorError::Acknowledge {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
         let positions = latest_positions(positions);
         match &self.offset_mode {
             // The driver commits the positions it delivered on its own cadence, so acknowledging
@@ -1026,13 +1077,21 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                 commit: KafkaGroupCommit::EachAcknowledgedBatch,
                 ..
             } => {
-                let request = GroupCommitRequest::positions(&positions)
-                    .change_context(IngestorError::Acknowledge { connector: KAFKA })?;
+                let request = GroupCommitRequest::positions(&positions).change_context(
+                    IngestorError::Acknowledge {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )?;
                 self.commits
                     .commit(&self.control, &self.consumer, group_id, request)
                     .await
                     .map_err(|failure| {
-                        ingestor_failure(failure, IngestorError::Acknowledge { connector: KAFKA })
+                        ingestor_failure(
+                            failure,
+                            IngestorError::Acknowledge {
+                                connector: ConnectorKind::Kafka.keyword(),
+                            },
+                        )
                     })?;
                 // A commit past a rejected record confirms the record was delivered again, so the
                 // group may resume its partition from the committed offset from now on.
@@ -1048,7 +1107,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                     offsets
                         .commit(position)
                         .await
-                        .change_context(IngestorError::Acknowledge { connector: KAFKA })?;
+                        .change_context(IngestorError::Acknowledge {
+                            connector: ConnectorKind::Kafka.keyword(),
+                        })?;
                 }
                 Ok(())
             }
@@ -1058,9 +1119,12 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         self.finish_allowance_poll()
             .await
-            .change_context(IngestorError::Reject { connector: KAFKA })?;
-        let starts = earliest_message_offsets(positions)
-            .change_context(IngestorError::Reject { connector: KAFKA })?;
+            .change_context(IngestorError::Reject {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
+        let starts = earliest_message_offsets(positions).change_context(IngestorError::Reject {
+            connector: ConnectorKind::Kafka.keyword(),
+        })?;
         // A consumer group can revoke a partition before its rewound records are read again, and
         // then resumes it from a committed offset past them, or from where its `START AT` places
         // a partition the group committed nothing for. The floor starts the partition at its
@@ -1087,8 +1151,9 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
                             topic = position.topic.as_str(),
                             partition = position.partition,
                             offset = position.offset,
-                            "rejected Kafka partition is not assigned to this consumer, so it is \
-                             not sought now"
+                            "rejected {connector} partition is not assigned to this consumer, so \
+                             it is not sought now",
+                            connector = ConnectorKind::Kafka
                         );
                         continue;
                     }
@@ -1108,7 +1173,12 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
             })
             .await
             .map_err(|failure| {
-                ingestor_failure(failure, IngestorError::Reject { connector: KAFKA })
+                ingestor_failure(
+                    failure,
+                    IngestorError::Reject {
+                        connector: ConnectorKind::Kafka.keyword(),
+                    },
+                )
             })
     }
 }
@@ -1221,7 +1291,12 @@ impl KafkaTopicIngestor {
                 })
                 .await
                 .map_err(|failure| {
-                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                    ingestor_failure(
+                        failure,
+                        IngestorError::Resume {
+                            connector: ConnectorKind::Kafka.keyword(),
+                        },
+                    )
                 })?;
             let initialization = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -1230,7 +1305,9 @@ impl KafkaTopicIngestor {
                 host.initialization(&partitions)
             )
             .await
-            .change_context(IngestorError::Resume { connector: KAFKA })?;
+            .change_context(IngestorError::Resume {
+                connector: ConnectorKind::Kafka.keyword(),
+            })?;
             let generation = initialization.generation;
             if let Some(accepted_generation) = accepted_start
                 && matches!(&initialization.start, DomainOffsetStart::At(_))
@@ -1239,7 +1316,9 @@ impl KafkaTopicIngestor {
                     accepted_generation,
                     observed_generation: generation,
                 })
-                .change_context(IngestorError::Resume { connector: KAFKA }));
+                .change_context(IngestorError::Resume {
+                    connector: ConnectorKind::Kafka.keyword(),
+                }));
             }
             let topic = self.topic.as_str().to_owned();
             let instance_index = self.instance_index;
@@ -1278,7 +1357,12 @@ impl KafkaTopicIngestor {
                 })
                 .await
                 .map_err(|failure| {
-                    ingestor_failure(failure, IngestorError::Resume { connector: KAFKA })
+                    ingestor_failure(
+                        failure,
+                        IngestorError::Resume {
+                            connector: ConnectorKind::Kafka.keyword(),
+                        },
+                    )
                 })?;
             self.assignment = initialized.assignment;
             let applied_start = matches!(&initialized.record, DomainOffsetRecord::Reset { .. });
@@ -1286,7 +1370,9 @@ impl KafkaTopicIngestor {
                 .record
                 .store(host)
                 .await
-                .change_context(IngestorError::Resume { connector: KAFKA })?;
+                .change_context(IngestorError::Resume {
+                    connector: ConnectorKind::Kafka.keyword(),
+                })?;
             if applied_start {
                 // Another initializer may have accepted a different start while this instance was
                 // resolving timestamps. Assign its canonical stored positions before polling.
@@ -1807,7 +1893,9 @@ fn ingestor_failure(
     operation: IngestorError,
 ) -> Report<IngestorError> {
     let context = if is_setup_refusal(&failure) {
-        IngestorError::Misconfigured { connector: KAFKA }
+        IngestorError::Misconfigured {
+            connector: ConnectorKind::Kafka.keyword(),
+        }
     } else {
         operation
     };
@@ -2036,6 +2124,10 @@ mod tests {
     }
 
     fn read_written_headers(written: &[(String, String)]) -> Vec<(String, String)> {
+        read_native_headers(crate::KafkaTopicEmitter::owned_headers(written))
+    }
+
+    fn read_native_headers(headers: rdkafka::message::OwnedHeaders) -> Vec<(String, String)> {
         let message = rdkafka::message::OwnedMessage::new(
             Some(b"{}".to_vec()),
             None,
@@ -2043,7 +2135,7 @@ mod tests {
             rdkafka::Timestamp::NotAvailable,
             0,
             0,
-            Some(crate::KafkaTopicEmitter::owned_headers(written)),
+            Some(headers),
         );
         let message = KafkaTopicIngestorMessage::from_message(message)
             .assured("offset zero has a next offset");
@@ -2100,26 +2192,49 @@ mod tests {
                 value: Some(value),
             });
         }
-        let message = rdkafka::message::OwnedMessage::new(
-            Some(b"{}".to_vec()),
-            None,
-            "events".to_string(),
-            rdkafka::Timestamp::NotAvailable,
-            0,
-            0,
-            Some(headers),
-        );
-        let message = KafkaTopicIngestorMessage::from_message(message)
-            .assured("offset zero has a next offset");
-        let mut visited = Vec::new();
-        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
         let expected = [
             ("route", "primary"),
             ("tenant\0id", "orders"),
             ("route", "secondary"),
         ]
         .map(|(name, value)| (name.to_string(), value.to_string()));
-        assert_eq!(visited, expected);
+        assert_eq!(read_native_headers(headers), expected);
+    }
+
+    #[test]
+    fn unreadable_and_null_header_values_keep_their_positions_among_repeats() {
+        use rdkafka::message::{OwnedHeaders, RawHeader};
+
+        let headers = OwnedHeaders::new()
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b"bad-\xf0\x9f/value"),
+            })
+            .insert_raw(RawHeader {
+                key: b"label",
+                value: Some("café".as_bytes()),
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: None,
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b""),
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b"orders"),
+            });
+        let expected = [
+            ("route", "bad-\u{fffd}/value"),
+            ("label", "café"),
+            ("route", ""),
+            ("route", ""),
+            ("route", "orders"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_native_headers(headers), expected);
     }
 
     #[derive(Debug, bolero::TypeGenerator)]

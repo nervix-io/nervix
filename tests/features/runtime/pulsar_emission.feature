@@ -544,7 +544,7 @@ Feature: Pulsar emission
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | "error_message":"the Pulsar broker does not allow the message | "external_code":"NotAllowedError"
+      "seq":1 | "error_code":"refused" | "operation":"publish" | "error_message":"the PULSAR broker does not allow the message | "external_code":"NotAllowedError"
       """
 
     Examples:

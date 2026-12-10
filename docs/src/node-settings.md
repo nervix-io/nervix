@@ -614,11 +614,17 @@ a node capability, `30s` by default) bounds how long the preflight waits for the
 not answered by then is recorded as `undetected (detection did not finish within the node detection
 timeout)`, and a probe that never returns keeps its bulk worker until the process exits. Detection
 never refuses the start. The ONNX Runtime probe loads the library every inferencer of the process
-loads, the one `ORT_DYLIB_PATH` names or otherwise `libonnxruntime.so` as the dynamic loader finds
-it; a library that does not load leaves the `onnx` properties undetected with that reason. It then
+uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
+for the platform's default library name. A library that fails to load leaves the `onnx` properties
+undetected with that reason. After loading the library, the probe
 uses the one ONNX Runtime environment every inferencer shares and makes one attempt to register the
 CUDA execution provider in a session builder that it then drops; what the registration loaded stays
 loaded, as it would for a session. `the startup preflight passed` logs the resolved properties at `info`.
+
+A FIPS image uses the packaged ONNX Runtime at `/usr/local/lib/libonnxruntime.so`. An operator can
+leave `ORT_DYLIB_PATH` unset or specify that path. Nervix refuses a different path before opening
+the library. The node starts, its `onnx` properties report that the library is unavailable, and the
+startup log names the qualification refusal. Model inspection and inference share this rule.
 
 ### Tags
 
