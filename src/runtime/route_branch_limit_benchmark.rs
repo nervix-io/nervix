@@ -17,13 +17,13 @@
 )]
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
 };
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::BranchRegistry;
-use nervix_models::{FieldName, ResolvedParametrizerPartitions, Timestamp};
+use nervix_models::{FieldName, ResolvedParametrizerPartitions, Timestamp, Unit};
 
 use super::{
     branch_key::{BranchKey, RelayPartitioning},
@@ -44,8 +44,14 @@ pub enum RouteLimitPath {
 /// Whether the new key's branch finds room or makes its partition evict one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteLimitLoad {
-    /// The route holds its whole maximum, so every new key evicts one branch.
+    /// The route holds its whole maximum, its keys spread over the partitions in arrival order, so
+    /// every new key evicts one branch.
     AtTheLimit,
+    /// The route holds its whole maximum, every new key joins the partition of the first key, and
+    /// every branch of the other partitions is older than every branch of that partition. The
+    /// partition-local eviction then passes every branch of the other partitions before it reaches
+    /// its partition's least recently used one: the longest walk the route's limit takes.
+    BehindOtherPartitions,
     /// The route holds half its maximum, so a new key finds room and the benchmark removes it
     /// again, as an expiry would.
     BelowTheLimit,
@@ -67,7 +73,7 @@ impl RouteBranchCreationBenchmark {
     pub fn new(path: RouteLimitPath, load: RouteLimitLoad, live: usize, partitions: u16) -> Self {
         let live_count = NonZeroUsize::new(live).assured("the benchmark holds at least one key");
         let maximum = match load {
-            RouteLimitLoad::AtTheLimit => live_count,
+            RouteLimitLoad::AtTheLimit | RouteLimitLoad::BehindOtherPartitions => live_count,
             RouteLimitLoad::BelowTheLimit => live_count
                 .checked_mul(nonzero_ext::nonzero!(2usize))
                 .assured("twice a benchmark population fits the address space"),
@@ -77,35 +83,97 @@ impl RouteBranchCreationBenchmark {
                 NonZeroU16::new(partitions)
                     .assured("the benchmark names a positive partition count"),
             ));
-        let limit = RouteBranchLimit::new(
+        let max_branches =
             NonZeroU64::new(u64::try_from(maximum.get()).assured("a benchmark maximum fits u64"))
-                .assured("a positive maximum stays positive"),
-            partitioning,
-        );
+                .assured("a positive maximum stays positive");
         let mut benchmark = Self {
             path,
             load,
             maximum,
             registry: BranchRegistry::new(),
-            shares: RouteBranchShares::new(Some(limit)),
+            shares: RouteBranchShares::new(Some(RouteBranchLimit::new(max_branches, partitioning))),
             absent: VecDeque::new(),
             now: 0,
         };
-        // Twice the population leaves a pool of absent keys every new branch draws from.
+        match load {
+            RouteLimitLoad::AtTheLimit | RouteLimitLoad::BelowTheLimit => {
+                benchmark.populate_in_arrival_order(live);
+            }
+            RouteLimitLoad::BehindOtherPartitions => {
+                benchmark.populate_behind_other_partitions(partitioning, max_branches, live);
+            }
+        }
+        benchmark
+    }
+
+    /// Holds the first `live` keys in the order they arrive, which spreads them over the
+    /// partitions, and keeps as many more absent for new branches to draw from.
+    fn populate_in_arrival_order(&mut self, live: usize) {
         let pool = live
             .checked_mul(2)
             .assured("twice a benchmark population fits the address space");
         for index in 0..pool {
             let key = tenant_key(index);
             if index < live {
-                benchmark.insert(key);
+                self.insert(key);
             } else {
-                benchmark.absent.push_back(key);
+                self.absent.push_back(key);
             }
         }
         // Settle any partition the initial population left over its share.
-        benchmark.evict_partition_local_excesses();
-        benchmark
+        self.evict_partition_local_excesses();
+    }
+
+    /// Fills every partition to its share, the other partitions' branches first, so they are all
+    /// older than any branch of the first key's partition, and keeps `live` more keys of that
+    /// partition absent for new branches to draw from.
+    fn populate_behind_other_partitions(
+        &mut self,
+        partitioning: RelayPartitioning,
+        max_branches: NonZeroU64,
+        live: usize,
+    ) {
+        let first = partitioning
+            .unit_of(&tenant_key(0))
+            .assured("a direct layout places every key");
+        let mut older = Vec::new();
+        let mut newer = Vec::new();
+        let mut held = BTreeMap::<Unit, usize>::new();
+        let mut holding = 0usize;
+        let mut index = 0usize;
+        // The shares add up to the maximum, so the route holds `live` keys exactly when every
+        // partition holds its share.
+        while holding < live || self.absent.len() < live {
+            let key = tenant_key(index);
+            index = index
+                .checked_add(1)
+                .assured("the benchmark fills its partitions long before the index overflows");
+            let unit = partitioning
+                .unit_of(&key)
+                .assured("a direct layout places every key");
+            let share = partitioning
+                .branch_share(max_branches, unit)
+                .assured("a direct layout gives each of its partitions a share");
+            let count = held.entry(unit).or_insert(0);
+            if *count < share.get() {
+                *count = count
+                    .checked_add(1)
+                    .assured("a partition's count stays below its share");
+                holding = holding
+                    .checked_add(1)
+                    .assured("the route holds no more keys than the shares add up to");
+                if unit == first {
+                    newer.push(key);
+                } else {
+                    older.push(key);
+                }
+            } else if unit == first {
+                self.absent.push_back(key);
+            }
+        }
+        for key in older.into_iter().chain(newer) {
+            self.insert(key);
+        }
     }
 
     /// Creates the branch of the next absent key and applies the route's limit to it.
@@ -118,7 +186,7 @@ impl RouteBranchCreationBenchmark {
         let evicted = match self.path {
             RouteLimitPath::RegistryWide => {
                 let mut keys = Vec::new();
-                for (evicted, ()) in self.registry.evict_lru_to_capacity(self.maximum) {
+                for (evicted, _) in self.registry.evict_lru_to_capacity(self.maximum) {
                     keys.push(evicted);
                 }
                 keys
@@ -126,7 +194,9 @@ impl RouteBranchCreationBenchmark {
             RouteLimitPath::PartitionLocal => self.evict_partition_local(&key),
         };
         match self.load {
-            RouteLimitLoad::AtTheLimit => self.absent.extend(evicted),
+            RouteLimitLoad::AtTheLimit | RouteLimitLoad::BehindOtherPartitions => {
+                self.absent.extend(evicted);
+            }
             RouteLimitLoad::BelowTheLimit => {
                 // The new branch leaves again, so every run meets the same population.
                 self.registry.remove(&key);
@@ -157,7 +227,7 @@ impl RouteBranchCreationBenchmark {
                 shares.counts_in(candidate, excess.partition)
             });
         let mut keys = Vec::with_capacity(selected.len());
-        for (evicted, ()) in selected {
+        for (evicted, _) in selected {
             self.shares.release(&evicted);
             keys.push(evicted);
         }
@@ -172,7 +242,7 @@ impl RouteBranchCreationBenchmark {
                 .evict_lru_matching(excess.excess.get(), |candidate| {
                     shares.counts_in(candidate, excess.partition)
                 });
-            for (evicted, ()) in selected {
+            for (evicted, _) in selected {
                 self.shares.release(&evicted);
                 self.absent.push_back(evicted);
             }

@@ -4236,7 +4236,8 @@ bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
 # Measure branch creation at an ingestor or reingestor route's limit with 1, 100 and 10,000 live
-# keys: the registry-wide eviction beside the partition-local one, at the limit and below it.
+# keys: the registry-wide eviction beside the partition-local one, at the limit, at the limit with
+# every branch of the other partitions older than the new key's partition, and below the limit.
 # Extra arguments are forwarded to Criterion.
 bench-route-branch-limit *args: build-web-console
     cargo bench --package nervix-server --bench route_branch_limit --features benchmarks -- {{ args }}

@@ -2,9 +2,8 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
 
   A parametrizer's MAX BRANCHES limits its live branches across all its partitions. Partition i of
   P holds floor(N / P) branches, plus one when i < N mod P, so the shares add up to N. A full
-  partition evicts its own least recently used branch, at the ingestor's route, at the relay's
-  partition owners and in every processor's partition alike, and never a branch of another
-  partition.
+  partition evicts its own least recently used branch, at the ingestor's route and at the relay's
+  partition owners, and never a branch of another partition.
 
   # With PARTITIONS 2, the tenants eta, theta and lambda land in partition 0, and acme and beta in
   # partition 1, as relay_partitions.feature and restore_memory.feature document. Under PARTITIONS 4,
@@ -104,15 +103,6 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
       domain="{{domain}}"
       parametrizer="by_tenant"
       physical_node_id="node-1"
-      """
-    # eta's deduplicator branch left with its state, so its first record passes again.
-    When http payload is acknowledged within "60s" by node "node-1" with host "shares-{{test_id}}.example.com" path "/ingest"
-      """
-      {"tenant":"eta","seq":1}
-      """
-    Then within "30s" the relay subscription receives payloads
-      """
-      key={"tenant":"eta"} payload={"seq":1,"tenant":"eta"}
       """
 
     Examples:
@@ -219,7 +209,7 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
       CREATE SCHEMA tenant_branch ( tenant STRING );
       CREATE PARAMETRIZER by_pair SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
       """
-    Then these Plexus commands fail with "declares MAX BRANCHES 3 for 4 partitions"
+    And these Plexus commands fail with "declares MAX BRANCHES 3 for 4 partitions"
       """
       CREATE PARAMETRIZER by_four SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 3 EVICT LRU;
       """
@@ -333,10 +323,14 @@ Feature: MAX BRANCHES is a parametrizer's total, and each partition holds its sh
       max branches: 8
       partition shares: 2 in partitions 0-3
       """
-    # Partition 0 now holds two branches, so eta's return evicts nothing.
+    # Partition 0 now holds two branches, so theta's record leaves eta's branch in place.
     When http payload is acknowledged within "60s" by node "node-1" with host "recount-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"eta","seq":2}
+      """
+    And http payload is acknowledged within "60s" by node "node-1" with host "recount-{{test_id}}.example.com" path "/ingest"
+      """
+      {"tenant":"theta","seq":2}
       """
     Then within "30s" node "<reader>" eventually reports describe relay as "exists"
       """

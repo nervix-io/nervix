@@ -2248,10 +2248,11 @@ impl BranchExecutionRuntime {
                             now,
                             branch_ttl,
                             &mut instances,
-                            &mut shares,
                         )
                         .await;
                         for expired_key in expired {
+                            // An expired branch no longer counts toward its partition's share.
+                            shares.release(&expired_key);
                             lanes.reject_queued(
                                 &expired_key,
                                 "branch generation expired before queued dispatch",
@@ -2612,7 +2613,6 @@ pub(super) async fn expire_branch_instance_instances(
     now: Timestamp,
     expiration_after: Duration,
     instances: &mut EntrypointBranches,
-    shares: &mut RouteBranchShares,
 ) -> Vec<Option<BranchKey>> {
     #[cfg_attr(
         nervix_lint,
@@ -2623,7 +2623,6 @@ pub(super) async fn expire_branch_instance_instances(
     )]
     let mut expired_keys = Vec::new();
     for (key, state) in instances.expire(now, expiration_after) {
-        shares.release(&key);
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the branch ending or detach transition withdraws its exact metric identity",

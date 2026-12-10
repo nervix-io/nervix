@@ -679,18 +679,25 @@ fn processor_unit_branch_share(
 ) -> Option<NonZeroUsize> {
     let policy = spec.branch_policy.as_ref()?;
     let current = RelayPartitioning::of(node.resolved_parametrization.as_ref());
-    let previous = match node.partition_transition.as_ref() {
-        Some(transition) => Some(RelayPartitioning::of_partitions(transition.previous)),
-        None => None,
-    };
+    let previous = node
+        .partition_transition
+        .as_ref()
+        .map(|transition| RelayPartitioning::of_partitions(transition.previous));
     current.unit_branch_share(previous, policy.max_branches, unit)
+}
+
+/// The unit a processor's branch template is materialized for: the unit, the revision of the state
+/// it keeps, and the most branches it holds, its partition's share of the parametrizer's
+/// `MAX BRANCHES`.
+pub(in crate::runtime) struct ProcessorUnitBinding<'a> {
+    pub(in crate::runtime) unit: Unit,
+    pub(in crate::runtime) revision: &'a ProcessorUnitRevision,
+    pub(in crate::runtime) branch_share: Option<NonZeroUsize>,
 }
 
 pub(in crate::runtime) fn materialize_processor_instance_template(
     node: &ParametrizedProcessorNodeSpec,
-    unit: Unit,
-    unit_revision: &ProcessorUnitRevision,
-    branch_share: Option<NonZeroUsize>,
+    binding: ProcessorUnitBinding<'_>,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
     udfs: Option<&UdfExecutor>,
@@ -725,7 +732,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
         revision: ProcessorPlanRevision::new(),
         owner: NodeUnitRef::new(
             NodeRef::new(spec.kind, RelayName::from(&spec.processor)),
-            unit,
+            binding.unit,
         ),
         root_relay,
         parametrizer: branch_policy.map(|policy| policy.parametrizer.clone()),
@@ -734,11 +741,11 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
             spec.kind,
             &spec.processor,
         )?,
-        branch_max_branches: branch_share,
+        branch_max_branches: binding.branch_share,
         general_error_policy: spec.general_error_policy.clone(),
         relays,
         processors,
-        wasm_state_reset: unit_revision.reset().cloned(),
+        wasm_state_reset: binding.revision.reset().cloned(),
         partition_transition: None,
     })
 }
@@ -755,12 +762,15 @@ pub(in crate::runtime) async fn bound_test_template(
 ) -> error_stack::Result<BranchTemplate, PlanningError> {
     let mut template = materialize_processor_instance_template(
         node,
-        Unit::SINGLE,
-        &ProcessorUnitRevision::Stateless,
-        // The one unit of a branch of one partition keeps the whole maximum.
-        node.branch_policy
-            .as_ref()
-            .map(|policy| addressable_count(policy.max_branches)),
+        ProcessorUnitBinding {
+            unit: Unit::SINGLE,
+            revision: &ProcessorUnitRevision::Stateless,
+            // The one unit of a branch of one partition keeps the whole maximum.
+            branch_share: node
+                .branch_policy
+                .as_ref()
+                .map(|policy| addressable_count(policy.max_branches)),
+        },
         relay_schemas,
         relay_services,
         None,
@@ -1298,9 +1308,11 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
             } else {
                 let mut template = materialize_processor_instance_template(
                     spec,
-                    unit,
-                    &unit_revision,
-                    branch_share,
+                    ProcessorUnitBinding {
+                        unit,
+                        revision: &unit_revision,
+                        branch_share,
+                    },
                     relay_schemas,
                     relay_services,
                     udfs,

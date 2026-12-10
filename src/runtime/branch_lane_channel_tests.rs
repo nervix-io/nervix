@@ -256,7 +256,6 @@ async fn an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_throu
         long_after_last_input(),
         Duration::from_secs(1),
         &mut instances,
-        &mut RouteBranchShares::new(None),
     )
     .await;
 
@@ -283,7 +282,6 @@ async fn an_expiring_entrypoint_preserves_a_second_producers_relay_channel() {
         long_after_last_input(),
         Duration::from_secs(1),
         &mut instances,
-        &mut RouteBranchShares::new(None),
     )
     .await;
 
