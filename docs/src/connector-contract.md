@@ -5637,8 +5637,9 @@ driver's error, before its next pass retries; a later writer's failure remains a
 diagnostic. MySQL retains its effective `pool_acquire_timeout_ms` checkout budget, defaulted by
 its client schema to 30 seconds, and optional `timeout_ms` operation budget through
 `ConfiguredDeadline`. Every checkout, including the minimum keeper's, takes the shorter applicable
-bound and names that bound's key on expiry. Initial validation and each insert separately retain
-the operation bound; without `timeout_ms` those operations remain unbounded after checkout.
+bound and names that bound's key on expiry. Initial validation, the table check's prepare and its
+`information_schema.COLUMNS` read, and each insert separately retain the operation bound; without
+`timeout_ms` those operations remain unbounded after checkout.
 An elapsed operation keeps the typed `DeadlineElapsed` beneath its MySQL and host contexts and
 attaches its safe operation, key and duration for public emitter diagnostics. MySQL composition
 preserves the shared-client report through initialization. An elapsed operation is infrastructure
