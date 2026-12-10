@@ -29,8 +29,10 @@ subprotocols only through `HEADERS { 'sec-websocket-protocol' = '...' }`, and ex
 select one of them: any other answer fails the connection.
 Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry policy of every
 ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
-answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
-each action does, which answers reject rows, and client connection settings.
+answer is then lost. Match each `VALUES` expression to its ClickHouse column type. Use an
+explicit conversion such as `input.code AS U32` when text will be stored as a number.
+[ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) describes the actions, the replies
+that reject rows, and the client connection settings.
 `DESCRIBE CLIENT <name>` shows configured values and defaults by block.
 `SHOW CREATE CLIENT <name>` preserves authored blocks. Both redact secrets. Put shared settings
 in `CONFIG` and use-specific settings in the sibling block the connector declares.

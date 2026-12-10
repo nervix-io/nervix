@@ -548,8 +548,9 @@ own contract.
   scope, permissions, build contracts and API, graph, compiler and execution evidence distinctions.
   [Execution Primitives](docs/src/execution-primitives.md)
 - Hot-path state publication, task and branch ownership, control commands beside data work,
-  delivery and assignment fences, typed synchronization ratchet and execution contracts,
-  Shuttle and Loom, and diagnostic deadlock detection and evidence.
+  acknowledgement shares and the pass-through or terminal role of every node kind, delivery and
+  assignment fences, typed synchronization ratchet and execution contracts, Shuttle and Loom, and
+  diagnostic deadlock detection and evidence.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md) Update
   `tests/concurrent-map-inventory-ledger.md` for new concurrent maps or changes to their access
   frequency or disposal.
@@ -1112,6 +1113,22 @@ apply throughout the transition.
   surfaces by kind and name as an initialization or publish error in the misconfiguration class.
   [Verification of provisioned
   entities](docs/src/connector-contract.md#verification-of-provisioned-entities) owns the lookups.
+
+### Acknowledgements
+
+- Every holder answers each acknowledgement share it keeps exactly once. A path that drops a share
+  unanswered or answers one twice is a defect.
+- A node that can name the input rows each output row came from is pass-through: it gives that row
+  shares of exactly those rows and answers at the node only the rows that end there. A WASM
+  processor names them by the lineage its guest returns, in whatever mode the guest implements.
+- An aggregating node, whose results cannot be traced to the rows they came from, is terminal: it
+  answers each input row at its own completion point, a window at admission into its state and a
+  query, in both matching modes, once its result batch is in the outgoing relay. Its results are
+  new rows: each starts its own root on the domain's root tracker, resolved once per branch task,
+  carries no share of any input row, and fails no input row when it fails.
+- Only a `REQUIRED WAIT` dependency parks a share. A change that adds a node kind gives it its role
+  in [Pass-through and terminal
+  nodes](docs/src/data-plane-concurrency.md#pass-through-and-terminal-nodes).
 
 ### Planned operations cost backpressure, never data
 

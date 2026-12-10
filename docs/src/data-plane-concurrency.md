@@ -1858,6 +1858,72 @@ replica report that satisfies the quorum: a replica that is slow while it lives 
 latency, never failure, and a replica that leaves is replaced by one that catches up and
 reports.
 
+### Pass-through and terminal nodes
+
+A source learns a message's outcome from its acknowledgement root, which completes once every
+share of it has been answered. Each graph node kind does one of two things with the shares its input
+rows carry, and its code decides which.
+
+A **pass-through** node can name the input rows each of its output rows came from. It gives every
+output row shares of exactly those rows: the input row's own share, a descendant of it when several
+routes take the same row, or the merged shares of the records a correlator joins. It answers at the
+node only an input row that ends there, such as a row no route takes or a duplicate it drops, and
+answers its own share of every other row once the rows that carry it are in their relays. The
+source therefore hears the outcome only after every row that came from its message has finished
+downstream. A WASM processor names those rows by the lineage its guest returns, in whatever mode the
+guest implements: an input the guest carries into output rows hands its share on with them, an
+input it decides itself ends at the node, and a row that carries no input is a new row.
+
+An aggregating node, such as a window, cannot say which input rows a result came from, and is
+**terminal**. It answers each input row's share at its own completion point, and each result it
+emits is a new row: it starts its own root on the domain's root tracker, which the branch task
+resolves once when it starts and never per result, and it carries no share of any input row.
+Nothing waits on a result's outcome, a drain counts it only while it is in motion, and a result that
+fails is handled by its route's error rules: it fails no input row and makes no source send anything
+again. Only a materialized `REQUIRED WAIT` dependency parks a share; a row a reorderer or a
+correlator holds keeps its share active.
+
+| Node | Role | Where an input row is answered | What an output row carries |
+| --- | --- | --- | --- |
+| Junction | Pass-through | A row that `FROM … WHERE`, `FILTER WHERE` or every route's `WHERE` leaves out is answered at the node, any other row once every route that keeps it has handed its output to the route's relay | The input row's shares, or descendants of them when several routes keep the row |
+| Deduplicator | Pass-through | A duplicate is answered at the node as it is admitted, a first occurrence as a junction's row | As from a junction |
+| Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction |
+| Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
+| Reingestor | Pass-through | Once its route has handed a descendant of the row's share to the entry point of the row's new branch | A descendant of the incoming row's share, in its new branch |
+| Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
+| WASM processor | Pass-through, as its guest declares | An input the guest decides itself, as `acked`, `nacked` or a message error, is answered at the node, and an input it carries into output rows once those rows are in their relays. The success of either waits, besides, for the checkpoint of the callback that decided it | The merged shares of the inputs the guest carried into the row, so a guest may hand shares on through an aggregation of its own. A row that carries no input carries no share |
+| Window processor | Terminal | At admission into the window's state | A new root |
+| Generator | Origin | It reads materialized state and has no input rows | A new root for every row |
+| Emitter | Terminal | At its emitter completion point, which its publishing `MODE` selects; see [ACK Semantics And Effective Delivery](emitters.md#ack-semantics-and-effective-delivery) | It writes no rows into the graph |
+
+An error arm ends a failed row as a terminal node ends its input: the row is answered once the
+relays have accepted every record the arm sends, and each record is a new row that carries no share;
+see [Message errors](processors.md#message-errors). A `DETACHED` consumer receives every row with no
+share, because relay fan-out answers the upstream share as it hands the batch over, so in either role
+it passes nothing on and answers nothing. A change that adds a node kind adds its row to this table.
+
+Every holder answers each share it keeps exactly once. A share dropped unanswered leaves its root
+pending until the root's last handle is gone, and the root then resolves as not processed, so its
+source sends the message again or loses it. Some paths still break this section's rules, and each is
+a defect recorded on the task that repairs it:
+
+- a node whose output fails to reach one of its relays, which fails or drops shares of rows other
+  routes, callbacks or branches already handed on
+  ([shares on a partial dispatch failure](https://app.clickup.com/t/86bd9e81n));
+- an emitter whose buffer ends or whose failed batch cannot be split, which answers rows it already
+  delivered ([an emitter's resolved rows](https://app.clickup.com/t/86bd9e82v));
+- a generator, which never answers its own share of the rows a relay took
+  ([a generator's own share](https://app.clickup.com/t/86bd9e84e));
+- a WASM row that carries no input, which starts no root of its own, and the inputs a guest still
+  holds when its branch ends ([WASM rows and held inputs](https://app.clickup.com/t/86bd9edhu));
+- the rows a reorderer holds and the records a correlator holds when a branch is evicted, stopped,
+  altered or moved, and the output waiting in a route's buffer when a branch is evicted, which go
+  with the branch ([Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn),
+  [06](https://app.clickup.com/t/86bd1jt22), [12](https://app.clickup.com/t/86bd1jvtg),
+  [13](https://app.clickup.com/t/86bd1jw8y) and [15](https://app.clickup.com/t/86bd1jxff));
+- a deduplicator, which remembers a key at admission, so a row that failed downstream and comes
+  back is answered as a duplicate ([Error Handling 16](https://app.clickup.com/t/86bd54fhv)).
+
 ### Acknowledgement state
 
 Each ingestor attempt owns one in-memory acknowledgement tree. Fan-out reserves shares in an atomic

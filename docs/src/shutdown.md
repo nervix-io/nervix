@@ -934,9 +934,10 @@ the newest tensor snapshot that survives on the destination or on another node t
 assigned to; a node assigned the unit that is live but has not answered when the recovery's budget
 passes fails the attempt, as above, instead of being passed over. A replica receives the generations its
 owner publishes, so a promoted replica continues each branch from at least the generation it last
-received. Recovery can skip updates made after that generation. Inference releases its input
-acknowledgement shares after dispatching output; another attached consumer can still hold the
-ingestor's position. A redelivered input invokes the model again, even when its update is already
+received. Recovery can skip updates made after that generation. Inference hands each input's
+acknowledgement share on with the output row it dispatches for it, so the input holds the
+ingestor's position until that row and every other attached consumer of it have finished. A
+redelivered input invokes the model again, even when its update is already
 in the restored snapshot. The model has also run, and its state advanced, for a row whose output a
 survivor refused because it had not yet started the consumer the failover gave it; the ingestor
 redelivers that row, and every refused attempt counts as an update (see [Planned Ownership

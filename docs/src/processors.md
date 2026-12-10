@@ -53,6 +53,13 @@ processors, correlators, inferencers and WASM processors have no `ALTER` stateme
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
 
+An `ATTACHED` processor takes part in its source's acknowledgement. A pass-through processor hands
+each input row's share on with the output rows that come from it, so the source hears the outcome
+once they finish downstream. A terminal processor, such as a window, answers each input row itself
+and starts a new acknowledgement for each result. A `DETACHED` processor receives its input after
+relay fan-out has acknowledged it upstream. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which each kind is.
+
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
@@ -814,9 +821,10 @@ Each admitted batch that advances the state publishes an immutable tensor genera
 persists the newest generation on the runtime state snapshot interval and once more during a
 graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
 model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference releases its input acknowledgement shares after dispatch, but another attached consumer
-can still hold the ingestor's position. A redelivered input invokes the model again, including when
-the restored state already reflects it. A graceful stop
+Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
+an input stays unacknowledged, and holds the ingestor's position, until that row and every other
+attached consumer of the input have finished. A redelivered input invokes the model again,
+including when the restored state already reflects it. A graceful stop
 persists the final generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch
