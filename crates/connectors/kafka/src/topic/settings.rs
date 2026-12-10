@@ -18,7 +18,7 @@ use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 
 #[derive(Debug, thiserror::Error)]
 pub enum KafkaTopicSettingsError {
-    #[error("kafka-domain-assignment-retry must be positive and no longer than u32::MAX seconds")]
+    #[error("{setting} must be positive and no longer than u32::MAX seconds", setting = KafkaDomainAssignmentRetry::NAME)]
     AssignmentRetry,
 }
 pub struct KafkaDomainAssignmentRetry;

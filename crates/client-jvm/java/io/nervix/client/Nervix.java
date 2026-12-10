@@ -86,7 +86,7 @@ public final class Nervix {
     }
     /** What a dropped entity held when its nodes destroyed it, by kind. */
     public enum DiscardedWorkKind implements Coded {
-        UNDELIVERED_RECORDS(1), HELD_ROWS(2), WINDOW_ROWS(3), WAITING_RECORDS(4), WAITING_MESSAGES(5), RETAINED_PAYLOADS(6), RELAY_MESSAGES(7), UNPROCESSED_MESSAGES(8);
+        UNDELIVERED_RECORDS(1), HELD_ROWS(2), WAITING_RECORDS(3), WAITING_MESSAGES(4), RETAINED_PAYLOADS(5), RELAY_MESSAGES(6), UNPROCESSED_MESSAGES(7);
         private final int code;
         DiscardedWorkKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -102,7 +102,7 @@ public final class Nervix {
     }
     /** What a stop's teardown cut, by kind. */
     public enum StopCutKind implements Coded {
-        NODE_WORK_IN_MOTION(1), RELAY_BATCHES_IN_MOTION(2), RELAY_ADMITTING(3), EMITTER_RECORDS_IN_MOTION(4), PUBLISH_ON_THE_WIRE(5), WINDOW_ACKNOWLEDGEMENTS(6), REORDERER_ROWS(7), CORRELATOR_RECORDS(8), REQUIRED_WAIT_MESSAGES(9), EMITTER_UNDELIVERED(10), BRANCH_LIMIT_ENTRY(11), RELAY_BATCHES(12), NODE_BATCHES(13), INGESTOR_PAUSE_BUFFER(14);
+        NODE_WORK_IN_MOTION(1), RELAY_BATCHES_IN_MOTION(2), RELAY_ADMITTING(3), EMITTER_RECORDS_IN_MOTION(4), PUBLISH_ON_THE_WIRE(5), REORDERER_ROWS(6), CORRELATOR_RECORDS(7), REQUIRED_WAIT_MESSAGES(8), EMITTER_UNDELIVERED(9), BRANCH_LIMIT_ENTRY(10), RELAY_BATCHES(11), NODE_BATCHES(12), INGESTOR_PAUSE_BUFFER(13);
         private final int code;
         StopCutKind(int code) { this.code = code; }
         public int code() { return code; }

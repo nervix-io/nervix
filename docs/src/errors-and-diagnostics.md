@@ -304,9 +304,9 @@ provides.
 | Transaction application | `RuntimeError`'s revision preparation and readiness timeouts as the current context | Apply the cluster state again and retry, in place of failing the transaction |
 | Quiesced backup cut | `RuntimeError::ApplicationDeadline` as the current context of its pause's application, then `DomainAlterError`'s pause application and drain timeouts as the current context | The cut's timeout with its active phase, in place of a failure to stop ingestion or a capture failure |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
-| Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Whether the destination refused rows for good or the attempt failed as infrastructure |
+| Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
-| Emitter host | The retry delay an emitter attached to its publish failure | Lengthen the retry schedule to the delay the receiver stated |
+| Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
 | Restore conversion | An execution admission or staging refusal among the report's contexts | Release what the conversion holds and convert again within its wait for room |
 
@@ -956,20 +956,26 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the failed operation or reports a setup problem
-through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
-the host distinguish setup problems from transient failures. The host keeps unresolved work,
-publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the maximum
-retry delay from the first failure. A transient failure uses the ordinary retry schedule.
-`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
-everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
-with the count of records the client still held, and `Flush` when the client failed while it sent
-them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
-the emitter's transient error. A record the destination refuses for good is none of
-these errors: it is a rejection in the write's per-record outcome, with the structured message
-error the route's policy receives.
-[Failure and observation](./connector-contract.md#failure-and-observation) owns the contract, and
-the paragraphs below record what each integration keeps beneath it.
+them. The entity's declared table maps the server's answer to a
+[connector outcome](./connector-contract.md#failure-and-observation). That outcome tells the host
+whether to resolve a row or retain work for another attempt. The public
+[message error class](#the-message-error-record) describes the reason once the host has an error
+to report for a record.
+
+A definitive refusal goes in the write's per-record outcome. It carries the structured error
+that the emitter's error arms receive. A connector that finds the refusal before sending uses the
+[typed local rejection helpers](./connector-contract.md#typed-local-rejections). For an attempt
+failure, `IngestorError` names the connector and operation. Setup failures use typed contexts
+`IngestorError::Misconfigured`, `EmitterOpenError::DestinationMisconfigured`,
+`EmitterLifecycleError::ResumeMisconfigured` and `EmitterWriteError::Misconfigured`. The host keeps
+unresolved work and reports those causes under `misconfigured:` in `DESCRIBE`. It reports a
+transient attempt failure separately and uses any applicable
+[back-off hint](./connector-contract.md#back-off-hints).
+
+`EmitterFinishError` reports a finish that left client-held records when the emitter stopped.
+`Unsent` names the count still held at the deadline and `Flush` keeps the failure that prevented
+the client from sending them. A stop that requested the finish fails and teardown records the
+transient error. The host makes one finish attempt.
 
 Resolving an event counter during connector construction returns `UndeclaredConnectorEvent` if
 the entity declares no such event. The typed event identity stays beneath the connector's open
@@ -986,6 +992,9 @@ declared backoff. One storage failure consumes one host attempt.
 The connector helper errors for OTEL, Syslog, WebSocket signaling, Postgres, MySQL and ClickHouse
 carry `error_stack::Report` from the failing operation. A caller adds context at a connector or
 host ownership transition; it does not recreate the top-level error from its formatted text.
+Postgres uses one options builder for offline validation and pool setup. A failed URL or driver
+option parse retains its typed cause beneath `EmitterOpenError::InvalidConfiguration`. The offline
+command displays the refused key, and the runtime displays a safe summary of the setup failure.
 Syslog TLS material reports keep the file, certificate or rustls cause, and stream frame reports
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
@@ -1074,11 +1083,13 @@ failure keeps the back-off hint its answer stated.
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
 `QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
-transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
-poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
-line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
-be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
-beneath `IngestorError::Decode`, and the host consumes it as a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints. The next
+poll follows its scheduled beat and any applicable back-off hint. A misconfiguration shows its
+cause on the `misconfigured:` line and follows the
+[node's reconnect cadence](./ingestors.md#retry-cadence), beginning at its initial backoff and
+growing to its maximum. A sample whose value or instant cannot be read ends no poll. The connector
+hands its `InvalidSampleValue` or `InvalidTimestamp` over beneath `IngestorError::Decode`,
+and the host consumes it as a
 [decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
 go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
 string, and a codec that refuses it is the refuser of its decode rejection.
@@ -1269,12 +1280,19 @@ refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseco
 them from the client's effective entries and checks them again: an invalid value fails opening the
 pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
-not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection. The
+client's `EMITTER` block takes `timeout_ms` under the same validation rule at `CREATE CLIENT`.
+The pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
+with `RedisCommandPoolError::InvalidTimeout` above the `ClientConfigError::InvalidDeadline` that
+names the key.
 
 When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
 `EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
-such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
-labels use the declared connector name `REDIS`.
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. A `PUBLISH` that Redis did not
+answer within the client's `timeout_ms` keeps the driver's timeout beneath the shared
+`DeadlineElapsed`, which names `timeout_ms` and its bound, beneath `EmitterWriteError::Publish`, and
+`DESCRIBE EMITTER` displays `Redis's answer to the PUBLISH did not finish within timeout_ms` with
+the bound. Ingestor and emitter diagnostic labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1591,7 +1609,7 @@ instance look its queue up again before its next request, a lookup that names th
 outcome declarations recognize both the query-compatible KMS code, such as
 `KMS.AccessDeniedException`, and the JSON error type, such as `KmsAccessDenied`. The diagnostic uses
 the code the SDK read from that response. A refused encryption policy, disabled or missing key, or
-invalid configured credential makes the host retry at the maximum delay for a misconfiguration.
+invalid configured credential makes the host retry from `BACKOFF`, growing the delay to `MAX`.
 The host uses the ordinary retry schedule for throttling, unlisted answers, service-side faults,
 and `KMS.InvalidStateException` (JSON `KmsInvalidState`), which can describe a temporary key state.
 None of the failures to reach the service is a record rejection, and none acknowledges input. An
@@ -1682,8 +1700,12 @@ redelivery request the consumer could not send is `RedeliveryRequestUnsent`; bot
 `PulsarUnresolvedRequest` naming whether the client's operation timeout passed, the connection
 closed or the consumer stopped first, because the broker may or may not have applied the request. A
 client failure the ingestor does not classify keeps the driver's error as the typed cause beneath
-`Acknowledge` or `NegativelyAcknowledge`. The innermost context is the reason `DESCRIBE INGESTOR`
-shows.
+`Acknowledge` or `NegativelyAcknowledge`, and an ingestor that holds no consumer, as between a
+suspension and the next resume, reports `ConsumerClosed`. The innermost context is the reason
+`DESCRIBE INGESTOR` shows. Suspending or closing the ingestor closes its consumer: a close the client
+could not complete is `Close` above the driver's `pulsar::Error`, which keeps a refused close's
+server error and reason, beneath `IngestorError::Suspend` or `IngestorError::Close`, and the host
+reports that whole chain in a runtime error event.
 
 Both Pulsar directions connect through one builder, whose `PulsarClientError` says why a client did
 not connect. `Configuration` keeps the client configuration or TLS cause beneath it. `Refused`
@@ -2489,6 +2511,12 @@ see it first. They receive no original input row because the calculation used se
 A reading refused before it enters the window produces its own error. An oversized reading is
 a `limit` error and a failed aggregate argument is an `evaluation` error.
 
+No failure after a reading enters the window empties it, because the window confirmed the reading
+as it admitted it. A publication of the live window that fails keeps every reading, is reported as
+an `internal` error through the processor's general error policy and is tried again at the next
+publication, and a window that cannot compute its results at all reports the failure the same way
+and keeps its readings.
+
 Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
 in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
 beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
@@ -2753,8 +2781,8 @@ non-transparent TCP frame as `validation`, before writing. A row emitter — Cli
 MySQL or MongoDB — and a batching OTEL emitter, which prepares its requests from mapped rows,
 measure each request they would send. If halving still leaves one row whose own request exceeds `MAX
 SIZE`, that row receives a `limit` message error of the `encode` operation naming the measured size
-and the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`, and
-the other rows are sent in bounded requests. A record within `MAX SIZE` that is larger than its
+and the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
+The other rows are sent in bounded requests. A record within `MAX SIZE` that is larger than its
 destination can take is a `destination_limit` rejection of the `publish` operation, named with the
 destination's limit, whether the connector found the limit before sending it, as for a MongoDB
 document above its 16 MiB document limit, or the destination answered so, with the code it gave, as
@@ -2774,9 +2802,10 @@ delivered, and every other document stays unresolved. A write concern the deploy
 satisfy is an infrastructure failure the host retries, named with the server's code, such as
 `MongoDB insert_many write concern failed with code 100 (UnsatisfiableWriteConcern)`, and it never
 undoes the documents the server applied, so the retry carries only the rest. MongoDB command
-codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection and makes
-the writer check it before more work is sent. The typed driver cause keeps the external code
-when MongoDB supplied one. Operator diagnostics omit the driver's free-form response text.
+codes 13, 18 and 26 report a misconfiguration. Code 26 names the missing collection, and the
+writer retries unresolved records without checking the collection first. The typed driver cause
+keeps the external code when MongoDB supplied one. Operator diagnostics omit the driver's
+free-form response text.
 An OTLP receiver's
 `partial_success` has no member identities, so it acknowledges the entire request and emits a
 warning instead of inventing per-record rejections. An OTLP/gRPC export the receiver never answered
@@ -2788,8 +2817,8 @@ request. It holds the members for error delivery across an interrupted drain. An
 over either OTLP transport, takes
 the outcome the OTEL emitters declare for it in `OTEL_EXPORT_STATUS_CODES`, and a status they name
 nowhere is transient when it is an HTTP server error and otherwise a misconfiguration. Either keeps
-the status as its code. A misconfiguration is retried at the emitter's retry maximum, and `DESCRIBE
-EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
+the status as its code. A misconfiguration is retried on the emitter's growing retry cadence, and
+`DESCRIBE EMITTER` shows it on its `misconfigured:` line. A refusal of a request of one record rejects that
 record with the status as its code, a `destination_limit` one for `413`. A refusal of a request of
 several records names none of them, so the emitter divides the request into one request for each
 record, and only a record the receiver refuses alone is rejected; a `413` for several records is
@@ -2936,8 +2965,9 @@ Each failure reports its owner's typed context above the cause it kept:
   Collection uses typed row-count, nested-offset, working-size, admission, execution, Arrow-build
   and output-carriage contexts in `WindowProcessorError`. Its final decoded and encoded limits
   are checked before publication; the original executor or Arrow body report stays beneath.
-  Failure follows the window emission rule: fail every retained acknowledgement and clear the
-  window, preserving output already emitted by earlier routes.
+  Failure follows the window emission rule: the failed result is offered to its route's error
+  arms, no input row's acknowledgement is affected, because the window confirmed each row as it
+  admitted it, and the window keeps its rows, preserving output already emitted by earlier routes.
   Window statistics reject non-finite arguments or results at their respective boundaries.
   Overflow of a finite-input intermediate sum is handled by the moment kernel's normalized mean,
   so it does not itself classify the window as failed; constant overflow-scale runs keep zero

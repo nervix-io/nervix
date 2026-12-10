@@ -13,8 +13,11 @@
 
 use rstest::rstest;
 
-use super::*;
-use crate::{ClientConfigReaders, CreateClientSyslog};
+use super::{
+    super::{COLLECTOR_CONFIG_ENTITY, LISTENER_CONFIG_ENTITY},
+    *,
+};
+use crate::{ClientConfigEntity, CreateClientSyslog};
 
 fn entries(values: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     values
@@ -57,12 +60,22 @@ fn a_tcp_listener_reads_the_framing_its_client_declares(
     #[case] written: Option<&str>,
     #[case] framing: Option<SyslogFraming>,
 ) {
-    let mut values = vec![("protocol", "tcp"), ("addr", "[::1]:5514")];
+    let mut values = vec![
+        ("protocol", "tcp"),
+        ("addr", "[::1]:5514"),
+        ("max_connections", "16"),
+    ];
     if let Some(written) = written {
         values.push(("framing", written));
     }
     let client = SyslogListenerClient::read(&entries(&values)).expect("the client is valid");
-    assert_eq!(client.transport, SyslogListenerTransport::Tcp { framing });
+    assert_eq!(
+        client.transport,
+        SyslogListenerTransport::Tcp {
+            framing,
+            max_connections: NonZeroU32::new(16).assured("sixteen is positive"),
+        }
+    );
     assert_eq!(
         client.bind,
         SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 5514))
@@ -80,31 +93,93 @@ fn a_tls_listener_reads_its_identity_and_the_authority_that_verifies_clients() {
         ("tls_client_ca_file", "/mnt/clients-ca.crt"),
         ("connect_timeout_ms", "1000"),
         ("idle_timeout_ms", "1000"),
+        ("max_connections", "1024"),
     ]))
     .expect("the client is valid");
     assert_eq!(
         client.transport,
-        SyslogListenerTransport::Tls(SyslogListenerTls {
-            cert_file: PathBuf::from("/mnt/server.crt"),
-            key_file: PathBuf::from("/mnt/server.key"),
-            client_ca_file: Some(PathBuf::from("/mnt/clients-ca.crt")),
-        })
+        SyslogListenerTransport::Tls {
+            files: SyslogListenerTls {
+                cert_file: PathBuf::from("/mnt/server.crt"),
+                key_file: PathBuf::from("/mnt/server.key"),
+                client_ca_file: Some(PathBuf::from("/mnt/clients-ca.crt")),
+            },
+            max_connections: NonZeroU32::new(1024).assured("1024 is positive"),
+        }
+    );
+}
+
+/// A stream listener holds its connections up to the ceiling its client writes, so a TCP or TLS
+/// listener's client must write one; a datagram listener holds no connection and refuses the key,
+/// and a collector, which holds one connection of its own, does not need it.
+#[rstest]
+#[case("tcp")]
+#[case("tls")]
+fn a_stream_listener_requires_its_connection_ceiling(#[case] protocol: &str) {
+    let mut values = vec![
+        ("protocol", protocol),
+        ("addr", "127.0.0.1:6514"),
+        ("tls_cert_file", "/mnt/server.crt"),
+        ("tls_key_file", "/mnt/server.key"),
+    ];
+    if protocol == "tcp" {
+        values.truncate(2);
+    }
+    assert_eq!(
+        refusal(SyslogListenerClient::read(&entries(&values))),
+        ClientConfigSchemaError::MissingEntityKey {
+            key: "max_connections",
+            block: ClientConfigBlock::Ingestor,
+            entity: LISTENER_CONFIG_ENTITY,
+        }
+    );
+    let collector = entries(&[
+        ("protocol", protocol),
+        ("addr", "collector.example.test:6514"),
+    ]);
+    SyslogCollectorClient::read(&collector).expect("a collector holds no listener's connections");
+    values.push(("max_connections", "0"));
+    assert!(matches!(
+        refusal(SyslogListenerClient::read(&entries(&values))),
+        ClientConfigSchemaError::InvalidValue { .. }
+    ));
+}
+
+#[test]
+fn a_datagram_listener_refuses_a_connection_ceiling() {
+    assert_eq!(
+        refusal(SyslogListenerClient::read(&entries(&[
+            ("protocol", "udp"),
+            ("addr", "127.0.0.1:5514"),
+            ("max_connections", "16"),
+        ]))),
+        ClientConfigSchemaError::RequiresChoice {
+            key: "max_connections",
+            selector: "protocol",
+            choices: STREAM_PROTOCOLS,
+        }
     );
 }
 
 #[rstest]
 #[case(SyslogListenerTransport::Udp, None)]
-#[case(SyslogListenerTransport::Tcp { framing: None }, None)]
+#[case(SyslogListenerTransport::Tcp { framing: None, max_connections: NonZeroU32::MIN }, None)]
 #[case(
-    SyslogListenerTransport::Tcp { framing: Some(SyslogFraming::NonTransparent) },
+    SyslogListenerTransport::Tcp {
+        framing: Some(SyslogFraming::NonTransparent),
+        max_connections: NonZeroU32::MIN,
+    },
     Some(SyslogFraming::NonTransparent)
 )]
 #[case(
-    SyslogListenerTransport::Tls(SyslogListenerTls {
-        cert_file: PathBuf::from("/mnt/server.crt"),
-        key_file: PathBuf::from("/mnt/server.key"),
-        client_ca_file: None,
-    }),
+    SyslogListenerTransport::Tls {
+        files: SyslogListenerTls {
+            cert_file: PathBuf::from("/mnt/server.crt"),
+            key_file: PathBuf::from("/mnt/server.key"),
+            client_ca_file: None,
+        },
+        max_connections: NonZeroU32::MIN,
+    },
     Some(SyslogFraming::OctetCounting)
 )]
 fn a_listeners_streams_keep_the_framing_their_transport_fixes_or_declares(
@@ -157,9 +232,10 @@ fn a_listener_refuses_a_key_only_collectors_read(
     config.extend(entries(values));
     assert_eq!(
         refusal(SyslogListenerClient::read(&config)),
-        ClientConfigSchemaError::ReadByOtherSide {
+        ClientConfigSchemaError::KeyNotRead {
             key,
-            readers: ClientConfigReaders::Emitters,
+            block: ClientConfigBlock::Emitter,
+            entity: LISTENER_CONFIG_ENTITY,
         }
     );
 }
@@ -176,9 +252,10 @@ fn a_collector_refuses_a_key_only_listeners_read(
     let config = entries(&[protocol, ("addr", "127.0.0.1:6514"), (key, value)]);
     assert_eq!(
         refusal(SyslogCollectorClient::read(&config)),
-        ClientConfigSchemaError::ReadByOtherSide {
+        ClientConfigSchemaError::KeyNotRead {
             key,
-            readers: ClientConfigReaders::Ingestors,
+            block: ClientConfigBlock::Ingestor,
+            entity: COLLECTOR_CONFIG_ENTITY,
         }
     );
 }
@@ -210,8 +287,9 @@ fn a_listener_without_a_handshake_refuses_connect_timeout_ms(#[case] protocol: &
     ]));
     assert_eq!(
         refusal(refused),
-        ClientConfigSchemaError::RequiresChoice {
+        ClientConfigSchemaError::EntityChoice {
             key: "connect_timeout_ms",
+            block: ClientConfigBlock::Global,
             selector: "protocol",
             choices: &["tls"],
         }
@@ -238,20 +316,20 @@ fn a_tls_listener_requires_its_identity(
 /// The side and transport of one client.
 #[derive(Debug, Clone, Copy)]
 struct Client {
-    side: ClientConfigSide,
+    side: ClientConfigEntity,
     protocol: &'static str,
 }
 
-const fn client(side: ClientConfigSide, protocol: &'static str) -> Client {
+const fn client(side: ClientConfigEntity, protocol: &'static str) -> Client {
     Client { side, protocol }
 }
 
-const UDP_COLLECTOR: Client = client(ClientConfigSide::Emitter, "udp");
-const TCP_COLLECTOR: Client = client(ClientConfigSide::Emitter, "tcp");
-const TLS_COLLECTOR: Client = client(ClientConfigSide::Emitter, "tls");
-const UDP_LISTENER: Client = client(ClientConfigSide::Ingestor, "udp");
-const TCP_LISTENER: Client = client(ClientConfigSide::Ingestor, "tcp");
-const TLS_LISTENER: Client = client(ClientConfigSide::Ingestor, "tls");
+const UDP_COLLECTOR: Client = client(COLLECTOR_CONFIG_ENTITY, "udp");
+const TCP_COLLECTOR: Client = client(COLLECTOR_CONFIG_ENTITY, "tcp");
+const TLS_COLLECTOR: Client = client(COLLECTOR_CONFIG_ENTITY, "tls");
+const UDP_LISTENER: Client = client(LISTENER_CONFIG_ENTITY, "udp");
+const TCP_LISTENER: Client = client(LISTENER_CONFIG_ENTITY, "tcp");
+const TLS_LISTENER: Client = client(LISTENER_CONFIG_ENTITY, "tls");
 
 /// Reads a client of `client`'s side that sets the deadline `key`, with the TLS identity a TLS
 /// listener requires.
@@ -265,10 +343,13 @@ fn read_deadline_client(client: Client, key: &str) -> Result<(), Report<ClientCo
         values.push(("tls_cert_file", "/mnt/server.crt"));
         values.push(("tls_key_file", "/mnt/server.key"));
     }
+    if matches!(client.side, ClientConfigEntity::Ingestor(_)) && client.protocol != "udp" {
+        values.push(("max_connections", "16"));
+    }
     let config = entries(&values);
     match client.side {
-        ClientConfigSide::Ingestor => SyslogListenerClient::read(&config).map(|_| ()),
-        ClientConfigSide::Emitter => SyslogCollectorClient::read(&config).map(|_| ()),
+        ClientConfigEntity::Ingestor(_) => SyslogListenerClient::read(&config).map(|_| ()),
+        ClientConfigEntity::Emitter(_) => SyslogCollectorClient::read(&config).map(|_| ()),
     }
 }
 
@@ -280,17 +361,17 @@ fn read_deadline_client(client: Client, key: &str) -> Result<(), Report<ClientCo
     "connect_timeout_ms",
     &[UDP_COLLECTOR, TCP_COLLECTOR, TLS_COLLECTOR, TLS_LISTENER],
     &[
-        (UDP_LISTENER, "client config key 'connect_timeout_ms' requires 'protocol' to be tls"),
-        (TCP_LISTENER, "client config key 'connect_timeout_ms' requires 'protocol' to be tls"),
+        (UDP_LISTENER, "client config key 'connect_timeout_ms' in CONFIG requires 'protocol' to be tls"),
+        (TCP_LISTENER, "client config key 'connect_timeout_ms' in CONFIG requires 'protocol' to be tls"),
     ],
 )]
 #[case(
     "timeout_ms",
     &[UDP_COLLECTOR, TCP_COLLECTOR, TLS_COLLECTOR],
     &[
-        (UDP_LISTENER, "client config key 'timeout_ms' is read only by emitters"),
-        (TCP_LISTENER, "client config key 'timeout_ms' is read only by emitters"),
-        (TLS_LISTENER, "client config key 'timeout_ms' is read only by emitters"),
+        (UDP_LISTENER, "SYSLOG LISTENER ingestor does not read client config key 'timeout_ms' in EMITTER"),
+        (TCP_LISTENER, "SYSLOG LISTENER ingestor does not read client config key 'timeout_ms' in EMITTER"),
+        (TLS_LISTENER, "SYSLOG LISTENER ingestor does not read client config key 'timeout_ms' in EMITTER"),
     ],
 )]
 #[case(
@@ -299,8 +380,8 @@ fn read_deadline_client(client: Client, key: &str) -> Result<(), Report<ClientCo
     &[
         (UDP_LISTENER, "client config key 'idle_timeout_ms' requires 'protocol' to be tcp or tls"),
         (UDP_COLLECTOR, "client config key 'idle_timeout_ms' requires 'protocol' to be tcp or tls"),
-        (TCP_COLLECTOR, "client config key 'idle_timeout_ms' is read only by ingestors"),
-        (TLS_COLLECTOR, "client config key 'idle_timeout_ms' is read only by ingestors"),
+        (TCP_COLLECTOR, "SYSLOG COLLECTOR emitter does not read client config key 'idle_timeout_ms' in INGESTOR"),
+        (TLS_COLLECTOR, "SYSLOG COLLECTOR emitter does not read client config key 'idle_timeout_ms' in INGESTOR"),
     ],
 )]
 fn a_deadline_key_applies_only_to_a_client_that_performs_its_wait(
@@ -378,14 +459,22 @@ fn listener_entries(client: &SyslogListenerClient) -> Vec<ClientConfigEntry> {
     let mut values: Vec<(&str, String)> = vec![("addr", bind), ("max_message_size", size)];
     match &client.transport {
         SyslogListenerTransport::Udp => values.push(("protocol", "udp".to_string())),
-        SyslogListenerTransport::Tcp { framing } => {
+        SyslogListenerTransport::Tcp {
+            framing,
+            max_connections,
+        } => {
             values.push(("protocol", "tcp".to_string()));
+            values.push(("max_connections", max_connections.to_string()));
             if let Some(framing) = framing {
                 values.push(("framing", framing_spelling(*framing)));
             }
         }
-        SyslogListenerTransport::Tls(tls) => {
+        SyslogListenerTransport::Tls {
+            files: tls,
+            max_connections,
+        } => {
             values.push(("protocol", "tls".to_string()));
+            values.push(("max_connections", max_connections.to_string()));
             values.push(("tls_cert_file", tls.cert_file.display().to_string()));
             values.push(("tls_key_file", tls.key_file.display().to_string()));
             if let Some(authority) = &tls.client_ca_file {
@@ -448,15 +537,19 @@ fn drawn_listener(input: [u16; 5]) -> SyslogListenerClient {
         0 => SyslogListenerTransport::Udp,
         1 => SyslogListenerTransport::Tcp {
             framing: drawn_framing(input[1]),
+            max_connections: NonZeroU32::MIN.saturating_add(u32::from(input[2])),
         },
-        _ => SyslogListenerTransport::Tls(SyslogListenerTls {
-            cert_file: PathBuf::from(format!("/mnt/{}.crt", input[1])),
-            key_file: PathBuf::from(format!("/mnt/{}.key", input[2])),
-            client_ca_file: match input[3] % 2 {
-                0 => None,
-                _ => Some(PathBuf::from(format!("/mnt/{}-ca.crt", input[3]))),
+        _ => SyslogListenerTransport::Tls {
+            files: SyslogListenerTls {
+                cert_file: PathBuf::from(format!("/mnt/{}.crt", input[1])),
+                key_file: PathBuf::from(format!("/mnt/{}.key", input[2])),
+                client_ca_file: match input[3] % 2 {
+                    0 => None,
+                    _ => Some(PathBuf::from(format!("/mnt/{}-ca.crt", input[3]))),
+                },
             },
-        }),
+            max_connections: NonZeroU32::MIN.saturating_add(u32::from(input[4])),
+        },
     };
     let ip = [0, 0, 0, 0, 0, 0, input[2], input[3]];
     let bind = match input[1] % 2 {
@@ -507,9 +600,10 @@ fn bolero_each_side_reads_back_every_valid_client_and_refuses_the_other_sides_ke
         });
         assert_eq!(
             refusal(SyslogListenerClient::read(&config)),
-            ClientConfigSchemaError::ReadByOtherSide {
+            ClientConfigSchemaError::KeyNotRead {
                 key: "timeout_ms",
-                readers: ClientConfigReaders::Emitters,
+                block: ClientConfigBlock::Emitter,
+                entity: LISTENER_CONFIG_ENTITY,
             }
         );
 
@@ -525,9 +619,10 @@ fn bolero_each_side_reads_back_every_valid_client_and_refuses_the_other_sides_ke
         });
         assert_eq!(
             refusal(SyslogCollectorClient::read(&config)),
-            ClientConfigSchemaError::ReadByOtherSide {
+            ClientConfigSchemaError::KeyNotRead {
                 key: "max_message_size",
-                readers: ClientConfigReaders::Ingestors,
+                block: ClientConfigBlock::Ingestor,
+                entity: COLLECTOR_CONFIG_ENTITY,
             }
         );
     });

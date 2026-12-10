@@ -1597,6 +1597,11 @@ records and shows the terminal message. A later record for a unit replaces an ea
 `CancelRequest`, and the command is answered as cancelled before admission. Once a streaming caller
 has shown a record, a lost session ends the call instead of running the command again.
 
+During a repartition, `DESCRIBE PARAMETRIZER` follows this exchange. Each progress record supplies
+one owner's units or a consecutive piece of that owner's answer. Use the unit's entity and
+partition together as its identity. Totals arrive after all the progress records. The terminal
+message contains the entire report in entity and partition order.
+
 A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
 command outcome. Clients MUST keep the request open through those records and apply them in order.
 Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the

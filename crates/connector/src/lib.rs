@@ -115,7 +115,7 @@ pub use external_entity::{
     EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
 };
 pub use host_service::HostServiceError;
-pub use http_client::{DeclaredProxy, HttpClientConfig, HttpClientConfigError};
+pub use http_client::{DeclaredProxy, Http2Windows, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{
     ArrivingIngestMetadata, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure,
     IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestTransportPosition,
@@ -134,6 +134,7 @@ pub use ingestor::{
     IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector,
 };
+pub use nervix_execution::{HeldBytes, HeldLine};
 pub use nervix_tls::OutwardTlsPolicy;
 pub use partition_inspector::PartitionInspectorHost;
 pub use pool_minimum::{KeptPool, PoolMinimum};

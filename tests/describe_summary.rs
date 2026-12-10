@@ -10,7 +10,10 @@ use nervix_client_core::{
     ClientError, CommandOutcome,
     wire::{CancellationStage, DescribeRecord},
 };
-use nervix_models::{DomainName, DomainNodeRef, ModelKind, ModelName, Unit, parse_duration_text};
+use nervix_models::{
+    ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, ParametrizerName, Unit,
+    parse_duration_text,
+};
 use nervix_primitives::{
     sync::{Arc as StdArc, CancellationToken, blocking::Mutex},
     task::AbortOnDropHandle,
@@ -87,6 +90,71 @@ fn when_count_answer_hold_released(
         .release_state_count_answer_pause(&entity, partition(index));
 }
 
+struct ParametrizerAnswer {
+    domain: DomainName,
+    parametrizer: ParametrizerName,
+    owner: ClusterNodeName,
+}
+
+impl ParametrizerAnswer {
+    fn new(world: &ScenarioWorld, owner: &str, parametrizer: &str) -> Self {
+        Self {
+            domain: DomainName::try_from(world.domain.as_str())
+                .assured("the scenario domain is an identifier-shaped name"),
+            parametrizer: ParametrizerName::try_from(parametrizer)
+                .assured("the scenario names a parametrizer"),
+            owner: ClusterNodeName::try_from(owner).assured("the scenario names a node"),
+        }
+    }
+}
+
+#[given(expr = "node {string} has its holdings answer for parametrizer {string} held")]
+fn given_holdings_answer_held(world: &mut ScenarioWorld, owner: String, parametrizer: String) {
+    let answer = ParametrizerAnswer::new(world, &owner, &parametrizer);
+    world.fault_injection.pause_parametrizer_holdings_answer(
+        &answer.domain,
+        &answer.parametrizer,
+        &answer.owner,
+    );
+}
+
+#[then(expr = "node {string} reaches the holdings answer hold for parametrizer {string}")]
+async fn then_holdings_answer_hold_reached(
+    world: &mut ScenarioWorld,
+    owner: String,
+    parametrizer: String,
+) {
+    let answer = ParametrizerAnswer::new(world, &owner, &parametrizer);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_parametrizer_holdings_answer_pause(
+                &answer.domain,
+                &answer.parametrizer,
+                &answer.owner,
+            ),
+    )
+    .await
+    .expect("the DESCRIBE receives the owner's holdings answer and holds it");
+}
+
+#[when(expr = "node {string} has its holdings answer hold released for parametrizer {string}")]
+fn when_holdings_answer_hold_released(
+    world: &mut ScenarioWorld,
+    owner: String,
+    parametrizer: String,
+) {
+    let answer = ParametrizerAnswer::new(world, &owner, &parametrizer);
+    world
+        .fault_injection
+        .release_parametrizer_holdings_answer_pause(
+            &answer.domain,
+            &answer.parametrizer,
+            &answer.owner,
+        );
+}
+
 #[when(expr = "client {string} runs this DESCRIBE in the background")]
 async fn when_client_describes_in_background(
     world: &mut ScenarioWorld,
@@ -120,8 +188,8 @@ async fn when_client_describes_in_background(
     });
 }
 
-/// The lines every unit record of the background `DESCRIBE` has delivered, in arrival order.
-fn delivered_unit_lines(world: &ScenarioWorld) -> Vec<String> {
+/// The lines the background `DESCRIBE` has delivered, in arrival order.
+fn delivered_lines(world: &ScenarioWorld) -> Vec<String> {
     let describe = world
         .background_describe
         .as_ref()
@@ -129,9 +197,7 @@ fn delivered_unit_lines(world: &ScenarioWorld) -> Vec<String> {
     let records = describe.records.lock();
     let mut lines = Vec::new();
     for record in records.iter() {
-        if let DescribeRecord::Unit { lines: unit, .. } = record {
-            lines.extend(unit.iter().cloned());
-        }
+        lines.extend(record.lines().iter().cloned());
     }
     lines
 }
@@ -146,7 +212,7 @@ async fn then_background_describe_streamed(
     let expected = expand_placeholders(world, docstring(step));
     let started = nervix_primitives::time::Instant::now();
     loop {
-        let delivered = delivered_unit_lines(world);
+        let delivered = delivered_lines(world);
         let missing = expected
             .lines()
             .map(str::trim)
@@ -167,11 +233,67 @@ async fn then_background_describe_streamed(
 
 #[then(expr = "the background DESCRIBE has streamed no line starting with {string}")]
 fn then_background_describe_streamed_no(world: &mut ScenarioWorld, prefix: String) {
-    let delivered = delivered_unit_lines(world);
+    let delivered = delivered_lines(world);
     assert!(
         !delivered.iter().any(|line| line.starts_with(&prefix)),
         "the held unit reported before its owner answered: {delivered:?}"
     );
+}
+
+#[then(
+    expr = "within {string} the background DESCRIBE has streamed {int} lines starting with \
+            {string}"
+)]
+async fn then_background_describe_streamed_count(
+    world: &mut ScenarioWorld,
+    limit: String,
+    expected: usize,
+    prefix: String,
+) {
+    let limit = parse_duration_text(&limit).assured("the scenario duration is valid");
+    let started = nervix_primitives::time::Instant::now();
+    loop {
+        let delivered = delivered_lines(world);
+        let count = delivered
+            .iter()
+            .filter(|line| line.starts_with(&prefix))
+            .count();
+        if count == expected {
+            return;
+        }
+        assert!(
+            count < expected && started.elapsed() < limit,
+            "expected {expected} streamed lines starting with {prefix:?}, got {delivered:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[then(expr = "the background DESCRIBE has streamed node {string} in progress groups {string}")]
+fn then_parametrizer_owner_groups(world: &mut ScenarioWorld, owner: String, expected: String) {
+    let describe = world
+        .background_describe
+        .as_ref()
+        .verified("a preceding step started a background DESCRIBE");
+    let records = describe.records.lock();
+    let mut groups = Vec::new();
+    for record in records.iter() {
+        if let DescribeRecord::ParametrizerOwner {
+            owner: Some(node),
+            units,
+            lines,
+        } = record
+            && node.as_str() == owner
+        {
+            assert_eq!(units.len(), lines.len(), "each unit has one display line");
+            groups.push(units.len());
+        }
+    }
+    let expected: Vec<usize> = expected
+        .split(',')
+        .map(|count| count.parse().assured("the scenario lists record lengths"))
+        .collect();
+    assert_eq!(groups, expected, "{owner} arrived in groups {groups:?}");
 }
 
 #[then(expr = "within {string} the background DESCRIBE completes with every unit in order")]

@@ -21,7 +21,7 @@ use nervix_connector::{
 };
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_execution::Executor;
-use nervix_models::{ExternalErrorCode, Timestamp};
+use nervix_models::{ConnectorKind, ExternalErrorCode, Timestamp};
 use nervix_primitives::{sync::Arc, time::Instant};
 use rdkafka::{
     error::{KafkaError, RDKafkaErrorCode},
@@ -296,7 +296,9 @@ async fn a_partition_lookup_that_finds_no_topic_ends_the_publish_as_misconfigure
         .assured("a publish whose partitions cannot be looked up fails");
     assert_eq!(
         failure.current_context(),
-        &EmitterWriteError::Misconfigured { connector: "kafka" }
+        &EmitterWriteError::Misconfigured {
+            connector: ConnectorKind::Kafka.keyword(),
+        }
     );
     assert_eq!(
         failure.downcast_ref::<EntityVerificationError>(),

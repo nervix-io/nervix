@@ -8,22 +8,30 @@
 //! test says otherwise: a later one, such as a reconnection, is accepted and never answered, as a
 //! broker the client cannot reach would leave it.
 
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    num::{NonZeroU32, NonZeroUsize},
+    pin::Pin,
+    time::Duration,
+};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
-    IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResume, OutwardTlsPolicy,
+    IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
+    OutwardTlsPolicy,
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_models::{
-    ClientConfigEntry, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
+    ClientConfigEntry, ConnectorKind, ExternalPartitionRead, ExternalPartitionSet,
+    PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
     PulsarSubscriptionType, PulsarTopicName,
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Mutex, Notify, mpsc},
     time::{Instant, sleep, timeout},
 };
 use pulsar::{
@@ -55,6 +63,11 @@ use super::{
 };
 
 const TOPIC: &str = "persistent://public/default/orders";
+const FIRST_PARTITION: &str = "persistent://public/default/orders-partition-0";
+const SECOND_PARTITION: &str = "persistent://public/default/orders-partition-1";
+const PARTITION_COUNT: NonZeroU32 = NonZeroU32::new(2).expect("two partitions are nonzero");
+const PARTITIONED_BATCH_SIZE: NonZeroUsize =
+    NonZeroUsize::new(3).expect("three messages are nonzero");
 
 /// The client's operation timeout in these tests, which bounds every answer the consumer awaits.
 const OPERATION_TIMEOUT: Duration = Duration::from_millis(500);
@@ -63,10 +76,12 @@ const OPERATION_TIMEOUT: Duration = Duration::from_millis(500);
 const DEADLINE: Duration = Duration::from_secs(30);
 
 /// How the broker answers an acknowledgement.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 enum AckAnswer {
     /// The broker confirms it.
     Confirm,
+    /// The broker confirms it after the test releases the answer.
+    ConfirmAfter(Arc<Notify>),
     /// The broker refuses it with this server error and reason.
     Refuse(PulsarServerError, &'static str),
     /// The broker never answers it, as a broker does for a consumer it no longer knows.
@@ -75,18 +90,51 @@ enum AckAnswer {
     CloseConnection,
 }
 
+impl AckAnswer {
+    async fn receipt(&self, consumer_id: u64, request_id: u64) -> Option<PulsarFrame> {
+        match self {
+            Self::Confirm => {}
+            Self::ConfirmAfter(release) => release.notified().await,
+            Self::Refuse(error, reason) => {
+                return Some(LoopbackBroker::ack_refusal(
+                    consumer_id,
+                    request_id,
+                    *error,
+                    reason,
+                ));
+            }
+            Self::Ignore | Self::CloseConnection => return None,
+        }
+        Some(LoopbackBroker::ack_confirmation(consumer_id, request_id))
+    }
+}
+
 /// What the broker received from the consumer, in the order it arrived.
 #[derive(Debug, PartialEq, Eq)]
 enum Received {
-    /// One acknowledgement command, and whether it carried a request id the broker could answer.
+    /// One acknowledgement command and the topic of the consumer that sent it.
     Ack {
+        topic: String,
         message_ids: Vec<MessageIdData>,
         carried_request_id: bool,
     },
-    /// One redelivery request.
-    Redelivery { message_ids: Vec<MessageIdData> },
+    /// One redelivery request and the topic of the consumer that sent it.
+    Redelivery {
+        topic: String,
+        message_ids: Vec<MessageIdData>,
+    },
     /// A connection after the first, such as one a reconnection opened.
     Reconnection,
+}
+
+impl Received {
+    fn ack_with_receipt(topic: &str, entries: &[u64]) -> Self {
+        Self::Ack {
+            topic: topic.to_owned(),
+            message_ids: entries.iter().copied().map(message_id).collect(),
+            carried_request_id: true,
+        }
+    }
 }
 
 /// How the broker answers a subscribe command, or an unsubscribe.
@@ -105,6 +153,8 @@ struct SubscriptionAnswers {
     /// of the same name exists.
     non_durable: CommandAnswer,
     unsubscribe: CommandAnswer,
+    /// How it answers a consumer's close.
+    close: CommandAnswer,
     /// The refusal it answers the first durable subscribes with, and how many of them it refuses.
     /// A later durable subscribe is accepted.
     durable_refusal: Option<(PulsarServerError, &'static str, u32)>,
@@ -115,6 +165,7 @@ impl SubscriptionAnswers {
     const ABSENT: Self = Self {
         non_durable: CommandAnswer::Accept,
         unsubscribe: CommandAnswer::Accept,
+        close: CommandAnswer::Accept,
         durable_refusal: None,
     };
     /// Answers for a subscription an operator provisioned, as the broker refuses a non-durable
@@ -125,6 +176,7 @@ impl SubscriptionAnswers {
             "Durable subscription with the same name already exists.",
         ),
         unsubscribe: CommandAnswer::Accept,
+        close: CommandAnswer::Accept,
         durable_refusal: None,
     };
 
@@ -132,6 +184,14 @@ impl SubscriptionAnswers {
     const fn refusing(error: PulsarServerError, reason: &'static str, refusals: u32) -> Self {
         Self {
             durable_refusal: Some((error, reason, refusals)),
+            ..Self::ABSENT
+        }
+    }
+
+    /// Answers for a subscription whose consumers the broker refuses to close.
+    const fn refusing_close(error: PulsarServerError, reason: &'static str) -> Self {
+        Self {
+            close: CommandAnswer::Refuse(error, reason),
             ..Self::ABSENT
         }
     }
@@ -297,9 +357,50 @@ impl Delivery {
     }
 }
 
-/// A Pulsar broker on loopback that serves shared-subscription consumers: it delivers `messages`
-/// once the first durable consumer asks for them, answers acknowledgements with `answer` and
-/// subscription commands with `subscriptions`, and reports what it receives.
+/// Deliveries and acknowledgement answers for one topic or partition.
+#[derive(Clone)]
+struct TopicFixture {
+    deliveries: Vec<Delivery>,
+    answer: AckAnswer,
+}
+
+/// The topics this broker serves.
+#[derive(Clone)]
+enum BrokerTopics {
+    Unpartitioned(TopicFixture),
+    Partitioned {
+        first: TopicFixture,
+        second: TopicFixture,
+    },
+}
+
+impl BrokerTopics {
+    fn empty() -> Self {
+        Self::Unpartitioned(TopicFixture {
+            deliveries: Vec::new(),
+            answer: AckAnswer::Confirm,
+        })
+    }
+
+    fn partition_count(&self, topic: &str) -> u32 {
+        match self {
+            Self::Partitioned { .. } if topic == TOPIC => PARTITION_COUNT.get(),
+            _ => 0,
+        }
+    }
+
+    fn fixture_for(&self, topic: &str) -> &TopicFixture {
+        match (self, topic) {
+            (Self::Unpartitioned(fixture), _) => fixture,
+            (Self::Partitioned { first, .. }, FIRST_PARTITION) => first,
+            (Self::Partitioned { second, .. }, SECOND_PARTITION) => second,
+            (Self::Partitioned { .. }, _) => panic!("the broker has no partition named {topic}"),
+        }
+    }
+}
+
+/// A Pulsar broker on loopback that serves shared-subscription consumers. It delivers each topic's
+/// messages when its first durable consumer asks for them and reports the commands it receives.
 struct LoopbackBroker {
     service_url: String,
     received: mpsc::UnboundedReceiver<Received>,
@@ -325,15 +426,40 @@ impl LoopbackBroker {
         answer: AckAnswer,
         subscriptions: SubscriptionAnswers,
     ) -> Self {
-        Self::start_serving(deliveries, answer, subscriptions, ServedConnections::First).await
+        Self::start_serving(
+            BrokerTopics::Unpartitioned(TopicFixture { deliveries, answer }),
+            subscriptions,
+            ServedConnections::First,
+        )
+        .await
+    }
+
+    /// Serves both partitions from the same broker. Entries 0 and 2 belong to partition 0, so
+    /// settling the entries in number order interleaves partitions.
+    async fn start_partitioned(first: AckAnswer, second: AckAnswer) -> Self {
+        let topics = BrokerTopics::Partitioned {
+            first: TopicFixture {
+                deliveries: vec![Delivery::standard(0), Delivery::standard(2)],
+                answer: first,
+            },
+            second: TopicFixture {
+                deliveries: vec![Delivery::standard(1)],
+                answer: second,
+            },
+        };
+        Self::start_serving(
+            topics,
+            SubscriptionAnswers::ABSENT,
+            ServedConnections::First,
+        )
+        .await
     }
 
     /// Serves the connection of every removal, and refuses an unsubscribe while another consumer of
     /// the subscription is connected, once `joins` consumers joined it.
     async fn start_occupied(joins: usize) -> Self {
         Self::start_serving(
-            Vec::new(),
-            AckAnswer::Confirm,
+            BrokerTopics::empty(),
             SubscriptionAnswers::ABSENT,
             ServedConnections::Occupied {
                 joins,
@@ -345,20 +471,13 @@ impl LoopbackBroker {
 
     /// Serves the connection of every removal, and answers every unsubscribe with `answers`.
     async fn start_removals(answers: SubscriptionAnswers) -> Self {
-        Self::start_serving(
-            Vec::new(),
-            AckAnswer::Confirm,
-            answers,
-            ServedConnections::Every,
-        )
-        .await
+        Self::start_serving(BrokerTopics::empty(), answers, ServedConnections::Every).await
     }
 
     /// Serves the handshake of every connection, and answers nothing after it.
     async fn start_silent_after_handshake() -> Self {
         Self::start_serving(
-            Vec::new(),
-            AckAnswer::Confirm,
+            BrokerTopics::empty(),
             SubscriptionAnswers::ABSENT,
             ServedConnections::Handshake,
         )
@@ -366,8 +485,7 @@ impl LoopbackBroker {
     }
 
     async fn start_serving(
-        deliveries: Vec<Delivery>,
-        answer: AckAnswer,
+        topics: BrokerTopics,
         subscriptions: SubscriptionAnswers,
         served: ServedConnections,
     ) -> Self {
@@ -404,8 +522,7 @@ impl LoopbackBroker {
                     nervix_primitives::task::spawn(Self::serve(
                         Framed::new(connection, PulsarCodec),
                         lookup_url.clone(),
-                        deliveries.clone(),
-                        answer,
+                        topics.clone(),
                         subscriptions,
                         served.clone(),
                         observed,
@@ -428,15 +545,14 @@ impl LoopbackBroker {
     async fn serve(
         mut connection: Framed<TcpStream, PulsarCodec>,
         service_url: String,
-        deliveries: Vec<Delivery>,
-        answer: AckAnswer,
+        topics: BrokerTopics,
         subscriptions: SubscriptionAnswers,
         served: ServedConnections,
         observed: Observed,
     ) {
-        let mut delivered = false;
+        let mut delivered = BTreeSet::new();
         // Only a durable consumer reads the messages: a non-durable probe is closed unread.
-        let mut durable_consumers = std::collections::BTreeSet::new();
+        let mut durable_consumers = BTreeMap::new();
         let mut durable_refusal = subscriptions.durable_refusal;
         while let Some(Ok(frame)) = connection.next().await {
             nervix_primitives::task::consume_budget().await;
@@ -447,7 +563,8 @@ impl LoopbackBroker {
             } else if served.stops_answering() {
                 // Nothing is answered after the handshake.
             } else if let Some(request) = command.partition_metadata {
-                replies.push(Self::unpartitioned(request.request_id));
+                let partitions = topics.partition_count(&request.topic);
+                replies.push(Self::partition_metadata(request.request_id, partitions));
             } else if let Some(request) = command.lookup_topic {
                 replies.push(Self::served_here(&service_url, request.request_id));
             } else if let Some(request) = command.subscribe {
@@ -469,7 +586,7 @@ impl LoopbackBroker {
                         CommandAnswer::Refuse(error, reason)
                     }
                     (true, _) => {
-                        durable_consumers.insert(request.consumer_id);
+                        durable_consumers.insert(request.consumer_id, request.topic);
                         served
                             .joined((observed.connection, request.consumer_id))
                             .await;
@@ -491,40 +608,42 @@ impl LoopbackBroker {
                     .await;
                 replies.push(Self::answer(request.request_id, unsubscribe));
             } else if let Some(flow) = command.flow {
-                if !delivered && durable_consumers.contains(&flow.consumer_id) {
-                    delivered = true;
+                if let Some(topic) = durable_consumers.get(&flow.consumer_id)
+                    && delivered.insert(topic.clone())
+                {
                     replies.extend(
-                        deliveries
+                        topics
+                            .fixture_for(topic)
+                            .deliveries
                             .iter()
                             .map(|delivery| delivery.frame(flow.consumer_id)),
                     );
                 }
             } else if let Some(ack) = command.ack {
+                let topic = durable_consumers
+                    .get(&ack.consumer_id)
+                    .expect("the acknowledging consumer subscribed to a topic");
                 let acknowledged = Received::Ack {
+                    topic: topic.clone(),
                     message_ids: ack.message_id,
                     carried_request_id: ack.request_id.is_some(),
                 };
                 if observed.received.send(acknowledged).is_err() {
                     return;
                 }
-                // Only an acknowledgement that carried a request id can be answered.
-                match (answer, ack.request_id) {
-                    (AckAnswer::Confirm, Some(request_id)) => {
-                        replies.push(Self::ack_confirmation(ack.consumer_id, request_id));
-                    }
-                    (AckAnswer::Refuse(error, reason), Some(request_id)) => {
-                        replies.push(Self::ack_refusal(
-                            ack.consumer_id,
-                            request_id,
-                            error,
-                            reason,
-                        ));
-                    }
-                    (AckAnswer::CloseConnection, _) => return,
-                    (AckAnswer::Confirm | AckAnswer::Refuse(..) | AckAnswer::Ignore, _) => {}
+                let answer = &topics.fixture_for(topic).answer;
+                if let AckAnswer::CloseConnection = answer {
+                    return;
+                }
+                if let Some(request_id) = ack.request_id {
+                    replies.extend(answer.receipt(ack.consumer_id, request_id).await);
                 }
             } else if let Some(redelivery) = command.redeliver_unacknowledged_messages {
+                let topic = durable_consumers
+                    .get(&redelivery.consumer_id)
+                    .expect("the redelivery consumer subscribed to a topic");
                 let requested = Received::Redelivery {
+                    topic: topic.clone(),
                     message_ids: redelivery.message_ids,
                 };
                 if observed.received.send(requested).is_err() {
@@ -538,10 +657,14 @@ impl LoopbackBroker {
                 {
                     return;
                 }
-                served
-                    .left((observed.connection, request.consumer_id))
-                    .await;
-                replies.push(Self::success(request.request_id));
+                // A consumer whose close the broker refuses stays connected to the subscription.
+                if let CommandAnswer::Accept = subscriptions.close {
+                    durable_consumers.remove(&request.consumer_id);
+                    served
+                        .left((observed.connection, request.consumer_id))
+                        .await;
+                }
+                replies.push(Self::answer(request.request_id, subscriptions.close));
             } else if command.ping.is_some() {
                 replies.push(Self::pong());
             }
@@ -581,11 +704,11 @@ impl LoopbackBroker {
         })
     }
 
-    fn unpartitioned(request_id: u64) -> PulsarFrame {
+    fn partition_metadata(request_id: u64, partitions: u32) -> PulsarFrame {
         Self::frame(BaseCommand {
             r#type: i32::from(CommandType::PartitionedMetadataResponse),
             partition_metadata_response: Some(CommandPartitionedTopicMetadataResponse {
-                partitions: Some(0),
+                partitions: Some(partitions),
                 request_id,
                 response: Some(i32::from(PartitionLookupType::Success)),
                 ..Default::default()
@@ -684,6 +807,18 @@ impl LoopbackBroker {
             .expect("the broker keeps listening while the test runs")
     }
 
+    /// Drives the ingestor until the broker sees the next command while acknowledgement is pending.
+    async fn command_before_acknowledging(
+        &mut self,
+        acknowledging: Pin<&mut impl Future<Output = IngestorResult<()>>>,
+    ) -> Received {
+        nervix_primitives::select! {
+            biased;
+            result = acknowledging => panic!("acknowledging finished before the broker answered: {result:?}"),
+            command = self.next_received() => command,
+        }
+    }
+
     /// The next subscription command the broker received from any consumer.
     async fn next_subscription_command(&mut self) -> SubscriptionCommand {
         timeout(DEADLINE, self.subscriptions.recv())
@@ -733,8 +868,30 @@ async fn open_with(
             start_at: nervix_models::IngestStartPosition::Earliest,
         },
     );
+    resume_plan(plan, host, OPERATION_TIMEOUT).await
+}
+
+async fn open_partitioned(broker: &LoopbackBroker, host: &IngestorHost) -> PulsarTopicIngestor {
+    let mut plan = plan(
+        broker,
+        PulsarAckReceipts::Awaited,
+        PulsarSubscriptionOwnership::Ingestor {
+            start_at: nervix_models::IngestStartPosition::Earliest,
+        },
+    );
+    plan.assignment = Some(ExternalPartitionRead::All(
+        ExternalPartitionSet::Partitioned(PARTITION_COUNT),
+    ));
+    resume_plan(plan, host, DEADLINE).await
+}
+
+async fn resume_plan(
+    plan: PulsarTopicIngestorPlan,
+    host: &IngestorHost,
+    operation_timeout: Duration,
+) -> PulsarTopicIngestor {
     let mut ingestor =
-        PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 0, Some(OPERATION_TIMEOUT))
+        PulsarTopicIngestor::prepare(plan, &host.tls_policy(), 0, Some(operation_timeout))
             .assured("the loopback address is valid");
     ingestor
         .resume(host)
@@ -851,6 +1008,35 @@ async fn read(
         };
         positions.extend(messages.iter().map(|message| message.position().clone()));
     }
+    positions
+}
+
+/// Reads one batch through the production ingestor and interleaves the two partitions for
+/// settlement independently of which consumer was ready to deliver first.
+async fn read_partitioned_batch(
+    ingestor: &mut PulsarTopicIngestor,
+    host: &IngestorHost,
+) -> Vec<PulsarTopicIngestorPosition> {
+    let request = IngestorBatchRequest {
+        max_messages: PARTITIONED_BATCH_SIZE,
+        batch_timeout: Some(DEADLINE),
+    };
+    let batch = timeout(
+        DEADLINE,
+        ingestor.next_batch(host, request, &IngestorReadCancellation::new()),
+    )
+    .await
+    .expect("the ingestor reads all three messages from the two partitions")
+    .expect("the loopback broker delivers the partitioned batch");
+    let IngestorBatch::Messages(messages) = batch else {
+        panic!("an open ingestor reads messages");
+    };
+    assert_eq!(messages.len(), PARTITIONED_BATCH_SIZE.get());
+    let mut positions: Vec<_> = messages
+        .iter()
+        .map(|message| message.position().clone())
+        .collect();
+    positions.sort_by_key(|position| position.message_id.entry_id);
     positions
 }
 
@@ -1031,6 +1217,12 @@ fn pulsar_failure(error: &error_stack::Report<IngestorError>) -> &PulsarTopicIng
         .expect("a Pulsar ingestor failure carries its Pulsar cause")
 }
 
+/// The name every failure of a Pulsar ingestor gives its connector: the vocabulary's, as Plexus
+/// spells it.
+fn pulsar_keyword() -> &'static str {
+    ConnectorKind::Pulsar.keyword()
+}
+
 #[nervix_primitives::test]
 async fn acknowledging_returns_once_the_broker_confirmed_the_acknowledgement() {
     let mut broker = LoopbackBroker::start(1, AckAnswer::Confirm).await;
@@ -1045,10 +1237,7 @@ async fn acknowledging_returns_once_the_broker_confirmed_the_acknowledgement() {
 
     assert_eq!(
         broker.next_received().await,
-        Received::Ack {
-            message_ids: vec![message_id(0)],
-            carried_request_id: true,
-        }
+        Received::ack_with_receipt(TOPIC, &[0]),
     );
 }
 
@@ -1066,10 +1255,142 @@ async fn the_positions_of_one_topic_are_confirmed_by_one_acknowledgement() {
 
     assert_eq!(
         broker.next_received().await,
-        Received::Ack {
-            message_ids: vec![message_id(0), message_id(1), message_id(2)],
-            carried_request_id: true,
-        }
+        Received::ack_with_receipt(TOPIC, &[0, 1, 2]),
+    );
+}
+
+#[nervix_primitives::test]
+async fn acknowledging_a_partitioned_batch_waits_for_both_partitions() {
+    let first_answer = Arc::new(Notify::new());
+    let second_answer = Arc::new(Notify::new());
+    let mut broker = LoopbackBroker::start_partitioned(
+        AckAnswer::ConfirmAfter(first_answer.clone()),
+        AckAnswer::ConfirmAfter(second_answer.clone()),
+    )
+    .await;
+    let host = host();
+    let mut ingestor = open_partitioned(&broker, &host).await;
+    let positions = read_partitioned_batch(&mut ingestor, &host).await;
+
+    {
+        let mut acknowledging = std::pin::pin!(ingestor.acknowledge(&positions));
+        assert_eq!(
+            broker
+                .command_before_acknowledging(acknowledging.as_mut())
+                .await,
+            Received::ack_with_receipt(FIRST_PARTITION, &[0, 2]),
+        );
+        assert!(
+            futures_util::poll!(acknowledging.as_mut()).is_pending(),
+            "the first partition has not answered"
+        );
+        first_answer.notify_one();
+
+        assert_eq!(
+            broker
+                .command_before_acknowledging(acknowledging.as_mut())
+                .await,
+            Received::ack_with_receipt(SECOND_PARTITION, &[1]),
+        );
+        assert!(
+            futures_util::poll!(acknowledging.as_mut()).is_pending(),
+            "the second partition has not answered"
+        );
+        second_answer.notify_one();
+
+        timeout(DEADLINE, acknowledging)
+            .await
+            .expect("acknowledging completes after the second answer")
+            .expect("both partitions confirmed the acknowledgement");
+    }
+    ingestor
+        .close()
+        .await
+        .expect("the broker closes the consumers");
+    assert!(
+        broker.received.is_empty(),
+        "only two commands settle the batch"
+    );
+}
+
+#[nervix_primitives::test]
+async fn acknowledging_a_partitioned_batch_reports_the_second_partitions_refusal() {
+    const REASON: &str = "the second partition's subscription is being deleted";
+    let mut broker = LoopbackBroker::start_partitioned(
+        AckAnswer::Confirm,
+        AckAnswer::Refuse(PulsarServerError::NotAllowedError, REASON),
+    )
+    .await;
+    let host = host();
+    let mut ingestor = open_partitioned(&broker, &host).await;
+    let positions = read_partitioned_batch(&mut ingestor, &host).await;
+
+    let error = ingestor
+        .acknowledge(&positions)
+        .await
+        .expect_err("the second partition refuses the acknowledgement");
+    assert_eq!(
+        broker.next_received().await,
+        Received::ack_with_receipt(FIRST_PARTITION, &[0, 2]),
+    );
+    assert_eq!(
+        broker.next_received().await,
+        Received::ack_with_receipt(SECOND_PARTITION, &[1]),
+    );
+    let PulsarTopicIngestorError::AcknowledgementRefused { refusal } = pulsar_failure(&error)
+    else {
+        panic!("the second partition's refusal keeps the broker's answer, got {error:?}");
+    };
+    assert_eq!(
+        refusal,
+        &PulsarRefusal {
+            error: Some(PulsarServerError::NotAllowedError),
+            reason: Some(REASON.to_owned()),
+        },
+    );
+    ingestor
+        .close()
+        .await
+        .expect("the broker closes the consumers");
+    assert!(
+        broker.received.is_empty(),
+        "the refusal ends acknowledgement"
+    );
+}
+
+#[nervix_primitives::test]
+async fn rejecting_a_partitioned_batch_requests_each_message_from_its_own_partition() {
+    let mut broker =
+        LoopbackBroker::start_partitioned(AckAnswer::Confirm, AckAnswer::Confirm).await;
+    let host = host();
+    let mut ingestor = open_partitioned(&broker, &host).await;
+    let positions = read_partitioned_batch(&mut ingestor, &host).await;
+
+    ingestor
+        .reject(&positions)
+        .await
+        .expect("each consumer sends its redelivery requests");
+
+    for (topic, entry) in [
+        (FIRST_PARTITION, 0),
+        (SECOND_PARTITION, 1),
+        (FIRST_PARTITION, 2),
+    ] {
+        assert_eq!(
+            broker.next_received().await,
+            Received::Redelivery {
+                topic: topic.to_owned(),
+                message_ids: vec![message_id(entry)],
+            },
+        );
+    }
+    ingestor
+        .close()
+        .await
+        .expect("the broker closes the consumers");
+    assert!(
+        broker.received.is_empty(),
+        "one redelivery request per position"
     );
 }
 
@@ -1103,12 +1424,12 @@ async fn an_acknowledgement_the_broker_refuses_reports_its_server_error_and_reas
             reason: Some("the subscription is being deleted".to_string()),
         }
     );
-    assert!(matches!(
+    assert_eq!(
         error.current_context(),
-        IngestorError::Acknowledge {
-            connector: "pulsar"
+        &IngestorError::Acknowledge {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 #[nervix_primitives::test]
@@ -1180,12 +1501,12 @@ async fn a_redelivery_request_the_consumer_cannot_send_is_reported_after_its_con
         ),
         "the reconnection holds the redelivery request past the operation timeout, got {error:?}"
     );
-    assert!(matches!(
+    assert_eq!(
         error.current_context(),
-        IngestorError::Reject {
-            connector: "pulsar"
+        &IngestorError::Reject {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 #[nervix_primitives::test]
@@ -1203,6 +1524,7 @@ async fn a_mode_without_an_acknowledgement_tree_does_not_wait_for_the_broker() {
     assert_eq!(
         broker.next_received().await,
         Received::Ack {
+            topic: TOPIC.to_owned(),
             message_ids: vec![message_id(0)],
             carried_request_id: false,
         }
@@ -1224,9 +1546,142 @@ async fn rejecting_sends_a_redelivery_request_for_the_rejected_message() {
     assert_eq!(
         broker.next_received().await,
         Received::Redelivery {
+            topic: TOPIC.to_owned(),
             message_ids: vec![message_id(0)],
         }
     );
+}
+
+/// A suspended ingestor holds no consumer until it resumes, so it neither acknowledges nor rejects
+/// the positions it read before: both fail at once and name the consumer that is gone.
+#[nervix_primitives::test]
+async fn a_suspended_ingestor_settles_no_position_until_it_resumes() {
+    let broker = LoopbackBroker::start(1, AckAnswer::Confirm).await;
+    let host = host();
+    let mut ingestor = open(&broker, &host).await;
+    let positions = read(&mut ingestor, &host, 1).await;
+    ingestor
+        .suspend()
+        .await
+        .expect("the broker closes the consumer");
+
+    let acknowledged = ingestor
+        .acknowledge(&positions)
+        .await
+        .expect_err("a suspended ingestor has no consumer to acknowledge through");
+    assert_eq!(
+        acknowledged.current_context(),
+        &IngestorError::Acknowledge {
+            connector: pulsar_keyword()
+        }
+    );
+    assert!(
+        matches!(
+            pulsar_failure(&acknowledged),
+            PulsarTopicIngestorError::ConsumerClosed
+        ),
+        "{acknowledged:?}"
+    );
+    assert_eq!(
+        format!("{acknowledged:#}"),
+        "failed to acknowledge PULSAR ingestor positions: PULSAR consumer closed"
+    );
+
+    let rejected = ingestor
+        .reject(&positions)
+        .await
+        .expect_err("a suspended ingestor has no consumer to send a redelivery request through");
+    assert_eq!(
+        rejected.current_context(),
+        &IngestorError::Reject {
+            connector: pulsar_keyword()
+        }
+    );
+    assert!(
+        matches!(
+            pulsar_failure(&rejected),
+            PulsarTopicIngestorError::ConsumerClosed
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        format!("{rejected:#}"),
+        "failed to reject PULSAR ingestor positions: PULSAR consumer closed"
+    );
+}
+
+/// The reason the loopback broker gives when it refuses to close a consumer.
+const CLOSE_REFUSAL: &str = "Consumer not found";
+
+/// Suspending and closing an ingestor both close its consumer. A close the broker refuses keeps the
+/// client's error, with the broker's server error and reason, beneath the ingestor's failure, so a
+/// caller reads the typed cause and the rendered chain names it after each context.
+#[nervix_primitives::test]
+async fn a_close_the_broker_refuses_keeps_the_client_error_beneath_the_suspend_and_the_close() {
+    let broker = LoopbackBroker::start_with(
+        0,
+        AckAnswer::Confirm,
+        SubscriptionAnswers::refusing_close(PulsarServerError::MetadataError, CLOSE_REFUSAL),
+    )
+    .await;
+    let host = host();
+    let mut ingestor = open(&broker, &host).await;
+
+    let suspended = ingestor
+        .suspend()
+        .await
+        .expect_err("the broker refuses to close the consumer");
+    assert_refused_close(
+        &suspended,
+        &IngestorError::Suspend {
+            connector: pulsar_keyword(),
+        },
+        "failed to suspend PULSAR ingestor: failed to close the PULSAR consumer: Connection \
+         error: Server error (Some(MetadataError)): Consumer not found",
+    );
+
+    assert!(
+        ingestor.needs_resume(),
+        "a suspension that failed still let its consumer go"
+    );
+    ingestor
+        .resume(&host)
+        .await
+        .expect("the ingestor joins its subscription again");
+    let closed = ingestor
+        .close()
+        .await
+        .expect_err("the broker refuses to close the consumer");
+    assert_refused_close(
+        &closed,
+        &IngestorError::Close {
+            connector: pulsar_keyword(),
+        },
+        "failed to close PULSAR ingestor: failed to close the PULSAR consumer: Connection error: \
+         Server error (Some(MetadataError)): Consumer not found",
+    );
+}
+
+/// Asserts that `failure` is the ingestor `operation` whose consumer close the loopback broker
+/// refused: the client's typed error beneath the ingestor's close, and the whole chain `rendered`.
+fn assert_refused_close(
+    failure: &error_stack::Report<IngestorError>,
+    operation: &IngestorError,
+    rendered: &str,
+) {
+    assert_eq!(failure.current_context(), operation);
+    assert!(
+        matches!(pulsar_failure(failure), PulsarTopicIngestorError::Close),
+        "the consumer's close is the failure beneath the operation, got {failure:?}"
+    );
+    let Some(PulsarError::Connection(PulsarConnectionError::PulsarError(code, reason))) =
+        failure.downcast_ref::<PulsarError>()
+    else {
+        panic!("the client's error stays beneath the close, got {failure:?}");
+    };
+    assert_eq!(*code, Some(PulsarServerError::MetadataError));
+    assert_eq!(reason.as_deref(), Some(CLOSE_REFUSAL));
+    assert_eq!(format!("{failure:#}"), rendered);
 }
 
 #[test]
@@ -1320,7 +1775,7 @@ fn a_refusal_names_the_server_error_and_the_reason_the_broker_gave() {
             unresolved: PulsarUnresolvedRequest::OperationTimeout
         }
         .to_string(),
-        "the Pulsar broker did not confirm an acknowledgement: the client's operation timeout \
+        "the PULSAR broker did not confirm an acknowledgement: the client's operation timeout \
          passed first"
     );
 }
@@ -1459,13 +1914,11 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
             reason: Some(HELD.to_string()),
         }
     );
-    assert!(
-        matches!(
-            refused.current_context(),
-            IngestorError::Resume {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        refused.current_context(),
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
+        },
         "a subscription another consumer holds is held only for now, got {refused:?}"
     );
     assert!(ingestor.needs_resume(), "the refused join is tried again");
@@ -1510,13 +1963,11 @@ async fn an_unauthorized_join_is_reported_on_resume_and_can_be_retried() {
     };
     assert_eq!(refusal.error, Some(PulsarServerError::AuthorizationError));
     assert_eq!(refusal.reason.as_deref(), Some(DENIED));
-    assert!(
-        matches!(
-            failure.current_context(),
-            IngestorError::Misconfigured {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        failure.current_context(),
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
+        },
         "a role the broker refuses is the ingestor's setup, got {failure:?}"
     );
     assert!(matches!(
@@ -1567,13 +2018,11 @@ async fn a_join_the_broker_answers_with_a_missing_entity_names_it_as_the_setups(
             .expect_err("the broker does not have what the join names");
 
         assert_eq!(pulsar_failure(&failure).to_string(), missing);
-        assert!(
-            matches!(
-                failure.current_context(),
-                IngestorError::Misconfigured {
-                    connector: "pulsar"
-                }
-            ),
+        assert_eq!(
+            failure.current_context(),
+            &IngestorError::Misconfigured {
+                connector: pulsar_keyword()
+            },
             "{answer:?} is the ingestor's setup, got {failure:?}"
         );
         assert_eq!(
@@ -1615,8 +2064,7 @@ async fn a_probe_refused_for_the_setup_is_the_ingestors_misconfiguration() {
     ] {
         let answers = SubscriptionAnswers {
             non_durable: CommandAnswer::Refuse(answer, reason),
-            unsubscribe: CommandAnswer::Accept,
-            durable_refusal: None,
+            ..SubscriptionAnswers::ABSENT
         };
         let broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
         let plan = plan(
@@ -1635,13 +2083,11 @@ async fn a_probe_refused_for_the_setup_is_the_ingestors_misconfiguration() {
             .expect_err("the broker refused the probe for the ingestor's setup");
 
         assert_eq!(pulsar_failure(&failure).to_string(), described);
-        assert!(
-            matches!(
-                failure.current_context(),
-                IngestorError::Misconfigured {
-                    connector: "pulsar"
-                }
-            ),
+        assert_eq!(
+            failure.current_context(),
+            &IngestorError::Misconfigured {
+                connector: pulsar_keyword()
+            },
             "{answer:?} is the ingestor's setup, got {failure:?}"
         );
         assert!(ingestor.needs_resume(), "the ingestor joined nothing");
@@ -1675,12 +2121,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         Some(PulsarServerError::TopicNotFound),
         "the broker's answer stays with the failure"
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(missing).current_context(),
-        IngestorError::Misconfigured {
-            connector: "pulsar"
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let refused = lookup(
         PulsarServerError::AuthorizationError,
@@ -1693,12 +2139,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
              Client is not authorized to Lookup"
         )
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(refused).current_context(),
-        IngestorError::Misconfigured {
-            connector: "pulsar"
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let unready = lookup(
         PulsarServerError::ServiceNotReady,
@@ -1708,12 +2154,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         unready.current_context(),
         PulsarTopicIngestorError::LookupRefused { .. }
     ));
-    assert!(matches!(
+    assert_eq!(
         resume_failure(unready).current_context(),
-        IngestorError::Resume {
-            connector: "pulsar"
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let unanswered = PulsarIngestorConnection::lookup_failure(
         PulsarError::Connection(PulsarConnectionError::Disconnected),
@@ -1727,12 +2173,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         unanswered.contains::<PulsarError>(),
         "the client's error stays beneath the failure"
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(unanswered).current_context(),
-        IngestorError::Resume {
-            connector: "pulsar"
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 /// A resume whose client did not connect follows what the broker answered the connection with: a
@@ -1759,23 +2205,19 @@ fn a_resume_whose_client_did_not_connect_follows_the_declared_outcomes() {
             error_stack::Report::new(failure).change_context(PulsarTopicIngestorError::Connect),
         );
         if misconfigured {
-            assert!(
-                matches!(
-                    resumed.current_context(),
-                    IngestorError::Misconfigured {
-                        connector: "pulsar"
-                    }
-                ),
+            assert_eq!(
+                resumed.current_context(),
+                &IngestorError::Misconfigured {
+                    connector: pulsar_keyword()
+                },
                 "{described} is the ingestor's setup"
             );
         } else {
-            assert!(
-                matches!(
-                    resumed.current_context(),
-                    IngestorError::Resume {
-                        connector: "pulsar"
-                    }
-                ),
+            assert_eq!(
+                resumed.current_context(),
+                &IngestorError::Resume {
+                    connector: pulsar_keyword()
+                },
                 "{described} is transient"
             );
         }
@@ -1940,13 +2382,11 @@ async fn a_missing_provisioned_subscription_is_reported_and_never_created() {
     };
     assert_eq!(subscription.as_str(), "orders-ingestor");
     assert_eq!(topic, TOPIC);
-    assert!(
-        matches!(
-            error.current_context(),
-            IngestorError::Misconfigured {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        error.current_context(),
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
+        },
         "a provisioned subscription that does not exist is the ingestor's setup, got {error:?}"
     );
     assert_eq!(
@@ -1980,8 +2420,7 @@ async fn a_probe_refused_for_another_reason_does_not_say_the_subscription_exists
             "Exceed the maximum number of subscriptions of the topic: \
              persistent://public/default/orders",
         ),
-        unsubscribe: CommandAnswer::Accept,
-        durable_refusal: None,
+        ..SubscriptionAnswers::ABSENT
     };
     let mut broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
     let plan = plan(
@@ -2085,12 +2524,11 @@ async fn removing_an_owned_subscription_joins_it_and_unsubscribes() {
 #[nervix_primitives::test]
 async fn an_unsubscribe_the_broker_refuses_is_reported_and_closes_the_joined_consumer() {
     let answers = SubscriptionAnswers {
-        non_durable: CommandAnswer::Accept,
         unsubscribe: CommandAnswer::Refuse(
             PulsarServerError::MetadataError,
             "Unconnected or shared consumer attempting to unsubscribe",
         ),
-        durable_refusal: None,
+        ..SubscriptionAnswers::ABSENT
     };
     let mut broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
     let config = broker.config();

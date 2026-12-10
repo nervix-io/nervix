@@ -50,6 +50,8 @@ mod counts;
 mod extremes;
 mod histogram;
 mod moments;
+#[cfg(feature = "benchmarks")]
+pub mod row_admission_benchmark;
 mod sketches;
 mod sums;
 mod two_stacks;

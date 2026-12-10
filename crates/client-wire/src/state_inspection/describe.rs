@@ -14,7 +14,8 @@ use error_stack::Report;
 use flatbuffers::{ForwardsUOffset, Vector};
 use meticulous::OptionExt as _;
 use nervix_models::{
-    ClusterNodeName, DomainNodeRef, InferencerReplicaProgress, InferencerStateSummary, Unit,
+    ClusterNodeName, DomainNodeRef, InferencerReplicaProgress, InferencerStateSummary,
+    PartitionTransitionTotals, Unit,
 };
 
 use super::{
@@ -27,6 +28,9 @@ use crate::{
     execution_unit::{decode_placement_unit, encode_placement_unit},
     wire,
 };
+
+mod parametrizer;
+pub use parametrizer::ParametrizerUnitReport;
 
 /// What one unit's owner reported of the state the unit holds, or the typed refusal that takes
 /// its place when the owner cannot answer.
@@ -61,15 +65,31 @@ pub enum DescribeRecord {
     },
     /// The metrics lines the entity's owners reported.
     Metrics { lines: Vec<String> },
+    /// Further description lines when the session limits require a separate record.
+    Details { lines: Vec<String> },
+    /// A node's units, or the next consecutive part of its answer. No owner means unassigned.
+    ParametrizerOwner {
+        owner: Option<ClusterNodeName>,
+        units: Vec<ParametrizerUnitReport>,
+        lines: Vec<String>,
+    },
+    /// The complete totals after all owners answered, with their two display lines.
+    ParametrizerTotals {
+        result: Result<PartitionTransitionTotals, StateInspectionRejection>,
+        lines: [String; 2],
+    },
 }
 
 impl DescribeRecord {
     /// The lines a reader prints for this part, in order.
     pub fn lines(&self) -> &[String] {
         match self {
-            Self::Started { lines, .. } | Self::Unit { lines, .. } | Self::Metrics { lines } => {
-                lines
-            }
+            Self::Started { lines, .. }
+            | Self::Unit { lines, .. }
+            | Self::Metrics { lines }
+            | Self::Details { lines }
+            | Self::ParametrizerOwner { lines, .. } => lines,
+            Self::ParametrizerTotals { lines, .. } => lines,
         }
     }
 
@@ -147,6 +167,24 @@ impl DescribeRecord {
                     ),
                 )
             }
+            Self::Details { lines } => {
+                let lines = encode_lines(encoder, "DescribeDetailsRecord.lines", lines)?;
+                EncodedUnion::new(
+                    Body::DescribeDetailsRecord,
+                    wire::DescribeDetailsRecord::create(
+                        encoder.fbb(),
+                        &wire::DescribeDetailsRecordArgs { lines: Some(lines) },
+                    ),
+                )
+            }
+            Self::ParametrizerOwner {
+                owner,
+                units,
+                lines,
+            } => parametrizer::encode_owner(encoder, owner.as_ref(), units, lines)?,
+            Self::ParametrizerTotals { result, lines } => {
+                parametrizer::encode_totals(encoder, *result, lines)?
+            }
         };
         let record = wire::DescribeRecord::create(
             encoder.fbb(),
@@ -202,6 +240,26 @@ impl DescribeRecord {
                 Self::Metrics {
                     lines: decode_lines(decoder, "DescribeMetricsRecord.lines", metrics.lines())?,
                 }
+            }
+            Body::DescribeDetailsRecord => {
+                let details = record
+                    .body_as_describe_details_record()
+                    .assured("verified description details");
+                Self::Details {
+                    lines: decode_lines(decoder, "DescribeDetailsRecord.lines", details.lines())?,
+                }
+            }
+            Body::DescribeParametrizerOwner => {
+                let owner = record
+                    .body_as_describe_parametrizer_owner()
+                    .assured("verified parametrizer owner record");
+                parametrizer::decode_owner(decoder, owner)?
+            }
+            Body::DescribeParametrizerTotals => {
+                let totals = record
+                    .body_as_describe_parametrizer_totals()
+                    .assured("verified parametrizer totals record");
+                parametrizer::decode_totals(decoder, totals)?
             }
             unknown => return Err(decoder.unknown_union("DescribeRecord.body", unknown.0)),
         };

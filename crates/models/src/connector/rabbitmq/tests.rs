@@ -205,10 +205,18 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
             name: LocatorName::External(RabbitMqQueueName::DECLARATION),
         })
     );
-    assert_eq!(declaration.bounds.buffers.len(), 2);
-    assert_eq!(declaration.bounds.buffers[0].bound, BufferBound::Unbounded);
+    assert_eq!(declaration.bounds.buffers.len(), 4);
     assert_eq!(
-        declaration.bounds.buffers[1].bound,
+        declaration.bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(declaration.bounds.buffers[1].bound, BufferBound::Unbounded);
+    assert_eq!(declaration.bounds.buffers[2].bound, BufferBound::Unbounded);
+    assert_eq!(
+        declaration.bounds.buffers[3].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting(
                 "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 65,535",
@@ -316,19 +324,34 @@ fn assert_emitter_envelope(declaration: EmitterEntityCapabilities) {
     );
 }
 
-/// Both emitter entities hold the same two buffers: the confirmation window, and the messages the
-/// broker returns under MANDATORY, which a write reads before it ends.
+/// Both emitter entities hold the same buffers: Lapin's receive and send buffers, the frames of the
+/// publishes it queues, the confirmation window, and the messages the broker returns under
+/// MANDATORY, which a write reads before it ends.
 fn assert_emitter_buffers(bounds: DeclaredBounds) {
-    assert_eq!(bounds.buffers.len(), 2);
+    assert_eq!(bounds.buffers.len(), 4);
     assert_eq!(
         bounds.buffers[0].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(
+        bounds.buffers[1].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("the publishes awaiting confirmation"),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
+    assert_eq!(
+        bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
             overflow: BufferOverflow::Backpressure,
         }
     );
     assert_eq!(
-        bounds.buffers[1].bound,
+        bounds.buffers[3].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("the messages of one write"),
             overflow: BufferOverflow::Backpressure,

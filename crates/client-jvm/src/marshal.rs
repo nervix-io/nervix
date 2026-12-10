@@ -110,15 +110,14 @@ codes!(inspection_rejection(host::InspectionRejection) {
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {
-    UndeliveredRecords=1,HeldRows=2,WindowRows=3,WaitingRecords=4,WaitingMessages=5,
-    RetainedPayloads=6,RelayMessages=7,UnprocessedMessages=8,
+    UndeliveredRecords=1,HeldRows=2,WaitingRecords=3,WaitingMessages=4,RetainedPayloads=5,
+    RelayMessages=6,UnprocessedMessages=7,
 });
 codes!(stop_ending(host::StopEnding) {Completed=1,EnforcedByOperator=2,EnforcedByLicensing=3});
 codes!(stop_cut_kind(host::StopCutKind) {
     NodeWorkInMotion=1,RelayBatchesInMotion=2,RelayAdmitting=3,EmitterRecordsInMotion=4,
-    PublishOnTheWire=5,WindowAcknowledgements=6,ReordererRows=7,CorrelatorRecords=8,
-    RequiredWaitMessages=9,EmitterUndelivered=10,BranchLimitEntry=11,RelayBatches=12,NodeBatches=13,
-    IngestorPauseBuffer=14,
+    PublishOnTheWire=5,ReordererRows=6,CorrelatorRecords=7,RequiredWaitMessages=8,
+    EmitterUndelivered=9,BranchLimitEntry=10,RelayBatches=11,NodeBatches=12,IngestorPauseBuffer=13,
 });
 codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
 codes!(event_kind(host::EventKind) {

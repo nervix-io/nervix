@@ -487,7 +487,8 @@ impl ReplicatedBranchAggregatedState {
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let mut captured = self.snapshot.lock();
         let current_lsm = self.current_lsm.current();
-        if snapshot.lsm <= current_lsm
+        let supersedes_current = snapshot.lsm > current_lsm;
+        if !supersedes_current
             && metrics.has_global_unit_measurements(
                 &self.placement.domain,
                 self.placement.kind,
@@ -498,7 +499,15 @@ impl ReplicatedBranchAggregatedState {
             return Ok(());
         }
         let decoded = decode_branch_aggregated_snapshot(&snapshot.payload)?;
-        captured.units = decoded.metrics.units();
+        let units = decoded.metrics.units();
+        if !supersedes_current {
+            // An inspection may run between binding a recorder and its first measurement.
+            // Recover missing series without replacing recorders in the current lifetime.
+            captured.units.extend(units);
+            metrics.restore_missing_global_series(decoded.metrics);
+            return Ok(());
+        }
+        captured.units = units;
         captured.units.insert(self.placement.unit);
         metrics.apply_global_unit_snapshot(
             &self.placement.domain,

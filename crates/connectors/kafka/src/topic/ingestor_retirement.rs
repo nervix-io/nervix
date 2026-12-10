@@ -32,7 +32,7 @@ pub(super) type KafkaConsumerHandle = Retiring<KafkaConsumer>;
 /// its group waits there for its coordinator to answer the LeaveGroup request, which librdkafka
 /// gives five seconds. librdkafka then joins its threads.
 impl NativeClient for KafkaConsumer {
-    const DESTRUCTION: &'static str = "destroying a retired Kafka consumer";
+    const ROLE: &'static str = "consumer";
 }
 
 impl Retiring<KafkaConsumer> {

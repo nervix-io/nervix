@@ -240,7 +240,7 @@ class WorkflowTests(unittest.TestCase):
         action = Path(".github/actions/runner-diagnostics/action.yml").read_text()
         self.assertIn("actions/upload-artifact@v4", action)
         self.assertIn('--storage-path "${GITHUB_WORKSPACE}"', action)
-        builder = Path("Dockerfile.debian").read_text()
+        builder = Path("Dockerfile.al2023").read_text()
         self.assertIn("--output /tmp/runner-diagnostics --storage-path /app/target", builder)
         self.assertIn("sysbench", builder)
 

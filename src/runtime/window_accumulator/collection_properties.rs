@@ -156,7 +156,10 @@ impl CollectionOracle {
         let saved = self
             .window
             .state
-            .to_snapshot()
+            .to_snapshot(
+                crate::runtime::WindowCopy::Final,
+                crate::runtime::WindowSavePace::Interval,
+            )
             .assured("the window holds valid argument columns");
         self.window.state = WindowProcessorState::from_snapshot(
             &self.window.plan,

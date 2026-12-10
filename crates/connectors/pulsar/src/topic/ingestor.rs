@@ -71,7 +71,8 @@ use super::connection::{
     PreparedPulsarClient, PulsarClientConnection, PulsarClientError, PulsarRefusal,
 };
 
-const PULSAR: &str = "pulsar";
+/// The connector every failure of this ingestor names, as the vocabulary spells it.
+const PULSAR: ConnectorKind = ConnectorKind::Pulsar;
 
 #[cfg(test)]
 #[path = "ingestor_metadata_tests.rs"]
@@ -123,7 +124,7 @@ impl PulsarUnresolvedRequest {
 /// Why a Pulsar ingestor could not connect, consume, or settle a message.
 #[derive(Debug, Error)]
 pub enum PulsarTopicIngestorError {
-    #[error("invalid Pulsar client configuration")]
+    #[error("invalid {connector} client configuration", connector = ConnectorKind::Pulsar)]
     ClientConfig,
     #[error(
         "{connector} service address must use pulsar or pulsar+ssl and name a host",
@@ -133,7 +134,10 @@ pub enum PulsarTopicIngestorError {
     /// The ingestor's client did not connect; [`super::PulsarClientError`] beneath says why.
     #[error("failed to connect {connector} client", connector = ConnectorKind::Pulsar)]
     Connect,
-    #[error("failed to subscribe to Pulsar topic '{topic}'")]
+    #[error(
+        "failed to subscribe to {connector} topic '{topic}'",
+        connector = ConnectorKind::Pulsar
+    )]
     Subscribe { topic: String },
     /// The broker refused a consumer of the subscription, such as one another consumer holds.
     #[error(
@@ -146,7 +150,7 @@ pub enum PulsarTopicIngestorError {
         topic: String,
         refusal: PulsarRefusal,
     },
-    #[error("failed to receive a Pulsar message")]
+    #[error("failed to receive a {connector} message", connector = ConnectorKind::Pulsar)]
     Receive,
     #[error("{connector} message {position} on '{topic}' has an unsupported publish_time", connector = ConnectorKind::Pulsar, topic = .position.topic)]
     PublishTime {
@@ -160,30 +164,46 @@ pub enum PulsarTopicIngestorError {
     SequenceId {
         position: PulsarTopicIngestorPosition,
     },
-    #[error("Pulsar consumer closed")]
+    #[error("{connector} consumer closed", connector = ConnectorKind::Pulsar)]
     ConsumerClosed,
     /// The broker refused an acknowledgement, so the messages it named stay unacknowledged on the
     /// subscription.
-    #[error("the Pulsar broker refused an acknowledgement with {refusal}")]
+    #[error(
+        "the {connector} broker refused an acknowledgement with {refusal}",
+        connector = ConnectorKind::Pulsar
+    )]
     AcknowledgementRefused { refusal: PulsarRefusal },
     /// The broker did not confirm an acknowledgement, so whether it applied it is unknown.
-    #[error("the Pulsar broker did not confirm an acknowledgement: {unresolved}")]
+    #[error(
+        "the {connector} broker did not confirm an acknowledgement: {unresolved}",
+        connector = ConnectorKind::Pulsar
+    )]
     AcknowledgementUnconfirmed { unresolved: PulsarUnresolvedRequest },
     /// The consumer did not confirm that it sent a redelivery request. The broker answers none,
     /// and it redelivers an unacknowledged message once the connection that delivered it is gone.
-    #[error("the Pulsar consumer did not confirm sending a redelivery request: {unresolved}")]
+    #[error(
+        "the {connector} consumer did not confirm sending a redelivery request: {unresolved}",
+        connector = ConnectorKind::Pulsar
+    )]
     RedeliveryRequestUnsent { unresolved: PulsarUnresolvedRequest },
     /// An acknowledgement failed in a way this ingestor does not classify; the client's error is the
     /// cause beneath.
-    #[error("failed to acknowledge a Pulsar message")]
+    #[error("failed to acknowledge a {connector} message", connector = ConnectorKind::Pulsar)]
     Acknowledge,
     /// A redelivery request failed in a way this ingestor does not classify; the client's error is
     /// the cause beneath.
-    #[error("failed to negatively acknowledge a Pulsar message")]
+    #[error(
+        "failed to negatively acknowledge a {connector} message",
+        connector = ConnectorKind::Pulsar
+    )]
     NegativelyAcknowledge,
-    #[error("failed to close the Pulsar consumer")]
+    /// The consumer did not close; the client's error is the cause beneath.
+    #[error("failed to close the {connector} consumer", connector = ConnectorKind::Pulsar)]
     Close,
-    #[error("Pulsar batch timeout exceeds the monotonic clock range")]
+    #[error(
+        "{connector} batch timeout exceeds the monotonic clock range",
+        connector = ConnectorKind::Pulsar
+    )]
     BatchDeadline,
     /// The subscription an operator provisioned does not exist. A provisioned subscription is
     /// never created, so the ingestor reports it until the operator provisions it.
@@ -357,7 +377,7 @@ impl PulsarTopicIngestorSettings<'_> {
     }
 
     fn service_url(&self) -> PulsarTopicIngestorResult<Url> {
-        let addr = client_config_value(&self.config, "addr", ConnectorKind::Pulsar)
+        let addr = client_config_value(&self.config, "addr", PULSAR)
             .change_context(PulsarTopicIngestorError::ClientConfig)?;
         let mut url = Url::parse(&addr).change_context(PulsarTopicIngestorError::ClientConfig)?;
         let default_port = match url.scheme() {
@@ -1097,9 +1117,10 @@ impl PulsarTopicIngestor {
         instance_index: u64,
         operation_timeout: Option<Duration>,
     ) -> IngestorResult<Self> {
+        let connector = PULSAR.keyword();
         let client = PulsarClientConnection::new(&plan.config, operation_timeout, tls_policy)
             .prepare()
-            .change_context(IngestorError::Open { connector: PULSAR })?;
+            .change_context(IngestorError::Open { connector })?;
         Ok(Self {
             subscription: plan.subscription,
             instance_index,
@@ -1118,7 +1139,8 @@ impl PulsarTopicIngestor {
     /// answers a close only after that hand-over, so a queue the ingestor stopped reading, such as
     /// while a payload waited for a data-path permit, would hold the close forever. The
     /// messages taken off here were never taken in or acknowledged, so the subscription delivers
-    /// them again to whoever reads it next.
+    /// them again to whoever reads it next. A close that fails keeps the client's error beneath
+    /// it, and the ingestor holds no consumer either way, so the next resume joins again.
     async fn close_consumer(&mut self) -> PulsarTopicIngestorResult<()> {
         let Some(mut consumer) = self.consumer.take() else {
             return Ok(());
@@ -1128,9 +1150,10 @@ impl PulsarTopicIngestor {
         while let Some(Some(_unread)) = consumer.next().now_or_never() {
             nervix_primitives::task::consume_budget().await;
         }
-        consumer.close().await.map_err(|source| {
-            Report::new(PulsarTopicIngestorError::Close).attach_printable(source.to_string())
-        })
+        consumer
+            .close()
+            .await
+            .change_context(PulsarTopicIngestorError::Close)
     }
 }
 
@@ -1138,6 +1161,7 @@ impl PulsarTopicIngestor {
 /// refused the client's credential or a lookup or join for its topic, or does not have its topic
 /// or subscription, and transient otherwise.
 fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorError> {
+    let connector = PULSAR.keyword();
     let declared = PulsarTopicIngestor::KIND.external_outcomes();
     let misconfigured = failure.frames().any(|frame| {
         let outcome = match frame.downcast_ref::<PulsarTopicIngestorError>() {
@@ -1149,9 +1173,9 @@ fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorE
         outcome == Some(ConnectorOutcome::Misconfiguration)
     });
     let context = if misconfigured {
-        IngestorError::Misconfigured { connector: PULSAR }
+        IngestorError::Misconfigured { connector }
     } else {
-        IngestorError::Resume { connector: PULSAR }
+        IngestorError::Resume { connector }
     };
     failure.change_context(context)
 }
@@ -1189,9 +1213,10 @@ impl IngestorConnector for PulsarTopicIngestor {
     /// Suspension disconnects the consumer, and the durable subscription redelivers what it held
     /// unacknowledged.
     async fn suspend(&mut self) -> IngestorResult<()> {
+        let connector = PULSAR.keyword();
         self.close_consumer()
             .await
-            .change_context(IngestorError::Suspend { connector: PULSAR })
+            .change_context(IngestorError::Suspend { connector })
     }
 
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
@@ -1222,9 +1247,10 @@ impl IngestorConnector for PulsarTopicIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
+        let connector = PULSAR.keyword();
         self.close_consumer()
             .await
-            .change_context(IngestorError::Close { connector: PULSAR })
+            .change_context(IngestorError::Close { connector })
     }
 }
 
@@ -1239,6 +1265,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         request: IngestorBatchRequest,
         cancellation: &IngestorReadCancellation,
     ) -> IngestorResult<IngestorBatch<Self::Message>> {
+        let connector = PULSAR.keyword();
         if let PulsarIngestorConnection::Idle = self.connection {
             return Ok(
                 match cancellation
@@ -1262,7 +1289,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             });
         }
         if let Some(error) = self.pending_read_error.take() {
-            return Err(error.change_context(IngestorError::Read { connector: PULSAR }));
+            return Err(error.change_context(IngestorError::Read { connector }));
         }
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
@@ -1277,18 +1304,18 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             Some(Err(error)) => {
                 return Err(Report::new(error)
                     .change_context(PulsarTopicIngestorError::Receive)
-                    .change_context(IngestorError::Read { connector: PULSAR }));
+                    .change_context(IngestorError::Read { connector }));
             }
             None => {
                 self.consumer = None;
                 return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
-                    .change_context(IngestorError::Read { connector: PULSAR }));
+                    .change_context(IngestorError::Read { connector }));
             }
         };
         let mut messages = Vec::with_capacity(request.max_messages.get());
         messages.push(
             PulsarTopicIngestorMessage::try_from(first)
-                .change_context(IngestorError::Read { connector: PULSAR })?,
+                .change_context(IngestorError::Read { connector })?,
         );
         if request.max_messages == NonZeroUsize::MIN {
             return Ok(IngestorBatch::Messages(messages));
@@ -1298,7 +1325,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         };
         let Some(deadline) = Instant::now().checked_add(batch_timeout) else {
             return Err(Report::new(PulsarTopicIngestorError::BatchDeadline)
-                .change_context(IngestorError::Read { connector: PULSAR }));
+                .change_context(IngestorError::Read { connector }));
         };
         while messages.len() < request.max_messages.get() {
             nervix_primitives::task::consume_budget().await;
@@ -1334,9 +1361,10 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
     /// acknowledging returns once the broker answered every one of them, within the client's
     /// operation timeout; under `MODE NO ACK`, once the client queued them.
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        let connector = PULSAR.keyword();
         let Some(consumer) = self.consumer.as_mut() else {
             return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
-                .change_context(IngestorError::Acknowledge { connector: PULSAR }));
+                .change_context(IngestorError::Acknowledge { connector }));
         };
         let mut by_topic: BTreeMap<&str, Vec<MessageIdData>> = BTreeMap::new();
         for position in positions {
@@ -1351,7 +1379,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
                 .ack_with_ids(topic, message_ids)
                 .await
                 .map_err(PulsarTopicIngestorError::unsettled_acknowledgement)
-                .change_context(IngestorError::Acknowledge { connector: PULSAR })?;
+                .change_context(IngestorError::Acknowledge { connector })?;
         }
         Ok(())
     }
@@ -1361,9 +1389,10 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
     /// the consumer to what it has not acknowledged, so what follows the message comes again too.
     /// Rejecting returns once the consumer sent the request; the broker does not answer it.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
+        let connector = PULSAR.keyword();
         let Some(consumer) = self.consumer.as_mut() else {
             return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
-                .change_context(IngestorError::Reject { connector: PULSAR }));
+                .change_context(IngestorError::Reject { connector }));
         };
         for position in positions {
             nervix_primitives::task::consume_budget().await;
@@ -1371,7 +1400,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
                 .nack_with_id(&position.topic, position.message_id.clone())
                 .await
                 .map_err(PulsarTopicIngestorError::unsent_redelivery_request)
-                .change_context(IngestorError::Reject { connector: PULSAR })?;
+                .change_context(IngestorError::Reject { connector })?;
         }
         Ok(())
     }

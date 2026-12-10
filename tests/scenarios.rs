@@ -750,6 +750,9 @@ struct ScenarioWorld {
     syslog_split_sender: Option<SyslogSplitSender>,
     /// One established Syslog connection kept open across a forced listener accept failure.
     syslog_live_sender: Option<nervix_primitives::net::TcpStream>,
+    /// Syslog stream connections a scenario holds open by name, to fill a listener's
+    /// `max_connections` and observe what it does with one more.
+    syslog_named_connections: BTreeMap<String, nervix_primitives::net::TcpStream>,
     syslog_listener_fault: Option<watch::Receiver<bool>>,
     /// A connection to a Syslog listener that sends nothing, until a step observes its end.
     syslog_silent_client: Option<SilentSyslogClient>,
@@ -969,6 +972,10 @@ impl fmt::Debug for ScenarioWorld {
             .field("mongodb_collection", &self.mongodb_collection)
             .field("syslog_udp_observer", &self.syslog_udp_observer.is_some())
             .field("syslog_split_sender", &self.syslog_split_sender.is_some())
+            .field(
+                "syslog_named_connections",
+                &self.syslog_named_connections.keys().collect::<Vec<_>>(),
+            )
             .field("syslog_silent_client", &self.syslog_silent_client.is_some())
             .field("placeholder_count", &self.placeholders.len())
             .field(
@@ -5042,6 +5049,24 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
 ) {
     let option = ServerProcessOption::Environment { variable, value };
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
+}
+
+#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
+async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
+    let replacement = std::env::var("ORT_DYLIB_PATH")
+        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
+    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
+    let options = [
+        ServerProcessOption::Environment {
+            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
+            value: "1".to_owned(),
+        },
+        ServerProcessOption::Environment {
+            variable: "ORT_DYLIB_PATH".to_owned(),
+            value: replacement,
+        },
+    ];
+    start_ready_server_process(world, &options).await;
 }
 
 /// Starts the scenario's server process without waiting for it to accept commands, for a
@@ -9579,6 +9604,20 @@ async fn given_runtime_state_replica_polling_is_paused(world: &mut ScenarioWorld
         "replica polling must be paused before cluster startup"
     );
     world.fault_injection.pause_state_replica_polling();
+}
+
+/// From now on, no replica learns of, fetches or installs an owner's newer runtime-state
+/// checkpoints, so each keeps the copy it holds, as replicas do when the owner fails before they
+/// catch up. A fetch already in flight is refused at installation.
+#[when("runtime state replicas stop following their owners")]
+async fn when_runtime_state_replicas_stop_following_their_owners(world: &mut ScenarioWorld) {
+    assert!(
+        world.cluster.is_some(),
+        "replicas stop following a running cluster's owners"
+    );
+    world.fault_injection.lose_state_checkpoint_announcements();
+    world.fault_injection.pause_state_replica_polling();
+    world.fault_injection.fail_state_replica_installation();
 }
 
 #[given("runtime state checkpoint announcements are lost")]
@@ -25563,6 +25602,30 @@ async fn then_last_command_output_contains(world: &mut ScenarioWorld, #[step] st
     );
 }
 
+#[then(expr = "the last command output reports a reconnect backoff from {string} through {string}")]
+fn then_last_command_output_reports_backoff_in_range(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    maximum: String,
+) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    let backoff = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("reconnect backoff: "))
+        .expect("DESCRIBE must report a reconnect backoff");
+    let backoff = parse_duration_text(backoff)
+        .expect("a misconfigured connector must report a numeric reconnect backoff");
+    let minimum = parse_duration_text(&minimum).expect("step minimum must be a valid duration");
+    let maximum = parse_duration_text(&maximum).expect("step maximum must be a valid duration");
+    assert!(
+        (minimum..=maximum).contains(&backoff),
+        "reconnect backoff {backoff:?} is outside the expected {minimum:?}..={maximum:?} range"
+    );
+}
+
 /// How often a wait for a node's `DESCRIBE DOMAIN` output asks again.
 const DESCRIBE_DOMAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -31899,27 +31962,32 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
     );
 }
 
-/// The user is the scenario's own, so no other scenario's access changes. Every command it sends
-/// runs, but the server answers each publish with a `NOPERM` error.
-#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
-async fn given_redis_with_delayed_publishes(
-    world: &mut ScenarioWorld,
-    name: String,
-    delay: String,
-) {
+/// A loopback Redis that answers setup and every `PING` at once and holds the answer to each
+/// `PUBLISH` until the scenario releases it: the first publisher keeps the client's connection, and
+/// every other publisher of the client waits for it, for exactly as long as the scenario needs.
+#[given(expr = "a Redis endpoint at placeholder {string} holds every publish until released")]
+async fn given_redis_holding_publishes(world: &mut ScenarioWorld, name: String) {
     assert!(world.counting_redis.is_none(), "the endpoint starts once");
-    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
-    let server = CountingRedis::start_with_publish_delay(delay).await;
+    let server = CountingRedis::start_holding_publishes().await;
     world.placeholders.insert(name, server.url());
     world.counting_redis = Some(server);
 }
 
-#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
-async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+#[when("the Redis endpoint releases its held publishes")]
+async fn when_redis_releases_held_publishes(world: &mut ScenarioWorld) {
+    world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the Redis endpoint that holds publishes")
+        .release_publishes();
+}
+
+#[then(expr = "the Redis endpoint eventually answers {int} publishes over one connection")]
+async fn then_redis_answers_publishes_over_one_connection(world: &mut ScenarioWorld, count: usize) {
     let server = world
         .counting_redis
         .as_ref()
-        .verified("the scenario started the delayed Redis endpoint");
+        .verified("the scenario started the Redis endpoint that holds publishes");
     let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
     assert_eq!(observed, count, "Redis answers every publish exactly once");
     assert_eq!(
@@ -32795,6 +32863,37 @@ fn mysql_table_definition(table: &str, primary_key: bool) -> String {
 #[given(expr = "MongoDB collection {string} exists")]
 async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: String) {
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+}
+
+#[given(expr = "MongoDB collection {string} is absent")]
+async fn given_mongodb_collection_is_absent(world: &mut ScenarioWorld, collection: String) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to ensure MongoDB collection is absent");
+    world.mongodb_collection = Some(prepared);
+}
+
+#[when("the MongoDB collection is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .expect("the scenario named the MongoDB collection");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to drop MongoDB collection");
 }
 
 #[given(expr = "MongoDB collection {string} with unique user id exists")]
@@ -34251,6 +34350,67 @@ fn node_syslog_ingestor_addr(world: &ScenarioWorld, node_id: &str, configured: &
 }
 
 /// A TCP connection to a Syslog listener, retried while the listener starts.
+#[when(expr = "Syslog TCP connection {string} is opened to {string}")]
+async fn when_syslog_tcp_connection_is_opened(
+    world: &mut ScenarioWorld,
+    name: String,
+    addr: String,
+) {
+    let addr = expand_placeholders(world, &addr);
+    let stream = connect_syslog_tcp(&addr).await;
+    assert!(
+        world
+            .syslog_named_connections
+            .insert(name.clone(), stream)
+            .is_none(),
+        "Syslog TCP connection '{name}' is already open"
+    );
+}
+
+#[when(expr = "Syslog TCP connection {string} sends an octet-counted frame")]
+async fn when_syslog_tcp_connection_sends_frame(
+    world: &mut ScenarioWorld,
+    name: String,
+    #[step] step: &Step,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let message = expand_placeholders(world, docstring(step));
+    let frame = syslog_stream_frame("octet-counted", message.trim());
+    let stream = world
+        .syslog_named_connections
+        .get_mut(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    stream
+        .write_all(&frame)
+        .await
+        .unwrap_or_else(|error| panic!("Syslog TCP connection '{name}' cannot write: {error}"));
+}
+
+/// The listener closes a connection it refuses: a read sees its end or a reset, never data.
+#[then(expr = "within {string} Syslog TCP connection {string} is closed by the listener")]
+async fn then_syslog_tcp_connection_is_closed_by_the_listener(
+    world: &mut ScenarioWorld,
+    within: String,
+    name: String,
+) {
+    use tokio::io::AsyncReadExt as _;
+
+    let within = parse_duration_text(&within).expect("step duration must be a valid duration");
+    let mut stream = world
+        .syslog_named_connections
+        .remove(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    let mut byte = [0_u8; 1];
+    let read = nervix_primitives::time::timeout(within, stream.read(&mut byte))
+        .await
+        .unwrap_or_else(|_| panic!("Syslog TCP connection '{name}' stayed open for {within:?}"));
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "Syslog TCP connection '{name}' read {read:?} instead of its end"
+    );
+}
+
 async fn connect_syslog_tcp(addr: &str) -> nervix_primitives::net::TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -42512,6 +42672,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.syslog_udp_observer = None;
                 world.syslog_split_sender = None;
                 world.syslog_live_sender = None;
+                world.syslog_named_connections.clear();
                 world.syslog_listener_fault = None;
                 world.syslog_silent_client = None;
                 world.producers = client_producers::ScenarioProducers::default();

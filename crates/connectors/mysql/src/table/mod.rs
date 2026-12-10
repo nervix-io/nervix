@@ -44,7 +44,7 @@ use arrow_array::{
 };
 use async_trait::async_trait;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use chrono::DateTime;
+use chrono::{DateTime, Datelike as _, Timelike as _};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use mysql_async::{
@@ -1725,12 +1725,30 @@ impl<'a> MappedMySqlColumn<'a> {
             Self::F64(values) => Value::Double(values.value(row)),
             Self::String(values) => Value::Bytes(values.value(row).as_bytes().to_vec()),
             Self::Bytes(values) => Value::Bytes(values.value(row).to_vec()),
-            Self::Datetime(values) => Value::Bytes(
-                DateTime::from_timestamp_nanos(values.value(row))
-                    .fixed_offset()
-                    .to_rfc3339()
-                    .into_bytes(),
-            ),
+            Self::Datetime(values) => {
+                let timestamp = DateTime::from_timestamp_nanos(values.value(row));
+                let year = u16::try_from(timestamp.year())
+                    .assured("i64-nanosecond timestamps cover years 1677 through 2262");
+                let month = u8::try_from(timestamp.month())
+                    .assured("a Gregorian month is between one and twelve");
+                let day = u8::try_from(timestamp.day())
+                    .assured("a Gregorian day is between one and thirty-one");
+                let hour = u8::try_from(timestamp.hour())
+                    .assured("an hour is between zero and twenty-three");
+                let minute = u8::try_from(timestamp.minute())
+                    .assured("a minute is between zero and fifty-nine");
+                let second = u8::try_from(timestamp.second())
+                    .assured("a second is between zero and fifty-nine");
+                Value::Date(
+                    year,
+                    month,
+                    day,
+                    hour,
+                    minute,
+                    second,
+                    timestamp.timestamp_subsec_micros(),
+                )
+            }
             // A list binds as the JSON text of its elements, which is what a JSON column reads and
             // a text column stores.
             Self::List { .. } | Self::FixedList { .. } => {
