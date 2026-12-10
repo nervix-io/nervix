@@ -7279,6 +7279,150 @@ mod tests {
     }
 
     #[nervix_primitives::test]
+    async fn a_callback_whose_growth_the_whole_class_could_never_hold_fails_at_once() {
+        let executor = Executor::default();
+        let waits = nervix_execution::CapacityWaits::new();
+        let reporting = executor.reporting_waits_to(&waits);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let pages = capacity
+            .checked_div(WASM_PAGE_BYTES)
+            .expect("a class holds whole pages");
+        let wasm = MEMORY_GROWING_WASM.replace(
+            r#"(memory (export "memory") 2)"#,
+            &format!(r#"(memory (export "memory") {pages})"#),
+        );
+        let compiled = runtime()
+            .compile_processor(&executor, wasm)
+            .await
+            .expect("module must compile");
+        let max_memory_bytes = capacity
+            .checked_add(WASM_PAGE_BYTES)
+            .expect("one page past the class fits a u64");
+        let limits = WasmProcessorLimits {
+            max_memory_bytes: NonZeroU64::new(max_memory_bytes)
+                .expect("the guest's memory is nonzero"),
+            ..limits()
+        };
+        let mut guest = compiled
+            .instantiate_branch(&reporting, limits, init(), test_execution_context(), None)
+            .await
+            .expect("a guest the whole class holds instantiates");
+
+        let failure = {
+            let mut call =
+                std::pin::pin!(guest.process_batch_in_context(b"grow", test_execution_context()));
+            nervix_primitives::select! {
+                biased;
+                result = &mut call => result.expect_err(
+                    "no class could hold a guest grown past the whole class"
+                ),
+                () = waits.began() => panic!("a growth no wait could make room for must not wait"),
+            }
+        };
+
+        assert!(
+            matches!(
+                call_failure(&failure, WasmGuestOperation::BatchProcessing),
+                WasmGuestCallError::MemoryRefused {
+                    export: Some("nervix_process_batch")
+                }
+            ),
+            "unexpected refusal: {failure:?}"
+        );
+        assert!(failure.is_resource_limit_exceeded());
+        drop(guest);
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn a_table_the_whole_class_could_never_hold_is_refused_naming_its_slots() {
+        let executor = Executor::default();
+        let limits = WasmProcessorLimits {
+            max_table_elements: u64::MAX,
+            ..limits()
+        };
+        let mut limiter = GuestResourceLimiter::new(limits, &executor);
+        let capacity = executor.memory(GUEST_MEMORY_CLASS).capacity_bytes;
+        let slot_bytes: u64 = TABLE_SLOT_BYTES.arch_into();
+        let slots = capacity
+            .checked_div(slot_bytes)
+            .and_then(|slots| slots.checked_add(1))
+            .expect("one slot past the class fits a u64");
+
+        let refusal = limiter
+            .table_growing(0, slots.arch_into(), None)
+            .await
+            .expect_err("no wait could make room for a table larger than the whole class");
+        let refused = refusal
+            .downcast_ref::<GuestMemoryRefused>()
+            .expect("the limiter refuses with the class's refusal");
+        assert!(
+            matches!(
+                refused.0.current_context(),
+                GuestMemoryRefusal::BeyondClass {
+                    memory_bytes: 0,
+                    table_slots,
+                    capacity: whole,
+                    ..
+                } if *table_slots == slots && *whole == capacity
+            ),
+            "unexpected refusal: {refused:?}"
+        );
+        assert!(
+            refusal
+                .to_string()
+                .contains(&format!("{slots} table slots exceed the whole")),
+            "the refusal names the table's slots: {refusal}"
+        );
+
+        // A table whose pointers alone outgrow a byte count is refused the same way.
+        let refusal = limiter
+            .table_growing(0, usize::MAX, None)
+            .await
+            .expect_err("no class could hold a table whose pointers outgrow a byte count");
+        let refused = refusal
+            .downcast_ref::<GuestMemoryRefused>()
+            .expect("the limiter refuses with the class's refusal");
+        assert!(
+            matches!(
+                refused.0.current_context(),
+                GuestMemoryRefusal::BeyondClass { .. }
+            ),
+            "unexpected refusal: {refused:?}"
+        );
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
+    async fn the_charge_returns_to_the_reported_size_after_a_growth_wasmtime_failed_itself() {
+        let executor = Executor::default();
+        let mut limiter = GuestResourceLimiter::new(limits(), &executor);
+        let one_page: usize = WASM_PAGE_BYTES.arch_into();
+        let two_pages = one_page.checked_mul(2).expect("two pages fit a usize");
+        let three_pages = one_page.checked_mul(3).expect("three pages fit a usize");
+
+        // Wasmtime asks to grow the guest's one page to three, which charges three pages, and
+        // then fails that growth itself, so the guest still holds one page.
+        let permitted = limiter
+            .memory_growing(one_page, three_pages, None)
+            .await
+            .expect("three pages fit the class");
+        assert!(permitted);
+        assert_eq!(guest_memory_charged(&executor), 3 * WASM_PAGE_BYTES);
+
+        // The next growth starts from the page the guest holds, and the charge follows its size.
+        let permitted = limiter
+            .memory_growing(one_page, two_pages, None)
+            .await
+            .expect("two pages fit the class");
+        assert!(permitted);
+        assert_eq!(guest_memory_charged(&executor), 2 * WASM_PAGE_BYTES);
+
+        drop(limiter);
+        assert_eq!(guest_memory_charged(&executor), 0);
+    }
+
+    #[nervix_primitives::test]
     async fn a_growth_past_the_memorys_own_maximum_fails_without_a_charge_or_a_wait() {
         let executor = Executor::default();
         let waits = nervix_execution::CapacityWaits::new();
