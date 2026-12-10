@@ -2263,10 +2263,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 47
+domain_version = 48
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result, owner and lines, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -4557,6 +4557,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/zeromq/src/pull/__fuzz__/pull__peer_frame_tests__bolero_a_peer_is_read_until_its_first_command_or_a_message_past_max_message_size/corpus"
+domain_version = 1
+features = []
+id = "zeromq-peer-frames"
+invariant = "Once a peer's handshake is done, the production PULL ingestor reads, in order, the first frame of every message the peer sends before its first command while the message's frames' bytes and 32 bytes for each frame fit the client's max_message_size, however many empty frames one read holds; at the peer's first command (a second READY, a command it cannot parse or one it does not know) or first message past the limit, the socket closes that peer's connection, nothing panics, and the ingestor reads nothing more of it."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-zeromq"
+random_iterations = 256
+source = "crates/connectors/zeromq/src/pull/peer_frame_tests.rs"
+test = "pull::peer_frame_tests::bolero_a_peer_is_read_until_its_first_command_or_a_message_past_max_message_size"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/emitter_connectors/__fuzz__/runtime__emitter_connectors__http__properties__bolero_the_head_an_http_connector_opens_with_reads_back_as_its_declaration/corpus"
 domain_version = 1
 features = []
@@ -6120,10 +6135,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_materialized_inspection_page_messages_round_trip/corpus"
-domain_version = 28
+domain_version = 29
 features = []
 id = "interconnect-state-inspection"
-invariant = "Every field of the bounded native owner-page request and typed descriptor or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, source identity, complete counts, body digest, the container's record count and every group's section lengths in order, and bounds."
+invariant = "Every field of the bounded native owner-page request and typed descriptor or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, the caller's remaining time, source identity, complete counts, body digest, the container's record count and every group's section lengths in order, and bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -6135,10 +6150,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_processor_inspection_page_messages_round_trip/corpus"
-domain_version = 27
+domain_version = 28
 features = []
 id = "interconnect-processor-state-inspection"
-invariant = "Every field of the bounded processor owner-page request and typed descriptor or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, source identity, complete counts, row runs with typed branch keys, section fields and every body identity in order."
+invariant = "Every field of the bounded processor owner-page request and typed descriptor or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, the caller's remaining time, source identity, complete counts, row runs with typed branch keys, section fields and every body identity in order."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"

@@ -3323,10 +3323,14 @@ admitted memory until they are presented. A typed refusal carries no body. Chunk
 and obey the ordinary Bulk chunk bound. No operator payload crosses the interconnect as Row frames
 or row maps; the coordinator uses the shared Arrow-to-Row writer at the session reporting boundary.
 
-The coordinator opens the page's stream under the read's own deadline, `--inspection-read-timeout`
-(ten seconds by default) from when it asks for the page, which the exchange carries as its caller's
-deadline: it bounds stream admission, setup and the owner's answer, and an opening that does not
-complete within it, or that liveness ends, is refused as `owner_unavailable`. Other typed requests
+A `SHOW ... STATE` read opens each page's stream under the read's own deadline, its
+`--inspection-read-timeout` (ten seconds by default) counted from when the read began, which the
+exchange carries as its caller's deadline: it bounds stream admission, setup and the owner's answer,
+and an opening that does not complete within it, or that liveness ends, is refused as
+`owner_unavailable`. A processor or materialized page request also carries the time that remains
+of that deadline, and the owner ends its page when that time has passed; it never bounds a page by
+its own `--inspection-read-timeout`. A `DESCRIBE` summary's count request carries no remaining time
+and opens with no deadline: it waits for its owner for as long as liveness holds. Other typed requests
 carry no deadline of their own, as [Liveness And Deadlines](#liveness-and-deadlines) states.
 The complete frontend inspection also has that elapsed-time bound. Failed or cancelled reads retain
 no historical cursor or page cache. The existing materialized dependency/generator snapshot request
@@ -3384,7 +3388,9 @@ A processor page request carries its hard encoded byte limit and the encoded-bod
 fits the reader's free bulk memory beside the decoding charge. Each value uses 32 bits. The owner
 uses the reader's room when selecting optional rows of its captured page. It still offers the first
 row when the reader needs time for memory to free. The reader admits the bodies from their exact
-encoded lengths in the descriptor.
+encoded lengths in the descriptor. The request carries the time that remains of its read's
+deadline, which bounds the owner's page; a `DESCRIBE` count carries none, and its owner answers for
+as long as it takes.
 
 A deduplicator, window or inferencer inspection during repartitioning additionally requests the complete
 selected branch-fingerprint catalog and a set of copies to exclude. Count-only census requests

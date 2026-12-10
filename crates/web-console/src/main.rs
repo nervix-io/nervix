@@ -865,6 +865,8 @@ enum Routed {
     /// A part of a reply that is still arriving.
     Pending,
     WasmLine(String),
+    /// The lines of a part of a streamed `DESCRIBE`, shown as soon as it arrives.
+    DescribeLines(Vec<String>),
 }
 
 #[derive(Default)]
@@ -990,6 +992,8 @@ struct SessionRequests {
     /// The replies too large for one frame whose parts are still arriving.
     transfers: BTreeMap<RequestId, TransferAssembly>,
     wasm_reads: BTreeMap<RequestId, ConsoleWasmRead>,
+    /// The commands that streamed part of a `DESCRIBE`, whose final reply repeats what is shown.
+    describe_streams: BTreeSet<RequestId>,
     /// The latest completion request. An earlier one is no longer awaited, so its stale
     /// suggestions are never shown.
     latest_suggestion: Option<LookupPosition>,
@@ -1022,6 +1026,7 @@ impl SessionRequests {
             in_flight: BTreeMap::new(),
             transfers: BTreeMap::new(),
             wasm_reads: BTreeMap::new(),
+            describe_streams: BTreeSet::new(),
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
             leader_confirmed: false,
@@ -1408,6 +1413,29 @@ impl SessionRequests {
         {
             return self.route_wasm_record(request_id, *record);
         }
+        if matches!(reply.body, ReplyBody::DescribeRecord(_))
+            && matches!(
+                self.in_flight.get(&request_id),
+                Some(SentRequest {
+                    awaited: Some(IssuedRequest {
+                        request: ConsoleRequest::Command { .. },
+                        ..
+                    }),
+                    ..
+                })
+            )
+            && let ReplyBody::DescribeRecord(record) = reply.body
+        {
+            self.describe_streams.insert(request_id);
+            return Routed::DescribeLines(record.lines().to_vec());
+        }
+        // The parts already shown are the description, so a successful final reply adds no text.
+        if self.describe_streams.remove(&request_id)
+            && let ReplyBody::Command(outcome) = &mut reply.body
+            && let CommandDisposition::Completed { .. } = outcome.disposition
+        {
+            outcome.message.clear();
+        }
         if let Some(read) = self.wasm_reads.remove(&request_id)
             && let ReplyBody::Command(outcome) = &mut reply.body
             && let Err(error) = read.finish(outcome)
@@ -1526,6 +1554,10 @@ impl SessionRequests {
                 .remove(&request_id)
                 .is_some_and(|read| read.displayed)
             {
+                continue;
+            }
+            // A DESCRIBE whose parts were shown is not sent again, so no part is shown twice.
+            if self.describe_streams.remove(&request_id) {
                 continue;
             }
             let Some(issued) = request.awaited else {
@@ -3354,6 +3386,14 @@ fn receive_frame(
             signals
                 .terminal_lines
                 .update(|lines| lines.push(TermLine::output(line)));
+            SessionStep::Continue
+        }
+        Routed::DescribeLines(described) => {
+            signals.terminal_lines.update(|lines| {
+                for line in described {
+                    lines.push(TermLine::output(line));
+                }
+            });
             SessionStep::Continue
         }
         Routed::Untracked | Routed::Pending => SessionStep::Continue,

@@ -253,7 +253,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `stale_continuation` | The continuation is malformed or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
-| `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it | Read again, or with a smaller `LIMIT` |
+| `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 
 ## Bounds And Memory
@@ -310,9 +310,11 @@ one written without a bound.
 ## Deadlines And Liveness
 
 The read's deadline is the deadline of its caller, the coordinator that holds the statement and
-waits for the answer: each page operation carries the read's timeout as the caller's deadline of its
-exchange, the whole read ends at its own deadline whichever page it waits for, and no exchange has a
-timer of its own. Whether an owner or its connection is gone is decided once, by the interconnect's
+waits for the answer: each page operation carries the read's deadline as the caller's deadline of
+its exchange and the time that remains of it in the request, the owner ends its page when that time
+has passed, the whole read ends at its own deadline whichever page it waits for, and no exchange has
+a timer of its own. An owner never bounds a page by its own `inspection-read-timeout`. A summary's
+count read carries no remaining time and waits as long as its owner lives. Whether an owner or its connection is gone is decided once, by the interconnect's
 liveness and by membership, beneath every exchange; a page whose owner liveness ends is refused as
 `owner_unavailable`. A busy or slow owner costs latency within the read's deadline, never a failure
 of its own. [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) owns the rule.
@@ -377,6 +379,20 @@ label of its placement line, as in `partition 1: rows: 1`. `DESCRIBE WASM PROCES
 default generation, the latest reset and the counts of checkpoint stages and recoveries. These
 summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
 stored state when the domain is stopped.
+
+A summary has no time limit, neither per unit nor for the whole command, and never reports
+`deadline`. The serving node asks every unit's owner at the same time and waits for each one for as
+long as it lives: a slow or busy owner costs time, never its counts, and a unit whose owner is gone
+reports `owner_unavailable` at once when the owner is already known to be gone, or once the
+interconnect's liveness or membership ends it. The reply streams typed `DescribeRecord` parts before
+its terminal outcome: first the description that needs no owner, then each unit's summary as soon as
+its owner answers, in the order the answers arrive, and the metrics the owners report. A
+materialized relay whose read had to start over reports a unit again, and its last report stands.
+The terminal outcome carries the complete description, units in unit order, so a reader that takes
+only the final reply sees all of it. A summary changes nothing, so it never admits itself: an
+operator's interrupt, a `CancelRequest`, stops it at once and frees its session, and the command is
+reported as cancelled with no effect. [Client Session
+Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
 
 ## Concurrency
 
