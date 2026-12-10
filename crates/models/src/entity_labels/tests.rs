@@ -71,9 +71,11 @@ fn resolved_branch_schemas_preserve_configuration_across_label_edits() {
             sensitive: true,
         }],
     };
-    let branch = "tenants".try_into().assured("the branch name is valid");
+    let parametrizer = "tenants"
+        .try_into()
+        .assured("the parametrizer name is valid");
     let before = crate::ResolvedParametrization::parametrized(
-        branch,
+        parametrizer,
         schema.clone(),
         crate::ResolvedParametrizerPartitions::ONE,
     );

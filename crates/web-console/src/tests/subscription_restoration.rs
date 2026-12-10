@@ -24,9 +24,9 @@ fn restoring_a_tab_carries_the_schema_its_acknowledged_generation_announced() {
                     sensitive: true,
                 },
             ],
-            branch: Some(
+            parametrization: Some(
                 RowParametrization::new(
-                    ParametrizerName::parse("tenant").assured("a valid branch name"),
+                    ParametrizerName::parse("tenant").assured("a valid parametrizer name"),
                     vec![SchemaField {
                         name: FieldName::parse("tenant_id").assured("a valid key field name"),
                         ty: ParseAsType::String,
@@ -34,7 +34,7 @@ fn restoring_a_tab_carries_the_schema_its_acknowledged_generation_announced() {
                         sensitive: false,
                     }],
                 )
-                .assured("the branch declares a nonempty key"),
+                .assured("the parametrization declares a nonempty key"),
             ),
         };
         let schema = stream.schema.clone();

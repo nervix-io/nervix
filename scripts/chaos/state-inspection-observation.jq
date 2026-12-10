@@ -1,7 +1,8 @@
 # Normalizes one public state-inspection answer into the observation that
 # verify-inspection-evidence.sh judges. $document holds the first JSON document of the packaged
-# CLI's transcript, or nothing when the transcript held none. A typed page and a typed refusal are
-# both observations of the product; only a transcript without the typed envelope is unreadable.
+# CLI's stdout, or of a WASM read's records and the refusal it reported on stderr after them, or
+# nothing when that transcript held none. A typed page and a typed refusal are both observations of
+# the product; only a transcript without the typed envelope is unreadable.
 def unit_label:
     if . == "Single" then "single"
     elif type == "object" and (.Partition | type) == "number" then "partition-\(.Partition)"

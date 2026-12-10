@@ -261,9 +261,10 @@ stateful_checkpoints_committed() {
     local host="$1"
     local output="$2"
     cli_host="${host}"
-    # A refused read (an owner failing over, a deadline) fails the command and is sampled again.
-    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' >"${output%.json}.txt" 2>&1 \
-        || return 1
+    # A refused read (an owner failing over, a deadline) fails the command and is sampled again. The
+    # records come from the CLI's stdout alone, apart from its stderr.
+    domain_cli_command 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' "${output%.json}.stderr" \
+        >"${output%.json}.txt" || return 1
     sed -n '/^{.*}$/p' "${output%.json}.txt" \
         | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${output}"
     local active_units=1
@@ -380,7 +381,8 @@ stateful_milestone() {
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-group.txt", "milestone/profile-group.txt", "milestone/outputs.json",
                      "milestone/outputs-after-hold.json", "milestone/wasm-checkpoints.txt",
-                     "milestone/profiles.txt"],
+                     "milestone/wasm-checkpoints.stderr", "milestone/profiles.txt",
+                     "milestone/profiles.stderr"],
           not_observable: "deduplicator, window, inferencer and materialized relay publications are not exposed publicly; the milestone holds the drained state for the configured publication intervals"}' \
         >"${case_dir}/milestone.json"
 }

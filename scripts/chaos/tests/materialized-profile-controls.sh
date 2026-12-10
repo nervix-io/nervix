@@ -17,8 +17,12 @@ check_materialized_profile_reader() {
         lifetime=true
     fi
 
+    # The reader keeps the CLI's stderr apart, where Compose reports its own container progress.
     domain_cli_command() {
-        printf '%s\n%s\n' "${cli_host}" "$1" >"${tmp_dir}/profile-command.txt"
+        printf '%s\n%s\n%s\n' "${cli_host}" "$1" "${2:-}" >"${tmp_dir}/profile-command.txt"
+        if [[ -n "${2:-}" ]]; then
+            printf 'Container chaos-admin Starting\nContainer chaos-admin Started\n' >"$2"
+        fi
         cat "${profile_reply_file}"
         return "${profile_cli_status}"
     }
@@ -35,14 +39,12 @@ check_materialized_profile_reader() {
         jq -n --arg relay "${relay}" --argjson branches "${branches}" \
             --argjson partitions "${partitions}" --argjson lifetime "${lifetime}" \
             -f "${chaos_dir}/tests/materialized-profile-fixture.jq" >"${tmp_dir}/profile-complete.json"
-        # Compose may precede the CLI's pretty JSON with its own container progress lines.
-        printf 'Container chaos-admin Starting\nContainer chaos-admin Started\n' >"${profile_reply_file}"
-        cat "${tmp_dir}/profile-complete.json" >>"${profile_reply_file}"
+        cp "${tmp_dir}/profile-complete.json" "${profile_reply_file}"
         cli_host=nervix-1
         profile_read || fail "${profile_reader} refused a complete ${partitions}-unit profile inspection"
         [[ "${cli_host}" == nervix-1 ]] || fail 'the profile reader did not restore the selected CLI host'
-        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nSHOW RELAY %s MATERIALIZED STATE FORMAT JSON;' "${relay}")" ]] \
-            || fail 'the profile reader did not request the selected relay and host as JSON'
+        [[ "$(cat "${tmp_dir}/profile-command.txt")" == "$(printf 'nervix-2\nSHOW RELAY %s MATERIALIZED STATE FORMAT JSON;\n%s' "${relay}" "${tmp_dir}/profile-read.stderr")" ]] \
+            || fail 'the profile reader did not request the selected relay and host as JSON with its stderr kept apart'
         jq -e --argjson branches "${branches}" --argjson lifetime "${lifetime}" '
             (map(.key.branch_name) | sort) == $branches
             and all(.[]; .key == {branch_name: .payload.branch_name} and .payload.profile_version == 1

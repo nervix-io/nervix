@@ -278,7 +278,7 @@ fn a_branch_key_holds_what_its_representation_counts() {
             let (peak, converted) = peak_of(|| BranchKey::from_remote_key(remote));
             let converted = converted
                 .assured("a test key converts")
-                .assured("a branched key converts to a key");
+                .assured("a branch key converts back to a branch key");
             let retained = converted
                 .retained_bytes()
                 .assured("a test key's bytes are counted");

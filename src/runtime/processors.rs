@@ -1,7 +1,7 @@
 //! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
+//! - **Owns.** Shared compiled processor artifacts and the state of one processor branch.
 //! - **Depends on.** Typed processor plans, execution units, Arrow and the execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or control-plane placement decisions.
 
@@ -233,7 +233,7 @@ pub(super) struct BranchTemplate {
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
-    /// The partition transition this unit's branch is in while keys placed under its previous
+    /// The partition transition this unit's parametrizer is in while keys placed under its previous
     /// count may lie outside their partition; absent for an entity without state per key.
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
 }

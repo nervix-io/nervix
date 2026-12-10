@@ -486,9 +486,9 @@ impl IngestRouteDraft {
     }
 
     /// A set-only route of a window, correlator, generator, inferencer or WASM processor, which
-    /// node-wide parametrization keeps on its source's branch. Such a route constructs every output
-    /// field with `SET` and may filter with `WHERE`, so it reads neither an inheritance nor
-    /// invocations.
+    /// node-wide parametrization keeps on its source's parametrization. Such a route constructs
+    /// every output field with `SET` and may filter with `WHERE`, so it reads neither an
+    /// inheritance nor invocations.
     pub(super) fn build_set_only(
         &self,
         emission: SetOnlyEmission,
