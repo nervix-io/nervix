@@ -168,7 +168,8 @@ The arm64 binaries are cross-compiled on the build platform against a sysroot of
 own aarch64 packages: glibc with its static archives, kernel headers, GCC 14's runtime objects and
 libgcc, and libstdc++, each checked against the Amazon Linux key. Clang's built-in list of aarch64
 GCC triples lacks Amazon Linux's, so the build passes `--sysroot`, `--gcc-toolchain` and
-`--gcc-triple=aarch64-amazon-linux` to every C, C++ and link step for that target.
+`--gcc-triple=aarch64-amazon-linux` to every C, C++ and link step for that target, and to bindgen's
+clang, which would otherwise read the build platform's headers.
 
 The `builder` stage installs its build tools at the exact versions that `ARG`s in
 `Dockerfile.al2023` pin, and every image build runs that step. kache and trunk come from their
