@@ -303,7 +303,7 @@ Feature: ClickHouse answers and table verification
       CREATE RELAY rejected_events SCHEMA rejected_event UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR events_in FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -311,8 +311,7 @@ Feature: ClickHouse answers and table verification
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND
         VALUES { "clickhouse_user_id" = input.code, "clickhouse_action" = input.action }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON VALIDATION ERROR SEND TO rejected_events SET code = input.code, detail = error.message
-        ON GENERAL ERROR LOG;
+        ON VALIDATION ERROR SEND TO rejected_events SET code = input.code, detail = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

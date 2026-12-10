@@ -17,7 +17,7 @@ Feature: ClickHouse emission
       CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
       CREATE HTTP ENDPOINT INGESTOR reading_source FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT db CONFIG {
         'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -27,7 +27,7 @@ Feature: ClickHouse emission
           "sample" = input.sample AS U64, "chunks" = input.chunks,
           "ratio" = input.ratio AS F64, "sampled_at" = input.sampled_at
         }
-        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "binary-values-{{test_id}}.example.com" path "/readings"
