@@ -1002,6 +1002,8 @@ struct SessionRequests {
     latest_choices: BTreeMap<ChoiceControl, LookupPosition>,
     /// Whether the server confirmed that the node serving the connection leads the cluster.
     leader_confirmed: bool,
+    /// The redirect already shown while these connections are still looking for a leader.
+    last_unresolved_redirect: Option<LeaderRedirect>,
     /// A transaction attach blocks ordered commands while waiting for capacity and in flight.
     attaching: Option<IssueOrder>,
 }
@@ -1030,6 +1032,7 @@ impl SessionRequests {
             latest_suggestion: None,
             latest_choices: BTreeMap::new(),
             leader_confirmed: false,
+            last_unresolved_redirect: None,
             attaching: None,
         }
     }
@@ -1064,6 +1067,16 @@ impl SessionRequests {
     /// Records that the node serving the connection leads the cluster.
     fn confirm_leader(&mut self) {
         self.leader_confirmed = true;
+        self.last_unresolved_redirect = None;
+    }
+
+    /// Records a new reason to retry the current destination so it can be shown once.
+    fn record_unresolved_redirect(&mut self, redirect: &LeaderRedirect) -> bool {
+        if self.last_unresolved_redirect.as_ref() == Some(redirect) {
+            return false;
+        }
+        self.last_unresolved_redirect = Some(redirect.clone());
+        true
     }
 
     /// Takes a request one of the console's controls issued. It is refused when the session
@@ -3591,11 +3604,14 @@ fn apply_event(
             }
             Leadership::Remote(leader) => redirect_step(
                 signals,
+                requests,
                 &LeaderRedirect {
                     leader: Some(leader),
                 },
             ),
-            Leadership::Unknown => redirect_step(signals, &LeaderRedirect { leader: None }),
+            Leadership::Unknown => {
+                redirect_step(signals, requests, &LeaderRedirect { leader: None })
+            }
         },
         ServerEvent::Notice(notice) => {
             match notice.kind {
@@ -3725,7 +3741,9 @@ fn apply_event(
                 });
                 SessionStep::Reconnect
             }
-            SessionEndReason::LeaderRedirect(redirect) => redirect_step(signals, &redirect),
+            SessionEndReason::LeaderRedirect(redirect) => {
+                redirect_step(signals, requests, &redirect)
+            }
         },
     }
 }
@@ -3824,7 +3842,7 @@ fn apply_reply(
             SessionStep::Continue
         }
         (ConsoleRequest::AttachTransaction(_), ReplyBody::Attach(outcome)) => {
-            apply_attach_outcome(signals, outcome)
+            apply_attach_outcome(signals, requests, outcome)
         }
         (ConsoleRequest::InspectTransaction(request), ReplyBody::Inspection(outcome)) => {
             match outcome {
@@ -3846,7 +3864,7 @@ fn apply_reply(
                         order,
                         request: ConsoleRequest::InspectTransaction(request),
                     });
-                    redirect_step(signals, &redirect)
+                    redirect_step(signals, requests, &redirect)
                 }
             }
         }
@@ -3911,7 +3929,7 @@ fn apply_command_outcome(
                 .create
                 .queued_reconnect(context.attempt, context.draft_revision);
         }
-        let step = redirect_step(signals, redirect);
+        let step = redirect_step(signals, requests, redirect);
         requests.hold_again(IssuedRequest {
             order,
             request: ConsoleRequest::Command { request, purpose },
@@ -4150,7 +4168,11 @@ fn show_command_outcome(
 /// Once the attach ends, every held command keeps its issue order and execution reference. The
 /// server recovers a recorded outcome even when the transaction finished, or returns a failure for
 /// a command it never admitted. The other held requests also go out once the session is ready.
-fn apply_attach_outcome(signals: WebConsoleSignals, outcome: AttachOutcome) -> SessionStep {
+fn apply_attach_outcome(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    outcome: AttachOutcome,
+) -> SessionStep {
     let AttachOutcome {
         disposition,
         message,
@@ -4186,7 +4208,7 @@ fn apply_attach_outcome(signals: WebConsoleSignals, outcome: AttachOutcome) -> S
                 .update(|terminal| terminal.extend(lines));
             SessionStep::Continue
         }
-        AttachDisposition::NotLeader(redirect) => redirect_step(signals, &redirect),
+        AttachDisposition::NotLeader(redirect) => redirect_step(signals, requests, &redirect),
     }
 }
 
@@ -4522,14 +4544,20 @@ fn apply_snapshot(signals: WebConsoleSignals, snapshot: &DomainSnapshotObserved)
     }
 }
 
-/// Continues the session at the leader's web console, or, while the leader or its console is not
-/// known, says so and connects again at the same address.
-fn redirect_step(signals: WebConsoleSignals, redirect: &LeaderRedirect) -> SessionStep {
+/// Continues at the leader's web console, or retries the current address and reports why when
+/// the reason first appears or changes.
+fn redirect_step(
+    signals: WebConsoleSignals,
+    requests: &mut SessionRequests,
+    redirect: &LeaderRedirect,
+) -> SessionStep {
     if let Some(leader) = redirect_console(redirect) {
         return SessionStep::Redirect(leader.clone());
     }
-    let line = leader_redirect_line(redirect);
-    signals.terminal_lines.update(|lines| lines.push(line));
+    if requests.record_unresolved_redirect(redirect) {
+        let line = leader_redirect_line(redirect);
+        signals.terminal_lines.update(|lines| lines.push(line));
+    }
     SessionStep::Reconnect
 }
 
@@ -11648,9 +11676,10 @@ mod tests {
                 );
                 assert!(matches!(step, SessionStep::Continue));
             },
-            |signals, _requests| {
+            |signals, requests| {
                 apply_attach_outcome(
                     signals,
+                    requests,
                     AttachOutcome {
                         disposition: AttachDisposition::Attached(reverted_transaction()),
                         message: "transaction reverted".to_string(),
@@ -11658,9 +11687,10 @@ mod tests {
                     },
                 );
             },
-            |signals, _requests| {
+            |signals, requests| {
                 apply_attach_outcome(
                     signals,
+                    requests,
                     AttachOutcome {
                         disposition: AttachDisposition::Failed,
                         message: "transaction is not retained".to_string(),
@@ -12570,6 +12600,75 @@ mod tests {
             command_redirect(&disposition).is_some(),
             "a leaderless redirect must keep the command pending for another connection"
         );
+    }
+
+    #[test]
+    fn an_unresolved_leader_notice_is_reported_once_until_it_changes_or_connects() {
+        Owner::new().with(|| {
+            let signals = subscription_signals(SubscriptionTabState::Pending);
+            let state = RwSignal::new(ConsoleConnectionState::Connecting);
+            let mut requests = SessionRequests::new(Some(SESSION_LIMITS));
+            let no_leader = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
+                reason: SessionEndReason::LeaderRedirect(LeaderRedirect { leader: None }),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_leader.clone()),
+                SessionStep::Reconnect
+            ));
+            requests.end_connection();
+            signals
+                .terminal_lines
+                .update(|lines| lines.push(TermLine::info("a separate notice")));
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_leader.clone()),
+                SessionStep::Reconnect
+            ));
+
+            let node = ClusterNodeName::parse("node-2").assured("a literal node name");
+            let no_console = ServerEvent::SessionEnding(nervix_client_wire::SessionEnding {
+                reason: SessionEndReason::LeaderRedirect(LeaderRedirect {
+                    leader: Some(nervix_client_wire::NodeEndpoints {
+                        node: node.clone(),
+                        grpc_uri: None,
+                        web_console_uri: None,
+                    }),
+                }),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_console.clone()),
+                SessionStep::Reconnect
+            ));
+            requests.end_connection();
+            let connected = ServerEvent::Leadership(nervix_client_wire::LeadershipObserved {
+                leadership: Leadership::ServingNode(node),
+            });
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, connected),
+                SessionStep::Continue
+            ));
+            assert!(matches!(
+                apply_event(signals, state, &mut requests, no_console),
+                SessionStep::Reconnect
+            ));
+
+            let lines: Vec<_> = signals
+                .terminal_lines
+                .get_untracked()
+                .into_lines()
+                .into_iter()
+                .map(|entry| entry.line.text)
+                .collect();
+            assert_eq!(
+                lines,
+                [
+                    "topology: not-a-leader",
+                    "a separate notice",
+                    "topology: not-a-leader, retry on leader 'node-2'",
+                    "connected to leader 'node-2'",
+                    "topology: not-a-leader, retry on leader 'node-2'",
+                ]
+            );
+        });
     }
 
     #[test]

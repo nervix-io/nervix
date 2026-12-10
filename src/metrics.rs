@@ -5087,6 +5087,28 @@ impl RuntimeMetrics {
         })
     }
 
+    /// Recovers stored series while keeping the recorders resolved by the current execution.
+    pub(crate) fn restore_missing_global_series(&self, snapshot: RuntimeMetricsSnapshot) {
+        for counter in snapshot.counters {
+            let Ok(key) = MetricKey::try_from(counter.key.clone()) else {
+                continue;
+            };
+            let series = Arc::new(CounterSeries::from_snapshot(&counter));
+            if let Entry::Vacant(entry) = self.series.counters.entry(key) {
+                entry.insert(series);
+            }
+        }
+        for histogram in snapshot.histograms {
+            let Ok(key) = MetricKey::try_from(histogram.key.clone()) else {
+                continue;
+            };
+            let series = Arc::new(HistogramSeries::from_snapshot(&histogram));
+            if let Entry::Vacant(entry) = self.series.histograms.entry(key) {
+                entry.insert(series);
+            }
+        }
+    }
+
     pub fn apply_global_snapshot(&self, snapshot: RuntimeMetricsSnapshot) {
         for counter in snapshot.counters {
             let Ok(key) = MetricKey::try_from(counter.key.clone()) else {

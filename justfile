@@ -4128,6 +4128,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4216,6 +4217,12 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 # one batch at 1, 64, and 1,024 rows. Extra arguments are forwarded to Criterion.
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+
+# Measure what a processor branch task spends on each batch it handles, through a junction, a
+# reorderer that releases what it holds every millisecond, and a correlator whose right batches
+# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+bench-processor-branches *args: build-web-console
+    cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.
