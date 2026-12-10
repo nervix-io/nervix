@@ -59,6 +59,7 @@ fn read(max_rows: u64) -> ReadProcessorStatePage {
         max_rows,
         max_bytes: 1 << 20,
         preferred_body_bytes: 1 << 20,
+        remaining: None,
         target: owner(),
     }
 }
@@ -573,7 +574,7 @@ async fn receive_sent(
         SentChunks::of(sent),
         request,
         payload,
-        far_deadline(),
+        Some(far_deadline()),
     )
     .await
 }
@@ -1480,7 +1481,7 @@ async fn a_received_page_without_room_before_its_deadline_is_refused_as_deadline
         SentChunks::of(&stream),
         &request,
         &expected_sections(),
-        deadline,
+        Some(deadline),
     )
     .await
     .assured("the reader answers once its deadline passes");
@@ -1642,6 +1643,7 @@ fn materialized_read(max_rows: u64) -> ReadMaterializedStatePage {
         after: None,
         max_rows,
         max_bytes: 16 * 1024 * 1024,
+        remaining: None,
         target: owner(),
     }
 }
@@ -1737,7 +1739,7 @@ async fn a_received_materialized_page_waits_for_room_and_is_presented_once_memor
         SentChunks::of(&sent.stream),
         &schema,
         &sent.request,
-        far_deadline(),
+        Some(far_deadline()),
     ));
     let early =
         nervix_primitives::time::timeout(std::time::Duration::from_millis(200), receiving.as_mut())
@@ -1798,7 +1800,7 @@ async fn a_received_materialized_page_without_room_before_its_deadline_is_refuse
         SentChunks::of(&sent.stream),
         &schema,
         &sent.request,
-        deadline,
+        Some(deadline),
     )
     .await
     .assured("the reader answers once its deadline passes");
@@ -1879,7 +1881,7 @@ async fn a_received_materialized_page_the_reader_could_never_hold_is_refused_at_
             SentChunks::of(&sent.stream),
             &schema,
             &sent.request,
-            far_deadline(),
+            Some(far_deadline()),
         ),
     )
     .await
@@ -1912,7 +1914,7 @@ async fn a_materialized_page_whose_container_differs_from_its_declared_layout_is
         SentChunks::of(&sent.stream),
         &schema,
         &sent.request,
-        far_deadline(),
+        Some(far_deadline()),
     )
     .await;
     assert!(
