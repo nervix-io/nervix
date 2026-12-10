@@ -49,7 +49,7 @@ pub use traces::{OtelTracesEmitter, OtelTracesEmitterConfig};
 /// of its HTTP transport take reach each emitter through its host handle.
 pub struct OtelExportConfig {
     pub config: Vec<nervix_models::ClientConfigEntry>,
-    pub batch: Option<nervix_models::EmitterBatchPolicy>,
+    pub batch: nervix_models::EmitterBatchPolicy,
     pub values: Vec<String>,
     pub attributes: Vec<String>,
     pub resource: Vec<OtelResourceAttribute>,

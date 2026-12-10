@@ -399,10 +399,12 @@ impl SessionServiceImpl {
         pace: DomainPace,
         planned: &crate::registry::PlannedMutations,
     ) -> error_stack::Result<(), ModelBindingValidationError> {
-        for model in planned.execution_changed_models() {
+        let changed_models = planned.execution_changed_models();
+        for &model in &changed_models {
             nervix_primitives::task::consume_budget().await;
             if let Some(client) = model.configured_client() {
-                self.validate_client_configuration(domain, client).await?;
+                self.validate_client_configuration(domain, client, None)
+                    .await?;
             }
             match model {
                 Model::Ingestor(ingestor) => {
@@ -478,7 +480,8 @@ impl SessionServiceImpl {
                 _ => {}
             }
         }
-        Ok(())
+        self.validate_rendered_syslog_bindings(domain, planned, &changed_models)
+            .await
     }
 
     /// Compiles the UDF family the batch would leave active. A UDF body is only usable once every

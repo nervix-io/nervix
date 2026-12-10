@@ -748,6 +748,9 @@ struct ScenarioWorld {
     syslog_split_sender: Option<SyslogSplitSender>,
     /// One established Syslog connection kept open across a forced listener accept failure.
     syslog_live_sender: Option<nervix_primitives::net::TcpStream>,
+    /// Syslog stream connections a scenario holds open by name, to fill a listener's
+    /// `max_connections` and observe what it does with one more.
+    syslog_named_connections: BTreeMap<String, nervix_primitives::net::TcpStream>,
     syslog_listener_fault: Option<watch::Receiver<bool>>,
     /// A connection to a Syslog listener that sends nothing, until a step observes its end.
     syslog_silent_client: Option<SilentSyslogClient>,
@@ -967,6 +970,10 @@ impl fmt::Debug for ScenarioWorld {
             .field("mongodb_collection", &self.mongodb_collection)
             .field("syslog_udp_observer", &self.syslog_udp_observer.is_some())
             .field("syslog_split_sender", &self.syslog_split_sender.is_some())
+            .field(
+                "syslog_named_connections",
+                &self.syslog_named_connections.keys().collect::<Vec<_>>(),
+            )
             .field("syslog_silent_client", &self.syslog_silent_client.is_some())
             .field("placeholder_count", &self.placeholders.len())
             .field(
@@ -34298,6 +34305,67 @@ fn node_syslog_ingestor_addr(world: &ScenarioWorld, node_id: &str, configured: &
 }
 
 /// A TCP connection to a Syslog listener, retried while the listener starts.
+#[when(expr = "Syslog TCP connection {string} is opened to {string}")]
+async fn when_syslog_tcp_connection_is_opened(
+    world: &mut ScenarioWorld,
+    name: String,
+    addr: String,
+) {
+    let addr = expand_placeholders(world, &addr);
+    let stream = connect_syslog_tcp(&addr).await;
+    assert!(
+        world
+            .syslog_named_connections
+            .insert(name.clone(), stream)
+            .is_none(),
+        "Syslog TCP connection '{name}' is already open"
+    );
+}
+
+#[when(expr = "Syslog TCP connection {string} sends an octet-counted frame")]
+async fn when_syslog_tcp_connection_sends_frame(
+    world: &mut ScenarioWorld,
+    name: String,
+    #[step] step: &Step,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let message = expand_placeholders(world, docstring(step));
+    let frame = syslog_stream_frame("octet-counted", message.trim());
+    let stream = world
+        .syslog_named_connections
+        .get_mut(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    stream
+        .write_all(&frame)
+        .await
+        .unwrap_or_else(|error| panic!("Syslog TCP connection '{name}' cannot write: {error}"));
+}
+
+/// The listener closes a connection it refuses: a read sees its end or a reset, never data.
+#[then(expr = "within {string} Syslog TCP connection {string} is closed by the listener")]
+async fn then_syslog_tcp_connection_is_closed_by_the_listener(
+    world: &mut ScenarioWorld,
+    within: String,
+    name: String,
+) {
+    use tokio::io::AsyncReadExt as _;
+
+    let within = parse_duration_text(&within).expect("step duration must be a valid duration");
+    let mut stream = world
+        .syslog_named_connections
+        .remove(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    let mut byte = [0_u8; 1];
+    let read = nervix_primitives::time::timeout(within, stream.read(&mut byte))
+        .await
+        .unwrap_or_else(|_| panic!("Syslog TCP connection '{name}' stayed open for {within:?}"));
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "Syslog TCP connection '{name}' read {read:?} instead of its end"
+    );
+}
+
 async fn connect_syslog_tcp(addr: &str) -> nervix_primitives::net::TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -42555,6 +42623,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.syslog_udp_observer = None;
                 world.syslog_split_sender = None;
                 world.syslog_live_sender = None;
+                world.syslog_named_connections.clear();
                 world.syslog_listener_fault = None;
                 world.syslog_silent_client = None;
                 world.producers = client_producers::ScenarioProducers::default();

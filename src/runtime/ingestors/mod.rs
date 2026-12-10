@@ -540,7 +540,7 @@ mod tests {
             labels: Default::default(),
             name: client_name.clone(),
             mount: None,
-            config: client_config,
+            config: client_config.into(),
         });
         let entity = IngestorEntity::Mqtt(MqttIngestor::Topic(MqttTopicIngestor {
             client: client_name,
@@ -711,7 +711,8 @@ mod tests {
             config: vec![nervix_models::ClientConfigEntry {
                 key: "addr".to_string(),
                 value: addr.to_string(),
-            }],
+            }]
+            .into(),
         });
         let entity = IngestorEntity::Pulsar(PulsarIngestor::Topic(PulsarTopicIngestor {
             client: client_name,
@@ -795,7 +796,7 @@ mod tests {
                 max_requests: None,
                 name: client_name,
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
         );
         let plan = plans
@@ -898,7 +899,7 @@ mod tests {
                     max_requests: None,
                     name: client_name.clone(),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -914,7 +915,7 @@ mod tests {
                     labels: Default::default(),
                     name: client_name.clone(),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -936,7 +937,7 @@ mod tests {
                     labels: Default::default(),
                     name: client_name.clone(),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -958,7 +959,7 @@ mod tests {
                     labels: Default::default(),
                     name: client_name.clone(),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -974,7 +975,7 @@ mod tests {
                     pool: ClientPoolBounds::new(0, nonzero_ext::nonzero!(1u32))
                         .assured("zero is below one"),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -993,7 +994,7 @@ mod tests {
                     labels: Default::default(),
                     name: client_name.clone(),
                     mount: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
             (
@@ -1010,7 +1011,7 @@ mod tests {
                     name: client_name.clone(),
                     mount: None,
                     signaling_protocol: None,
-                    config: Vec::new(),
+                    config: Default::default(),
                 }),
             ),
         ];
@@ -1074,7 +1075,8 @@ mod tests {
             config: vec![ClientConfigEntry {
                 key: "addr".to_string(),
                 value: addr.to_string(),
-            }],
+            }]
+            .into(),
         }
     }
 
