@@ -179,11 +179,12 @@ impl EncodedRows {
                 projected: batch.num_columns(),
             }));
         }
-        for (name, column) in mapped.iter().zip(batch.columns()) {
-            if !values::is_supported(column.data_type()) {
+        for (name, column) in mapped.iter().zip(batch.schema_ref().fields()) {
+            let data_type = column.data_type();
+            if !values::is_supported(data_type) {
                 return Err(Report::new(RowEncodingError::UnsupportedColumn {
                     column: name.clone(),
-                    data_type: column.data_type().clone(),
+                    data_type: data_type.clone(),
                 }));
             }
         }
@@ -218,12 +219,11 @@ impl EncodedRows {
             };
         }
 
-        // The upload tracker must see row data on the first send. Copy only a bounded prefix
-        // with the repeated header, sharing the rest even when a single row is large.
-        const PREFIX_BYTES: usize = 4096;
+        // Send the first byte of row data with the repeated header so the upload tracker starts
+        // on row data. Share the rest of the encoded range, even when a single row is large.
         let prefix_end = span
             .start
-            .checked_add(span.len().min(PREFIX_BYTES))
+            .checked_add(span.len().min(1))
             .assured("the prefix fits the selected rows");
         let prefix = &self.bytes[span.start..prefix_end];
         let size = self

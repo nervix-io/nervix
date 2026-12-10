@@ -24,6 +24,12 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "a nanosecond is the ninth decimal place of a second")
+)]
+const NANOSECOND_DIGITS: u8 = 9;
+
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(
     nervix_lint,
@@ -69,7 +75,7 @@ fn native_type(data_type: &DataType) -> Option<TypeDesc> {
         DataType::Float64 => TypeDesc::Float64,
         DataType::Utf8 | DataType::Binary => TypeDesc::String,
         DataType::Timestamp(TimeUnit::Nanosecond, _) => TypeDesc::DateTime64 {
-            precision: 9,
+            precision: NANOSECOND_DIGITS,
             timezone: None,
         },
         DataType::List(field) | DataType::FixedSizeList(field, _) => {
@@ -88,6 +94,12 @@ pub(super) fn native_field_type(field: &Field) -> Option<TypeDesc> {
     Some(ty)
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the immutable Arrow array supplies the row's null flag and its concrete type"
+    )
+)]
 pub(super) fn mapped_value(
     array: &dyn Array,
     row: usize,
@@ -120,26 +132,46 @@ pub(super) fn mapped_value(
                 _ => Err(incompatible(source, target)),
             }
         }
-        DataType::UInt8 => integer(array.as_primitive::<UInt8Type>().value(row), source, target),
+        DataType::UInt8 => integer(
+            i128::from(array.as_primitive::<UInt8Type>().value(row)),
+            source,
+            target,
+        ),
         DataType::UInt16 => integer(
-            array.as_primitive::<UInt16Type>().value(row),
+            i128::from(array.as_primitive::<UInt16Type>().value(row)),
             source,
             target,
         ),
         DataType::UInt32 => integer(
-            array.as_primitive::<UInt32Type>().value(row),
+            i128::from(array.as_primitive::<UInt32Type>().value(row)),
             source,
             target,
         ),
         DataType::UInt64 => integer(
-            array.as_primitive::<UInt64Type>().value(row),
+            i128::from(array.as_primitive::<UInt64Type>().value(row)),
             source,
             target,
         ),
-        DataType::Int8 => integer(array.as_primitive::<Int8Type>().value(row), source, target),
-        DataType::Int16 => integer(array.as_primitive::<Int16Type>().value(row), source, target),
-        DataType::Int32 => integer(array.as_primitive::<Int32Type>().value(row), source, target),
-        DataType::Int64 => integer(array.as_primitive::<Int64Type>().value(row), source, target),
+        DataType::Int8 => integer(
+            i128::from(array.as_primitive::<Int8Type>().value(row)),
+            source,
+            target,
+        ),
+        DataType::Int16 => integer(
+            i128::from(array.as_primitive::<Int16Type>().value(row)),
+            source,
+            target,
+        ),
+        DataType::Int32 => integer(
+            i128::from(array.as_primitive::<Int32Type>().value(row)),
+            source,
+            target,
+        ),
+        DataType::Int64 => integer(
+            i128::from(array.as_primitive::<Int64Type>().value(row)),
+            source,
+            target,
+        ),
         DataType::Float32 => {
             let value = array.as_primitive::<Float32Type>().value(row);
             match target {
@@ -196,11 +228,10 @@ fn incompatible(source: &DataType, target: &TypeDesc) -> Report<RefusedValue> {
 }
 
 fn integer(
-    number: impl Into<i128>,
+    number: i128,
     source: &DataType,
     target: &TypeDesc,
 ) -> error_stack::Result<Value, RefusedValue> {
-    let number = number.into();
     let converted = match target {
         TypeDesc::UInt8 => u8::try_from(number).map(Value::UInt8),
         TypeDesc::UInt16 => u16::try_from(number).map(Value::UInt16),
@@ -262,13 +293,12 @@ fn instant(
     source: &DataType,
     target: &TypeDesc,
 ) -> error_stack::Result<Value, RefusedValue> {
-    const NANOS_DIGITS: u8 = 9;
     let precision = match target {
         TypeDesc::DateTime64 { precision, .. } => *precision,
         TypeDesc::DateTime { .. } => 0,
         _ => return Err(incompatible(source, target)),
     };
-    let digits = NANOS_DIGITS
+    let digits = NANOSECOND_DIGITS
         .checked_sub(precision)
         .ok_or(RefusedValue::TimestampPrecision { precision })?;
     let divisor = 10_i64.pow(u32::from(digits));

@@ -347,7 +347,9 @@ fn bolero_binary_request_size_includes_the_header_and_exact_selected_rows() {
             .assured("String carries every byte sequence");
         for range in [0..1, 0..3, 1..2, 1..3, 2..3] {
             let size = encoded.measure(range.clone());
-            let body = taken_body(encoded.body(range.clone()));
+            let insert = encoded.body(range.clone());
+            assert!(insert.first.len() > encoded.header_end);
+            let body = taken_body(insert);
             assert_eq!(
                 size,
                 u64::try_from(body.len()).assured("the test body fits u64")
