@@ -24,7 +24,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
     BRANCH_STATE_GROUP_BYTES, DeduplicatorStateDescriptor, DescribedSection, DescribedWindowGroup,
-    WindowAccumulatorRecord, WindowStateDescriptor,
+    WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
 };
 use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation, Shortfall};
 use nervix_primitives::{sync::StdArc, time::Instant};
@@ -36,7 +36,8 @@ use crate::{
     runtime::{
         ArchivedDeduplicatorKeys, ArchivedRows, ArchivedWindow, BranchKey,
         DeduplicatorArchiveError, PendingArguments, Runtime, SnapshotStagingError, StagedArtifact,
-        WindowAccumulatorState, WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
+        WindowAccumulatorState, WindowArchiveError, WindowCheckpointBuilder, WindowCopy,
+        WindowDelayedRemoval,
     },
     runtime_schema::{ArrowBodyError, RuntimeRecordBatch},
 };
@@ -570,6 +571,10 @@ async fn convert_window(
         next_sequence: descriptor.next_sequence,
         rows: descriptor.rows.clone(),
         accumulators,
+        copy: match descriptor.copy {
+            WindowCopyRecord::Final => WindowCopy::Final,
+            WindowCopyRecord::Running { published_at } => WindowCopy::Running { published_at },
+        },
     });
     for group in groups {
         nervix_primitives::task::consume_budget().await;

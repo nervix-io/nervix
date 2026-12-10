@@ -228,6 +228,8 @@ fn window() -> (
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     (plan, snapshot, input)
 }
@@ -252,7 +254,7 @@ async fn window_header_uses_the_live_admission_charge_and_does_not_advance_the_r
     .expect("the current snapshot restores");
     let mut charge = WindowStateCharge::new(&plan);
     for entry in &restored.entries {
-        charge.admit(&entry.message, &entry.row.arguments);
+        charge.admit(&entry.key, &entry.record, &entry.row.arguments);
     }
     let charge =
         u64::try_from(charge.finish().expect("bounded current state")).expect("bounded bytes");
@@ -520,6 +522,8 @@ fn large_window(
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     (plan, snapshot, input)
 }

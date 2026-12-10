@@ -2495,6 +2495,12 @@ see it first. They receive no original input row because the calculation used se
 A reading refused before it enters the window produces its own error. An oversized reading is
 a `limit` error and a failed aggregate argument is an `evaluation` error.
 
+No failure after a reading enters the window empties it, because the window confirmed the reading
+as it admitted it. A publication of the live window that fails keeps every reading, is reported as
+an `internal` error through the processor's general error policy and is tried again at the next
+publication, and a window that cannot compute its results at all reports the failure the same way
+and keeps its readings.
+
 Every error has one of eleven classes, a fixed tree that users cannot extend. `MessageErrorClass`
 in the vocabulary is that tree, `MessageErrorClass::group` names the half a class belongs to,
 beneath the root `ANY`, and `MessageErrorClass::refines` names the class a class beneath another
@@ -2943,8 +2949,9 @@ Each failure reports its owner's typed context above the cause it kept:
   Collection uses typed row-count, nested-offset, working-size, admission, execution, Arrow-build
   and output-carriage contexts in `WindowProcessorError`. Its final decoded and encoded limits
   are checked before publication; the original executor or Arrow body report stays beneath.
-  Failure follows the window emission rule: fail every retained acknowledgement and clear the
-  window, preserving output already emitted by earlier routes.
+  Failure follows the window emission rule: the failed result is offered to its route's error
+  arms, no input row's acknowledgement is affected, because the window confirmed each row as it
+  admitted it, and the window keeps its rows, preserving output already emitted by earlier routes.
   Window statistics reject non-finite arguments or results at their respective boundaries.
   Overflow of a finite-input intermediate sum is handled by the moment kernel's normalized mean,
   so it does not itself classify the window as failed; constant overflow-scale runs keep zero

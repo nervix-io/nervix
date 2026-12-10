@@ -9597,6 +9597,20 @@ async fn given_runtime_state_replica_polling_is_paused(world: &mut ScenarioWorld
     world.fault_injection.pause_state_replica_polling();
 }
 
+/// From now on, no replica learns of, fetches or installs an owner's newer runtime-state
+/// checkpoints, so each keeps the copy it holds, as replicas do when the owner fails before they
+/// catch up. A fetch already in flight is refused at installation.
+#[when("runtime state replicas stop following their owners")]
+async fn when_runtime_state_replicas_stop_following_their_owners(world: &mut ScenarioWorld) {
+    assert!(
+        world.cluster.is_some(),
+        "replicas stop following a running cluster's owners"
+    );
+    world.fault_injection.lose_state_checkpoint_announcements();
+    world.fault_injection.pause_state_replica_polling();
+    world.fault_injection.fail_state_replica_installation();
+}
+
 #[given("runtime state checkpoint announcements are lost")]
 async fn given_runtime_state_checkpoint_announcements_are_lost(world: &mut ScenarioWorld) {
     assert!(

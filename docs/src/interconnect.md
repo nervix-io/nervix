@@ -1281,7 +1281,7 @@ acknowledgement for as long as the receiver run that admitted it lives, as
 [Record Acknowledgements Follow The Receiver Run](#record-acknowledgements-follow-the-receiver-run)
 describes. Progress keeps the records' ingestors informed; it does not change the delivery outcome.
 For an attached acknowledgement, progress also carries a monotonic sequence and whether all of its
-remaining handoff shares are parked, on `REQUIRED WAIT` or in a window that retains their rows. Each upstream node parks or reactivates its
+remaining handoff shares are parked on `REQUIRED WAIT`. Each upstream node parks or reactivates its
 own attached share in sequence order, so a domain drain excludes a parked chain across relay hops.
 The eventual terminal acknowledgement still resolves every share; parking does not acknowledge the
 ingestor or persist an acknowledgement. A terminal acknowledgement can reach the upstream node while
@@ -2442,6 +2442,10 @@ key after eviction therefore cannot attach a prior lifetime's retained rows, eve
 checkpoint remains on a replica.
 Window checkpoints carry a sealed container with separate bounded Arrow sections for retained
 input and aggregate arguments, plus bounded typed sections for delayed histogram removals. Its
+header also records the copy kind, final or running with the domain time it was published at, so a
+branch that a promoted replica or a moved partition reopens from a running copy reports the rows
+it lost ([Window Acknowledgements And
+Recovery](./processors.md#window-acknowledgements-and-recovery)). Its
 revision, row count, and branch incarnation are checked across the sections before restoration;
 the ownership handoff and replica installation fences still govern whether the checkpoint can be
 installed. A section that exceeds its bulk limit or disagrees with the container fails to open.

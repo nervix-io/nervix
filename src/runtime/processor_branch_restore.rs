@@ -307,7 +307,12 @@ impl BuiltBranches {
                 Some(std::mem::take(handoffs).into_iter())
             }
         };
-        for built in branches {
+        // A window reports once for the restore every branch that continued from a running copy.
+        let mut recoveries = WindowRecoveries::default();
+        for mut built in branches {
+            if let Some(published_at) = built.branch.take_window_recovery(template) {
+                recoveries.observe(published_at);
+            }
             let pending_materialized = match handed_over.as_mut() {
                 Some(handoffs) => {
                     let handoff = handoffs.next().verified(
@@ -331,6 +336,11 @@ impl BuiltBranches {
                 ProcessorBranchSlot::Live(task),
             );
         }
+        recoveries.report(
+            runtime,
+            &context.domain,
+            &ModelName::from(&template.owner.node.identifier),
+        );
         let lsm = lifecycle.lsm();
         instances.set_version(lsm);
         runtime.release_restored_branch_lru_snapshot(lifecycle);

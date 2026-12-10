@@ -878,7 +878,7 @@ impl GrowthRefusal {
 /// A synchronous writer cannot wait for room. When its class has none for the growth it needs, the
 /// buffer refuses the write and records the charge it needed as its [`Self::shortfall`], so the
 /// job's owner can give back everything the job held, wait for that charge, and run the job again
-/// under it (see [`crate::Executor::run_cpu_growing`]).
+/// under it (see [`crate::Executor::run_growing`]).
 #[derive(Debug)]
 pub struct BudgetedBuffer {
     reservation: Reservation,

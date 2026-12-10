@@ -150,6 +150,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   tensor generation
 - `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIAL`,
   including their first start
+- `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
+  processor's branches in which some continued from a running copy and lost the rows the window
+  confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -1053,6 +1056,22 @@ over independent branch-local sequences at that stage. It is not a common checkp
 readiness verdict. Replica progress is the owner's latest confirmed observation; unavailable
 progress stays unavailable, and a known revision zero stays zero. No tensor or branch-key value
 is read to produce the summary.
+
+## Window State Recoveries
+
+A window confirms each row as it admits it, so a window branch that continues from a running copy
+of its window, after a crash, a forced recovery, an enforced stop, a power loss or a restore from a
+`WITHOUT PAUSE` backup, has lost the rows it confirmed after that copy, and no source sends them
+again ([Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery)).
+`nervix_window_state_recoveries_total{domain,window,physical_node_id}` counts such restores on the
+physical node: one increment for each restore of a window processor's branches, and for each branch
+a partition move installs, in which a branch continued from a running copy. Each increment matches
+one `info` event, `window branches continued from running copies; rows the window confirmed after a
+copy are lost`, whose `branches`, `oldest_copy_published_at` and `oldest_copy_age` fields say how
+many branches continued from a running copy and how old the oldest copy was in domain time. No label
+or field carries a branch key. A restore whose every branch continues from a final copy, the copy a
+planned ending or a quiesced backup cut leaves, counts nothing.
 
 ## Branch Lifecycle Signals
 

@@ -197,6 +197,23 @@ impl Runtime {
         }
     }
 
+    /// Count a restore of `window` in which branches continued from running copies.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one processor restore or partition claim reports its window recoveries once"
+        )
+    )]
+    pub(super) fn observe_window_state_recovery(&self, domain: &DomainName, window: &ModelName) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_window_state_recovery(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(

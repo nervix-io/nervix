@@ -163,6 +163,8 @@ async fn measure() {
             WindowAccumulatorSnapshot::Retained,
             WindowAccumulatorSnapshot::Retained,
         ],
+        copy: crate::runtime::WindowCopy::Final,
+        pace: crate::runtime::window_state::WindowSavePace::Interval,
     };
     let live = WindowProcessorState::from_snapshot(
         &plan,
@@ -187,7 +189,11 @@ async fn measure() {
         None,
     ));
     state
-        .replace_state(&live)
+        .replace_state(
+            &live,
+            crate::runtime::WindowCopy::Final,
+            crate::runtime::WindowSavePace::Interval,
+        )
         .assured("the branch task publishes its window");
     let config = ExecutionSettings::resolve(
         ExecutionOverrides::default(),
@@ -253,7 +259,11 @@ async fn measure() {
             for _ in 0..PUBLICATIONS {
                 let started = Instant::now();
                 state
-                    .replace_state(&live)
+                    .replace_state(
+                        &live,
+                        crate::runtime::WindowCopy::Final,
+                        crate::runtime::WindowSavePace::Interval,
+                    )
                     .assured("the branch task publishes every measured window");
                 timings.push(started.elapsed().as_nanos());
                 nervix_primitives::task::consume_budget().await;

@@ -74,6 +74,55 @@ pub(super) struct WindowProcessorStateSnapshot {
     pub(super) next_sequence: u64,
     pub(super) incarnation: Option<u64>,
     pub(super) accumulators: Vec<WindowAccumulatorSnapshot>,
+    /// Whether this copy holds every row the window confirmed, which its checkpoint keeps.
+    pub(super) copy: WindowCopy,
+    /// When the snapshot task persists this copy. A checkpoint never carries it: a decoded copy
+    /// is already persisted.
+    pub(super) pace: WindowSavePace,
+}
+
+/// Whether a window copy holds every row its window confirmed to a source.
+///
+/// A window confirms a row as it takes the row in, so a branch that continues from a copy missing
+/// some of those rows has lost them; no source sends them again. A branch that continues from a
+/// running copy is reported as a recovery, with the copy's age.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) enum WindowCopy {
+    /// The branch's last copy before it stopped or handed over, or the copy a quiesced backup cut
+    /// took: the window confirmed nothing after it.
+    Final,
+    /// A copy the branch published while it kept running, at `published_at` in its domain's time:
+    /// rows the window confirmed after it are not in it.
+    Running { published_at: Timestamp },
+}
+
+/// The live window a branch task restored, and the running copy it continued from.
+#[derive(Debug)]
+pub(super) struct RestoredWindow {
+    pub(super) state: WindowProcessorState,
+    /// When the branch continued from a running copy, the domain time the copy was published at.
+    /// The rows its window confirmed after that copy are lost.
+    pub(super) continued_from: Option<Timestamp>,
+}
+
+impl RestoredWindow {
+    /// An empty window for a branch with no copy of its lifetime to continue from.
+    fn empty(plan: &WindowAccumulatorPlan, incarnation: u64) -> Self {
+        Self {
+            state: WindowProcessorState::new(plan, incarnation),
+            continued_from: None,
+        }
+    }
+}
+
+/// When the snapshot task persists a window's newest copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WindowSavePace {
+    /// On the snapshot interval, as every branch state.
+    Interval,
+    /// At the snapshot task's next poll: the first running copy after a final one, which the
+    /// window must not leave marked final on disk while it confirms rows the copy does not hold.
+    Prompt,
 }
 
 /// What one window processor branch keeps beyond the branch task that processes it.
@@ -177,6 +226,7 @@ pub(in crate::runtime) struct WindowSnapshotHeader {
     pub(in crate::runtime) argument_bytes: u64,
     pub(in crate::runtime) accumulators: Vec<WindowAccumulatorDescriptor>,
     pub(in crate::runtime) typed_sections: u32,
+    pub(in crate::runtime) copy: WindowCopy,
 }
 
 #[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -505,6 +555,7 @@ async fn encode_window_processor_snapshot_within(
         )?,
         accumulators: typed.descriptors,
         typed_sections: typed_count,
+        copy: snapshot.copy,
     };
     let framed = header.framed(executor)?;
     let length_error = || {
@@ -717,12 +768,13 @@ impl WindowCheckpointPieces {
     }
 
     /// The finished checkpoint in one quota-owned artifact, whose window resumes at
-    /// `next_sequence` with `accumulators`.
+    /// `next_sequence` with `accumulators`, as a copy of kind `copy`.
     pub(super) async fn finish(
         self,
         executor: &Executor,
         next_sequence: u64,
         accumulators: &[WindowAccumulatorSnapshot],
+        copy: WindowCopy,
     ) -> Result<StagedArtifact, Report<WindowSnapshotError>> {
         let input =
             self.input
@@ -750,6 +802,7 @@ impl WindowCheckpointPieces {
             argument_bytes: arguments.length(),
             typed_sections: typed.count()?,
             accumulators: typed.descriptors,
+            copy,
         };
         let framed = header.framed(executor)?;
         let framed = executor
@@ -806,7 +859,12 @@ pub(super) async fn seal_window_processor_snapshot(
     let mut pieces = WindowCheckpointPieces::new(staging, revision, snapshot.incarnation);
     pieces.append_entries(executor, &snapshot.entries).await?;
     pieces
-        .finish(executor, snapshot.next_sequence, &snapshot.accumulators)
+        .finish(
+            executor,
+            snapshot.next_sequence,
+            &snapshot.accumulators,
+            snapshot.copy,
+        )
         .await
 }
 
@@ -1058,6 +1116,8 @@ pub(in crate::runtime) async fn decode_window_processor_layout(
         next_sequence: header.next_sequence,
         incarnation: header.incarnation,
         accumulators: layout.accumulators,
+        copy: header.copy,
+        pace: WindowSavePace::Interval,
     };
     Ok(AdmittedWindowSnapshot {
         snapshot,
@@ -1094,10 +1154,10 @@ impl ReplicatedWindowProcessorState {
         input_schema: &crate::runtime_schema::CompiledSchema,
         incarnation: u64,
         executor: &Executor,
-    ) -> error_stack::Result<WindowProcessorState, WindowProcessorError> {
+    ) -> error_stack::Result<RestoredWindow, WindowProcessorError> {
         let published = self.generations.load();
         let Some(snapshot) = &published.value else {
-            return Ok(WindowProcessorState::new(plan, incarnation));
+            return Ok(RestoredWindow::empty(plan, incarnation));
         };
         let snapshot = match snapshot {
             WindowPublishedSnapshot::Live(snapshot) => snapshot.clone(),
@@ -1116,14 +1176,14 @@ impl ReplicatedWindowProcessorState {
                 .change_context(WindowProcessorError::RestoreSnapshotEntry)?;
                 let Some(decoded) = decoded else {
                     self.generations.mark_live_dirty();
-                    return Ok(WindowProcessorState::new(plan, incarnation));
+                    return Ok(RestoredWindow::empty(plan, incarnation));
                 };
                 decoded
             }
         };
         if snapshot.incarnation != Some(incarnation) {
             self.generations.mark_live_dirty();
-            return Ok(WindowProcessorState::new(plan, incarnation));
+            return Ok(RestoredWindow::empty(plan, incarnation));
         }
         if snapshot
             .entries
@@ -1132,19 +1192,40 @@ impl ReplicatedWindowProcessorState {
         {
             return Err(Report::new(WindowProcessorError::SnapshotBranchKey));
         }
-        WindowProcessorState::from_snapshot(plan, input_schema, &snapshot)
+        let state = WindowProcessorState::from_snapshot(plan, input_schema, &snapshot)?;
+        let continued_from = match snapshot.copy {
+            WindowCopy::Final => None,
+            WindowCopy::Running { published_at } => Some(published_at),
+        };
+        Ok(RestoredWindow {
+            state,
+            continued_from,
+        })
     }
 
-    /// Publish the owning branch task's live window as the window everything else reads.
+    /// Publish the owning branch task's live window as the window everything else reads, as a copy
+    /// of kind `copy` the snapshot task persists at `pace`.
     pub(super) fn replace_state(
         &self,
         state: &WindowProcessorState,
+        copy: WindowCopy,
+        pace: WindowSavePace,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
         let snapshot = state
-            .to_snapshot()
+            .to_snapshot(copy, pace)
             .change_context(RuntimePersistenceError::WindowSnapshot)?;
         self.publish(Some(WindowPublishedSnapshot::Live(snapshot)));
         Ok(())
+    }
+
+    /// Whether the window published last asks to be persisted at the snapshot task's next poll
+    /// rather than on its interval.
+    pub(super) fn persists_promptly(&self) -> bool {
+        let published = self.generations.load();
+        let Some(WindowPublishedSnapshot::Live(snapshot)) = &published.value else {
+            return false;
+        };
+        snapshot.pace == WindowSavePace::Prompt
     }
 
     /// Encode the window published last, stamped with the revision it stands at.
@@ -1219,6 +1300,8 @@ impl ReplicatedWindowProcessorState {
                     next_sequence: 0,
                     incarnation: None,
                     accumulators: Vec::new(),
+                    copy: WindowCopy::Final,
+                    pace: WindowSavePace::Interval,
                 },
                 published.revision,
                 executor,
@@ -1378,6 +1461,8 @@ mod tests {
             next_sequence: 6,
             incarnation: Some(7),
             accumulators: vec![WindowAccumulatorSnapshot::Retained],
+            copy: WindowCopy::Final,
+            pace: WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 3, &executor)
@@ -1454,6 +1539,8 @@ mod tests {
             accumulators: vec![WindowAccumulatorSnapshot::LinearHistogram {
                 delayed_removals: vec![removal],
             }],
+            copy: WindowCopy::Final,
+            pace: WindowSavePace::Interval,
         };
         let executor = Executor::default();
         let payload = encode_window_processor_snapshot(&snapshot, 4, &executor)
@@ -1624,6 +1711,8 @@ mod tests {
                     .assured("a test window stays far below u64::MAX"),
                 incarnation: Some(incarnation),
                 accumulators: vec![WindowAccumulatorSnapshot::Retained],
+                copy: WindowCopy::Final,
+                pace: WindowSavePace::Interval,
             }
         }
 
@@ -1772,11 +1861,20 @@ mod tests {
                     WindowAccumulatorSnapshot::LinearHistogram { delayed_removals }
                 }),
             };
+            let copy = if arbitrary.entropy().flag() {
+                WindowCopy::Final
+            } else {
+                WindowCopy::Running {
+                    published_at: arbitrary.timestamp(),
+                }
+            };
             let snapshot = WindowProcessorStateSnapshot {
                 entries,
                 next_sequence,
                 incarnation: Some(incarnation),
                 accumulators,
+                copy,
+                pace: WindowSavePace::Interval,
             };
             GeneratedWindow {
                 snapshot,
@@ -2504,6 +2602,10 @@ mod tests {
         }
         assert_eq!(restored.next_sequence, expected.next_sequence);
         assert_eq!(restored.incarnation, expected.incarnation);
+        assert_eq!(
+            restored.copy, expected.copy,
+            "the copy kind and its instant survive"
+        );
         assert_eq!(restored.accumulators.len(), expected.accumulators.len());
         for (restored, expected) in restored.accumulators.iter().zip(&expected.accumulators) {
             match (restored, expected) {
