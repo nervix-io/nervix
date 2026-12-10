@@ -960,7 +960,7 @@ async fn a_window_confirms_each_row_as_it_takes_it_in_and_keeps_the_row_as_state
 #[nervix_primitives::test]
 async fn a_window_result_starts_its_own_root_that_the_domain_counts_until_it_resolves() {
     let tracker = Arc::new(AckRootTracker::default());
-    let roots = WindowResultRoots::new(Arc::clone(&tracker));
+    let roots = NewRowRoots::new(Arc::clone(&tracker));
     let result = roots.start();
     assert_eq!(
         tracker.outstanding(),

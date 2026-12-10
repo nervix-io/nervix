@@ -640,7 +640,7 @@ impl RelayProcessorTemplate {
                         state: restored.state,
                         replicated_state,
                         // The branch resolves where its results start their roots once, here.
-                        result_roots: WindowResultRoots::new(
+                        result_roots: NewRowRoots::new(
                             runtime.domain_ack_root_tracker(domain),
                         ),
                         continued_from: restored.continued_from,

@@ -164,30 +164,6 @@ pub(super) struct WindowEntry {
     pub(super) record: RuntimeRow,
 }
 
-/// Where a window branch's results start their acknowledgement roots: the domain's root tracker,
-/// which the branch resolves once, when it is created, and never per result.
-///
-/// A result is a new row. It carries no share of the rows it was computed from, whose
-/// acknowledgements the window answered as it took them in. Its root counts on the domain's
-/// tracker while the result is in motion, so a drain waits for it, and nobody waits for its
-/// outcome, as nobody waits for a generator's row.
-#[derive(Debug, Clone)]
-pub(super) struct WindowResultRoots {
-    tracker: Arc<AckRootTracker>,
-}
-
-impl WindowResultRoots {
-    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
-        Self { tracker }
-    }
-
-    /// The acknowledgement set of one new result row.
-    pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
-        acks
-    }
-}
-
 /// A row of an evaluated batch that the window admits.
 #[derive(Debug)]
 pub(super) struct WindowAdmission {

@@ -664,7 +664,7 @@ use processor_template::{
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
     CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, PlannedGeneralError,
+    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, PlannedGeneralError,
     PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError, PlannedSidecar,
     ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
     ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
@@ -820,7 +820,7 @@ pub(crate) use window_archive::{
 };
 use window_processor::{
     WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
-    WindowRecoveries, WindowResultRoots, evaluate_window_arguments, flush_ready_window_processor,
+    WindowRecoveries, evaluate_window_arguments, flush_ready_window_processor,
     message_timestamp, publish_window_processor_live_state, window_next_deadline,
 };
 pub(crate) use window_state::WindowCopy;

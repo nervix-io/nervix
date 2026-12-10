@@ -39,12 +39,12 @@ use super::{
     RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
     ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
     RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState, WindowResultRoots,
+    WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
     registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
-    runtime_ack::AckSet,
+    runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
 
@@ -130,6 +130,30 @@ pub(super) struct WasmAckContext {
     pub(super) metadata: RuntimeRecordMetadata,
     pub(super) input_batch: Arc<RuntimeRecordBatch>,
     pub(super) input_row: usize,
+}
+
+/// Where a branch's new rows start their acknowledgement roots: the domain's root tracker, which
+/// the branch resolves once, when it is created, and never per row.
+///
+/// A new row carries no share of the rows it was computed from, as a window's result carries none
+/// of the rows the window answered as it took them in. Its root counts on the domain's tracker
+/// while the row is in motion, so a drain waits for it, and nobody waits for its outcome, as
+/// nobody waits for a generator's row.
+#[derive(Debug, Clone)]
+pub(super) struct NewRowRoots {
+    tracker: Arc<AckRootTracker>,
+}
+
+impl NewRowRoots {
+    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
+        Self { tracker }
+    }
+
+    /// The acknowledgement set of one new row.
+    pub(super) fn start(&self) -> AckSet {
+        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        acks
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +329,7 @@ pub(super) enum RelayProcessorOperationNode {
         compiled_aggregates: Vec<CompiledWindowAggregateProgram>,
         state: WindowProcessorState,
         replicated_state: Arc<ReplicatedWindowProcessorState>,
-        result_roots: WindowResultRoots,
+        result_roots: NewRowRoots,
         /// When the branch continued from a running copy, the domain time it was published at,
         /// until the restore that built the branch takes it to report the recovery.
         continued_from: Option<Timestamp>,
@@ -1125,7 +1149,7 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
-    pub(super) result_roots: &'a WindowResultRoots,
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
