@@ -125,6 +125,7 @@ mod session_backpressure;
 mod shutdown_handoff;
 mod standalone_transaction;
 mod start_placement;
+mod state_count_answer;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
