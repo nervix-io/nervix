@@ -22,6 +22,7 @@
 
 use std::{
     convert::Infallible,
+    fmt::Display,
     num::{NonZeroU64, NonZeroUsize},
     ops::Range,
 };
@@ -84,7 +85,8 @@ pub enum ExceededLimit {
 
 impl RowOversize {
     /// The rejection of the row, which `request` names as the emitter measures it, such as
-    /// `Postgres insert`.
+    /// `POSTGRES TABLE insert`. An emitter may pass formatting arguments for a name derived
+    /// from its entity declaration without allocating that name separately.
     ///
     /// A row over `MAX SIZE` is a `limit` error of the `encode` operation, as it is for every
     /// emitter. A row within `MAX SIZE` that its destination could never accept is a
@@ -94,7 +96,7 @@ impl RowOversize {
         self,
         id: Id,
         occurred_at: Timestamp,
-        request: &str,
+        request: impl Display,
     ) -> RejectedEmitterMember<Id> {
         let size = self.size;
         match self.exceeded {

@@ -326,8 +326,10 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  # A window confirms each row as it takes it in, so its rows are state rather than held work:
+  # dropping the window removes them and releases nothing.
   @drop_entity_window_rows
-  Scenario Outline: DROP WINDOW PROCESSOR discards the rows resting in its window at once on <cluster_size> nodes
+  Scenario Outline: DROP WINDOW PROCESSOR removes the rows its window confirmed when it took them in on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -366,8 +368,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       [{"tenant":"acme","value":1},{"tenant":"globex","value":2},{"tenant":"acme","value":3},{"tenant":"globex","value":4}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
-    # Each window needs three rows, so both windows retain their two rows and their acknowledgements.
-    And within "2s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "below 1"
+    # Each window needs three rows, so both windows keep their two, each confirmed as it was taken in.
+    And within "30s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "at least 1"
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node
     When client "operator" selects domain "{{domain}}"
@@ -377,13 +379,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     Then the last command output contains
       """
-      window_processor 'counted' discarded
+      window_processor 'counted' discarded nothing, state removed
       """
-    And the last command output contains
-      """
-      rows resting in a window (4)
-      """
-    And within "15s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "at least 1"
     And the relay subscription does not receive a payload within "3s"
 
     Examples:
@@ -600,6 +597,89 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     # The waiting batch is destroyed, not finished once the class frees: the subscription receives
     # neither message.
     And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @drop_entity_reorderer_waiting
+  Scenario Outline: DROP REORDERER throws away a batch waiting for a data worker at once and releases the rows it held on <cluster_size> nodes
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification ( region STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE SCHEMA region_key ( region STRING );
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE VHOST edge drop-waiting-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE REORDERER held_notifications
+        FROM incoming
+        BY input.sequence
+        MAX TIME 10m
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION ordered_evidence TO ordered;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "drop-waiting-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":3}
+      """
+    And http payload is posted to node "node-1" with host "drop-waiting-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"west","sequence":2}
+      """
+    # A second session reads the reorderer and runs the drop, so the subscription stays open.
+    Given client "operator" is connected to the leader node
+    When client "operator" selects domain "{{domain}}"
+    Then within "30s" client "operator" sees reorderer "held_notifications" hold 2 rows
+    Given processor "reorderer" "held_notifications" pauses around its accepted input's first poll
+    When http payload is posted to node "node-1" with host "drop-waiting-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":1}
+      """
+    Then processor "reorderer" "held_notifications" has accepted its paused input
+    When accepted-work CPU place "data" is full on every node
+    And processor "reorderer" "held_notifications" first polls its paused input
+    And processor "reorderer" "held_notifications" resumes its paused input
+    # The east branch's batch waits for a data worker for its order key. The drop waits for
+    # nothing: it throws that batch away while the class stays full, and releases the two rows the
+    # reorderer held.
+    When within "15s" client "operator" executes these Plexus commands
+      """
+      DROP REORDERER held_notifications;
+      """
+    Then the last command output contains
+      """
+      reorderer 'held_notifications' discarded
+      """
+    And the last command output contains
+      """
+      held rows (2)
+      """
+    And the last command output does not contain
+      """
+      unprocessed messages
+      """
+    When accepted-work CPU places are released on every node
+    # The thrown-away batch never finishes: nothing reaches the reorderer's output.
+    Then the relay subscription does not receive a payload within "3s"
 
     Examples:
       | cluster_size |

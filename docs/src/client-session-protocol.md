@@ -699,7 +699,7 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them, and a concurrent request never admits itself, so cancelling one
+ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
 always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
 and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
 after admission also keeps the ordered lane until it is served, but then attaches nothing, because
@@ -2940,6 +2940,29 @@ bit-exact `VEC<F32>` values. Any sensitive input or key makes the complete value
 Tensor rows consume the row limit; header metadata consumes bytes and sections only. Section
 names and schemas follow [inference inspection](processors.md#inspect-carried-inference-state).
 All clients preserve these sections through the existing generic inspection surface.
+
+A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
+relay delivers typed `DescribeRecord` responses under the command's request ID before its one
+terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted` gives the domain
+node, the zero-based statement index, how many units will report and the lines of the description
+that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
+one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
+with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
+their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
+order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
+metrics lines the owners reported. The terminal outcome's message is the complete description, units
+in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
+limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
+admission. The records' lines are a presentation; a client reads the typed facts.
+
+During a repartition, `DESCRIBE PARAMETRIZER` sends `DescribeStarted` for the parametrizer and
+`DescribeParametrizerOwner` records for the nodes that answer. `DescribeDetailsRecord` carries
+additional description lines when the header needs more than one record. Each unit has its entity reference,
+placement unit, and four movement counts or a typed refusal. Units without an owner report
+`owner_unavailable`. A node's units arrive together when they fit in one record. An oversized
+answer arrives in consecutive records for that same owner, each within the session limits.
+`DescribeParametrizerTotals` carries the complete totals or their typed refusal after the owner
+records. The terminal message gives the complete report in entity and partition order.
 
 A `SHOW WASM PROCESSOR ... STATE` read delivers typed `WasmStateRecord` responses under the
 command's request ID before its one terminal `CommandOutcome`. `WasmStateReadStarted` gives the

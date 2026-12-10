@@ -271,11 +271,10 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 nervix_interconnect::UnitPartitionHoldings {
                                                     entity: subject().entity,
                                                     unit: subject().holder,
-                                                    counts:
-                                                        nervix_interconnect::UnitPartitionCounts {
-                                                            held: pending,
-                                                            ..Default::default()
-                                                        },
+                                                    counts: nervix_models::UnitPartitionCounts {
+                                                        held: pending,
+                                                        ..Default::default()
+                                                    },
                                                 },
                                             ])
                                         }

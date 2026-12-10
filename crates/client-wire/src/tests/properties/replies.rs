@@ -325,7 +325,142 @@ impl WireValues<'_> {
             .into_iter()
             .map(|record| ReplyBody::WasmStateRecord(Box::new(record))),
         );
+        bodies.extend(
+            self.describe_records()
+                .into_iter()
+                .map(|record| ReplyBody::DescribeRecord(Box::new(record))),
+        );
         bodies
+    }
+
+    /// Every part a streamed `DESCRIBE` sends: its start, a unit with each kind of result, with
+    /// and without an owner, and its metrics.
+    fn describe_records(&mut self) -> Vec<crate::DescribeRecord> {
+        use crate::{DescribeRecord, DescribeUnitResult};
+        let mut lines = Vec::new();
+        for _ in 0..usize::from(self.arbitrary.entropy().byte() % 4) {
+            lines.push(self.arbitrary.string());
+        }
+        let started = DescribeRecord::Started {
+            entity: nervix_models::DomainNodeRef::new(
+                self.arbitrary.name(),
+                nervix_models::NodeRef::new(
+                    nervix_models::ModelKind::Reorderer,
+                    self.arbitrary.name::<nervix_models::ModelName>(),
+                ),
+            ),
+            statement: self.arbitrary.entropy().any_u64(),
+            unit_count: self.arbitrary.entropy().any_u64(),
+            lines: lines.clone(),
+        };
+        let replicas = vec![
+            nervix_models::InferencerReplicaProgress {
+                node: self.arbitrary.name(),
+                replicated_revision: Some(self.arbitrary.entropy().any_u64()),
+            },
+            nervix_models::InferencerReplicaProgress {
+                node: self.arbitrary.name(),
+                replicated_revision: None,
+            },
+        ];
+        let results = [
+            DescribeUnitResult::Counts(nervix_models::StateInspectionCounts {
+                branches: self.arbitrary.entropy().any_u64(),
+                rows: self.arbitrary.entropy().any_u64(),
+                bytes: self.arbitrary.entropy().any_u64(),
+            }),
+            DescribeUnitResult::Inferencer(nervix_models::InferencerStateSummary {
+                branches: self.arbitrary.entropy().any_u64(),
+                state_bytes: self.arbitrary.entropy().any_u64(),
+                published_revision: Some(self.arbitrary.entropy().any_u64()),
+                persisted_revision: None,
+                replicas,
+            }),
+            DescribeUnitResult::Refused(nervix_models::StateInspectionRejection::OwnerUnavailable),
+        ];
+        let mut records = vec![started];
+        for (index, result) in results.into_iter().enumerate() {
+            let owner = if index % 2 == 0 {
+                Some(self.arbitrary.name())
+            } else {
+                None
+            };
+            records.push(DescribeRecord::Unit {
+                unit: nervix_models::Unit::partition(u32::from(self.arbitrary.entropy().byte())),
+                owner,
+                result,
+                lines: lines.clone(),
+            });
+        }
+        records.push(DescribeRecord::Metrics {
+            lines: lines.clone(),
+        });
+        records.extend(self.parametrizer_records(lines));
+        records
+    }
+
+    fn parametrizer_records(&mut self, lines: Vec<String>) -> [crate::DescribeRecord; 5] {
+        use nervix_models::{
+            ModelKind, ModelName, NodeRef, NodeUnitRef, PartitionTransitionTotals,
+            StateInspectionRejection, Unit, UnitPartitionCounts,
+        };
+
+        use crate::{DescribeRecord, ParametrizerUnitReport};
+
+        let mut unit = |kind| {
+            NodeUnitRef::new(
+                NodeRef::new(kind, self.arbitrary.name::<ModelName>()),
+                Unit::partition(u32::from(self.arbitrary.entropy().byte())),
+            )
+        };
+        let counted = unit(ModelKind::Deduplicator);
+        let unpublished = unit(ModelKind::Relay);
+        let unowned = unit(ModelKind::WindowProcessor);
+        let counts = UnitPartitionCounts {
+            held: self.arbitrary.entropy().any_u64(),
+            claiming: self.arbitrary.entropy().any_u64(),
+            waiting: self.arbitrary.entropy().any_u64(),
+            claimed: self.arbitrary.entropy().any_u64(),
+        };
+        let totals = PartitionTransitionTotals {
+            pending: self.arbitrary.entropy().any_u64(),
+            claimed: self.arbitrary.entropy().any_u64(),
+        };
+        [
+            DescribeRecord::Details {
+                lines: lines.clone(),
+            },
+            DescribeRecord::ParametrizerOwner {
+                owner: Some(self.arbitrary.name()),
+                units: vec![
+                    ParametrizerUnitReport {
+                        unit: counted,
+                        result: Ok(counts),
+                    },
+                    ParametrizerUnitReport {
+                        unit: unpublished,
+                        result: Err(StateInspectionRejection::NotReady),
+                    },
+                ],
+                lines: [self.arbitrary.string(), self.arbitrary.string()].to_vec(),
+            },
+            DescribeRecord::ParametrizerOwner {
+                owner: None,
+                units: vec![ParametrizerUnitReport {
+                    unit: unowned,
+                    result: Err(StateInspectionRejection::OwnerUnavailable),
+                }],
+                lines: vec![self.arbitrary.string()],
+            },
+            DescribeRecord::ParametrizerTotals {
+                result: Ok(totals),
+                lines: [self.arbitrary.string(), self.arbitrary.string()],
+            },
+            DescribeRecord::ParametrizerTotals {
+                result: Err(StateInspectionRejection::NotReady),
+                lines: [self.arbitrary.string(), self.arbitrary.string()],
+            },
+        ]
     }
 }
 

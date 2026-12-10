@@ -376,6 +376,13 @@ path = "src/runtime/ingestor_quiesce.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
 
 [[permission]]
+bound = "Each model creates one finite observer participant, which reads the held counts three times, beside its own thread for one case and joins it before it returns; the registered runner bounds exploration."
+items = ["thread::spawn"]
+owner = "Pause-buffer held-memory hand-over Shuttle checks."
+path = "src/runtime/ingestor_quiesce_buffer.rs"
+reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Kafka offset commit-barrier Shuttle checks."

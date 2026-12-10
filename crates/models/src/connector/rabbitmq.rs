@@ -147,6 +147,20 @@ pub struct RabbitMqQueueIngestor {
 const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
+            holds: "Lapin's receive and send buffers, each 32 times the negotiated frame_max and \
+                    allocated whole when the connection opens; frame_max is the URI's frame_max \
+                    query or the broker's (RabbitMQ's default is 131,072 bytes)",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("32 times frame_max each way"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the body of one delivery Lapin assembles frame by frame; only the broker's \
+                    maximum message size bounds it",
+            bound: BufferBound::Unbounded,
+        },
+        DeclaredBuffer {
             holds: "Lapin's existing consumer delivery queue; broker prefetch bounds it in \
                     acknowledged modes, but automatic acknowledgements do not apply that bound",
             bound: BufferBound::Unbounded,
@@ -192,6 +206,22 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 /// What the connector of a RabbitMQ emitter holds between its writes, whichever entity it
 /// publishes to.
 const RABBITMQ_EMITTER_BUFFERS: &[DeclaredBuffer] = &[
+    DeclaredBuffer {
+        holds: "Lapin's receive and send buffers, each 32 times the negotiated frame_max and \
+                allocated whole when the connection opens; frame_max is the URI's frame_max query \
+                or the broker's (RabbitMQ's default is 131,072 bytes)",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            overflow: BufferOverflow::Backpressure,
+        },
+    },
+    DeclaredBuffer {
+        holds: "the frames of each publish Lapin queues for the connection, its whole payload",
+        bound: BufferBound::Bounded {
+            capacity: BufferCapacity::Setting("the publishes awaiting confirmation"),
+            overflow: BufferOverflow::Backpressure,
+        },
+    },
     DeclaredBuffer {
         holds: "publishes awaiting confirmation",
         bound: BufferBound::Bounded {

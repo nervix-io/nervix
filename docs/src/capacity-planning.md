@@ -319,6 +319,16 @@ The claim does not itself resize executor pools or memory budgets.
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
   reduce the cost of any branch that becomes live.
+- Connector driver buffers sit outside the node's held memory and are bounded by their client's
+  configuration. Each entity's manual lists them with the key that sets each one, and most bounds
+  apply per consumer, producer, connection or stream, so a node's worst case multiplies the bound by
+  how many of them it runs. For example, each Kafka consumer reads ahead up to its client's
+  `queued.max.messages.kbytes` (65,536 units of 1,000 bytes by default, about 62.5 MiB) and each
+  producer queues up to `queue.buffering.max.kbytes` (1,048,576 KiB by default, 1 GiB). Each HTTP/2 connection admits up to
+  `http2_connection_window_bytes` of response data (5 MiB by default), and each of its streams up to
+  `http2_stream_window_bytes` (2 MiB). A TCP or TLS Syslog listener holds at most
+  `max_connections` connections of two `max_message_size` frames each. Lower these keys on a node
+  that runs many such entities.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.

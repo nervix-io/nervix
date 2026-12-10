@@ -45,7 +45,7 @@ use super::inspection_pages::{
 use crate::{
     application::{
         AppError,
-        command_result::{CommandResult, WasmStateOutput},
+        command_result::{CommandRecord, CommandRecordOutput, CommandResult},
         model_mutation::command_ok,
         session_service::SessionServiceImpl,
     },
@@ -374,7 +374,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         show: ShowWasmProcessorState,
-        output: &mut WasmStateOutput<'_>,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let entity =
             DomainNodeRef::node_in(domain.clone(), ModelKind::WasmProcessor, &show.processor);
@@ -505,21 +505,21 @@ impl SessionServiceImpl {
         show: &ShowWasmProcessorState,
         entity: &DomainNodeRef,
         deadline: Instant,
-        output: &mut WasmStateOutput<'_>,
+        output: &mut CommandRecordOutput<'_>,
     ) -> Result<(), StateInspectionRejection> {
         let plan = self.wasm_inspection_plan(&entity.domain, show).await?;
         let incarnations = self.live_node_incarnations().await;
         let local = self.inner.consensus.local_node_id();
         let units = &plan.scheduled.placement.units;
         output(
-            WasmStateRecord::Started {
+            CommandRecord::WasmState(WasmStateRecord::Started {
                 entity: entity.clone(),
                 binding: plan.binding.clone(),
                 unit_count: u64::try_from(units.len()).assured("a bounded unit count fits u64"),
                 statement: 0,
                 format: show.format,
-            },
-            deadline,
+            }),
+            Some(deadline),
         )
         .await?;
         let mut counts = StateInspectionCounts::default();
@@ -573,7 +573,7 @@ impl SessionServiceImpl {
             };
             add_counts(&mut counts, unit_counts)?;
             output(
-                WasmStateRecord::Unit(Box::new(StateInspectionUnit {
+                CommandRecord::WasmState(WasmStateRecord::Unit(Box::new(StateInspectionUnit {
                     unit,
                     owner,
                     replicas,
@@ -581,8 +581,8 @@ impl SessionServiceImpl {
                     counts: unit_counts,
                     sections: Vec::new(),
                     wasm: Some(state),
-                })),
-                deadline,
+                }))),
+                Some(deadline),
             )
             .await?;
             let mut last = resume.after;
@@ -597,12 +597,12 @@ impl SessionServiceImpl {
                         last = Some(entry.key());
                         let continuation = plan.continuation(unit, entry.key())?;
                         output(
-                            WasmStateRecord::Branch {
+                            CommandRecord::WasmState(WasmStateRecord::Branch {
                                 unit,
                                 entry: Box::new(entry),
                                 continuation: continuation.clone(),
-                            },
-                            deadline,
+                            }),
+                            Some(deadline),
                         )
                         .await?;
                         position = Some(continuation);
@@ -626,11 +626,11 @@ impl SessionServiceImpl {
             None
         };
         output(
-            WasmStateRecord::Completed {
+            CommandRecord::WasmState(WasmStateRecord::Completed {
                 counts,
                 continuation,
-            },
-            deadline,
+            }),
+            Some(deadline),
         )
         .await
     }

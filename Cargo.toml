@@ -334,12 +334,22 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "window_sketches"
 required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
 name = "window_collection"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "window_row_admission"
 required-features = ["benchmarks"]
 
 [[bench]]
@@ -938,6 +948,10 @@ rumqttc-v5-next = { git = "https://github.com/nervix-io/rumqtt.git", rev = "1c9d
 tonic = { git = "https://github.com/nervix-io/grpc-rust.git", rev = "dba49c9fc39bfbecf6ed42e9a42e797527150b68" }
 # Capture a live immutable algorithm policy once per connection, including SDK reconnects.
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
+# curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
+# Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
+# OIDC token requests can fail before sending. Pin the same release with poll().
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
 # The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
 # answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
@@ -953,10 +967,14 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "381e6888e128d6d9b4279e2e2daaaba1c1f66c01" }
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
-# one connection announcing a terabyte aborts the node. Pin the 0.4.1 fork whose
-# SocketOptions::max_message_size refuses a frame that would take its message past the limit
-# before reserving it, and drops only that peer, until a release offers a limit.
-zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "924bb1da86bcc6ed623524835527baa132706f14" }
+# one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
+# frame, so a burst of empty frames overflows the stack of the task that reads them, and a command
+# after a peer's handshake, or one whose lengths overrun its frame, panics that task. Pin the 0.4.1
+# fork whose SocketOptions::max_message_size refuses a frame that would take its message past the
+# limit before reserving it, whose decoder steps through frames in a loop and checks a command's
+# lengths, and whose PULL socket drops a peer that sends a command after its handshake: each drops
+# only that peer, until a release does the same.
+zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df44410f6feebffe346aabfec570baf94" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

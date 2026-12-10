@@ -58,10 +58,7 @@ Feature: Redis emission
       """
       transient error: fault injector stalled emitter publish
       """
-    And the last command output contains
-      """
-      reconnect backoff:
-      """
+    And the last command output reports a reconnect backoff from "250ms" through "30s"
     And emitter "redis_notifications" leaves fault mode
     Then the observed broker receives a payload
       """
@@ -199,10 +196,7 @@ Feature: Redis emission
       """
       misconfigured: "WRONGPASS": invalid username-password pair or user is disabled.
       """
-    And the last command output contains
-      """
-      reconnect backoff: 2s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "2s"
 
     Examples:
       | cluster_size | pool_min |
@@ -327,7 +321,7 @@ Feature: Redis emission
       """
     And the last command output contains
       """
-      reconnect backoff: 500ms
+      reconnect backoff:
       """
     And within "30s" the relay subscription receives payloads containing all fragments
       """

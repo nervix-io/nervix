@@ -517,6 +517,7 @@ class InventoryTests(unittest.TestCase):
             "clickhouse-table-emitter-plan",
             "zeromq-emitter-plan",
             "zeromq-announced-lengths",
+            "zeromq-peer-frames",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
@@ -543,6 +544,8 @@ class InventoryTests(unittest.TestCase):
             "mqtt-publish-metadata",
             "mqtt-session-retirement-payments",
             "postgres-insert-measures",
+            "postgres-native-scalar-bindings",
+            "postgres-native-nested-bindings",
             "postgres-sqlstate-outcomes",
             "clickhouse-exception-outcomes",
             "mysql-insert-measures",
@@ -673,24 +676,24 @@ class InventoryTests(unittest.TestCase):
         for target, version in {
             "client-wire-entity-labels": 10,
             "client-wire-node-inspection": 17,
-            "client-wire-command-reports": 5,
-            "client-host-command-reports": 2,
-            "client-python-command-reports": 5,
-            "client-jvm-command-reports": 5,
+            "client-wire-command-reports": 6,
+            "client-host-command-reports": 3,
+            "client-python-command-reports": 6,
+            "client-jvm-command-reports": 6,
             "vm-node-tags": 2,
             "columnar-json-rows": 2,
             "entity-label-decoding": 2,
             "entity-label-maps": 2,
             "entity-label-mutations": 2,
-            "backup-branch-state-descriptors": 31,
+            "backup-branch-state-descriptors": 32,
             "backup-materialized-columns": 7,
             "backup-materialized-identities": 34,
             "backup-native-lifecycle": 9,
             "backup-runtime-state-records": 34,
             "backup-streamed-state-records": 32,
             "consensus-raft-records-malformed": 108,
-            "interconnect-processor-state-inspection": 27,
-            "interconnect-state-inspection": 28,
+            "interconnect-processor-state-inspection": 28,
+            "interconnect-state-inspection": 29,
             "partition-transition-wire": 3,
             "relay-wire-messages": 42,
             "relay-wire-messages-malformed": 42,
@@ -740,10 +743,10 @@ class InventoryTests(unittest.TestCase):
             "backup-capture-wire": 5,
             "backup-capture-wire-malformed": 5,
             "backup-section-mapping": 5,
-            "runtime-window-collection": 2,
-            "runtime-window-snapshots": 11,
+            "runtime-window-collection": 3,
+            "runtime-window-snapshots": 12,
             "runtime-window-sealed-checkpoints": 11,
-            "backup-window-groups": 6,
+            "backup-window-groups": 7,
 
             "inferencer-state-snapshots-malformed": 14,
             "inferencer-native-snapshot-projection": 2,
@@ -777,7 +780,7 @@ class InventoryTests(unittest.TestCase):
     def test_inference_inspection_transport_domain_has_tensor_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 27)
+        self.assertEqual(target.domain_version, 28)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 

@@ -23,19 +23,18 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use chrono::{DateTime, Utc};
+use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     MappedEmitterMember, MappedEmitterRows, PerRecordOutcome, RejectedEmitterMember,
 };
-use nervix_models::FieldPath;
 use sqlx::{
     postgres::{PgArguments, PgBindIterExt, Postgres},
     query::Query,
 };
 
 use super::{
-    ARRAY_HEADER_BYTES, ColumnType, ELEMENT_LENGTH_BYTES, GUARD_PARAMETERS, POSTGRES,
-    PostgresTableEmitter,
+    ARRAY_HEADER_BYTES, ColumnType, ELEMENT_LENGTH_BYTES, GUARD_PARAMETERS, PostgresTableEmitter,
 };
 
 /// PostgreSQL's MAXDIM. An outer empty list, unlike a list holding empty sublists, has a native
@@ -49,13 +48,9 @@ const MAX_DIMENSIONS: usize = 6;
 pub(super) type InsertQuery<'a> = Query<'a, Postgres, PgArguments>;
 
 #[derive(Debug, thiserror::Error)]
-#[error("Postgres VALUES column '{column}' has unsupported exact type {data_type}")]
-#[cfg_attr(
-    nervix_lint,
-    nervix::error_boundary(
-        outcome,
-        reason = "unsupported Arrow types are definitive binding refusals"
-    )
+#[error(
+    "{} VALUES column '{column}' has unsupported exact type {data_type}",
+    PostgresTableEmitter::KIND
 )]
 pub(super) struct UnsupportedMappedColumn {
     column: String,
@@ -111,7 +106,7 @@ impl<'a> Bindings<'a> {
     pub(super) fn new(
         rows: &MappedEmitterRows<'a>,
         outcome: &mut PerRecordOutcome<nervix_connector::EmitterRecordPosition>,
-    ) -> Result<Self, UnsupportedMappedColumn> {
+    ) -> error_stack::Result<Self, UnsupportedMappedColumn> {
         let mut bindings = Self {
             columns: Vec::new(),
             members: Vec::with_capacity(rows.member_count()),
@@ -122,10 +117,12 @@ impl<'a> Bindings<'a> {
         };
         for (column, array) in rows.target_columns.iter().zip(first.batch.columns()) {
             let data_type = array.data_type();
-            let binding = Column::new(data_type).ok_or_else(|| UnsupportedMappedColumn {
-                column: column.clone(),
-                data_type: data_type.clone(),
-            })?;
+            let Some(binding) = Column::new(data_type) else {
+                return Err(Report::new(UnsupportedMappedColumn {
+                    column: column.clone(),
+                    data_type: data_type.clone(),
+                }));
+            };
             bindings.columns.push(binding);
         }
 
@@ -143,7 +140,7 @@ impl<'a> Bindings<'a> {
                         PostgresTableEmitter::KIND,
                         refused.shape
                     ),
-                    [FieldPath::new(format!("{POSTGRES}.{name}"))],
+                    [PostgresTableEmitter::mapped_field(name)],
                 ));
                 continue;
             }
@@ -775,3 +772,10 @@ pub(super) fn add_bytes(left: u64, right: u64) -> u64 {
 pub(super) fn count(length: usize) -> u64 {
     u64::try_from(length).assured("Nervix builds for 64-bit targets only, where u64 holds usize")
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "tests exercise the native bindings")
+)]
+mod tests;

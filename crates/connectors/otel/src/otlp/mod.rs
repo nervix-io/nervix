@@ -52,7 +52,7 @@ use nervix_approx_into::ApproxInto as _;
 use nervix_connector::{
     BackoffHint, BackoffHintSource, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
     EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, HttpClientConfig, MappedEmitterCarrier,
+    EmitterWriteError, EmitterWriteResult, Http2Windows, HttpClientConfig, MappedEmitterCarrier,
     MappedEmitterRows, MeasuredRequest, PreparedRowRequest, RejectedEmitterMember, RowRequest,
     RowRequestLimits, RowRequestOutcome, RowRequestPreparation, UnavailableRowRequest,
     client_config_value, client_tls_paths, optional_client_config_value, read_tls_file,
@@ -112,11 +112,11 @@ pub(super) struct OtlpEncoder {
     signal: OtlpSignal,
     /// Where the signal's Export requests go, and the response each is answered with.
     service: OtelExportService,
-    /// The limits each export request keeps to, when the emitter declares `BATCH`.
-    batch: Option<RowRequestLimits>,
+    /// The limits of the emitter's required `BATCH`, which every export request keeps to.
+    batch: RowRequestLimits,
     /// The emitter's `BATCH MAX SIZE`, which a receiver's answer that a request of several records
     /// is larger than it takes names.
-    batch_max_size: Option<PayloadSizeLimit>,
+    batch_max_size: PayloadSizeLimit,
     /// Where each signal key sits among the mapped columns, resolved once at start.
     value_columns: HashMap<String, usize>,
     /// The attribute keys, in the order their columns follow the signal's own.
@@ -132,8 +132,8 @@ pub(super) struct OtlpEncoderConfig {
     pub config: Vec<ClientConfigEntry>,
     pub signal: OtlpSignal,
     /// The emitter's `BATCH` limits, which bound the records and the exact protobuf size of
-    /// every export request when it declares them.
-    pub batch: Option<EmitterBatchPolicy>,
+    /// every export request.
+    pub batch: EmitterBatchPolicy,
     /// The signal keys this emitter maps, in the order of its mapped columns.
     pub values: Vec<String>,
     /// The attribute keys this emitter maps, whose columns follow the signal's own.
@@ -679,8 +679,8 @@ impl OtlpEncoder {
             client,
             service: OtelExportService::from(&signal),
             signal,
-            batch: batch.map(RowRequestLimits::from),
-            batch_max_size: batch.map(|declared| declared.max_size),
+            batch: RowRequestLimits::from(batch),
+            batch_max_size: batch.max_size,
             host,
             attribute_offset: values.len(),
             value_columns,
@@ -702,9 +702,13 @@ impl OtlpEncoder {
                     Endpoint::from_shared(settings.endpoint.to_string()).map_err(|error| {
                         invalid_configuration(format!("invalid OTEL endpoint: {error}"))
                     })?;
+                let windows = Http2Windows::read(config, ConnectorKind::Otel.keyword())
+                    .map_err(|error| invalid_configuration(format!("{error:?}")))?;
                 endpoint = endpoint
                     .timeout(settings.timeout)
-                    .connect_timeout(settings.timeout);
+                    .connect_timeout(settings.timeout)
+                    .initial_stream_window_size(windows.stream)
+                    .initial_connection_window_size(windows.connection);
                 let tls = client_tls_paths(config);
                 if settings.endpoint.scheme() == "https" {
                     let host = settings.endpoint.host_str().verified(
@@ -903,10 +907,9 @@ impl OtlpEncoder {
     /// exactly once.
     ///
     /// Every log record carries the observed time this call samples, so a request sent again after
-    /// an unknown outcome carries the time of its first attempt. Without `BATCH`, one request
-    /// carries every converted record of a carrier. With it, a request holds at most `MAX MESSAGES`
-    /// records and at most `MAX SIZE` encoded bytes: a candidate larger than that is halved, and a
-    /// record that alone exceeds it is refused.
+    /// an unknown outcome carries the time of its first attempt. A request holds at most the
+    /// required `BATCH`'s `MAX MESSAGES` records and at most its `MAX SIZE` encoded bytes: a
+    /// candidate larger than that is halved, and a record that alone exceeds it is refused.
     pub(super) async fn prepare(
         &mut self,
         rows: MappedEmitterRows<'_>,
@@ -1019,9 +1022,8 @@ impl OtlpEncoder {
 }
 
 impl OtlpEncoder {
-    /// Prepares the Export requests that carry the rows of one carrier: one request without
-    /// `BATCH`, and with it requests of at most `MAX MESSAGES` records whose protobuf encoding is at
-    /// most `MAX SIZE` bytes.
+    /// Prepares the Export requests that carry the rows of one carrier: requests of at most
+    /// `MAX MESSAGES` records whose protobuf encoding is at most `MAX SIZE` bytes.
     async fn prepare_carrier(
         &self,
         carrier: &MappedEmitterCarrier<'_>,
@@ -1117,14 +1119,7 @@ impl OtlpEncoder {
             return;
         }
 
-        let Some(limits) = self.batch else {
-            preparation.requests.push(PreparedRowRequest {
-                members: positions,
-                body: request.encode_to_vec(),
-            });
-            return;
-        };
-        let requests = limits.divide(positions.len(), |candidate| {
+        let requests = self.batch.divide(positions.len(), |candidate| {
             let export = request.members(candidate);
             let size = u64::try_from(export.encoded_len())
                 .assured("Nervix runs on 64-bit targets, so u64 holds a protobuf length");

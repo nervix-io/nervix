@@ -252,6 +252,9 @@ pub(in crate::registry) fn validate_ingestor_client(
         .change_context_lazy(context)?;
     source
         .validate_client_config(client.config)
+        .change_context_lazy(context)?;
+    client
+        .require_side_keys(ClientConfigSide::Ingestor)
         .change_context_lazy(context)
 }
 
@@ -290,7 +293,9 @@ pub(in crate::registry) fn validate_emitter_client(
         publishing.retry_policy().lost_in_flight,
         &chosen,
     ) {
-        Ok(()) => Ok(()),
+        Ok(()) => client
+            .require_side_keys(ClientConfigSide::Emitter)
+            .change_context_lazy(context),
         Err(refusal) => Err(Report::new(refusal).change_context(context())),
     }
 }

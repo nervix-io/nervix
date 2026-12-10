@@ -296,6 +296,7 @@ fn header_model(model: Option<HeaderModel>) -> Value {
         layout,
         names,
         values,
+        value_reading,
     }) = model
     else {
         return Value::Null;
@@ -303,7 +304,7 @@ fn header_model(model: Option<HeaderModel>) -> Value {
     json!({
         "layout": layout.as_ref(), "names": names.as_ref(),
         "layout_meaning": layout.meaning(), "names_meaning": names.meaning(),
-        "values": values.carried(),
+        "values": values.carried(), "value_reading": value_reading,
     })
 }
 
@@ -801,6 +802,12 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigPresence::OptionalForChoice { selector, choices } => {
             format!(
                 "optional; requires `{selector}` to be {}",
+                choices.join(" or ")
+            )
+        }
+        ClientConfigPresence::ExactlyForChoice { selector, choices } => {
+            format!(
+                "required by its readers when `{selector}` is {}; refused otherwise",
                 choices.join(" or ")
             )
         }

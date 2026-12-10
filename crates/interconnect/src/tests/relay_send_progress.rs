@@ -245,18 +245,49 @@ async fn open_channel(pair: &mut ConnectedTransports) {
     drained.expect("the admission outcome returns within the fixture deadline");
 }
 
-/// Sends the channel's second batch while the receiver's one-item application queue is full, so the
-/// receiver takes the body and refuses it, and the send fails without learning that.
-async fn send_into_a_full_queue(pair: &ConnectedTransports, progress: &RelaySendProgress) {
-    pair.transport_a
-        .send(&pair.node_b, Envelope::Control(ControlEnvelope::Terminate))
+/// Sends the channel's second batch while the receiver's one-item application queue is full, and
+/// closes that queue while the body waits for a place in it, so the receiver takes the body and
+/// refuses it, and the send fails without learning that.
+async fn send_into_a_queue_its_application_closes(
+    pair: &mut ConnectedTransports,
+    progress: &RelaySendProgress,
+) {
+    let ConnectedTransports {
+        transport_a,
+        node_a,
+        node_b,
+        incoming_b,
+        ..
+    } = pair;
+    let (transport_a, node_b) = (&*transport_a, &*node_b);
+    transport_a
+        .send(node_b, Envelope::Control(ControlEnvelope::Terminate))
         .await
         .expect("the general message fills the receiver's application queue");
-    let error = pair
-        .transport_a
-        .send_relay(&pair.node_b, progress_payload(&pair.node_a, 1), progress)
+    let payload = progress_payload(node_a, 1);
+    let delivery = payload.delivery;
+    let timing = payload.ack_timing;
+    let sending = transport_a.send_relay(node_b, payload, progress);
+    let closing = async {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let status = transport_a
+                    .relay_admission_status(node_b, delivery, timing)
+                    .await
+                    .expect("the receiver answers the delivery's status");
+                if status == RelayAdmissionStatus::BodyReceived {
+                    break;
+                }
+                nervix_primitives::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect_err("a full application queue takes no body");
+        .expect("the receiver holds the body while its application queue is full");
+        incoming_b.close();
+    };
+    let (sent, ()) = futures_util::future::join(sending, closing).await;
+    let error = sent.expect_err("a closed application queue takes no body");
     assert!(
         matches!(
             error.current_context(),
@@ -275,7 +306,7 @@ async fn a_body_its_receiver_refused_is_undecided_until_the_refusal_is_answered(
     let progress = RelaySendProgress::default();
     assert_eq!(progress.undecided_run(), None);
 
-    send_into_a_full_queue(&pair, &progress).await;
+    send_into_a_queue_its_application_closes(&mut pair, &progress).await;
     assert_eq!(
         progress.undecided_run(),
         Some(run_of(&pair.transport_b)),
@@ -312,7 +343,7 @@ async fn a_body_whose_run_ended_stays_undecided_with_that_run() {
     let mut pair = one_item_pair().await;
     open_channel(&mut pair).await;
     let progress = RelaySendProgress::default();
-    send_into_a_full_queue(&pair, &progress).await;
+    send_into_a_queue_its_application_closes(&mut pair, &progress).await;
     let ended = run_of(&pair.transport_b);
     pair.transport_b
         .shutdown(crate::test_teardown_ceiling())

@@ -598,7 +598,7 @@ fn topic_ingestion_bounds_its_connection_by_the_keep_alive_but_not_its_suback() 
 fn topic_emission_bounds_broker_answers_by_its_ack_timeout_clause() {
     let emit = EmitterEntityKind::Mqtt(MqttEmitterEntity::Topic).capabilities();
 
-    assert_eq!(emit.bounds.buffers.len(), 1);
+    assert_eq!(emit.bounds.buffers.len(), 3);
     assert_eq!(
         emit.bounds.buffers[0].bound,
         BufferBound::Bounded {

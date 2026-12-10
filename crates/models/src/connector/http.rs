@@ -81,6 +81,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("follow_redirects", V::Boolean),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             // A poll whose codec reads its answer value by value waits at most this long for each
             // next bytes of the answer, and requires it.
             K::IDLE_TIMEOUT.read_by_ingestors(),
@@ -381,6 +383,7 @@ impl HttpRequestHeader {
 /// (`JAQ JSON` or `JAQ CBOR`), read it differently, so each declares its own buffer and wait.
 const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
+        super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             holds: "the response body, with a codec that reads it whole",
             bound: BufferBound::Bounded {
@@ -511,7 +514,19 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 
 /// What the connector of a HTTP REQUEST emitter holds and how long it waits.
 const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[],
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the request of one record, held whole while it is sent",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "record's request per attempt",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+    ],
     waits: &[
         DeclaredWait {
             wait: "room to run a request when the client sets MAX REQUESTS",

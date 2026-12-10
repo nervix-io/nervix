@@ -182,10 +182,8 @@ fn sealing_identities_holds_at_most_what_their_seal_charges() {
     }
 }
 
-/// Opening a group's identity section holds at most what its opening charges: decoding it holds at
-/// most its decode scratch, and the keys it converts into keep at most what their exact charge
-/// counts, which stays within the bound a reader admits from the section's length alone. What one
-/// key's conversion holds beside what it keeps is the key's own test's.
+/// Opening a group's identity section holds at most what its opening charges, including the
+/// temporary memory used while turning a remote identity into a branch key.
 #[test]
 fn opening_identities_holds_at_most_what_their_opening_charges() {
     let executor = Executor::new(ExecutionConfig::default()).assured("default bounds are valid");
@@ -204,18 +202,44 @@ fn opening_identities_holds_at_most_what_their_opening_charges() {
         .assured("a test group's identities archive");
         let (bytes, _section) = archived.into_parts();
         let length = u64::try_from(bytes.len()).assured("a section's length fits u64");
-        let (peak, decoded) =
-            peak_of(|| decode_aligned_rkyv_once::<SealedRecordIdentities>(&bytes));
-        let decoded = decoded.assured("a test group's identities decode");
-        let scratch = identity_decode_scratch(length).assured("a test section's scratch fits");
+        let transient = keys
+            .iter()
+            .map(|key| {
+                BranchKey::conversion_bound(&BranchKey::to_remote_key(key))
+                    .assured("a test key's conversion is counted")
+                    .transient
+            })
+            .max()
+            .assured("a test group has a key");
+        let (peak, (converted, kept)) = peak_of(|| {
+            let decoded = decode_aligned_rkyv_once::<SealedRecordIdentities>(&bytes)
+                .assured("a test group's identities decode");
+            let kept = identity_kept_bytes(&decoded).assured("a test group's keys are counted");
+            let converted = RestoredMaterializedSnapshot::convert_identities(decoded, kept)
+                .assured("a test group's identities convert");
+            (converted, kept)
+        });
+        let scratch = identity_open_scratch(length).assured("a test opening's scratch fits");
+        let decode =
+            identity_decode_scratch(length).assured("a test section's decode scratch fits");
         assert!(
-            peak <= scratch,
-            "decoding a {length}-byte identity section holds {peak} bytes at once, past its \
-             scratch of {scratch}"
+            scratch >= decode + transient,
+            "opening a {length}-byte identity section charges {scratch} scratch bytes, but \
+             decoding needs {decode} and one key's conversion needs {transient}"
         );
-        let kept = identity_kept_bytes(&decoded).assured("a test group's keys are counted");
-        let converted = RestoredMaterializedSnapshot::convert_identities(decoded, kept)
-            .assured("a test group's identities convert");
+        let views = MaterializedRecordLayout::of(
+            u64::try_from(keys.len()).assured("a test group fits"),
+            1,
+            RestoredRows::Window,
+            executor.memory(MemoryClass::Relay).capacity_bytes,
+        )
+        .assured("a test group's views are counted")
+        .metadata_bytes;
+        assert!(
+            peak <= scratch + kept + views,
+            "decoding and converting a {length}-byte identity section holds {peak} bytes at once, \
+             past its scratch {scratch}, kept keys {kept}, and views {views}"
+        );
         let bound = identity_kept_bound(length).assured("a test section's bound fits");
         assert!(
             kept <= bound,
@@ -249,7 +273,9 @@ fn a_branch_key_holds_what_its_representation_counts() {
         for key in keys.into_iter().flatten() {
             let remote = BranchKey::to_remote_key(&Some(key.clone()));
             let bound = BranchKey::conversion_bound(&remote).assured("a test key is counted");
-            let (peak, converted) = peak_of(|| BranchKey::from_remote_key(remote.clone()));
+            // The decoded remote key exists before conversion and belongs to the identity
+            // section's decode scratch. Measure only the conversion, not a cloned test input.
+            let (peak, converted) = peak_of(|| BranchKey::from_remote_key(remote));
             let converted = converted
                 .assured("a test key converts")
                 .assured("a branch key converts back to a branch key");
@@ -268,7 +294,6 @@ fn a_branch_key_holds_what_its_representation_counts() {
                 bound.kept,
                 bound.transient
             );
-            drop(remote);
         }
     }
 }

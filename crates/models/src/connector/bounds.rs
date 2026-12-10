@@ -100,6 +100,20 @@ impl DeclaredBounds {
     }
 }
 
+/// The response data an HTTP client's HTTP/2 flow control lets a server send before the client
+/// reads it, which every connector sending through such a client holds: at most the client's
+/// `http2_stream_window_bytes` of one response, within `http2_connection_window_bytes` for its
+/// connection. Over HTTP/1.1 the socket's own buffers hold the sender back.
+pub(crate) const HTTP2_RESPONSE_WINDOW: DeclaredBuffer = DeclaredBuffer {
+    holds: "response data HTTP/2 flow control admits before the client reads it: \
+            http2_stream_window_bytes of each response, within http2_connection_window_bytes of \
+            its connection",
+    bound: BufferBound::Bounded {
+        capacity: BufferCapacity::Setting("http2_stream_window_bytes"),
+        overflow: BufferOverflow::Backpressure,
+    },
+};
+
 /// One buffer a connector holds between its transport and the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeclaredBuffer {

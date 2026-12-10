@@ -1503,6 +1503,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "REDIS PUBSUB EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/stalled_peers.feature", scenario = "A Redis emitter whose server never answers a publish is reported within timeout_ms" },
+]
+
+[[capability]]
 capability = "MODE NO ACK"
 entity = "REDIS PUBSUB INGESTOR"
 scenarios = [

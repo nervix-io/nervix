@@ -16,6 +16,8 @@
     )
 )]
 
+mod describe_stream;
+use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
 mod inspection_pages;
 pub(in crate::application) use inspection_pages::rendered_inspection;
@@ -59,7 +61,7 @@ use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
 
 use super::{
-    command_result::CommandResult,
+    command_result::{CommandRecordOutput, CommandResult},
     describe_output::{
         append_entity_label_lines, append_metrics_lines, dataflow_node_status_from_envelope,
         dataflow_node_status_to_envelope, format_correlator_describe_output,
@@ -193,6 +195,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         describe: DescribeRelay,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let target = match self
             .subscription_target_from_schedule(domain, &describe.relay)
@@ -215,7 +218,7 @@ impl SessionServiceImpl {
         };
 
         if describe.bindings.is_empty() {
-            return self.describe_unfiltered_relay(domain, target).await;
+            return self.describe_unfiltered_relay(domain, target, output).await;
         }
         let SubscriptionTarget {
             relay: ack_model,
@@ -338,6 +341,7 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
         target: SubscriptionTarget,
+        output: &mut CommandRecordOutput<'_>,
     ) -> CommandResult {
         let SubscriptionTarget {
             relay,
@@ -346,7 +350,7 @@ impl SessionServiceImpl {
         } = target;
         if relay.materialized_state.is_some() {
             return self
-                .describe_materialized_relay(domain, &relay, &parametrization)
+                .describe_materialized_relay(domain, &relay, &parametrization, output)
                 .await;
         }
         let scheduled = self
@@ -1419,118 +1423,6 @@ impl SessionServiceImpl {
         command_described(
             format_reingestor_describe_output(&describe.name, &reingestor, scheduled_node.as_ref()),
             metrics,
-        )
-    }
-
-    pub(in crate::application) async fn describe_correlator(
-        &self,
-        domain: &DomainName,
-        describe: DescribeCorrelator,
-    ) -> CommandResult {
-        let DescribedModel {
-            config: correlator,
-            scheduled: scheduled_node,
-        } = match self
-            .described_model::<CreateCorrelator>(domain, &describe.name)
-            .await
-        {
-            Ok(Some(described)) => described,
-            Ok(None) => {
-                return command_error(format!(
-                    "correlator '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read correlator '{}' in domain '{}': {error:?}",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-        };
-
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Correlator,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running correlator reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Correlator, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
-            format_correlator_describe_output(&describe.name, &correlator, scheduled_node.as_ref()),
-            lines,
-        )
-    }
-
-    pub(in crate::application) async fn describe_reorderer(
-        &self,
-        domain: &DomainName,
-        describe: DescribeReorderer,
-    ) -> CommandResult {
-        let DescribedModel {
-            config: reorderer,
-            scheduled: scheduled_node,
-        } = match self
-            .described_model::<CreateReorderer>(domain, &describe.name)
-            .await
-        {
-            Ok(Some(described)) => described,
-            Ok(None) => {
-                return command_error(format!(
-                    "reorderer '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read reorderer '{}' in domain '{}': {error:?}",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-        };
-
-        let metrics = match self
-            .describe_metrics_for_scheduled_node(
-                domain,
-                ModelKind::Reorderer,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
-            .await
-        {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        // A running reorderer reports the rows its units hold before its metrics.
-        let mut lines = match scheduled_node.as_ref() {
-            Some(node) => {
-                let processor = NodeRef::new(ModelKind::Reorderer, describe.name.clone());
-                self.processor_state_lines(domain, processor, node).await
-            }
-            None => Vec::new(),
-        };
-        lines.extend(metrics);
-        command_described(
-            format_reorderer_describe_output(&describe.name, &reorderer, scheduled_node.as_ref()),
-            lines,
         )
     }
 

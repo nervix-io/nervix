@@ -427,7 +427,7 @@ LINT_LEVELS = frozenset({"allow", "deny", "expect", "forbid", "warn"})
 CACHE_TAG = "CACHEDIR.TAG"
 CACHE_TAG_SIGNATURE = "Signature: 8a477f597d28d172789f06886806bc55"
 # The build of the release image, and the packages it builds for release.
-RELEASE_BUILD = "Dockerfile.debian"
+RELEASE_BUILD = "Dockerfile.al2023"
 _RELEASE_PACKAGE = re.compile(r"(?<![A-Za-z0-9_-])--package\s+(?P<package>[A-Za-z0-9_-]+)")
 _PRODUCT_BINARY = re.compile(
     r"nervix_primitives\s*::\s*product_binary\s*!\s*\(\s*\"(?P<name>[^\"]*)\"\s*"

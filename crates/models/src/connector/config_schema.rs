@@ -33,6 +33,16 @@ pub const CLIENT_CONFIG_REDACTION: &str = "********";
 )]
 const MAX_TCP_KEEPALIVE: Duration = Duration::from_secs(32_767);
 
+/// The largest HTTP/2 flow-control window.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "RFC 9113 section 6.9.1 caps a flow-control window at 2^31 - 1 octets"
+    )
+)]
+pub const HTTP2_MAX_WINDOW_BYTES: u32 = 2_147_483_647;
+
 /// The reader that owns a declared key's interpretation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientConfigOwner {
@@ -68,6 +78,14 @@ pub enum ClientConfigPresence {
     },
     /// The key may be written only while the named choice key selects one of these values.
     OptionalForChoice {
+        selector: &'static str,
+        choices: &'static [&'static str],
+    },
+    /// The key is written exactly while the named choice key selects one of these values:
+    /// required with it and refused without it. A key only one side reads is required when the
+    /// client is bound to that side, because the client alone cannot know its side: see
+    /// [`ClientConfigSchema::require_side_keys`].
+    ExactlyForChoice {
         selector: &'static str,
         choices: &'static [&'static str],
     },
@@ -142,14 +160,24 @@ impl DriverUrl {
     /// Holds a parsed `key` value to a declared scheme and each owned option to one of its
     /// choices.
     fn validate(self, key: &str, address: &Url) -> Result<(), Report<ClientConfigSchemaError>> {
+        self.validate_scheme(key, address)?;
+        for option in self.owned {
+            option.value_in(key, address)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the declared scheme when a connector reads its owned options as typed values.
+    pub fn validate_scheme(
+        self,
+        key: &str,
+        address: &Url,
+    ) -> error_stack::Result<(), ClientConfigSchemaError> {
         if !self.schemes.contains(&address.scheme()) {
             return Err(Report::new(ClientConfigSchemaError::Scheme {
                 key: key.to_string(),
                 schemes: self.schemes,
             }));
-        }
-        for option in self.owned {
-            option.value_in(key, address)?;
         }
         Ok(())
     }
@@ -220,6 +248,9 @@ pub enum ClientConfigValue {
     NonnegativeMilliseconds,
     WholeSecondsMilliseconds,
     TcpKeepaliveMilliseconds,
+    /// An HTTP/2 flow-control window in bytes: positive and at most 2^31 - 1, the largest window
+    /// RFC 9113 section 6.9.1 admits.
+    Http2WindowBytes,
     Url(&'static [&'static str]),
     /// A URL with one of these schemes that names a host and a nonzero port and nothing else: no
     /// credentials, path, query or fragment.
@@ -248,6 +279,7 @@ impl ClientConfigValue {
             Self::WholeSecondsMilliseconds => {
                 "positive, schedulable whole seconds written in milliseconds"
             }
+            Self::Http2WindowBytes => "positive integer of at most 2147483647 bytes",
             Self::TcpKeepaliveMilliseconds => {
                 "whole seconds from 1000 through 32767000 milliseconds"
             }
@@ -286,13 +318,17 @@ impl ClientConfigValue {
     }
 
     /// Whether `value`, which parses as `count`, is the count an integer kind admits: written as
-    /// plain decimal digits, without the sign the integer parser also accepts, and not zero for a
-    /// positive integer.
+    /// plain decimal digits, without the sign the integer parser also accepts, not zero for a
+    /// positive integer, and within HTTP/2's flow-control limit for a window size.
     fn admits_count(self, value: &str, count: u64) -> bool {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return false;
         }
-        self != Self::PositiveInteger || count != 0
+        match self {
+            Self::PositiveInteger => count != 0,
+            Self::Http2WindowBytes => count != 0 && count <= u64::from(HTTP2_MAX_WINDOW_BYTES),
+            _ => true,
+        }
     }
 
     /// Zero has a duration meaning for the nonnegative millisecond kind, including decimal zero
@@ -323,7 +359,7 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
-            Self::UnsignedInteger | Self::PositiveInteger => {
+            Self::UnsignedInteger | Self::PositiveInteger | Self::Http2WindowBytes => {
                 let count = value.parse::<u64>().change_context(invalid())?;
                 if !self.admits_count(value, count) {
                     return Err(Report::new(invalid()));
@@ -393,6 +429,7 @@ impl ClientConfigValue {
             | Self::NonnegativeMilliseconds
             | Self::WholeSecondsMilliseconds
             | Self::TcpKeepaliveMilliseconds
+            | Self::Http2WindowBytes
             | Self::HostPort
             | Self::DriverUrl(_)
             | Self::DriverAddress
@@ -473,6 +510,21 @@ impl ClientConfigKey {
         Self::optional("connect_timeout_ms", ClientConfigValue::Milliseconds);
     pub const IDLE_TIMEOUT: Self =
         Self::optional("idle_timeout_ms", ClientConfigValue::Milliseconds);
+    /// The HTTP/2 receive window of each stream an HTTP client opens: how many bytes of one
+    /// response the server may send before the client reads them. Its default is the window hyper
+    /// 1.12 sets, written explicitly so that a driver upgrade cannot move it.
+    pub const HTTP2_STREAM_WINDOW: Self = Self::defaulted(
+        "http2_stream_window_bytes",
+        ClientConfigValue::Http2WindowBytes,
+        "2097152",
+    );
+    /// The HTTP/2 receive window of each connection an HTTP client opens, shared by its streams,
+    /// with hyper 1.12's default as for [`Self::HTTP2_STREAM_WINDOW`].
+    pub const HTTP2_CONNECTION_WINDOW: Self = Self::defaulted(
+        "http2_connection_window_bytes",
+        ClientConfigValue::Http2WindowBytes,
+        "5242880",
+    );
 
     pub const fn required(name: &'static str, value: ClientConfigValue) -> Self {
         Self {
@@ -565,6 +617,19 @@ impl ClientConfigKey {
     ) -> Self {
         Self {
             presence: ClientConfigPresence::OptionalForChoice { selector, choices },
+            ..self
+        }
+    }
+
+    /// Require this key while the choice key `selector` selects one of `choices`, and refuse it
+    /// otherwise.
+    pub const fn exactly_for_choice(
+        self,
+        selector: &'static str,
+        choices: &'static [&'static str],
+    ) -> Self {
+        Self {
+            presence: ClientConfigPresence::ExactlyForChoice { selector, choices },
             ..self
         }
     }
@@ -737,6 +802,15 @@ pub enum ClientConfigSchemaError {
         selector: &'static str,
         choices: &'static [&'static str],
     },
+    #[error(
+        "missing client config key '{key}', which '{selector}' {} requires",
+        .choices.join(" or ")
+    )]
+    MissingForChoice {
+        key: &'static str,
+        selector: &'static str,
+        choices: &'static [&'static str],
+    },
     #[error("client config key '{key}' is read only by {readers}")]
     ReadByOtherSide {
         key: &'static str,
@@ -779,8 +853,8 @@ impl ClientConfigSchema {
             {
                 assert!(Self::owns_choice(keys, address, option, value));
             }
-            if let ClientConfigPresence::OptionalForChoice { selector, choices } =
-                keys[index].presence
+            if let ClientConfigPresence::OptionalForChoice { selector, choices }
+            | ClientConfigPresence::ExactlyForChoice { selector, choices } = keys[index].presence
             {
                 assert!(Self::selects_choices(keys, selector, choices));
             }
@@ -1251,6 +1325,37 @@ impl ClientConfigSchema {
         Ok(())
     }
 
+    /// Requires what the side binding the client reads exactly while a choice selects it, such as
+    /// a listener's connection ceiling over a stream protocol. A statement asks it after every
+    /// other check of the client, so a more specific refusal is reported first.
+    pub fn require_side_keys(
+        self,
+        entries: &[ClientConfigEntry],
+        side: ClientConfigSide,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        for key in self.keys {
+            let ClientConfigPresence::ExactlyForChoice { selector, choices } = key.presence else {
+                continue;
+            };
+            if key.readers == ClientConfigReaders::Every || !key.readers.read_on(side) {
+                continue;
+            }
+            let written = |name: &str| entries.iter().find(|entry| entry.key == name);
+            if written(key.name).is_some() {
+                continue;
+            }
+            let selected = written(selector).map(|entry| entry.value.as_str());
+            if selected.is_some_and(|selected| choices.contains(&selected)) {
+                return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
+                    key: key.name,
+                    selector,
+                    choices,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     fn validate_at(
         self,
         entries: &[ClientConfigEntry],
@@ -1315,10 +1420,29 @@ impl ClientConfigSchema {
         stage: ConfigValueStage,
     ) -> Result<(), Report<ClientConfigSchemaError>> {
         for key in self.keys {
-            let ClientConfigPresence::OptionalForChoice { selector, choices } = key.presence else {
-                continue;
+            let (selector, choices, exact) = match key.presence {
+                ClientConfigPresence::OptionalForChoice { selector, choices } => {
+                    (selector, choices, false)
+                }
+                ClientConfigPresence::ExactlyForChoice { selector, choices } => {
+                    (selector, choices, true)
+                }
+                _ => continue,
             };
             if !values.contains_key(key.name) {
+                // A templated selector is decided when the client is rendered, which validates
+                // again.
+                let required = values.get(selector).is_some_and(|selected| {
+                    choices.contains(selected)
+                        && !(matches!(stage, ConfigValueStage::Declared) && selected.contains("{{"))
+                });
+                if exact && required && key.readers == ClientConfigReaders::Every {
+                    return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
+                        key: key.name,
+                        selector,
+                        choices,
+                    }));
+                }
                 continue;
             }
             let refused = || {

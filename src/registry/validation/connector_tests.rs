@@ -720,6 +720,8 @@ fn otel_mapping_contract_validates_signal_keys_before_runtime() {
     };
     let identifier = ModelName::from(&emitter.name);
     emitter.body = nervix_models::EmitterBody::Values;
+    // An OTEL emitter requires BATCH, so the mapping contract is checked on a batched one.
+    emitter.batch = Some(batch_policy(100, "1MiB"));
 
     let models = ModelIndex::new();
 

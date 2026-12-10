@@ -20,7 +20,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_backup::{
     ArchiveRecord, BRANCH_STATE_GROUP_BYTES, DeduplicatorStateDescriptor, DelayedHistogramRemoval,
-    SectionContent, SectionPath, StateField, WindowAccumulatorRecord, WindowStateDescriptor,
+    SectionContent, SectionPath, StateField, WindowAccumulatorRecord, WindowCopyRecord,
+    WindowStateDescriptor,
 };
 use nervix_execution::{ChargedBytes, Executor};
 use nervix_interconnect::{RemoteOperationFailure, StateSchema};
@@ -36,6 +37,7 @@ use crate::{
     registry::BranchStateSchemas,
     runtime::{
         CapturedBranchState, CapturedBranchStateKind, StagedArtifact, WindowAccumulatorState,
+        WindowCopy,
     },
 };
 
@@ -241,6 +243,7 @@ impl SessionServiceImpl {
             groups: u32::try_from(groups.len())
                 .map_err(|_| failed(domain, "too many window row groups"))?,
             accumulators: records,
+            copy: archive_window_copy(request.quiesced, window.copy()),
         };
         let bytes = descriptor.encode().change_context_lazy(|| {
             failure_context(domain, "backup state section operation failed")
@@ -364,5 +367,18 @@ fn archive_accumulator(accumulator: WindowAccumulatorState) -> WindowAccumulator
                     .collect(),
             }
         }
+    }
+}
+
+/// Whether an archived window holds every row its window confirmed: a quiesced cut forced the
+/// branch to publish once the domain was drained, so its copy is final even though the branch
+/// keeps running; any other capture keeps the copy kind the branch published.
+fn archive_window_copy(quiesced: bool, copy: WindowCopy) -> WindowCopyRecord {
+    if quiesced {
+        return WindowCopyRecord::Final;
+    }
+    match copy {
+        WindowCopy::Final => WindowCopyRecord::Final,
+        WindowCopy::Running { published_at } => WindowCopyRecord::Running { published_at },
     }
 }

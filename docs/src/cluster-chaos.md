@@ -116,13 +116,14 @@ or a local image ID. Obtain one before the run:
 ```bash
 # An image CI published, by digest
 docker pull ghcr.io/nervix-io/nervix@sha256:<digest>
-# The release image of this checkout, tagged nervix:debian
-just docker-build-debian
-# A debug server and CLI of this checkout layered over an available image
+# The release image of this checkout, tagged nervix:al2023
+just docker-build-al2023
+# A debug server and CLI of this checkout, built in the Amazon Linux 2023 builder, layered over an
+# available image
 just build-chaos-local-image nervix:backup-local nervix:chaos-current
 # The Deloxide diagnostic image of this checkout, or an overlay of one on an available image
 just docker-build-diagnostic deloxide-order 23 nervix:diagnostic
-just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:debian-latest deloxide-order
+just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:al2023-latest deloxide-order
 ```
 
 The build recipes are preparation, not part of a run. Before Compose starts, the controller
@@ -130,10 +131,13 @@ resolves the reference to its immutable local image ID. A reference that is not 
 bounded to 180 seconds. A reference that still cannot be resolved fails the run in preflight with a
 setup error.
 
-Both local overlays replace the base image's revision label with the checkout supplying their
-binaries. A tracked modification adds `-dirty` to that revision, so a suite requiring the clean
-commit refuses the image. A failed Git identity lookup stops the build before Docker runs. The
-overlay identity controls exercise both build recipes with inert tools; they run through
+Both local overlays compile their binaries in the Amazon Linux 2023 builder of `Dockerfile.al2023`,
+with its kache, for the host's architecture, and never on the host: a binary the host compiles needs
+the host's C library, newer than the image's glibc 2.34. They replace the base image's revision
+label with the checkout supplying their binaries. A tracked modification adds `-dirty` to that
+revision, so a suite requiring the clean commit refuses the image. A failed Git identity lookup
+stops the build before Docker runs. The overlay identity controls exercise both build recipes with
+inert tools, and refuse a recipe that compiles on the host; they run through
 `just test-chaos-local-image` and the full self-test.
 
 The Compose file has no build directive and no fallback tag. Every node and every disposable
@@ -187,21 +191,23 @@ amd64 workers.
 ### Prepared Binding Image
 
 The `binding-endpoints` scenario uses a separate prepared test image. It packages the
-`nervix_client` wheel and a Debian Python interpreter; it is independent of the released product
-image and the Alpine Python image used by the HTTP/WebSocket client. Prepare it before an experiment:
+`nervix_client` wheel and Amazon Linux 2023's Python 3.13 interpreter; it is independent of the
+released product image and the Alpine Python image used by the HTTP/WebSocket client. Prepare it
+before an experiment:
 
 ```bash
 just build-chaos-client-image nervix:chaos-client
-just chaos run binding-endpoints --image nervix:debian --binding-image nervix:chaos-client
-just chaos suite smoke --image nervix:debian --binding-image nervix:chaos-client
+just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:chaos-client
+just chaos suite smoke --image nervix:al2023 --binding-image nervix:chaos-client
 ```
 
-Local preparation uses the wheel that `build-client-python` builds through kache. The CI
-`docker-build-chaos-client` target builds the wheel from the same checkout and compiler boundary as
-the product image. Both install it offline, with no dependency downloads, into the same Debian
-interpreter. Neither preparation changes the released product targets. The wheel's SHA-256, filename
-and source revision are stored inside the resulting image. A dirty checkout declares `-dirty`,
-as the local product overlay does.
+Both preparations build the wheel in the Amazon Linux 2023 builder of the product image, from the
+same checkout and with its kache: `build-chaos-client-image` a debug wheel for local runs, and the
+CI `docker-build-chaos-client` target a release one. A wheel built on the host would need the host's
+C library, newer than the image's. Both install it offline, with no dependency downloads, into the
+same Amazon Linux 2023 interpreter. Neither preparation changes the released product targets. The
+wheel's SHA-256, filename and source revision are stored inside the resulting image. A dirty
+checkout declares `-dirty`, as the local product overlay does.
 
 A suite resolves this source-derived tool image once, checks its Python-client kind and source
 revision against the product image, and passes its immutable local ID to every selected
@@ -226,6 +232,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/paced.plexus`, `fixtures/generate-paced.jq` | The paced domain's graph and its two interleaved branches |
 | `fixtures/graceful-stop.plexus`, `fixtures/generate-graceful-stop.jq` | The [graceful-stop](#graceful-stop) domain's graph and its burst payloads: one JSON array of records per lane and source, on two interleaved branches |
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
+| `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/wasm/processors/branch-counter.wat` | The stateful scenario's prebuilt WASM guest, in WebAssembly text |
 | `fixtures/restore-state.plexus` | The restore scenarios' padded guest: a Kafka ingestor with domain-owned offsets and a detached, parametrized WASM processor |
 | `fixtures/wasm/padded-state-wat.sh` | Writes the padded guest in WebAssembly text for a save size: each branch saves exactly that many pseudo-random bytes, restores only a save of that size, and emits nothing |
@@ -447,7 +454,7 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures` and `correlator-comparison` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -475,6 +482,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
+| `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
 | `just coverage-chaos-baseline IMAGE [NODES] [TIMEOUT] [RUN_ID]` | The complete baseline controller under kcov against a prebuilt image; use a fresh run ID for each collection |
@@ -976,6 +984,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
 can be observed:
@@ -990,8 +999,8 @@ can be observed:
 ### Baseline
 
 ```bash
-just chaos run baseline --image nervix:debian
-just chaos run baseline --image nervix:debian --nodes 1
+just chaos run baseline --image nervix:al2023
+just chaos run baseline --image nervix:al2023 --nodes 1
 ```
 
 The baseline proves the deployment and the external verifiers before any fault is introduced. On
@@ -1020,8 +1029,8 @@ assertion.
 ### Backup Under Load
 
 ```bash
-just chaos run backup --image nervix:debian
-just chaos run backup --image nervix:debian --nodes 1
+just chaos run backup --image nervix:al2023
+just chaos run backup --image nervix:al2023 --nodes 1
 ```
 
 This scenario installs the baseline graph with the Kafka ingestor's
@@ -1053,8 +1062,8 @@ post-`START` branch-isolation workloads run in the Cucumber and diagnostic suite
 ### Backup Cycles
 
 ```bash
-just chaos run backup-cycles --image nervix:debian
-just chaos run backup-cycles --image nervix:debian --nodes 1
+just chaos run backup-cycles --image nervix:al2023
+just chaos run backup-cycles --image nervix:al2023 --nodes 1
 ```
 
 This scenario alternates eight quiesced backups and restores with continuous acknowledged Kafka
@@ -1094,10 +1103,10 @@ and maximum.
 ### Backup Faults
 
 ```bash
-just chaos run backup-fault --image nervix:debian --fault owner-crash
-just chaos run backup-fault --image nervix:debian --fault leader-crash
-just chaos run backup-fault --image nervix:debian --fault owner-partition
-just chaos run backup-fault --image nervix:debian --fault rolling-restart
+just chaos run backup-fault --image nervix:al2023 --fault owner-crash
+just chaos run backup-fault --image nervix:al2023 --fault leader-crash
+just chaos run backup-fault --image nervix:al2023 --fault owner-partition
+just chaos run backup-fault --image nervix:al2023 --fault rolling-restart
 ```
 
 This scenario injects one fault into a quiesced backup under acknowledged Kafka traffic. It places
@@ -1179,7 +1188,7 @@ archive's throughput to the client. `backup-fault/` keeps the fault's own eviden
 ### Restore Into A Fresh Cluster
 
 ```bash
-just chaos run restore-fresh-cluster --image nervix:debian
+just chaos run restore-fresh-cluster --image nervix:al2023
 ```
 
 After a quiesced backup under acknowledged Kafka traffic, the run stops the original domain and
@@ -1217,10 +1226,10 @@ captures the fresh project's Compose logs beside the original project's.
 ### Restore Faults
 
 ```bash
-just chaos run restore-fault --image nervix:debian --fault leader-crash
-just chaos run restore-fault --image nervix:debian --fault leader-partition
-just chaos run restore-fault --image nervix:debian --fault owner-crash
-just chaos run restore-fault --image nervix:debian --fault reclamation-owner-crash
+just chaos run restore-fault --image nervix:al2023 --fault leader-crash
+just chaos run restore-fault --image nervix:al2023 --fault leader-partition
+just chaos run restore-fault --image nervix:al2023 --fault owner-crash
+just chaos run restore-fault --image nervix:al2023 --fault reclamation-owner-crash
 ```
 
 This scenario injects one fault into a restore while the restore stages runtime state, and judges
@@ -1357,7 +1366,7 @@ staging. None of them changes a product deadline.
 ### Restore Staging Volume
 
 ```bash
-just chaos run restore-volume --image nervix:debian
+just chaos run restore-volume --image nervix:al2023
 ```
 
 This measurement entry runs three restores of one archive at once and samples every node while they
@@ -1392,8 +1401,8 @@ measurements of the worker the run used, not product limits.
 ### Rolling Restart
 
 ```bash
-just chaos run rolling-restart --image nervix:debian
-just chaos run rolling-restart --image nervix:debian --nodes 1
+just chaos run rolling-restart --image nervix:al2023
+just chaos run rolling-restart --image nervix:al2023 --nodes 1
 ```
 
 The load writes one record every 500 ms, an independent observer probes every listener, and Kafka
@@ -1430,11 +1439,11 @@ manifest and the available evidence. `restarts/` keeps, for each target:
 ### Crash Scenarios
 
 ```bash
-just chaos run leader-crash --image nervix:debian
-just chaos run leader-crash --image nervix:debian --nodes 1
-just chaos run follower-crash --image nervix:debian
-just chaos run ingestor-owner-crash --image nervix:debian
-just chaos run emitter-owner-crash --image nervix:debian
+just chaos run leader-crash --image nervix:al2023
+just chaos run leader-crash --image nervix:al2023 --nodes 1
+just chaos run follower-crash --image nervix:al2023
+just chaos run ingestor-owner-crash --image nervix:al2023
+just chaos run emitter-owner-crash --image nervix:al2023
 ```
 
 The controller reads the leader and the ingestor and emitter owners through the packaged CLI,
@@ -1508,8 +1517,8 @@ Prometheus parser before starting a run:
 
 ```bash
 just test-chaos-connector-metrics
-just chaos run ingestor-owner-crash --image nervix:debian --connector-metrics
-just chaos run emitter-owner-crash --image nervix:debian --connector-metrics
+just chaos run ingestor-owner-crash --image nervix:al2023 --connector-metrics
+just chaos run emitter-owner-crash --image nervix:al2023 --connector-metrics
 ```
 
 This selection observes an idle initial owner, releases a bounded prefix of at most eight records,
@@ -1542,7 +1551,7 @@ preparation happens before execution; a run builds and installs nothing.
 ### Pause And Resume
 
 ```bash
-just chaos run pause-resume --image nervix:debian
+just chaos run pause-resume --image nervix:al2023
 ```
 
 The three-node pause deployment uses a 1.5-second heartbeat, from which consensus derives a 9 to 18
@@ -1588,9 +1597,9 @@ Each round records its election, placement, group handoff and delivery times, an
 ### Partition And Recovery
 
 ```bash
-just chaos run partition-recovery --image nervix:debian
-just chaos run partition-recovery --image nervix:debian --case leader
-just chaos run partition-recovery --image nervix:debian --case quorum-loss --partition-seconds 90
+just chaos run partition-recovery --image nervix:al2023
+just chaos run partition-recovery --image nervix:al2023 --case leader
+just chaos run partition-recovery --image nervix:al2023 --case quorum-loss --partition-seconds 90
 ```
 
 `--case all`, the default, runs four cases in one cluster:
@@ -1654,8 +1663,8 @@ summarizes them.
 ### Degraded Links
 
 ```bash
-just chaos run degraded-links --image nervix:debian
-just chaos run degraded-links --image nervix:debian --profile combined
+just chaos run degraded-links --image nervix:al2023
+just chaos run degraded-links --image nervix:al2023 --profile combined
 ```
 
 The run degrades the directed relay-to-emitter link, from `nervix-2` to `nervix-3`. `--profile all`
@@ -1708,7 +1717,7 @@ The run keeps:
 ### Stale Follower
 
 ```bash
-just chaos run stale-follower --image nervix:debian
+just chaos run stale-follower --image nervix:al2023
 ```
 
 This deployment sets two ordinary retention options, a snapshot entry threshold of 64 and 16
@@ -1761,8 +1770,8 @@ summarizes the policy, bounds, positions and timings.
 ### Former Owner Restart
 
 ```bash
-just chaos run former-owner-restart --image nervix:debian
-just chaos run former-owner-restart --image nervix:debian --isolation-seconds 90
+just chaos run former-owner-restart --image nervix:al2023
+just chaos run former-owner-restart --image nervix:al2023 --isolation-seconds 90
 ```
 
 The run proceeds in order:
@@ -1804,8 +1813,8 @@ The run proceeds in order:
 ### Cluster Restart
 
 ```bash
-just chaos run cluster-restart --image nervix:debian
-just chaos run cluster-restart --image nervix:debian --nodes 1
+just chaos run cluster-restart --image nervix:al2023
+just chaos run cluster-restart --image nervix:al2023 --nodes 1
 ```
 
 The run proceeds in order:
@@ -1881,10 +1890,10 @@ beside the label edits. A label edit never adds a metric series, so the probe re
 ### Node Setting Changes
 
 ```bash
-just chaos run capability-roll --image nervix:debian
-just chaos run parameter-return --image nervix:debian
-just chaos run parameter-live --image nervix:debian
-just chaos run prerequisite-refusal --image nervix:debian
+just chaos run capability-roll --image nervix:al2023
+just chaos run parameter-return --image nervix:al2023
+just chaos run parameter-live --image nervix:al2023
+just chaos run prerequisite-refusal --image nervix:al2023
 ```
 
 These four scenarios qualify the [rolling changes](./node-settings.md#rolling-changes) of node
@@ -2094,14 +2103,14 @@ lifetimes verifier self-tests exercise both production readers with complete sin
 partitioned pages, exact profiles, empty state and unreadable observations.
 
 ```bash
-just chaos run stateful --image nervix:debian
-just chaos run stateful --image nervix:debian --nodes 1
-just chaos run stateful --image nervix:debian --fault owner-crash
-just chaos run stateful --image nervix:debian --state-partitions 4 --fault owner-crash
-just chaos run stateful --image nervix:debian --fault owner-pause
-just chaos run stateful --image nervix:debian --fault owner-partition
-just chaos run stateful --image nervix:debian --fault cluster-restart
-just chaos run stateful --image nervix:debian --nodes 1 --fault cluster-restart
+just chaos run stateful --image nervix:al2023
+just chaos run stateful --image nervix:al2023 --nodes 1
+just chaos run stateful --image nervix:al2023 --fault owner-crash
+just chaos run stateful --image nervix:al2023 --state-partitions 4 --fault owner-crash
+just chaos run stateful --image nervix:al2023 --fault owner-pause
+just chaos run stateful --image nervix:al2023 --fault owner-partition
+just chaos run stateful --image nervix:al2023 --fault cluster-restart
+just chaos run stateful --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
 **The graph.** `fixtures/stateful.plexus` runs in the baseline domain beside the baseline path, which
@@ -2269,8 +2278,8 @@ boundaries, milestone, timings and every verdict.
 #### State Inspection During Failover
 
 ```bash
-just chaos run stateful --image nervix:debian --fault owner-crash --inspect-state
-just chaos run stateful --image nervix:debian --state-partitions 4 --fault owner-crash --inspect-state
+just chaos run stateful --image nervix:al2023 --fault owner-crash --inspect-state
+just chaos run stateful --image nervix:al2023 --state-partitions 4 --fault owner-crash --inspect-state
 ```
 
 `--inspect-state` reads every state inspection statement family through the packaged CLI while the
@@ -2347,12 +2356,12 @@ continuation.
 ### Endpoints
 
 ```bash
-just chaos run endpoints --image nervix:debian
-just chaos run endpoints --image nervix:debian --nodes 1
-just chaos run endpoints --image nervix:debian --fault owner-crash
-just chaos run endpoints --image nervix:debian --fault owner-partition
-just chaos run endpoints --image nervix:debian --fault cluster-restart
-just chaos run endpoints --image nervix:debian --nodes 1 --fault cluster-restart
+just chaos run endpoints --image nervix:al2023
+just chaos run endpoints --image nervix:al2023 --nodes 1
+just chaos run endpoints --image nervix:al2023 --fault owner-crash
+just chaos run endpoints --image nervix:al2023 --fault owner-partition
+just chaos run endpoints --image nervix:al2023 --fault cluster-restart
+just chaos run endpoints --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
 **The graphs.** The baseline path keeps its own traffic and exact ledger in its domain. Two more
@@ -2424,10 +2433,10 @@ the placement, phases, fault, outputs and every verdict.
 ### Binding Endpoints
 
 ```bash
-just chaos run binding-endpoints --image nervix:debian --binding-image nervix:chaos-client --nodes 1
-just chaos run binding-endpoints --image nervix:debian --binding-image nervix:chaos-client --fault owner-stop
-just chaos run binding-endpoints --image nervix:debian --binding-image nervix:chaos-client --fault owner-crash
-just chaos run binding-endpoints --image nervix:debian --binding-image nervix:chaos-client --nodes 1 --fault cluster-restart
+just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:chaos-client --nodes 1
+just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:chaos-client --fault owner-stop
+just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:chaos-client --fault owner-crash
+just chaos run binding-endpoints --image nervix:al2023 --binding-image nervix:chaos-client --nodes 1 --fault cluster-restart
 ```
 
 This variant installs `fixtures/binding-endpoints.plexus` in the independent `chaos_binding` domain:
@@ -2482,12 +2491,12 @@ Python counters to the ordinary coverage merge; external product processes suppl
 ### Lifetimes
 
 ```bash
-just chaos run lifetimes --image nervix:debian
-just chaos run lifetimes --image nervix:debian --nodes 1
-just chaos run lifetimes --image nervix:debian --fault owner-crash
-just chaos run lifetimes --image nervix:debian --fault owner-partition
-just chaos run lifetimes --image nervix:debian --fault cluster-restart
-just chaos run lifetimes --image nervix:debian --nodes 1 --fault cluster-restart
+just chaos run lifetimes --image nervix:al2023
+just chaos run lifetimes --image nervix:al2023 --nodes 1
+just chaos run lifetimes --image nervix:al2023 --fault owner-crash
+just chaos run lifetimes --image nervix:al2023 --fault owner-partition
+just chaos run lifetimes --image nervix:al2023 --fault cluster-restart
+just chaos run lifetimes --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
 **The graph.** `fixtures/lifetimes.plexus` runs in the baseline domain beside the baseline path,
@@ -2619,14 +2628,14 @@ the placement, boundaries, fault, outputs and every verdict.
 ### Domain Time
 
 ```bash
-just chaos run domain-time --image nervix:debian
-just chaos run domain-time --image nervix:debian --nodes 1
-just chaos run domain-time --image nervix:debian --fault voter-crash
-just chaos run domain-time --image nervix:debian --fault voter-pause
-just chaos run domain-time --image nervix:debian --fault voter-partition
-just chaos run domain-time --image nervix:debian --fault voter-stop
-just chaos run domain-time --image nervix:debian --fault cluster-restart
-just chaos run domain-time --image nervix:debian --nodes 1 --fault cluster-restart
+just chaos run domain-time --image nervix:al2023
+just chaos run domain-time --image nervix:al2023 --nodes 1
+just chaos run domain-time --image nervix:al2023 --fault voter-crash
+just chaos run domain-time --image nervix:al2023 --fault voter-pause
+just chaos run domain-time --image nervix:al2023 --fault voter-partition
+just chaos run domain-time --image nervix:al2023 --fault voter-stop
+just chaos run domain-time --image nervix:al2023 --fault cluster-restart
+just chaos run domain-time --image nervix:al2023 --nodes 1 --fault cluster-restart
 ```
 
 **The setup.**
@@ -2717,7 +2726,7 @@ round's availability samples sit in their own directory.
 ### Graceful Stop
 
 ```bash
-just chaos run graceful-stop --image nervix:debian
+just chaos run graceful-stop --image nervix:al2023
 just chaos run graceful-stop --image <image of the base revision> \
     --expect-failure duplicate-records,missing-records,silent-cut
 ```
@@ -2820,10 +2829,10 @@ before and after, the observers' transcripts and both verdicts.
 ### Mixed Instability
 
 ```bash
-just chaos run mixed-instability --image nervix:debian --seed 42 --duration 30m
-just chaos run mixed-instability --image nervix:debian --seed 7 --duration 40m --policy temporary-quorum-loss
-just chaos run mixed-instability --image nervix:debian --duration 10m --coverage kill:leader,degrade:follower
-just chaos run mixed-instability --image nervix:debian --plan my-plan.json
+just chaos run mixed-instability --image nervix:al2023 --seed 42 --duration 30m
+just chaos run mixed-instability --image nervix:al2023 --seed 7 --duration 40m --policy temporary-quorum-loss
+just chaos run mixed-instability --image nervix:al2023 --duration 10m --coverage kill:leader,degrade:follower
+just chaos run mixed-instability --image nervix:al2023 --plan my-plan.json
 ```
 
 A mixed-instability run executes a finite action plan on three nodes under continuous Kafka traffic.
@@ -3060,7 +3069,7 @@ Each run's trace records what it actually met.
 ### Alteration Handover
 
 ```bash
-just chaos run alteration-handover --image nervix:debian --nodes 3
+just chaos run alteration-handover --image nervix:al2023 --nodes 3
 just chaos run alteration-handover --image <image of the base revision> --nodes 3 \
     --expect-failure domain-rebuilt,negative-acknowledgements
 ```
@@ -3134,7 +3143,7 @@ verdict without Docker.
 ### Key Failures
 
 ```bash
-just chaos run key-failures --image nervix:debian
+just chaos run key-failures --image nervix:al2023
 just chaos run key-failures --image <image of the base revision> \
     --expect-failure failed-records-delivered,unreported-failures
 ```
@@ -3191,7 +3200,7 @@ fixture generator and its verdict without Docker.
 ### Correlator Comparison
 
 ```bash
-just chaos run correlator-comparison --image nervix:debian --nodes 3
+just chaos run correlator-comparison --image nervix:al2023 --nodes 3
 just chaos run correlator-comparison --image <image of the base revision> --nodes 3 \
     --expect-failure missing-records,unexpected-records,unreported-failures
 ```
@@ -3289,6 +3298,33 @@ evaluation error in the error topic for the failed ratio. It also checks that th
 source read each payload once and that no negative-outcome counter increased.
 `window-result/` holds the accepted inputs, observed results, and counter evidence.
 The verdict in `results/symptoms.json` names the failed checks.
+
+### Window Terminal
+
+`just chaos run window-terminal --nodes 3 --image IMAGE` reproduces the defect [Terminal
+Windows 01](https://app.clickup.com/t/86bd6tdm1) repairs: an `ATTACHED` window that holds each
+reading's acknowledgement until it steps past the reading, so every planned operation and every
+failed result makes an acknowledged source send readings again while the window still holds them.
+The domain `chaos_terminal` installs `fixtures/window-terminal.plexus`. An acknowledged and an
+unacknowledged Kafka source each feed two branches of one window, which takes three readings per
+branch and names the first and the last reading of each result. Five bursts
+(`fixtures/generate-window-terminal.jq`) leave one uncounted reading in every branch's window
+between two bursts, while the run performs, in turn, `RELOCATE` of the window, `DRAIN NODE` of the
+node that runs it followed by `UNCORDON NODE`, a graceful restart of that node, and a quiesced
+backup of the domain followed by `STOP` and a restore of the archive as `chaos_terminal_restored`
+with `--resume`, which reads the last burst. The first window of each acknowledged branch sums to
+zero, and a junction downstream divides by the total with no arm for the failure, so those results
+fail after the window produced them.
+
+The verdict is strict. `window-terminal-expected.jq` derives each branch's results from the
+accepted readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly
+those results, every field included: a reading counted twice or not at all changes a result, and a
+result produced twice is a duplicate. The negative-outcome counters of the segment before the
+restart must not increase; a process restart resets them, so later segments are not compared. The
+verdict (`verify-window-terminal.jq`) names `window-results`, `negative-acknowledgements` and
+`emitter-failures`. `window-terminal/` holds the accepted inputs, the expected and observed results,
+the placements, each operation's answer and the counter evidence. `just test-chaos-window-terminal`
+checks the option rules, the burst generator, the expected results and the verdict without Docker.
 
 ### Burst Loads
 
@@ -3671,11 +3707,12 @@ Every scenario and suite also runs against a Deloxide diagnostic image. That ima
 artifact built from the same revision as a release image and never published as one. Its server
 tracks thread-blocking locks with the detector of [Data-Plane
 Concurrency](./data-plane-concurrency.md#diagnostic-deadlock-detection). Build one, or overlay a
-locally built diagnostic server on an available image, and run it like any other image:
+diagnostic server of this checkout, built in the Amazon Linux 2023 builder, on an available image,
+and run it like any other image:
 
 ```bash
 just docker-build-diagnostic deloxide-order 23 nervix:diagnostic
-just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:debian-latest deloxide-order
+just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:al2023-latest deloxide-order
 just chaos run leader-crash --image nervix:diagnostic-local
 just chaos suite smoke --image nervix:diagnostic-local --binding-image nervix:chaos-client --image-kind deloxide-order
 ```
@@ -3745,7 +3782,7 @@ command, against an already built image.
 just chaos suite list
 just chaos suite smoke --image ghcr.io/nervix-io/nervix@sha256:<digest> --binding-image ghcr.io/nervix-io/nervix@sha256:<binding-digest>
 just chaos suite soak --image ghcr.io/nervix-io/nervix@sha256:<digest> --shard 6
-just chaos suite soak --image nervix:debian --entry partition-leader --entry stale-follower
+just chaos suite soak --image nervix:al2023 --entry partition-leader --entry stale-follower
 just chaos suite smoke --image nervix:diagnostic --binding-image nervix:chaos-client --image-kind deloxide-order --image-revision "$(git rev-parse HEAD)"
 ```
 
@@ -3765,6 +3802,8 @@ The `smoke` suite runs in seven shards:
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
 | 3 | `lifetimes-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash` | 25 |
+| 3 | `window-result` | `window-result --nodes 3` | 8 |
+| 3 | `window-terminal` | `window-terminal --nodes 3` | 20 |
 | 4 | `stateful-partitions-3-owner-crash` | `stateful --nodes 3 --state-partitions 4 --fault owner-crash` | 25 |
 | 5 | `binding-endpoints-1` | `binding-endpoints --nodes 1 --fault none` | 10 |
 | 5 | `binding-endpoints-3-owner-stop` | `binding-endpoints --nodes 3 --fault owner-stop` | 12 |
@@ -3990,9 +4029,9 @@ The `Docker Build` workflow builds the images a suite needs and calls the `Chaos
 `.github/workflows/chaos.yaml`, twice for each suite it runs:
 
 - with the release image its build job published,
-  `ghcr.io/nervix-io/nervix:<build-id>-debian-amd64`, as kind `ordinary`
+  `ghcr.io/nervix-io/nervix:<build-id>-al2023-amd64`, as kind `ordinary`
 - with the diagnostic image its `build-diagnostic` job published from the same checkout,
-  `ghcr.io/nervix-io/nervix:<build-id>-debian-amd64-deloxide-order`, as kind `deloxide-order`
+  `ghcr.io/nervix-io/nervix:<build-id>-al2023-amd64-deloxide-order`, as kind `deloxide-order`
 
 Both calls pass the revision the build checked out. The diagnostic image is pushed under that tag
 only and never enters a published manifest, and its build runs only when a chaos suite needs it.

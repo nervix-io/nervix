@@ -297,7 +297,7 @@ Feature: Pulsar ingestion
       """
     And within "90s" DESCRIBE INGESTOR "confirmed_notifications" on the leader node contains
       """
-      transient error: the Pulsar broker did not confirm an acknowledgement
+      transient error: the PULSAR broker did not confirm an acknowledgement
       """
     And Pulsar subscription "nervix_confirmed_acks_{{test_id}}" of topic "confirmed_acks_in_{{test_id}}" holds 1 unacknowledged message
     # The acknowledgement the paused endpoint held may still reach the broker once it resumes, so
@@ -381,7 +381,7 @@ Feature: Pulsar ingestion
     And emitter "forwarded_notifications" enters fault mode
     Then within "120s" DESCRIBE INGESTOR "rejected_notifications" on the leader node contains
       """
-      transient error: the Pulsar consumer did not confirm sending a redelivery request
+      transient error: the PULSAR consumer did not confirm sending a redelivery request
       """
     And Pulsar subscription "nervix_unsent_redeliveries_{{test_id}}" of topic "unsent_redeliveries_in_{{test_id}}" holds 1 unacknowledged message
     When the stallable endpoint "pulsar" is resumed
