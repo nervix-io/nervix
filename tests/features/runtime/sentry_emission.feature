@@ -465,7 +465,7 @@ Feature: Sentry emission
       {"message":"kept"}
       """
     Then HTTP receiver "sentry" eventually receives at least 2 requests
-    And HTTP receiver "sentry" request 2 arrived at least "80ms" after request 1
+    And HTTP receiver "sentry" request 2 arrived at least "<first_retry_min>" after request 1
     And within "30s" DESCRIBE EMITTER "sentry_errors" on the leader node contains
       """
       <status_line>: Sentry envelope request returned HTTP status <answer>
@@ -473,7 +473,7 @@ Feature: Sentry emission
     And the last command output owner is saved as placeholder "sentry_owner"
     And the last command output contains
       """
-      reconnect backoff: 100ms
+      reconnect backoff: <reconnect_backoff>
       """
     And the last command output contains
       """
@@ -499,19 +499,19 @@ Feature: Sentry emission
       """
 
     Examples:
-      | cluster_size | status | status_line     | answer                    | server_backoff | attempt_outcome |
-      | 1            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
-      | 3            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   |
-      | 1            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
-      | 3            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   |
-      | 1            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
-      | 3            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   |
-      | 1            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
-      | 3            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       |
-      | 1            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
-      | 3            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       |
-      | 1            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
-      | 3            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       |
+      | cluster_size | status | status_line     | answer                    | server_backoff | attempt_outcome | first_retry_min | reconnect_backoff |
+      | 1            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 401    | misconfigured   | 401 Unauthorized          | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 403    | misconfigured   | 403 Forbidden             | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   | 80ms            | 100ms             |
+      | 3            | 404    | misconfigured   | 404 Not Found             | -              | misconfigured   | 80ms            | 100ms             |
+      | 1            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 302    | transient error | 302 Found                 | Retry-After 1h | transient       | 3s              | 3s                |
+      | 1            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 429    | transient error | 429 Too Many Requests     | Retry-After 1h | transient       | 3s              | 3s                |
+      | 1            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       | 3s              | 3s                |
+      | 3            | 500    | transient error | 500 Internal Server Error | Retry-After 1h | transient       | 3s              | 3s                |
 
   # An alteration first drains what the emitter holds, which an emitter whose project refuses it cannot
   # do. Once GIVE UP AFTER failed the refused event, the client is replaced in a transaction, the way
