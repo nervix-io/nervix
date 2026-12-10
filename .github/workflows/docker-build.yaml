@@ -153,7 +153,8 @@ jobs:
 
       # The CUDA image copies the binaries the step above compiled in the same builder stage, so it
       # adds only its CUDA base, ONNX Runtime's GPU build and the upload. It exists only for amd64,
-      # the one platform ONNX Runtime publishes a GPU archive for.
+      # the one platform ONNX Runtime publishes a GPU archive for, so no multi-architecture manifest
+      # follows and its tag names no architecture.
       - name: Build and push CUDA image
         if: matrix.arch == 'amd64' && matrix.image == 'al2023'
         env:
@@ -170,7 +171,7 @@ jobs:
           fi
           just docker-build-cuda \
             "${{ matrix.llvm }}" \
-            "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-cuda-amd64" \
+            "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-cuda" \
             "${{ matrix.platform }}" \
             "${push_image}"
 
