@@ -273,7 +273,7 @@ mod generator;
 mod held_batches;
 mod inferencer;
 mod inferencer_admission;
-pub(crate) use inferencer::probe_onnx_runtime;
+pub(crate) use inferencer::{onnx_runtime_library_path, probe_onnx_runtime};
 mod inferencer_archive;
 #[cfg(any(test, feature = "benchmarks"))]
 #[doc(hidden)]
