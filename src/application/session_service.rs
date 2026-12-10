@@ -1608,7 +1608,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let response =
             Box::pin(self.process_command_with_reference(req, subscriptions, admission, output))
@@ -1626,7 +1626,7 @@ impl SessionServiceImpl {
         req: CommandRequest,
         subscriptions: &mut SessionSubscriptions,
         admission: &RequestAdmission,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> Result<CommandResponse, CancelledBeforeAdmission> {
         let execution_reference = &req.execution_reference;
         let expected_transaction_position = req
@@ -1654,6 +1654,21 @@ impl SessionServiceImpl {
                         | Statement::ShowNodes(_)
                         | Statement::DescribeCluster(_)
                         | Statement::DescribeLicense(_)
+                )
+            )
+        });
+        // A DESCRIBE of a stateful entity waits for every unit's owner with no limit and changes
+        // nothing, so it never admits itself: a cancellation always stops it and frees the lane.
+        let describes_summaries_only = client_statements.iter().all(|parsed| {
+            matches!(
+                parsed.statement,
+                ClientStatement::Server(
+                    Statement::DescribeDeduplicator(_)
+                        | Statement::DescribeWindowProcessor(_)
+                        | Statement::DescribeReorderer(_)
+                        | Statement::DescribeCorrelator(_)
+                        | Statement::DescribeInferencer(_)
+                        | Statement::DescribeRelay(_)
                 )
             )
         });
@@ -1911,7 +1926,9 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                admission.admit()?;
+                if !describes_summaries_only {
+                    admission.admit()?;
+                }
                 let result = Box::pin(self.process_session_command_operations(
                     operations,
                     subscriptions,

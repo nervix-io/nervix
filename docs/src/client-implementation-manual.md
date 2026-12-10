@@ -1587,6 +1587,16 @@ retained-row limit or continuation offset. See [Runtime Nodes](./processors.md#i
 for section meanings and
 [State Inspection Envelope](./client-session-protocol.md#state-inspection-envelope).
 
+A `DESCRIBE` of a stateful entity sends `DescribeRecord` replies before the terminal command
+outcome, in the order its parts became ready. Clients MUST keep the request open through those
+records and MUST NOT treat one as the command's answer. A client that streams them shows each
+record's lines as it arrives and does not print the terminal message again on success, because it
+repeats the whole description, units in unit order; a client that does not stream ignores the
+records and shows the terminal message. A later record for a unit replaces an earlier one. Such a
+`DESCRIBE` has no time limit: an interactive client offers a way to interrupt it, which sends
+`CancelRequest`, and the command is answered as cancelled before admission. Once a streaming caller
+has shown a record, a lost session ends the call instead of running the command again.
+
 A `SHOW WASM PROCESSOR ... STATE` read sends `WasmStateRecord` replies before the terminal
 command outcome. Clients MUST keep the request open through those records and apply them in order.
 Each branch belongs to the preceding unit and has a continuation that can be saved as soon as the

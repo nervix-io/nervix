@@ -417,21 +417,22 @@ waiting on two routes is listed once for each. An order key computed from a sens
 branch field is redacted like the field. Each branch lists its routes in order and, within a route,
 the rows in the order they arrived; rows are released in key order regardless.
 
-Each branch task answers the read between two of its batches with a bounded copy of the rows it
-holds, so an inspection never sees a partial batch and never changes what the reorderer releases or
-in which order. The read counts every held row and its logical Arrow bytes, the bytes the route
-charges against `MAX BATCH SIZE`. A continuation names every read branch's lifetime and the events
-it handled, so a page resumed after any branch took another batch, released rows or ended is
-refused as `stale_continuation`. A branch that is stopping refuses the read as `owner_unavailable`.
-A unit that has not yet installed every branch its node held, while it restores them after its
-task starts or takes the unit over, refuses the read as `not_ready` instead of reporting the
-branches it has not restored as empty. The owner's bulk charge covers the selected column buffers,
-the views and indices used to gather them, and the runs that identify their branches. A page read
-through another node also sets each row's body aside. A page ends before a row the bulk memory
-left cannot hold, with complete counts and a continuation, as a [window
-page](#inspect-retained-window-state) does. A page always returns its first row: when
-the owner's bulk memory cannot hold even that row now, the read waits for room for it rather than
-being refused.
+Each branch task answers the read at once with what it held at the end of its last batch, also while
+a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
+rows, so an inspection never sees a partial batch, never waits for one, and never changes what the
+reorderer releases or in which order. The read counts every held row and its logical Arrow bytes,
+the bytes the route charges against `MAX BATCH SIZE`. A continuation names every read branch's
+lifetime and the events it handled, so a page resumed after any branch took another batch, released
+rows or ended is refused as `stale_continuation`. A branch whose stop waits for its batch in hand
+still answers the read; one that ended, or that runs the input still queued after its stop, refuses
+it as `owner_unavailable`. A unit that has not yet installed every branch its node held, while it
+restores them after its task starts or takes the unit over, refuses the read as `not_ready` instead
+of reporting the branches it has not restored as empty. The owner's bulk charge covers the selected
+column buffers, the views and indices used to gather them, and the runs that identify their
+branches. A page read through another node also sets each row's body aside. A page ends before a row
+the bulk memory left cannot hold, with complete counts and a continuation, as a [window
+page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
+bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:

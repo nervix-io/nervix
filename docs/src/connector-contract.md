@@ -131,11 +131,20 @@ index only for a connector whose clients render it. The MQTT ingestor's connecto
 sessions of all its instances, so its node renders every instance once and shares that rendering
 between the units it runs.
 
-HTTP request and WebSockets connection ingestors live in their connector crates. Their endpoint
-entities are concrete host-owned ingestors over a shared private intake binding mechanism. The
-binding ends its exact intake lifetime before withdrawal, including when an ingestor drops. Native
-client producer and consumer entities also remain host-owned. Shared implementation mechanisms
-preserve these distinct entity types and declarations.
+The HTTP connector crate implements the paced `HTTP REQUEST` ingestor and the outbound
+`HTTP REQUEST` emitter. It interprets their typed client and entity plans, shares declared-header
+and client-transport rules between them, and owns their physical HTTP exchanges. The host schedules
+polls and admits their results, prepares emitter bodies, and owns graph routing, acknowledgements,
+retry scheduling and drain. The `HTTP ENDPOINT` ingestor is instead a concrete, server-owned
+listener: accepting an inbound request is a host intake boundary, not a third entity in the HTTP
+connector crate. The [HTTP emitter architecture](./http-emitter-architecture.md) traces these
+layers for an outbound request.
+
+The WebSockets connection ingestor lives in its connector crate. Its endpoint entity and the HTTP
+endpoint entity are concrete host-owned ingestors over a shared private intake binding mechanism.
+The binding ends its exact intake lifetime before withdrawal, including when an ingestor drops.
+Native client producer and consumer entities also remain host-owned. Shared implementation
+mechanisms preserve these distinct entity types and declarations.
 
 ### Public names and adding an entity
 

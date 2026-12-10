@@ -107,7 +107,7 @@ impl SessionServiceImpl {
             request,
             subscriptions,
             &admission,
-            &mut super::command_result::discard_wasm_state_record,
+            &mut super::command_result::discard_command_record,
         )
         .await
         .verified("no test cancels the admission it created above")

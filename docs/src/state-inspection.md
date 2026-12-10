@@ -147,16 +147,18 @@ The whole read, every unit and page included, runs under the serving node's
 | Deduplicator | One immutable published generation per selected branch, with expired keys excluded at one domain-clock reading | Remembered keys | The key values and their `seen_at` timestamps | Each branch's publication and visible expiry prefix |
 | Window processor | One immutable published generation per selected branch | Retained inputs only | The `MAX STATE SIZE` charge of the retained state | Each branch's publication and lifetime |
 | Inferencer | The tensor generation each selected branch published | Tensor rows only | The declared tensors' bytes of each selected branch | The publication cut, the owner incarnations, the committed revision and the selector |
-| Reorderer | A bounded copy the branch task makes between two of its batches | Held rows, once per route that holds them | The logical Arrow bytes each route charges against `MAX BATCH SIZE` | Every read branch's lifetime and the events it handled |
-| Correlator | A bounded copy the branch task makes between two of its batches | Pending records of both sides | The batches the pending records keep alive, each counted once | As for a reorderer |
+| Reorderer | A bounded copy of what the branch task held at the end of its last event | Held rows, once per route that holds them | The logical Arrow bytes each route charges against `MAX BATCH SIZE` | Every read branch's lifetime and the events it handled |
+| Correlator | A bounded copy of what the branch task held at the end of its last event | Pending records of both sides | The batches the pending records keep alive, each counted once | As for a reorderer |
 | WASM processor | The unit's committed guest-state lifetimes, latest reset, recoveries and checkpoint samples, and a scratch render of each returned checkpoint | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
 | License | The published licensing policy revision and its committed usage | Rows of its three sections | The sections' bytes | No continuation: one complete page |
 
 Published generations are immutable, so a read of a deduplicator, window, inferencer or
 materialized relay never waits for the branch task. The rows a reorderer or correlator holds are
-owned by their branch task alone, so the read asks the task through its existing request channel,
-and the task answers between two batches with an immutable copy. The WASM read never touches the
-instance that processes input.
+owned by their branch task alone, so the read asks the task through its existing request channel.
+Each route and each side keeps an immutable journal of what it holds, and the task answers at
+once, even while a batch of it waits for a worker or for memory, with a snapshot of that journal
+taken at the end of its last event; the reader copies the selected rows from it on its own task.
+The WASM read never touches the instance that processes input.
 
 ### Partition transitions
 
@@ -253,7 +255,7 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `stale_continuation` | The continuation is malformed or any of its fences changed, or a change committed between planning the read and the owner's answer | Start a new read |
 | `owner_unavailable` | A unit has no running owner, as a stopped domain's reorderer or correlator has none, its owner or branch is stopping, or the owner's page could not be opened before the read's deadline or before liveness ended the owner | Read again once the unit runs |
 | `not_ready` | The owner cannot answer yet: a unit still restores its branches, a partition census raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work | Read again |
-| `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it | Read again, or with a smaller `LIMIT` |
+| `deadline` | The whole read passed `inspection-read-timeout`, or a receiver found no memory for a page before it; a summary in `DESCRIBE`, which has no time limit, never reports it | Read again, or with a smaller `LIMIT` |
 | `reply_too_large` | A page, or a single row, could never fit the owner's or receiver's memory class or the snapshot section bound, the message projecting the page exceeds the session's string bound, or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 
 ## Bounds And Memory
@@ -310,9 +312,11 @@ one written without a bound.
 ## Deadlines And Liveness
 
 The read's deadline is the deadline of its caller, the coordinator that holds the statement and
-waits for the answer: each page operation carries the read's timeout as the caller's deadline of its
-exchange, the whole read ends at its own deadline whichever page it waits for, and no exchange has a
-timer of its own. Whether an owner or its connection is gone is decided once, by the interconnect's
+waits for the answer: each page operation carries the read's deadline as the caller's deadline of
+its exchange and the time that remains of it in the request, the owner ends its page when that time
+has passed, the whole read ends at its own deadline whichever page it waits for, and no exchange has
+a timer of its own. An owner never bounds a page by its own `inspection-read-timeout`. A summary's
+count read carries no remaining time and waits as long as its owner lives. Whether an owner or its connection is gone is decided once, by the interconnect's
 liveness and by membership, beneath every exchange; a page whose owner liveness ends is refused as
 `owner_unavailable`. A busy or slow owner costs latency within the read's deadline, never a failure
 of its own. [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) owns the rule.
@@ -379,16 +383,38 @@ default generation, the latest reset and the counts of checkpoint stages and rec
 summaries read no row, tensor, key or guest value. The materialized relay summary uses the owner's
 stored state when the domain is stopped.
 
+A summary has no time limit, neither per unit nor for the whole command, and never reports
+`deadline`. The serving node asks every unit's owner at the same time and waits for each one for as
+long as it lives: a slow or busy owner costs time, never its counts, and a unit whose owner is gone
+reports `owner_unavailable` at once when the owner is already known to be gone, or once the
+interconnect's liveness or membership ends it. The reply streams typed `DescribeRecord` parts before
+its terminal outcome: first the description that needs no owner, then each unit's summary as soon as
+its owner answers, in the order the answers arrive, and the metrics the owners report. A
+materialized relay whose read had to start over reports a unit again, and its last report stands.
+The terminal outcome carries the complete description, units in unit order, so a reader that takes
+only the final reply sees all of it. A summary changes nothing, so it never admits itself: an
+operator's interrupt, a `CancelRequest`, stops it at once and frees its session, and the command is
+reported as cancelled with no effect. [Client Session
+Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
+
 ## Concurrency
 
-No recurring path gains a lock, a shared map, a wakeup or a publication step for inspection. An
-owner capture is a cold job on the bounded Bulk executor with cancellation checks between its steps:
-it clones immutable published generations, or, for a reorderer or correlator, receives the copy its
-branch task makes at a batch boundary through the task's existing cold-path request channel. A
-branch task answers a read between two batches, so a read never sees a partial batch, and a task
-that is stopping refuses it instead. A read never refreshes a key's expiry, steps or emits a window,
-changes what a reorderer releases or in which order, holds up a checkpoint, an acknowledgement or a
-publication, or touches a live guest. [Data-Plane
+No recurring path gains a lock, a shared map or a wakeup for inspection. A reorderer's route and a
+correlator's side keep an immutable journal of the rows they hold, so their branch task answers a
+read without waiting for the event it runs: each batch a route takes, and each record a side takes
+or releases, records one change, and the task takes the journal's copy as each of its events begins,
+which commits the changes of the event before as one group: two pointer copies and at most one small
+allocation for each route or side that holds rows, and, while a reorderer holds rows, one that lists
+its routes. That is the only recurring cost inspection adds; `just bench-processor-branches`
+measures it per batch. An owner capture is a cold job on the bounded Bulk executor with cancellation
+checks between its steps: it clones immutable published generations, or, for a reorderer or
+correlator, receives the snapshot its branch task answers with through the task's existing cold-path
+request channel and copies the selected rows from it. A branch task answers a read at once with what
+it held at the end of its last event, also while an event waits for a worker or for memory, so a
+read never sees a partial batch and never waits for one, and a task that has ended refuses it
+instead. A read never refreshes a key's expiry, steps or emits a window, changes what a reorderer
+releases or in which order, holds up a checkpoint, an acknowledgement or a publication, or touches a
+live guest. [Data-Plane
 Concurrency](./data-plane-concurrency.md#processor-state-inspection-requests) owns these protocols
 and their evidence.
 
@@ -400,8 +426,8 @@ A read guarantees:
 - one captured cut per unit, named by its origin's fingerprint, from which every returned row of
   that unit comes;
 - a continuation that resumes only under the fences of the cut it was issued for;
-- no partial batch of a reorderer or correlator, and no duplicated or missing branch during a
-  partition transition;
+- no partial batch of a reorderer or correlator, and no wait for the batch a branch is running,
+  and no duplicated or missing branch during a partition transition;
 - sensitive values redacted on every path, and guest-state values never carried;
 - a reply within the serving node's and the session's bounds, or a typed refusal;
 - no change to the state, its publication cadence or the work that reads and writes it.
@@ -443,11 +469,11 @@ arrives. The web console displays those lines as they arrive too. See
 | Method | What it establishes |
 | --- | --- |
 | Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature` and `native_binding_inspection.feature` |
-| Shuttle | The branch task's answer to a read, whole batches in arrival order or a refusal after the end, over the production owner (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`) |
+| Shuttle | The branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`) |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`) |
 | Bolero | Lossless round trips of the envelope, the published processor sections, both cursor kinds, the three page messages, the guest's state description on both sides, the host views and the Python enums (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `interconnect-state-inspection`, `interconnect-processor-state-inspection`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |
-| Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound |
+| Benchmark | `just bench-state-inspection`: the cost a concurrent reader adds to a materialized relay owner and a window branch, at the default row bound and near the session transfer bound; `just bench-processor-branches`: what a junction's, a reorderer's and a correlator's branch task spends on each batch, the ready copy included |
 | Client conformance | The Python, Ruby and JVM suites' cluster-tier inspection tests and the C suite's contract read the typed envelope through each binding |
 
 ## Adding A Readable State

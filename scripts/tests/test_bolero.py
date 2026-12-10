@@ -517,6 +517,7 @@ class InventoryTests(unittest.TestCase):
             "clickhouse-table-emitter-plan",
             "zeromq-emitter-plan",
             "zeromq-announced-lengths",
+            "zeromq-peer-frames",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
@@ -689,8 +690,8 @@ class InventoryTests(unittest.TestCase):
             "backup-runtime-state-records": 35,
             "backup-streamed-state-records": 33,
             "consensus-raft-records-malformed": 109,
-            "interconnect-processor-state-inspection": 28,
-            "interconnect-state-inspection": 29,
+            "interconnect-processor-state-inspection": 29,
+            "interconnect-state-inspection": 30,
             "partition-transition-wire": 3,
             "relay-wire-messages": 43,
             "relay-wire-messages-malformed": 43,
@@ -777,7 +778,7 @@ class InventoryTests(unittest.TestCase):
     def test_inference_inspection_transport_domain_has_tensor_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 28)
+        self.assertEqual(target.domain_version, 29)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 

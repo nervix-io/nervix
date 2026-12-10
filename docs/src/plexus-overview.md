@@ -1104,12 +1104,17 @@ entity first disconnects it from the relays it reads, so no further message reac
 relays' other consumers keep their pace, then destroys it at once with everything it holds: records
 an emitter buffered, retried or staged, rows a reorderer or a window holds, records a correlator
 holds for a partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay
-or a processor took in and had not passed on. The entity's share of each such message is released
-as done, as it is for a message that arrives after the drop: a source whose message the relay's
-other consumers delivered hears it acknowledged, and no error record is written. Its stored state
-is removed on every node, a node that applies the drop later included, so an entity created later
-under the same name starts empty. Parametrizers, signaling protocols and the other kinds that run
-nowhere by themselves remove no runtime.
+or a processor took in and had not passed on. The entity's share of each such message is released as
+done, as it is for a message that arrives after the drop: a source whose message the relay's other
+consumers delivered hears it acknowledged, and no error record is written. A processor's branch that
+is running a batch, a tick or a flush when the drop arrives throws that work away where it waits,
+without finishing it: whatever the work already passed on stays passed on, and the processor's share
+of each message the work was handling, the batch's own and any row the work had taken out of what
+the branch holds, is refused rather than released, so a source that redelivers sends that message
+again and the relay's other consumers may receive it twice. The entity's stored state is removed on
+every node, a node that applies the drop later included, so an entity created later under the same
+name starts empty. Parametrizers, signaling protocols and the other kinds that run nowhere by
+themselves remove no runtime.
 
 A model run that only drops entities pauses, drains and rebuilds nothing, and every other entity
 keeps running (see [Transaction Quiescence And Impact
@@ -1119,9 +1124,10 @@ then destroyed as above.
 
 The answer reports, for every dropped entity that runs on nodes, what the nodes discarded, summed
 by kind, and that its state was removed, such as `emitter 'published' discarded undelivered
-records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. A node
-that did not report in time, has left, or restarted after the drop is named as not reporting. The
-command's outcome carries the same facts as a typed [drop
+records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. The
+messages of work a processor's branch threw away are refused, not discarded, so the answer does not
+count them. A node that did not report in time, has left, or restarted after the drop is named as
+not reporting. The command's outcome carries the same facts as a typed [drop
 report](client-session-protocol.md#drop-and-stop-reports), so a program reads what was discarded
 without reading the answer's text. A model run that drops an entity and creates it again leaves it
 as it was or changes it and does not drop it, so its answer reports nothing for that entity.

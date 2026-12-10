@@ -352,3 +352,60 @@ Feature: ZeroMQ emission
       | cluster_size |
       | 1            |
       | 3            |
+
+  # A peer that answers the emitter's handshake with a command the emitter cannot parse, an empty
+  # command where its READY belongs, is refused without a panic: the emitter closes the connection,
+  # shows the refusal as its transient error, and delivers once a well-behaved peer listens.
+  Scenario Outline: A ZeroMQ emitter refuses a peer that answers its handshake with a malformed command and delivers once a well-behaved peer listens
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And a scripted ZeroMQ peer on the emission endpoint answers each connection with an empty command
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge zeromq-malformed-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG {
+        'addr' = '{{zeromq_emit_addr}}',
+        'bind' = 'false',
+        'max_message_size' = '1024'
+      };
+      CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
+        TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
+        ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "zeromq-malformed-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":43}
+      """
+    Then the emitter closes a connection the scripted ZeroMQ peer on the emission endpoint answered within "30s"
+    And within "30s" DESCRIBE EMITTER "zeromq_out" on the leader node contains
+      """
+      transient error: failed to connect the ZEROMQ PUSH socket to '{{zeromq_emit_addr}}': Codec Error: Missing command length
+      """
+    When the scripted ZeroMQ peer on the emission endpoint stops listening
+    And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
+    Then the observed broker receives a payload
+      """
+      {"user_id":43}
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |

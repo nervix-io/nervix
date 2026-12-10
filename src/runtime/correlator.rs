@@ -15,6 +15,8 @@ use error_stack::{Report, ResultExt as _};
 
 use super::*;
 
+mod waiting;
+
 /// Every way building a correlator's matched batch fails once its pairs are chosen.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum CorrelatorError {
@@ -358,6 +360,16 @@ pub(super) enum CorrelatorSide {
     Right,
 }
 
+impl CorrelatorSide {
+    /// The side whose records a record arriving on this one is compared with.
+    pub(super) fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
 // Counted per thread so a test observes only the programs it ran itself, while the rest of the
 // suite correlates in parallel.
 #[cfg(test)]
@@ -529,6 +541,32 @@ impl CorrelatorMatchedBatch {
     }
 }
 
+/// The records one correlator branch holds waiting for their partners, each side in the order its
+/// records arrived, and what an inspection reads of them.
+///
+/// Every record that starts or stops waiting does so through this state, which keeps each side's
+/// journal in step with it, so an inspection copies what the branch held at the end of any event in
+/// constant time. A comparison takes the side it compares against out of the state while it runs
+/// and gives back what still waits: those records never stop waiting, so the journal does not see
+/// them leave.
+#[derive(Debug, Default)]
+pub(super) struct CorrelatorBranchState {
+    pending_left: Vec<CorrelatorPendingMessage>,
+    pending_right: Vec<CorrelatorPendingMessage>,
+    held_left: HeldRowsJournal<HeldCorrelatorRecord>,
+    held_right: HeldRowsJournal<HeldCorrelatorRecord>,
+}
+
+/// One record of a correlator branch, from its arrival until it pairs, times out or is released.
+#[derive(Debug)]
+pub(super) struct CorrelatorPendingMessage {
+    pub(super) received_at: Timestamp,
+    pub(super) message: RelayMessage,
+    pub(super) materialized_state: Arc<HashMap<String, RuntimeValue>>,
+    /// Where its side's journal lists the record while it waits, and `None` before it waits.
+    held: Option<HeldEntry>,
+}
+
 pub(super) fn take_correlator_opposite_pending(
     state: &mut CorrelatorBranchState,
     incoming_side: CorrelatorSide,
@@ -560,20 +598,10 @@ pub(super) fn store_correlator_unmatched_incoming(
     state: &mut CorrelatorBranchState,
     incoming_side: CorrelatorSide,
     incoming: CorrelatorPendingMessage,
-    mut opposite_pending: Vec<CorrelatorPendingMessage>,
+    opposite_pending: Vec<CorrelatorPendingMessage>,
 ) {
-    match incoming_side {
-        CorrelatorSide::Left => {
-            opposite_pending.extend(std::mem::take(&mut state.pending_right));
-            state.pending_right = opposite_pending;
-            state.pending_left.push(incoming);
-        }
-        CorrelatorSide::Right => {
-            opposite_pending.extend(std::mem::take(&mut state.pending_left));
-            state.pending_left = opposite_pending;
-            state.pending_right.push(incoming);
-        }
-    }
+    restore_correlator_opposite_pending(state, incoming_side, opposite_pending);
+    state.wait_on(incoming_side, incoming);
 }
 
 impl CorrelatorBranchState {
@@ -612,8 +640,10 @@ impl CorrelatorBranchState {
             }
         };
 
+        // Every candidate but the few that match stays waiting, so the list they go back in is
+        // taken once at its full size.
         let mut matching = Vec::new();
-        let mut remaining = Vec::new();
+        let mut remaining = Vec::with_capacity(candidates.len());
         for (pending, matched) in candidates.into_iter().zip(matched.iter()) {
             if matched {
                 matching.push(pending);
@@ -632,7 +662,10 @@ impl CorrelatorBranchState {
             CorrelatorMatchPolicy::Latest => matching.len() - 1,
         };
         let selected = matching.remove(selected_index);
+        let opposite = incoming_side.opposite();
+        self.stop_waiting(opposite, &selected);
         for duplicate in matching {
+            self.stop_waiting(opposite, &duplicate);
             duplicate.message.acks.ack_success();
         }
         restore_correlator_opposite_pending(self, incoming_side, remaining);
@@ -1590,12 +1623,11 @@ mod tests {
                 acks: AckSet::empty(),
             },
             materialized_state: Arc::new(HashMap::default()),
+            held: None,
         };
-        let mut state = CorrelatorBranchState {
-            pending_left: vec![pending(7, 1), pending(8, 2), pending(7, 3)],
-            pending_right: Vec::new(),
-        };
-        state.pending_left.extend((0..1022).map(|_| pending(9, 99)));
+        let mut waiting = vec![pending(7, 1), pending(8, 2), pending(7, 3)];
+        waiting.extend((0..1022).map(|_| pending(9, 99)));
+        let mut state = CorrelatorBranchState::waiting_on(waiting, Vec::new());
         let incoming = CorrelatorPendingMessage {
             received_at: now,
             message: RelayMessage {
@@ -1604,6 +1636,7 @@ mod tests {
                 acks: AckSet::empty(),
             },
             materialized_state: Arc::new(HashMap::default()),
+            held: None,
         };
         CORRELATOR_WHERE_VM_EXECUTIONS.with(|executions| executions.set(0));
 
@@ -1660,6 +1693,7 @@ mod tests {
                 acks: AckSet::empty(),
             },
             materialized_state: Arc::new(HashMap::default()),
+            held: None,
         };
         let mut right_candidates = vec![right_candidate(7), right_candidate(8), right_candidate(7)];
         right_candidates.extend((0..1022).map(|_| right_candidate(9)));
@@ -1739,6 +1773,7 @@ mod tests {
                 acks,
             },
             materialized_state: Arc::new(HashMap::default()),
+            held: None,
         };
         (pending, completion)
     }
@@ -1828,14 +1863,11 @@ mod tests {
         Vec<AckCompletion>,
     ) {
         let now = Timestamp::now();
-        let mut state = CorrelatorBranchState {
-            pending_left: Vec::new(),
-            pending_right: Vec::new(),
-        };
+        let mut state = CorrelatorBranchState::default();
         let mut completions = Vec::new();
         for order in orders {
             let (pending, completion) = observed_pending(now, order);
-            state.pending_left.push(pending);
+            state.wait_on(CorrelatorSide::Left, pending);
             completions.push(completion);
         }
         let (incoming, incoming_completion) = observed_pending(now, payment);
@@ -2369,10 +2401,7 @@ mod tests {
             .with_max_len(256)
             .for_each(|bytes: &[u8]| {
                 let now = Timestamp::now();
-                let mut state = CorrelatorBranchState {
-                    pending_left: Vec::new(),
-                    pending_right: Vec::new(),
-                };
+                let mut state = CorrelatorBranchState::default();
                 let mut reference = WaitingReference::default();
                 let mut completions = BTreeMap::new();
                 // Two bytes script one arrival; a last odd byte scripts nothing.
@@ -2507,10 +2536,7 @@ mod tests {
             observed_pending(now, vec![("id", RuntimeValue::U32(1))]);
         let (incoming, mut incoming_completion) =
             observed_pending(now, vec![("id", RuntimeValue::U32(2))]);
-        let mut state = CorrelatorBranchState {
-            pending_left: vec![first, second],
-            pending_right: Vec::new(),
-        };
+        let mut state = CorrelatorBranchState::waiting_on(vec![first, second], Vec::new());
         let candidates = take_correlator_opposite_pending(&mut state, CorrelatorSide::Right);
 
         // One answer for two waiting records, which only Nervix breaking its contract gives.
@@ -2638,6 +2664,7 @@ mod tests {
                         acks: AckSet::empty(),
                     },
                     materialized_state: Arc::new(HashMap::default()),
+                    held: None,
                 },
                 CorrelatorPendingMessage {
                     received_at: now,
@@ -2652,6 +2679,7 @@ mod tests {
                         acks: AckSet::empty(),
                     },
                     materialized_state: state,
+                    held: None,
                 },
             )
         };
@@ -2829,6 +2857,7 @@ mod tests {
                 acks: AckSet::empty(),
             },
             materialized_state: Arc::new(HashMap::default()),
+            held: None,
         };
         let fingerprint = |tenant: &str| {
             string_branch_key("tenant", tenant)

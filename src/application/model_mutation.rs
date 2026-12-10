@@ -2194,7 +2194,7 @@ impl SessionServiceImpl {
         query: &str,
         request_domain: Option<&DomainName>,
         session: InspectingSession<'_>,
-        output: &mut super::command_result::WasmStateOutput<'_>,
+        output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let statement = match client_statement {
             ClientStatement::UseDomain(domain) => {
@@ -2366,7 +2366,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_stream(domain, describe).await
+                self.describe_stream(domain, describe, output).await
             }
             Statement::DescribeDomain(describe) => {
                 let domain = domain
@@ -2408,7 +2408,7 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_deduplicator(domain, describe).await
+                self.describe_deduplicator(domain, describe, output).await
             }
             Statement::DescribeParametrizer(describe) => {
                 let domain = domain
@@ -2426,13 +2426,13 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_correlator(domain, describe).await
+                self.describe_correlator(domain, describe, output).await
             }
             Statement::DescribeReorderer(describe) => {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_reorderer(domain, describe).await
+                self.describe_reorderer(domain, describe, output).await
             }
             Statement::DescribeEmitter(describe) => {
                 let domain = domain
@@ -2444,13 +2444,14 @@ impl SessionServiceImpl {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_window_processor(domain, describe).await
+                self.describe_window_processor(domain, describe, output)
+                    .await
             }
             Statement::DescribeInferencer(describe) => {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                self.describe_inferencer(domain, describe).await
+                self.describe_inferencer(domain, describe, output).await
             }
             Statement::DescribeWasmProcessor(describe) => {
                 let domain = domain
