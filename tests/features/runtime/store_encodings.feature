@@ -71,8 +71,7 @@ Feature: Row emitters store each value exactly or refuse its row
       | 1            |
       | 3            |
 
-  # MySQL holds no NaN or infinite double, and ClickHouse's JSONEachRow line writes none, so such a
-  # value refuses its row instead of reaching the store as something else.
+  # MySQL holds no NaN or infinite double, so those values refuse their rows.
   Scenario Outline: A <store> emitter refuses a row holding a non-finite float, naming its field
     Given <store> is running
     And a <cluster_size> node nervix cluster is started
@@ -139,11 +138,9 @@ Feature: Row emitters store each value exactly or refuse its row
       """
 
     Examples:
-      | cluster_size | store      | entity           | label      | columns                                 | client                                                                                                                                            | mode                                                                |
-      | 1            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s                          |
-      | 3            | MySQL      | MYSQL TABLE      | MYSQL      | tenant text, id text, ratio double      | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' }                                                       | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s                          |
-      | 1            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse | CLICKHOUSE TABLE | CLICKHOUSE | tenant String, id String, ratio Float64 | CREATE CLICKHOUSE CLIENT store_client CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND |
+      | cluster_size | store | entity      | label | columns                            | client                                                                                      | mode                                       |
+      | 1            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
+      | 3            | MySQL | MYSQL TABLE | MYSQL | tenant text, id text, ratio double | CREATE MYSQL CLIENT store_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' } | MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s |
 
   # A BSON Date holds whole milliseconds, so an instant with finer digits refuses its row instead of
   # being rounded down; an instant on a whole millisecond is stored exactly.

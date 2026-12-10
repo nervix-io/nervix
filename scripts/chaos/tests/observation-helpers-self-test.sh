@@ -13,6 +13,7 @@ export CHAOS_PASSWORD=fixture-password
 
 awk '/^helper_request\(\)/,/^cli_command\(\)/ {if (!/^cli_command\(\)/) print}' \
     "${chaos_dir}/run-baseline.sh" >"${tmp_dir}/requests.sh"
+awk '/^(domain_)?cli_command\(\) \{/,/^}$/' "${chaos_dir}/run-baseline.sh" >>"${tmp_dir}/requests.sh"
 awk '/^node_listener_probe=/,/^cluster_status_ready\(\)/ {if (!/^cluster_status_ready\(\)/) print}' \
     "${chaos_dir}/run-baseline.sh" >>"${tmp_dir}/requests.sh"
 awk '/^capture_metrics\(\)/,/^assert_metric_total\(\)/ {if (!/^assert_metric_total\(\)/) print}' \
@@ -24,6 +25,7 @@ fail() { printf 'observation helper self-test failed: %s\n' "$*" >&2; exit 1; }
 
 request_status=0
 request_output=observed
+request_errors=''
 available_seconds=90
 remaining_seconds() { printf '%s\n' "${available_seconds}"; }
 compose() {
@@ -34,6 +36,7 @@ compose() {
     if read -r -t 1 _; then return 66; fi
     printf '%s\n' "$*" >>"${tmp_dir}/commands.txt"
     printf '%s\n' "${request_output}"
+    if [[ -n "${request_errors}" ]]; then printf '%s\n' "${request_errors}" >&2; fi
     return "${request_status}"
 }
 trim_file() { [[ "$2" == 1048576 && -s "$1" ]]; }
@@ -53,6 +56,33 @@ status=0
 run_cli '' 'SHOW CLUSTER STATUS;' >/dev/null || status=$?
 [[ "${status}" == 1 ]] || fail 'an acknowledged client error passed'
 request_output=observed
+# Without a stderr file a request prints both streams. With one, it prints the CLI's stdout alone
+# and keeps its stderr in that file, and an error on either stream still fails the request.
+request_errors='warning: helper noise'
+run_cli chaos_baseline 'SHOW PLACEMENTS;' >"${tmp_dir}/cli.txt" || fail 'a request with stderr output failed'
+[[ "$(cat "${tmp_dir}/cli.txt")" == $'observed\nwarning: helper noise' ]] || fail 'a request lost the CLI stderr'
+run_cli chaos_baseline 'SHOW PLACEMENTS;' "${tmp_dir}/cli.stderr" >"${tmp_dir}/cli.txt" \
+    || fail 'a request with a stderr file failed'
+[[ "$(cat "${tmp_dir}/cli.txt")" == observed && "$(cat "${tmp_dir}/cli.stderr")" == 'warning: helper noise' ]] \
+    || fail 'a request with a stderr file did not keep the CLI stdout and stderr apart'
+grep -Fq -- '--domain chaos_baseline --password fixture-password --command SHOW PLACEMENTS;' "${tmp_dir}/commands.txt" \
+    || fail 'a request with a stderr file changed its domain or command'
+cli_command 'SHOW CLUSTER STATUS;' "${tmp_dir}/cluster.stderr" >"${tmp_dir}/cluster.txt" \
+    || fail 'a cluster request with a stderr file failed'
+domain_cli_command 'SHOW PLACEMENTS;' "${tmp_dir}/domain.stderr" >"${tmp_dir}/domain.txt" \
+    || fail 'a domain request with a stderr file failed'
+[[ "$(cat "${tmp_dir}/cluster.txt" "${tmp_dir}/domain.txt")" == $'observed\nobserved' \
+    && "$(cat "${tmp_dir}/cluster.stderr" "${tmp_dir}/domain.stderr")" == $'warning: helper noise\nwarning: helper noise' ]] \
+    || fail 'cluster and domain requests did not pass their stderr file on'
+request_errors='Error: refused command'
+status=0
+run_cli '' 'SHOW CLUSTER STATUS;' "${tmp_dir}/cli.stderr" >"${tmp_dir}/cli.txt" || status=$?
+[[ "${status}" == 1 && "$(cat "${tmp_dir}/cli.txt")" == observed ]] || fail 'a client error kept on stderr passed'
+request_errors='error: refused command'
+status=0
+run_cli '' 'SHOW CLUSTER STATUS;' "${tmp_dir}/cli.stderr" >/dev/null || status=$?
+[[ "${status}" == 1 ]] || fail 'a client error line kept on stderr passed'
+request_errors=''
 probe_node nervix-1 <<<caller-input || fail 'readiness request failed'
 probe_node_listeners nervix-3 <<<caller-input || fail 'listener request failed'
 capture_metrics nervix-2 <<<caller-input || fail 'metrics request failed'

@@ -442,18 +442,10 @@ not change the applicability of the lifecycle Deloxide lanes.
 
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
-also declare their mapped-value types there: destination columns accept the current Plexus scalar,
-array and vector types, and each row store declares its `StoreEncodings` (`EmitterDeclaration::
-STORE_ENCODINGS`): for every scalar type, at the top level and as a list element, either the
-representation it writes with the domain of values that representation holds exactly, or a
-refusal. A type the store refuses, such as `DURATION` in every store or `U64` in Iceberg, is
-refused when the statement is created or altered; a value outside its representation's domain,
-such as a NaN where JSON carries the value or a `DATETIME` finer than a BSON Date, refuses its row in
-the host's row projection before the write, as a `validation` error naming the field, so no driver
-ever converts a value into another one. OTEL protocol fields require their declared exact types and
-refuse a `DURATION` as well. The OTEL
-connector verifies its prepared input schema against that same type table as an internal plan
-guarantee. An impossible mapped type is not a retryable connector initialization failure.
+also declare their mapped-value types there, including [row-store encodings](#row-store-encodings).
+OTEL protocol fields require their declared exact types and refuse `DURATION`. The OTEL connector
+verifies its prepared input schema against that same type table as an internal plan guarantee.
+The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
 `ALTER`. It rejects duplicate `VALUES` keys, unsupported or wrongly typed mappings, and invalid
@@ -475,6 +467,22 @@ An invalid alteration leaves the accepted graph intact, including when earlier o
 same ordered `ALTER` change its client or locator before a later delivery or envelope check fails.
 Driver configuration checks and external availability retain their own boundaries; these
 declaration checks perform no transport I/O.
+
+### Row-store encodings
+
+A row emitter writes each value exactly in the store's native representation or rejects its row.
+The rule applies to each nested element as well as to the top-level value. The vocabulary declares
+which mapped scalar, array and vector types the destination accepts. For each Plexus scalar type
+at the top level and as a list element, `EmitterDeclaration::STORE_ENCODINGS` names the exact
+representation and the values that fit, or declares a refusal.
+The generated per-entity tables show the declaration.
+
+The registry refuses a mapping whose type the store cannot hold at `CREATE` or `ALTER`, such as
+`DURATION` in a row store or `U64` in Iceberg. The host checks the actual values in its row
+projection before a write. A value that falls outside its representation, such as a NaN in a JSON
+array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming the
+field. Other rows keep their own outcomes. Operators can request an explicit conversion in
+`VALUES`. The store then holds the converted value exactly.
 
 ### Connector hygiene standard
 
@@ -640,6 +648,13 @@ A change that adds or alters an ingestor or emitter entity, or a host path that 
 - every request a driver sends again by itself after writing any of it is turned off, or declared
   in the entity's driver limits with its bound, what it can duplicate or reorder, and the option
   that changes it;
+- the entity [declares its failed answers](#failure-and-observation), reports local refusals
+  through the [typed helpers](#typed-local-rejections) and sends any [back-off hints](#back-off-hints)
+  through the shared path.
+- the entity uses the [shared retry cadence](#retry-cadence) and follows the
+  [provisioning and verification rules](#verification-of-provisioned-entities).
+- any [row-store encodings](#row-store-encodings) and [header models](#header-models) describe
+  the production implementation and appear in the generated manual tables.
 - the [bounds review checklist](#review-checklist) holds;
 - a new host protocol on these paths has a Shuttle check over its production owner.
 
@@ -2007,7 +2022,7 @@ the `write_header` calls of one record become on the published message.
 <!-- connector-matrix:headers:end -->
 
 `read_header` and `read_headers` are validated against the ingest side's declaration, and
-`write_header` against the emit side's: an emitter whose emitter declares no model refuses
+`write_header` against the emit side's. An emitter without a header model refuses
 `write_header`. Where the emitter keeps one value per name, under `last_wins` or `sorted_by_name`, a
 second `write_header` whose name is a string literal equal, as the model compares names, to an
 earlier literal one is refused when the statement is validated, because on every record the later
@@ -3277,15 +3292,17 @@ inference or compilation retains its typed VM report beneath a `MappedValuesErro
 connector and the emitter, then the emitter-initialization context. The emitter follows its existing
 initialization retry policy; the connector never receives a partially compiled mapping.
 
-The ClickHouse row emitter uses the shared columnar JSON writer for `JSONEachRow`. Its validated
-table locator holds one or two case-preserving parts; the connector quotes each part with backticks
-in the insert SQL. The client requires a positive `timeout_ms`; an HTTPS address requires mounted
-CA trust, while an HTTP address refuses TLS file keys. The required request deadline covers DNS,
-connection, TLS, upload, and the response. The emitter prepares typed column readers and string
-escape masks once for each carrier of a write, then writes each selected
-row in mapping order without building per-row JSON values. It selects the writer's octet encoding
-for binary columns, so a `String` column stores a `BYTES` value's own octets rather than base64
-text. It keeps the host's request cadence and per-record outcomes.
+The ClickHouse row emitter reads the mapped columns' destination types with `DESCRIBE TABLE`
+and gives those types and values to the RowBinary writer. It prepares one
+`RowBinaryWithNamesAndTypes` header and encodes each selected row in mapping order. A `String`
+column receives the original bytes, at any array depth. Values that do not fit their destination
+follow the emitter's validation error arms, with the mapped field identified. The cache refreshes
+when an answer indicates the columns may have changed.
+
+The table locator holds one or two case-preserving parts, which the connector quotes individually.
+The client requires a positive `timeout_ms`. An HTTPS address requires mounted CA trust, while an
+HTTP address refuses TLS file keys. The deadline covers DNS, connection, TLS, upload, and the
+response. The emitter keeps the host's request cadence and per-record outcomes.
 
 An ordering group exists only where the emitter plan declares one; today that is the SQS
 `FIFO GROUP`. The host binds the lowered declaration, evaluates it once per filtered source batch, and
@@ -3893,9 +3910,10 @@ the row, a `refused` error of the `publish` operation. Every request answers for
 rows and every later request's unresolved for the host to retry. The host retains per-row outcomes,
 while the connector divides the unresolved rows on the next attempt.
 
-The database emitters divide the whole run. ClickHouse measures the `JSONEachRow` body of an insert,
-each row's line encoded once and sent as a slice of one buffer, before its driver compresses the body
-with LZ4. Postgres measures the one `unnest` statement every insert of the write executes and the
+The database emitters divide the whole run. ClickHouse measures the complete binary body,
+including the column names and types sent with each insert. Rows are encoded once and reused when
+the write is divided or a refused batch is isolated. The driver compresses the body with LZ4.
+Postgres measures the one `unnest` statement every insert of the write executes and the
 native parameters it binds, including the bounds of each list within its typed array, exactly as
 the driver encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
 protocol message the server reads, so the measure also bounds the Bind message that carries the
@@ -4209,7 +4227,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on transient statuses, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -4224,13 +4242,11 @@ A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
 other status. No connector parses `Retry-After` itself.
 
-A connector attaches the hint to the report of a transient failure, and to nothing else: a refused
-record is final, so a rejection never carries one. The host honours a hint only on a transient
-answer:
+A connector attaches the hint to a transient failure report. The host applies it within the
+entity's own schedule.
 
-- An emitter waits for the longer of its declared backoff and the hint, but never longer than its
-  `RETRY POLICY` `MAX`. A misconfigured destination's hint is not honoured: an operator's repair
-  ends that wait, not the time the destination named.
+- An emitter waits for the longer of its declared backoff and the hint, up to its `RETRY POLICY`
+  `MAX`. A misconfigured destination follows the configured retry cadence without a hint.
 - A paced ingestor defers its next poll to the instant the hint names, by at most one `EVERY`
   interval: a poll whose instant passed before its beat runs at its beat; one whose instant falls
   before the beat after it runs at that instant and keeps its own beat as its scheduled instant;
@@ -5065,24 +5081,21 @@ scheduled, so a capped hint reads shorter there.
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
-  instead: `needs_resume` holds until `verify_entity` has asked `EXISTS TABLE`, with each part of
-  the table quoted by the driver's identifier escaping and within `timeout_ms`, and found the table,
-  and again after an answer that the table or its database does not exist. An answer of `0` is the
-  missing table by its declared name. A lookup ClickHouse refuses with an exception the entity
-  declares a misconfiguration is a refused access, a missing client database is reported by the
-  name the client declares, and any other failure leaves the table undecided, beneath the declared
-  exception's name and never ClickHouse's text, as
-  [Verification of provisioned entities](#verification-of-provisioned-entities) lists. A confirmed
-  table stays confirmed through a lost connection. `finish` answers that it holds nothing, because
-  each insert is answered before its publish returns.
+  with `DESCRIBE TABLE`. The lookup goes through the same client and uses the same request-place
+  and `timeout_ms` policy as the insert. It retains the types of the mapped columns. The emitter
+  reports a missing table or database by its declared name. A refused lookup is a misconfiguration
+  when its declared exception says so, and other failures leave the table undecided. The emitter
+  refreshes its cached description when an insert reports a missing table, column or mismatched
+  header. [Verification of provisioned entities](#verification-of-provisioned-entities) describes
+  the host's handling of these outcomes. A connection loss alone leaves the cached description
+  usable. `finish` reports that the connector holds nothing, because each insert is answered
+  before its publish returns.
 
-  A write encodes each of its rows once, as the `JSONEachRow` line the ClickHouse paragraph under
-  [Emitter boundary](#emitter-boundary) describes, and divides them by the contract's rule for a row
-  emitter's run, which that section also describes, measuring each candidate insert at the exact
-  body it would send. Each insert sends `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, naming
-  every mapped column so that ClickHouse refuses a column its table lacks with
-  `NO_SUCH_COLUMN_IN_TABLE` rather than skipping the value, with the table's parts and the columns
-  quoted by the driver's identifier escaping, and as its body a slice of the write's lines, which the driver compresses with LZ4;
+  A write encodes its rows once and divides them by the rule for a row emitter's run, measuring
+  every candidate insert at the exact size it would send. Each insert names the mapped columns in
+  SQL and includes their names and types at the front of the body. ClickHouse checks the header and
+  refuses a missing column with `NO_SUCH_COLUMN_IN_TABLE`. The driver quotes the table parts and
+  columns and compresses the insert body with LZ4.
   `timeout_ms` bounds its send and its answer. The inserts go one at a time and in order. A row
   whose own insert exceeds `MAX SIZE` is rejected without reaching ClickHouse. An insert ClickHouse
   stores delivers its rows. An insert refused for a row rejects that row when it carried no other,
@@ -5104,11 +5117,11 @@ scheduled, so a capped hint reads shorter there.
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
-  `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `JSONEachRow`, a
+  `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `RowBinaryWithNamesAndTypes`, a
   case-preserving `TABLE` of one or two parts, no options, envelope clauses or `PROPERTIES` keys, no
   connector events, no buffer between its transport and the host, and three waits: for room to run
   a request when the client sets `MAX REQUESTS`, unbounded, and for an insert with its connection,
-  TLS, upload and answer and for the `EXISTS TABLE` verification with its connection, TLS and
+  TLS, upload and answer and for the `DESCRIBE TABLE` verification with its connection, TLS and
   answer, which the required `timeout_ms` bounds each; and the exception table
   `CLICKHOUSE_EXCEPTION_NAMES` as its external outcomes.
   [ClickHouse emission](./emitters.md#clickhouse) defines the public behavior.
@@ -5345,18 +5358,21 @@ scheduled, so a capped hint reads shorter there.
 
 ## Failure and observation
 
-A connector keeps the typed cause of an external answer and classifies what it means for the
-affected work.
+A connector keeps the typed cause of a failed external answer and classifies it once into one of
+three outcomes. For example, an HTTP service's `403 Forbidden` refusal means the operator needs
+to fix access. It belongs to misconfiguration and leaves the emitter's unresolved work pending.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
   record through its error arms and keeps the outcomes of the other records independent.
 - A transient failure leaves the affected work pending and uses the ordinary retry schedule.
+  It can carry a [back-off hint](#back-off-hints).
 - A misconfiguration means the external setup prevents the operation, for example because the
   service refused the credentials or a required external entity is missing. The host retains
-  the affected work, shows the cause in `DESCRIBE` and an event, and waits from the configured
-  `BACKOFF`, growing to `MAX` on further failures. It still honors an emitter's `GIVE UP AFTER`
-  limit. A paced ingestor and a broker ingestor without a declared retry policy use the node's
-  `runtime-reconnect-initial` and `runtime-reconnect-max`.
+  the affected work, shows the cause on the `misconfigured:` line of `DESCRIBE`, and records the
+  outcome in connector metrics and events. Retries start at the configured `BACKOFF` and grow to
+  `MAX` on further failures. They can succeed after the operator repairs the setup. An emitter's
+  `GIVE UP AFTER` still applies. Ingestors with no declared retry policy use the node's
+  [reconnect settings](#retry-cadence).
 
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
@@ -5391,6 +5407,24 @@ every answer they do not name is transient. The capability matrix states it in t
 outcomes` row, after the declared outcomes. `ICEBERG TABLE` declares it: the catalog answers a table
 check or a commit, and the object store a file operation of a commit, so each answer applies to
 every row the operation covers. Every other entity keeps the default, `ExternalAnswers::Classified`.
+
+### Typed local rejections
+
+A connector can tell that a record cannot be published while it prepares or measures the record.
+It returns the affected record through the contract's `RejectedEmitterMember` helpers.
+
+| Fault found while preparing the record | Helper | Class | Operation |
+| --- | --- | --- | --- |
+| The record exceeds the emitter's `MAX SIZE`. | `oversize` | `limit` | `encode` |
+| The record exceeds the destination's size or part-count limit. | `over_destination_limit` | `destination_limit` | `publish` |
+| The connector cannot represent a value in the outgoing record. | `unrepresentable` | `validation` | `publish` |
+| A mapped value fails validation. | `invalid` | `validation` | `values` |
+
+A refusal discovered before sending carries no `error.external_code`. The connector keeps its typed
+cause until it becomes the structured message error. The reporting boundary renders its reason once.
+The emitter's error arms receive that record's rejection, and the host keeps the outcomes of other
+records independent. The public classes and operations are defined in
+[Errors And Diagnostics](./errors-and-diagnostics.md#the-message-error-record).
 
 ### NATS server refusals
 
@@ -5440,10 +5474,11 @@ When the external system confirms that an entity is missing, the typed cause nam
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
 typed cause names the entity the same way and says that access to it was refused. A check that
 finds the entity but cannot use its setup reports the incompatibility and keeps its cause. The
-host reports these cases as misconfiguration in `DESCRIBE` and waits on the retry policy's growing
-delay from `BACKOFF` to `MAX`. An outage during lookup leaves the entity's existence unknown and uses the transient retry
-schedule. `DESCRIBE` shows a refused, incompatible or undecided lookup with the cause beneath it. A
-lookup that keeps no typed cause beneath it, such as an SQS request whose TLS handshake failed,
+host reports these cases as misconfiguration in `DESCRIBE` and uses the
+[retry policy for that outcome](#failure-and-observation). An outage during lookup leaves the
+entity's existence unknown and uses the transient retry schedule. `DESCRIBE` shows a refused,
+incompatible or undecided lookup with the cause beneath it. A lookup that keeps no typed cause
+beneath it, such as an SQS request whose TLS handshake failed,
 shows the description its connector attached to it instead, every cause of the driver's connection
 error. The same instance retries until the lookup can succeed. An emitter's `GIVE UP AFTER` still
 applies to the work it holds.
@@ -5455,11 +5490,11 @@ ingestor looks its stream and consumer up there, and the host shows a missing on
 server refuses and a consumer the ingestor cannot read as a misconfiguration, as for any other
 check. A `NATS STREAM` emitter looks its stream up in a `verify_entity` of its own.
 
-If a write reports that an entity disappeared, the connector retains a typed
-`MissingExternalEntity` cause in the failure report. The next attempt runs through readiness
-verification before sending more work. A successful check is used until the connector
-next needs to resume. Runtime reports retain the transport cause and the host keeps unanswered
-work through recovery.
+If a write reports that an entity disappeared, the connector retains the typed cause, such as
+`MissingExternalEntity`, in the failure report. Where the connector verifies that entity, the
+next attempt runs through readiness verification before sending more work. A successful check is
+used until the connector next needs to resume or learns that the entity is missing. The host keeps
+unanswered work through recovery.
 
 The table describes the lookup each shipped entity currently performs and the permission for that
 lookup. The permissions for sending, receiving and committing work are additional.
@@ -5475,7 +5510,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
-| `CLICKHOUSE TABLE` | The emitter asks `EXISTS TABLE` for its table before it first writes, and again after an answer that its table or database does not exist. | `SHOW TABLES` on the table, which the `INSERT` privilege the emitter writes with implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
+| `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |

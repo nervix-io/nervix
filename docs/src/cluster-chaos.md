@@ -348,6 +348,10 @@ readiness assertions, control commands, delivery ledgers or product deadlines. T
 listener observer remains a separate process and container.
 The helper also applies that request's remaining bound inside the container, with a five-second
 kill reserve, so ending a Docker client cannot leave an unbounded client process in a reused helper.
+Without a TTY, Docker carries a request's stdout and stderr as two streams and keeps no order
+between them. A CLI read whose typed answer the run parses therefore keeps the two apart, as `.txt`
+and `.stderr`, and parses stdout alone, so a report on stderr cannot land inside the answer. The
+request still fails when either stream reports an error.
 
 ### Node Settings
 
@@ -471,11 +475,13 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-verifier-cancellation` | A [verifier self-check](#the-verifier-self-check) ended at its deadline and by its controller while the production rate probe holds its namespace owners: no process of the check remains, nothing carries the run label the probe recorded, the probe's records stay in the check's evidence directory, and the controller's cleanup evidence names exactly the owners and the network it removed |
 | `just test-chaos-image-package` | The image-package check and its refused or invalid observations |
 | `just test-chaos-startup-status` | Bounded startup status publication |
+| `just test-chaos-observation-helpers` | The shared helper's CLI, readiness, listener and metrics requests: closed input, the selected endpoint, domain and command, refusals, an exhausted run, and a CLI read that keeps its stdout and stderr apart and still fails on an error either stream reports |
 | `just test-chaos-backup-fixture` | Derivation of the backup graph from the baseline fixture |
 | `just test-chaos-backup-fault` | The option rules of `backup-fault`, `restore-fresh-cluster` and `backup-cycles`. It also checks the [fault backup verdict](#backup-faults) against synthetic reports: a clean refusal; a refusal that left the destination or a `.nervix-backup-` staging file; a failure without a JSON report or without a backup failure reason; an uncertain failure that keeps its execution reference; a success without an archive; leader-crash archives whose cut was engaged before and after the crash; and an archive whose cut released while the acknowledgement gate held |
 | `just test-chaos-restore` | The option rules of `restore-fault` and `restore-volume`; the padded guest generator's bounds and layout; the node sampler's records, the staging verdicts read from them, including a pair of samples across a restart; and the [restore verdict](#restore-faults) against synthetic reports: a completed restore, one without every step applied, an incomplete one with and without its one failed step, a refusal before and after its target exists, an uncertain failure and an end without a JSON report; and the padded guest's checkpoint wait over a typed WASM state page that is confirmed, uncommitted, left entries unread or was refused |
 | `just test-chaos-backup-state` | The [deduplicator and window verdict](#backup-cycles) over an exact set of outputs and one with replayed copies. It also checks the outputs that a restore which lost deduplicator keys, lost or doubled a window's retained rows, changed a record or dropped an output would produce, and malformed and missing inputs |
 | `just test-chaos-stateful-verifiers` | The state, clock and window verdicts; the milestone's checkpoint wait over a typed WASM state page that is confirmed, unconfirmed, left entries unread or was refused; and the stateful placement read from every entity's `DESCRIBE` answer, `DESCRIBE INFERENCER`'s unit lines included, unprefixed for a single unit and under each partition's label, on the state owner and off a faulted one |
+| `just test-chaos-inspection-verifiers` | The option rules of `--inspect-state`; its [reads](#state-inspection-during-failover) through the production CLI requests, which take the answer from stdout when the report of a refused read lands inside it or comes first, when a JSON Lines read is refused after its records and when other output on stderr lands inside its records or inside `DESCRIBE CLUSTER`; the observation normalizer; and the verdict on passing evidence and on each way a report can name the wrong owner, process or stage, lose durable state, hold rows its input never carried or accept a stale continuation |
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
@@ -2094,13 +2100,14 @@ key/payload observations, retaining every profile field and both ingestion water
 Empty partition units remain part of the completeness check. A complete empty page can establish
 branch absence; missing or unreadable evidence cannot.
 
-Each read keeps the CLI transcript as `.txt`, its public envelope as `.inspection.json`, and the
-verified key/payload rows as `.json`. A malformed or incomplete successful reply ends the
-controller with a reader diagnostic in `.reader-error.txt`, before a profile wait or absence
-predicate can mistake it for product state. A failed CLI attempt remains retryable, restores the
-previous host and discards any prior projected rows at that path. The canonical stateful and
-lifetimes verifier self-tests exercise both production readers with complete single-unit and
-partitioned pages, exact profiles, empty state and unreadable observations.
+Each read keeps the CLI's stdout as `.txt`, its stderr as `.stderr`, the public envelope it read
+from stdout as `.inspection.json`, and the verified key/payload rows as `.json`. A malformed or
+incomplete successful reply ends the controller with a reader diagnostic in `.reader-error.txt`,
+before a profile wait or absence predicate can mistake it for product state. A failed CLI attempt
+remains retryable, restores the previous host and discards any prior projected rows at that path.
+The canonical stateful and lifetimes verifier self-tests exercise both production readers with
+complete single-unit and partitioned pages, exact profiles, empty state and unreadable
+observations.
 
 ```bash
 just chaos run stateful --image nervix:al2023
@@ -2306,7 +2313,13 @@ round reads seven statements:
 - `SHOW INFERENCER chaos_running STATE`
 
 A typed refusal is an observation, as a page is. Only an answer without the typed envelope is
-unreadable. The run reads in four phases:
+unreadable. Each read keeps the CLI's stdout as `<family>.txt` and its stderr as `<family>.stderr`,
+and reads the answer from stdout alone. A refused read exits nonzero and prints a report of the
+failure on stderr, which repeats the answer, so in one merged transcript that report could land
+inside the answer. A WASM read refused after it wrote records reports its typed refusal on stderr,
+after them, as the [CLI](./client-tools-cli.md#session-and-transaction-statements) documents, and
+the run takes that refusal from there. `DESCRIBE CLUSTER` keeps its stdout and stderr apart the same
+way. The run reads in four phases:
 
 1. **The milestone.** With the stateful source drained and held, and once both processors report
    the `held` batch, the run reads every family. It also reads the `DESCRIBE` placement of every

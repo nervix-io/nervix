@@ -396,7 +396,7 @@ Feature: Emitter publishing modes
       quiesce: none
       envelope: none
       batch: MAX MESSAGES 2 MAX SIZE 1MiB
-      batch container: JSONEachRow insert
+      batch container: RowBinaryWithNamesAndTypes insert
       flush: FLUSH IMMEDIATE
       error arms: none
       """

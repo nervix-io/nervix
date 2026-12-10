@@ -333,10 +333,11 @@ lifecycle observations under `destination:`. Use `incoming_edges` for traffic fr
 [Connector Interaction Metrics](metrics-and-observability.md#connector-interaction-metrics)
 inventory defines the matching Prometheus families and their counting points.
 
-A connector that verifies a provisioned destination checks it before publishing. A missing
-destination appears by kind and name in `DESCRIBE EMITTER`. See
-[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
-for the checks and their permissions.
+Before publishing, a connector checks a destination that must already exist where the external
+service offers a read-only lookup. A confirmed missing destination appears by kind and name under
+`misconfigured:` in `DESCRIBE EMITTER`. The per-entity
+[verification table](connector-contract.md#verification-of-provisioned-entities) lists the checks,
+their permissions and when a service can provision the destination as part of its own behavior.
 
 ## Publishing modes
 
@@ -359,15 +360,23 @@ The shared variables are:
   duplicate on this path.
 - `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>] [ON LOST IN FLIGHT
   RESEND | ASSUME DELIVERED | FAIL]` is required by every mode, `ON LOST IN FLIGHT` where
-  [a transfer can break partway](#lost-in-flight) and nowhere else. Infrastructure retry delays
-  begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
-  server-requested delay, such as an HTTP rate-limit interval, can extend an individual transient
-  delay up to `MAX`. A misconfigured destination also starts at `BACKOFF`, grows to `MAX`, and ignores
-  server-requested delays. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
-  stated in on its `server back-off:` line, such as `server back-off: Retry-After 1h`, beside the
-  `reconnect backoff:` it actually waits. Without `GIVE UP AFTER`, retries
-  continue with backpressure until the external system recovers or an operator repairs its
-  provisioning. [Giving up](#giving-up) describes the limit `GIVE UP AFTER` puts on them.
+  [a transfer can break partway](#lost-in-flight) and nowhere else. Retry delays for pending work
+  start at `BACKOFF`, double on further attempts by default and cap at `MAX`.
+
+### Failed writes
+
+The per-entity `External outcomes` rows come from each connector's declaration. A definitive
+record rejection goes to the emitter's [error arms](#error-arms). Other records keep their own
+outcomes. An attempt that fails transiently leaves its unanswered records pending. A setup problem,
+such as an HTTP `403 Forbidden`, also keeps those records pending and appears under
+`misconfigured:` in `DESCRIBE EMITTER` and in connector-interaction metrics. See the
+[shared outcome rules](connector-contract.md#failure-and-observation).
+
+A [server back-off hint](connector-contract.md#back-off-hints) can extend a transient wait up to
+`MAX`. `DESCRIBE EMITTER` shows what the server asked for and the source on its `server back-off:`
+line, for example `server back-off: Retry-After 1h`. The `reconnect backoff:` line shows the
+scheduled delay. A setup problem uses the configured delay without a hint. Pending work applies
+backpressure while the emitter retries. [Giving up](#giving-up) explains how to bound that wait.
 
 ### Giving up
 
@@ -418,12 +427,6 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
 - `GIVE UP AFTER` belongs to emitters only. An ingestor's retry policy paces how soon a payload is
   presented again, and writing `GIVE UP AFTER` on it is a parse error, as
   [Delivery Modes](ingestors.md#delivery-modes) explains.
-
-A destination that refuses the writes as it is configured, such as an HTTP service answering
-`403`, leaves the rows pending. The emitter waits from `BACKOFF`, growing to the retry policy's
-`MAX` after further failures.
-`DESCRIBE EMITTER` shows the reason on its `misconfigured:` line, and the connector-interaction
-metrics count those attempts as `misconfigured`. `GIVE UP AFTER` still counts the wait.
 
 `DESCRIBE EMITTER` writes the clause on its `mode:` line and shows `give up in:` with how long
 remains before the emitter gives up the oldest unit it retries, or `-` while no unit's clock runs.
@@ -1273,7 +1276,7 @@ destination schema changes.
 
 | Emitter | One write | `MAX SIZE` measures |
 | --- | --- | --- |
-| ClickHouse | One `INSERT INTO <table> FORMAT JSONEachRow` request | The request body, one JSON line and newline per row, before the driver compresses it with LZ4 |
+| ClickHouse | One `INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes` request | The column names and types followed by the binary rows, before the driver compresses the body with LZ4 |
 | Postgres | One `INSERT ... SELECT ... FROM unnest(...)` statement with native typed arrays and the table's column-type check | The statement text and the encoded parameters. These include the table name, mapped column names and types, values, and the slice bounds and strides used to reconstruct list values. Each parameter array includes its 20-byte header and a four-byte length per element |
 | MySQL | One multi-row `INSERT ... VALUES (...), (...)` statement | The statement text and every bound value as the binary protocol encodes it |
 | MongoDB | One unordered `insert_many`, or one unordered bulk write of upserts under `ON CONFLICT` | Each inserted document as the driver writes it, with the `_id` it adds to a document that has none, or each upsert's filter and update documents |
@@ -1329,9 +1332,9 @@ deployment could not satisfy. The documents the server applied stay applied and 
 Each emitter writes a `BYTES` value in its native binary form. ClickHouse sends the octets in a
 `String`, Postgres binds a `bytea` parameter, MySQL binds the octets to a binary or blob column,
 and MongoDB sends generic BSON binary data. An `ARRAY` or `VEC` value is a native array in
-[Postgres](#postgres), a JSON array in ClickHouse's `JSONEachRow` and in the JSON text MySQL binds,
-and a BSON array in MongoDB. A `BYTES` element keeps its original octets in a ClickHouse array or
-a PostgreSQL `bytea[]`. Inside the JSON text MySQL binds, a `BYTES` element is padded base64 text.
+[ClickHouse](#clickhouse), [Postgres](#postgres), and MongoDB. MySQL binds it as a JSON array.
+A `BYTES` element keeps its original octets in a ClickHouse array or a PostgreSQL `bytea[]`. Inside
+the JSON text MySQL binds, a `BYTES` element is padded base64 text.
 
 ## Dropping emitters
 
@@ -1524,24 +1527,13 @@ preserves the emitter's accepted configuration.
 
 ### Values a store does not hold
 
-Each database and Iceberg emitter declares, for every Plexus type at the top level and as a list
-element, the representation it writes and the values that representation holds exactly; the
-emitter's capability table below shows the declaration. A store either holds a value exactly or
-refuses its row, and never writes another value in its place. A mapped value outside what its store
-holds, at the top level or anywhere in a list, refuses its row before the write: the row follows the
-emitter's error arms with a `validation` error of operation `values`, whose message names the
-mapping and what the store does not hold, never the value, such as `MONGODB VALUES key 'at' holds a
-DATETIME finer than whole milliseconds, which the store does not hold`, and whose affected field is
-`<connector>.<column>`. Every other row of the write is unaffected, and the refusal is permanent, so
-the row does not retry. A null is stored as the null it is.
-
-| Store | Values it refuses |
-| --- | --- |
-| `POSTGRES TABLE` | A `U64` above `i64::MAX`, a `DATETIME` finer than whole microseconds, or a list that the destination cannot hold as a PostgreSQL array |
-| `MYSQL TABLE` | A `DATETIME` finer than whole microseconds at the top level, or a NaN or infinite float at the top level or as a list element |
-| `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
-| `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
-| `ICEBERG TABLE` | A `DATETIME` finer than whole microseconds |
+Each database and Iceberg emitter follows the [row-store encoding rule](connector-contract.md#row-store-encodings).
+The generated `VALUES held at the top level` and `VALUES held in a list` rows in its capability
+table give the exact types and values it can write. A value outside that range follows the
+emitter's error arms before the write. The `validation` error of operation `values` names the
+affected field as `<connector>.<column>` and the constraint it failed, for example `MONGODB VALUES key 'at' holds a
+DATETIME finer than whole milliseconds, which the store does not hold`. The rejected value
+stays out of the message. Other rows keep their own outcomes. A null is stored as null.
 
 To store a value a store would refuse, write the conversion in `VALUES`, such as
 `date_trunc('microsecond', input.at)` for MySQL or `date_trunc('millisecond', input.at)` for MongoDB;
@@ -1948,9 +1940,9 @@ let the client write idempotently at all. Only a client whose `CONFIG` sets
 record any more, so the emitter destroys it and opens another one at its next attempt. It recovers
 by itself once the broker does, without `STOP` and `START`. Until an attempt succeeds,
 `DESCRIBE EMITTER` shows librdkafka's reason, as the transient error or, while the broker refuses
-the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`, where every attempt waits the retry
-policy's `MAX`. A record the emitter gives up meanwhile names the broker's code, such as
-`OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
+the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`. The emitter follows the
+[shared retry rule for setup failures](#failed-writes). A record the emitter gives up meanwhile
+names the broker's code, such as `OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
 
 The broker gives the new producer an id of its own, so it takes the new producer's records whatever
 it holds against the ended one, and it cannot tell that one of them is a record the ended producer
@@ -3887,13 +3879,13 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | ClickHouse exception name: upper-case words joined by underscores, the exception ClickHouse refused a row or the write with; for example `VIOLATED_CONSTRAINT` |
 | ON LOST IN FLIGHT | Required in `MODE ACK`, refused elsewhere; the transfer unit is the rows of one insert whose upload began before its connection broke or its timeout_ms expired without an answer; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
-| External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured |
+| External outcomes | `text containing (CANNOT_PARSE_TEXT)`: record rejection<br>`text containing (CANNOT_PARSE_ESCAPE_SEQUENCE)`: record rejection<br>`text containing (CANNOT_PARSE_QUOTED_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_INPUT_ASSERTION_FAILED)`: record rejection<br>`text containing (CANNOT_PARSE_DATE)`: record rejection<br>`text containing (CANNOT_PARSE_DATETIME)`: record rejection<br>`text containing (CANNOT_PARSE_NUMBER)`: record rejection<br>`text containing (CANNOT_PARSE_UUID)`: record rejection<br>`text containing (CANNOT_PARSE_DOMAIN_VALUE_FROM_STRING)`: record rejection<br>`text containing (CANNOT_PARSE_BOOL)`: record rejection<br>`text containing (CANNOT_PARSE_IPV4)`: record rejection<br>`text containing (CANNOT_PARSE_IPV6)`: record rejection<br>`text containing (CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN)`: record rejection<br>`text containing (TOO_LARGE_STRING_SIZE)`: record rejection<br>`text containing (VIOLATED_CONSTRAINT)`: record rejection<br>`text containing 413 Payload Too Large`: record rejection<br>`text containing 413 Request Entity Too Large`: record rejection<br>`text containing (AUTHENTICATION_FAILED)`: misconfigured<br>`text containing (REQUIRED_PASSWORD)`: misconfigured<br>`text containing (ACCESS_DENIED)`: misconfigured<br>`text containing (READONLY)`: misconfigured<br>`text containing (UNKNOWN_DATABASE)`: misconfigured<br>`text containing (UNKNOWN_TABLE)`: misconfigured<br>`text containing (NO_SUCH_COLUMN_IN_TABLE)`: misconfigured<br>`text containing (INCORRECT_DATA)`: transient<br>`text containing (TYPE_MISMATCH)`: transient |
 | Buffers | The connector holds no buffer between its transport and the host. |
-| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's verification, an EXISTS TABLE query: connection, TLS and the response: `timeout_ms`; required |
+| Network waits | room to run a request when the client sets MAX REQUESTS: unbounded<br>an insert: connection, TLS, upload and the response: `timeout_ms`; required<br>the table's column description, a DESCRIBE TABLE query: connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | None declared. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
-| VALUES held at the top level | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
-| VALUES held in a list (JSON array) | `BOOL`: JSON boolean; every value<br>`U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`: JSON integer number, including the full U64 range; every value<br>`F32`: JSON number, widened to F64 first; finite values; NaN and infinities are refused<br>`F64`: JSON number; finite values; NaN and infinities are refused<br>`STRING`: escaped JSON string; every value<br>`BYTES`: raw octets in a JSON string; every value<br>`DATETIME`: RFC 3339 JSON string with every nanosecond digit; the column keeps its own precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
+| VALUES held at the top level | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
+| VALUES held in a list (ClickHouse Array) | `BOOL`: Bool; every value<br>`U8`: UInt8; every value<br>`I8`: Int8; every value<br>`U16`: UInt16; every value<br>`I16`: Int16; every value<br>`U32`: UInt32; every value<br>`I32`: Int32; every value<br>`U64`: UInt64; every value<br>`I64`: Int64; every value<br>`F32`: Float32, including NaN and infinities; every value<br>`F64`: Float64, including NaN and infinities; every value<br>`STRING`: UTF-8 bytes in String; every value<br>`BYTES`: raw octets in String; every value<br>`DATETIME`: DateTime64, checked against the destination column's precision; every value<br>`DURATION`: refused when the statement is created: no ClickHouse column holds a DURATION losslessly |
 
 See the [CLICKHOUSE TABLE capability and mirror reference](connector-capabilities.md#clickhouse-table-emit).
 <!-- connector-matrix:emit-clickhouse-table:end -->
@@ -3978,8 +3970,9 @@ retries on its `RETRY POLICY`. A pooled connection stays in use when its host's 
 the next connection resolves again.
 
 ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
-`MAX MESSAGES` rows whose `JSONEachRow` body is at most `MAX SIZE` bytes, as
-[Database writes](#database-writes) describes, and each successful insert is an acknowledgment.
+`MAX MESSAGES` rows. The binary body, including the column names and types on each insert, fits
+within `MAX SIZE` bytes. Each successful insert is an acknowledgment.
+[Database writes](#database-writes) describes how the emitter divides a flush.
 The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's compressed-block format,
 and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
 neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
@@ -3998,37 +3991,35 @@ action applies to every row in that insert, because Nervix cannot tell which one
 The action leaves earlier answered inserts and later unsent rows alone. Change it with
 `ALTER CLICKHOUSE TABLE EMITTER <name> SET ON LOST IN FLIGHT <action>`.
 
-ClickHouse writes each `JSONEachRow` line directly from the mapped Arrow columns in `VALUES`
-order, using the same typed JSON column writer as schemaful JSON emission. Null mapped values are
-written as `null`, including null list elements. Column names are escaped once for each write, and
-string values use their carrier's escape classification. `TABLE` names preserve their case and
-contain one part (`'Orders'`) or two nonempty dot-separated parts (`'sales.Orders'`). Nervix quotes
-each part with backticks in the insert SQL, so `sales.Orders` is sent as
-`` `sales`.`Orders` ``. The table-name alphabet admits no backtick, so no quoted part needs
-escaping. A third part or empty part is refused when the emitter is declared.
+Nervix writes the mapped columns in the order they appear in `VALUES`. Each insert starts with
+the column names and their ClickHouse types, which the server checks against the table.
+`TABLE` names preserve their case and contain one part (`'Orders'`) or two nonempty dot-separated
+parts (`'sales.Orders'`). Nervix quotes each part separately when sending the insert. The emitter
+refuses a third part or an empty part when it validates the statement.
 
-The ClickHouse `VALUES` encoding contract is:
-
-| Plexus mapped type | `JSONEachRow` representation |
+| Plexus mapped type | ClickHouse representation |
 | --- | --- |
-| `BOOL` | JSON boolean |
-| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | JSON integer number, including the full `U64` range |
-| `F32`, `F64` | JSON number; `F32` is widened to `F64`; a NaN or infinite value, which `JSONEachRow` cannot carry, refuses its row |
-| `STRING` | JSON string with escaped quotes, backslashes, and control characters |
-| `BYTES` | Raw octets in a JSON string, escaping quote, backslash, and control octets; no base64 conversion |
-| `DATETIME` | RFC 3339 JSON string |
+| `BOOL` | `Bool` |
+| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Native signed and unsigned integers, including the full range of `UInt64` |
+| `F32`, `F64` | `Float32` and `Float64`, including NaN and both infinities |
+| `STRING`, `BYTES` | `String`, with the original UTF-8 or raw bytes, respectively |
+| `DATETIME` | `DateTime64` at the column's declared precision |
 | `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>` and `VEC<T>` | JSON array, recursively applying the element encoding, including for nested `BYTES` |
+| `ARRAY<T>` and `VEC<T>` | Native arrays that use the same rules for each element, at every depth |
 
-An optional mapped value writes `null`, including an optional list element. Mappings whose inferred
-Arrow type is outside this domain are refused before the emitter starts: null-only values, decimals,
-structured or dictionary values, large strings or binaries, timestamps outside nanoseconds, and
-lists containing a refused element type. A `VALUES` target column name may appear only once.
-ClickHouse declares only `MODE ACK`; `ON CONFLICT`, per-record header writes, and an envelope are
-unavailable.
-`F32` columns keep ClickHouse's JSON number formatting after widening to `F64`; schemaful JSON
-codecs format `F32` directly. A `BYTES` value is written as its own octets, which a `String` column
-stores unchanged, where schemaful JSON codecs write padded base64.
+Use a ClickHouse `Nullable` type where the destination should store nulls, including
+`Array(Nullable(String))` for an array with optional strings. The emitter checks that each value
+fits its destination. For example, a negative number cannot be written into an unsigned integer
+column, and a timestamp with nanosecond digits must fit the destination's declared precision.
+The row follows the emitter's validation error arms, with the affected field identified.
+
+To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
+include null-only, decimal, structured and dictionary values, large strings and binaries,
+timestamps of other units, and lists of refused element types. Each `VALUES` target column name
+appears once. ClickHouse declares only `MODE ACK`; `ON CONFLICT`, per-record header writes, and an
+envelope are unavailable.
 
 ClickHouse answers a failed insert with an exception whose name its response text carries in
 parentheses, such as `(CANNOT_PARSE_NUMBER)`, and the emitter reads what the answer means from the
@@ -4051,14 +4042,12 @@ are transient. The insert's rows stay unresolved and the emitter retries them on
 `RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
 broke or timed out without an answer.
 
-Each insert names every mapped column, `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, so a
-`VALUES` column the table lacks is refused with `NO_SUCH_COLUMN_IN_TABLE` rather than its value
-being dropped. Before it first writes, and again after an answer that its table or database does not
-exist, the emitter asks `EXISTS TABLE` for its table within `timeout_ms`. A missing table shows as
-`misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it;
-Nervix never creates it. The lookup needs the `SHOW TABLES` privilege on the table, which the
-`INSERT` privilege the emitter writes with implies, and it takes a place under the client's
-`MAX REQUESTS` like an insert.
+The insert names every mapped column, so ClickHouse refuses a missing `VALUES` column with
+`NO_SUCH_COLUMN_IN_TABLE`. Before its first insert, the emitter reads the table's column types with
+`DESCRIBE TABLE`. It refreshes those types after a schema-related refusal. The read stays within
+`timeout_ms` and takes a place under the client's `MAX REQUESTS` like an insert. The account's
+`INSERT` grant on the table lets it read the description. A missing table shows as
+`misconfigured: table '<name>' does not exist`, and the emitter writes once the operator creates it.
 
 For ClickHouse, Postgres, and MySQL, a failed multi-row insert is classified first as record-specific
 or infrastructure-wide. Failures that leave rows pending retry with backpressure. A record-specific
@@ -4097,8 +4086,8 @@ insert names only the mapped columns, so every other column of the row takes its
 When it opens, the emitter checks that the table and every mapped column exist and reads each
 mapped column's declared type. A missing table or column appears in `DESCRIBE EMITTER` as
 misconfigured with its name, for example `misconfigured: column 'events.action' does not exist`.
-Create the table and columns in Postgres. The emitter checks again at its `RETRY POLICY` maximum
-delay until they exist.
+Create the table and columns in Postgres. The emitter checks again on its
+[configured retry schedule for setup failures](#failed-writes) until they exist.
 
 The emitter keeps the types it read. Each insert checks those types within its own statement and
 writes its rows only if they still match. If the check finds a type has changed, the statement
@@ -5337,8 +5326,10 @@ a checkpoint that fails negatively acknowledges records whose output an emitter 
 published, and the ingestor redelivers them. See
 [Recovery, Replay And Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates).
 
-A window processor on the path ends the upstream ACK chain. It confirms each input row as it admits
-the row into its state, and each result it emits starts an acknowledgement of its own, so an
+A terminal node on the path ends the upstream ACK chain; [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which node kinds are
+terminal. A window processor is one. It confirms each input row as it admits the row into its
+state, and each result it emits starts an acknowledgement of its own, so an
 `ATTACHED` emitter of a window's results never holds back, fails or retries the source's ACK, and a
 failed result sends no input record again. A crash can lose the rows a window confirmed after its
 newest saved copy; see

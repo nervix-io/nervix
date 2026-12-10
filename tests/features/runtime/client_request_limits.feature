@@ -7,9 +7,9 @@ Feature: Shared request limits for outbound clients
       hold response until released
       """
     And HTTP receiver "destination" answers unscripted requests with "respond 200"
-    # A ClickHouse emitter verifies its table with EXISTS TABLE before it writes. The receiver
-    # answers those lookups by their target, at once, and the counts below leave them out.
-    And a scripted ClickHouse server answers that a table exists
+    # A ClickHouse emitter reads its table definition before writing. The scripted receiver
+    # answers that request immediately, and the counts below measure writes only.
+    And a scripted ClickHouse server describes its table
     And HTTP receiver "destination" answers requests for "<lookup_target>" with "<lookup_answer>"
     And a <nodes> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -120,8 +120,8 @@ Feature: Shared request limits for outbound clients
     And HTTP receiver "destination" never had more than 2 requests awaiting a response
 
     Examples:
-      | nodes | connector  | entity           | config                                                             | target                       | encoding                                                                  | lookup_target                               | lookup_answer                      | lost_in_flight           |
-      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |                          |
-      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' | WITHOUT BODY                                                              | /never-requested                            | respond 404                        |                          |
-      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'               | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} | ON LOST IN FLIGHT RESEND |
-      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'               | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_exists_answer}} | ON LOST IN FLIGHT RESEND |
+      | nodes | connector  | entity           | config                                                             | target                       | encoding                                                                  | lookup_target                               | lookup_answer                           | lost_in_flight           |
+      | 1     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
+      | 3     | HTTP       | HTTP REQUEST     | 'endpoint' = '{{http_receiver.destination}}', 'timeout_ms' = 60000 | METHOD 'POST' PATH '/events' | WITHOUT BODY                                                              | /never-requested                            | respond 404                             |                          |
+      | 1     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'               | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | CLICKHOUSE TABLE | 'addr' = '{{http_receiver.destination}}', 'timeout_ms' = 60000     | TABLE 'events'               | VALUES { 'event_id' = input.event_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB | /?default_format=RowBinaryWithNamesAndTypes | {{clickhouse_table_description_answer}} | ON LOST IN FLIGHT RESEND |
