@@ -820,15 +820,18 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
   configured maximum from the first failure. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
-- Where a transfer can break after part of it was written, the mode must end with `ON LOST IN
-  FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after the retry policy and its `GIVE UP AFTER`: today a
-  `SYSLOG COLLECTOR` emitter over a `tcp` or `tls` client, and never over `udp` or on any other
-  emitter, which refuse it. Ask the user which outcome hurts less: `RESEND` writes the frames that
-  may already have arrived again (duplicates), `ASSUME DELIVERED` counts them as delivered (they may
-  be missing), and `FAIL` hands each to the error arms as `unavailable` / `publish` with its outcome
-  unknown. Moving a collector between `udp` and `tcp` or `tls` writes the clause change in the
-  same `ALTER`, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`. Read [Lost in
-  flight](../../../docs/src/emitters.md#lost-in-flight).
+- Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
+  the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
+  several messages can break after part of it was written, in the statement's mode and over its
+  client's transport, the mode must end with `ON LOST IN FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after
+  the retry policy and its `GIVE UP AFTER`; every other emitter refuses the clause, such as a
+  `SYSLOG COLLECTOR` over `udp` while one over `tcp` or `tls` requires it. Ask the user which
+  outcome hurts less: `RESEND` writes what may already have arrived again (duplicates), `ASSUME
+  DELIVERED` counts it as delivered (it may be missing), and `FAIL` hands each message to the error
+  arms as `unavailable` / `publish` with its outcome unknown. A change that makes the clause
+  required or refused, such as moving a collector between `udp` and `tcp` or a RabbitMQ emitter to
+  `MODE NO ACK`, writes the clause change in the same `ALTER`, such as `SET CLIENT stream, SET ON
+  LOST IN FLIGHT RESEND`.
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -1182,6 +1185,8 @@ unsatisfied.
 
 Before returning the configuration, trace every reference to its declaration and check schema,
 branch, construction, flush, error, sensitivity, transaction, and external-provisioning contracts.
+Check that every streaming or batching emitter whose entity can break a transfer partway, in its
+mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no other emitter does.
 If the public docs do not establish a requested capability, say it is not documented as supported
 instead of inventing syntax.
 
