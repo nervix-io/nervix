@@ -10,7 +10,8 @@ Feature: The parametrization vocabulary on one revision
   domain, nervix_branches and the eviction counter carry the parametrizer label, and SHOW CREATE
   renders every statement written. The readings of two branches, eta and beta, are interleaved. A
   third tenant, theta, arrives after beta's last reading, so the parametrizer with room for two
-  evicts eta, its least recently used branch, on the node that owns its relay.
+  evicts eta, its least recently used branch, in the ingestor's route on node-1, which keeps that
+  parametrizer's keys.
 
   Scenario Outline: The parametrization vocabulary works together on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -195,23 +196,18 @@ Feature: The parametrization vocabulary on one revision
       key={"bucket":0} | "tenant":"theta" | "sequence":24
       "channel":"audit" | "tenant":"theta" | "sequence":24
       """
-    When these Plexus commands are executed on the leader node
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "relay" "recent_readings" is saved as placeholder "recent_owner"
-    And node "{{recent_owner}}" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
       """
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
-      physical_node_id="{{recent_owner}}"
+      physical_node_id="node-1"
       reason="lru"
       """
-    And node "{{recent_owner}}" observability metric "nervix_branches" with labels eventually equals 2
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 2
       """
       domain="{{domain}}"
       parametrizer="by_recent_tenant"
-      physical_node_id="{{recent_owner}}"
+      physical_node_id="node-1"
       """
     When these Plexus commands are executed on the leader node
       """
