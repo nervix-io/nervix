@@ -395,7 +395,10 @@ impl Runtime {
                                 "failed to publish branch state"
                             );
                         }
-                        if !cadence.poll(runtime.state_snapshot_interval(), Instant::now()) {
+                        // A window's first running copy after a final one is persisted now: until
+                        // it is, a crash leaves a copy that claims rows its window confirmed since.
+                        let due = cadence.poll(runtime.state_snapshot_interval(), Instant::now());
+                        if !due && !state.persists_promptly() {
                             continue;
                         }
                         match state

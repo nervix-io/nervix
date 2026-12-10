@@ -300,6 +300,8 @@ impl OpenWindowFixture {
             next_sequence: 1,
             incarnation: Some(branch.incarnation),
             accumulators: vec![WindowAccumulatorSnapshot::Retained],
+            copy: crate::runtime::WindowCopy::Final,
+            pace: crate::runtime::window_state::WindowSavePace::Interval,
         };
         encode_window_processor_snapshot(&window, 1, executor)
             .await

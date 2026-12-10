@@ -5,9 +5,9 @@ module RubySuite
   # what it cut. Each test creates the graph it drops or stops.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
-      rows_resting_in_a_window(session, cluster.domain) do |window, summaries|
+      rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
         # ANCHOR: drop_report
-        outcome = execute("DROP WINDOW PROCESSOR #{window};")
+        outcome = execute("DROP REORDERER #{reorderer};")
         assert_instance_of NX::Outcome, outcome
         report = outcome.drop_report
         outcome = nil
@@ -16,11 +16,11 @@ module RubySuite
         assert_equal 1, report.entities.length
         entity = report.entities.fetch(0)
         assert_instance_of NX::DroppedEntity, entity
-        assert_equal ['WINDOW PROCESSOR', window], [entity.kind, entity.name]
-        assert_equal({ NX::DiscardedWorkKind::WINDOW_ROWS => 2 }, entity.discarded)
+        assert_equal ['REORDERER', reorderer], [entity.kind, entity.name]
+        assert_equal({ NX::DiscardedWorkKind::HELD_ROWS => 2 }, entity.discarded)
         assert_empty report.unreported
         # ANCHOR_END: drop_report
-        empty = execute("DROP RELAY #{summaries};").drop_report
+        empty = execute("DROP RELAY #{ordered};").drop_report
         assert_equal({}, empty.entities.fetch(0).discarded)
       end
       assert_nil execute('SHOW NODES;').drop_report
@@ -33,7 +33,7 @@ module RubySuite
       owner = cluster.connect(domain: domain)
       begin
         completed('START;', owner)
-        rows_resting_in_a_window(owner, domain) do |window, _summaries|
+        rows_held_by_a_reorderer(owner, domain) do |reorderer, _ordered|
           # ANCHOR: stop_report
           outcome = execute('STOP;', owner)
           assert_instance_of NX::Outcome, outcome
@@ -51,8 +51,8 @@ module RubySuite
           assert_equal 1, cuts.length
           cut = cuts.fetch(0)
           assert_instance_of NX::StopCut, cut
-          assert_equal ['WINDOW PROCESSOR', window], [cut.entity_kind, cut.entity]
-          assert_equal NX::StopCutKind::WINDOW_ACKNOWLEDGEMENTS, cut.kind
+          assert_equal ['REORDERER', reorderer], [cut.entity_kind, cut.entity]
+          assert_equal NX::StopCutKind::REORDERER_ROWS, cut.kind
           assert_equal NX::StopCutReason::NOT_SAVED_YET, cut.reason
           assert_equal 2, cut.items
           # ANCHOR_END: stop_report
@@ -69,39 +69,37 @@ module RubySuite
 
     private
 
-    # Two rows resting in a window that needs a hundred, published through a client ingestor whose
-    # producer stays open with their submission pending. Yields the window's name and the name of the
-    # relay it writes to.
-    def rows_resting_in_a_window(owner, domain)
-      window = unique('resting')
-      summaries = "summaries_#{window}"
+    # Two rows a reorderer holds back until its route's hourly flush, published through a client
+    # ingestor whose producer stays open with their submission pending. Yields the reorderer's name and
+    # the name of the relay it writes to.
+    def rows_held_by_a_reorderer(owner, domain)
+      reorderer = unique('held')
+      ordered = "ordered_#{reorderer}"
       [
-        "CREATE SCHEMA reading_#{window} ( id U32 );",
-        "CREATE SCHEMA summary_#{window} ( samples I64 );",
-        "CREATE RELAY readings_#{window} SCHEMA reading_#{window} UNPARAMETRIZED;",
-        "CREATE RELAY #{summaries} SCHEMA summary_#{window} UNPARAMETRIZED;",
-        "CREATE CLIENT PRODUCER INGESTOR readings_in_#{window} FROM SCHEMA reading_#{window} " \
+        "CREATE SCHEMA reading_#{reorderer} ( id U32 );",
+        "CREATE RELAY readings_#{reorderer} SCHEMA reading_#{reorderer} UNPARAMETRIZED;",
+        "CREATE RELAY #{ordered} SCHEMA reading_#{reorderer} UNPARAMETRIZED;",
+        "CREATE CLIENT PRODUCER INGESTOR readings_in_#{reorderer} FROM SCHEMA reading_#{reorderer} " \
         'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND ' \
-        "TIMESTAMP NOW TO readings_#{window} INHERIT ALL UNPARAMETRIZED " \
+        "TIMESTAMP NOW TO readings_#{reorderer} INHERIT ALL UNPARAMETRIZED " \
         'FLUSH IMMEDIATE ON GENERAL ERROR LOG;',
-        "CREATE WINDOW PROCESSOR #{window} FROM readings_#{window} " \
-        'WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED ' \
-        "TO #{summaries} SET samples = COUNT(input.id);"
+        "CREATE REORDERER #{reorderer} FROM readings_#{reorderer} BY input.id MAX TIME 1h " \
+        "UNPARAMETRIZED TO #{ordered} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;"
       ].each { |statement| completed(statement, owner) }
       fields = NX::Fields.new
       fields.add('id', NX::FieldType::U32)
-      writing = owner.open_ingestor(domain, "readings_in_#{window}", fields,
+      writing = owner.open_ingestor(domain, "readings_in_#{reorderer}", fields,
                                     batches: 1, bytes: 1 << 20, cancel: RubySuite.deadline)
       begin
         builder = NX::BatchBuilder.new(writing.schema, 2)
         builder.fixed(0, 0, [1, 2].pack('L2'))
         writing.submit(builder.finish, cancel: RubySuite.deadline)
-        RubySuite.wait_until('the window did not retain both rows') do
-          state = execute("SHOW WINDOW PROCESSOR #{window} STATE FOR UNPARAMETRIZED FORMAT JSON;", owner)
+        RubySuite.wait_until('the reorderer did not hold both rows') do
+          state = execute("SHOW REORDERER #{reorderer} STATE FOR UNPARAMETRIZED FORMAT JSON;", owner)
           counts = state.state_inspection&.counts
           !counts.nil? && counts.rows == 2
         end
-        yield window, summaries
+        yield reorderer, ordered
       ensure
         writing.close(cancel: RubySuite.deadline)
       end

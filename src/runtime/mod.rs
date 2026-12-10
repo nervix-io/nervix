@@ -819,13 +819,14 @@ pub(crate) use window_archive::{
     WindowArchiveError, WindowCheckpointBuilder, WindowDelayedRemoval,
 };
 use window_processor::{
-    WindowAdmission, WindowProcessorError, WindowProcessorState, evaluate_window_arguments,
-    flush_ready_window_processor, message_timestamp, snapshot_window_processor_live_state,
-    window_next_deadline,
+    WindowAdmission, WindowProcessorError, WindowProcessorState, WindowPublication,
+    WindowRecoveries, WindowResultRoots, evaluate_window_arguments, flush_ready_window_processor,
+    message_timestamp, publish_window_processor_live_state, window_next_deadline,
 };
+pub(crate) use window_state::WindowCopy;
 use window_state::{
     LinearHistogramDelayedRemovalSnapshot, ReplicatedWindowProcessorState,
-    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot,
+    WindowAccumulatorSnapshot, WindowEntrySnapshot, WindowProcessorStateSnapshot, WindowSavePace,
 };
 
 #[cfg(test)]
@@ -860,6 +861,9 @@ pub use window_accumulator::benchmark as window_sketch_benchmark;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub use window_accumulator::collection_benchmark as window_collection_benchmark;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub use window_accumulator::row_admission_benchmark as window_row_admission_benchmark;
 mod published_processor_state_inspection;
 mod window_archive;
 #[cfg(test)]

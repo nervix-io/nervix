@@ -53,6 +53,12 @@
           "run": ["window-result", "--nodes", "3"]
         },
         {
+          "id": "window-terminal",
+          "shard": 3,
+          "budget_minutes": 20,
+          "run": ["window-terminal", "--nodes", "3"]
+        },
+        {
           "id": "binding-endpoints-1",
           "shard": 5,
           "budget_minutes": 10,

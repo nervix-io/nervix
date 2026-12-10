@@ -5377,6 +5377,13 @@ a checkpoint that fails negatively acknowledges records whose output an emitter 
 published, and the ingestor redelivers them. See
 [Recovery, Replay And Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates).
 
+A window processor on the path ends the upstream ACK chain. It confirms each input row as it admits
+the row into its state, and each result it emits starts an acknowledgement of its own, so an
+`ATTACHED` emitter of a window's results never holds back, fails or retries the source's ACK, and a
+failed result sends no input record again. A crash can lose the rows a window confirmed after its
+newest saved copy; see
+[Window Acknowledgements And Recovery](processors.md#window-acknowledgements-and-recovery).
+
 Every `DETACHED` path has a common loss window: a process can fail after relay fan-out acknowledges
 upstream but before the emitter reaches its declared emitter completion point. The table below calls
 out the additional mode- and transport-specific duplicate and loss conditions.
