@@ -2001,7 +2001,7 @@ lists the exact driver codes for each declared outcome.
 | What happened | What Nervix does |
 | --- | --- |
 | Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
-| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
 | Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
 
 In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of

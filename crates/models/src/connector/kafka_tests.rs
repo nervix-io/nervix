@@ -17,7 +17,7 @@ use rstest::rstest;
 use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigSchemaError, ClientConfigValue, ClientPooling, CreateClientKafka,
+    ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, CreateClientKafka,
     EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind,
     IngestorEntityKind,
 };
@@ -30,6 +30,51 @@ const NERVIX_OWNED: [&str; 5] = [
     "enable.partition.eof",
     "group.id",
 ];
+
+/// The Kafka outcome table is its sections, row for row and in their order. The emitter declares
+/// the whole table, and the ingestor every row after a produced record's own refusals, which are
+/// the only record rejections. The authentication section a connector reads apart is a section of
+/// that one table, and each of its rows a misconfiguration.
+#[test]
+fn the_kafka_outcome_table_is_its_sections_in_order() {
+    let mut rows = Vec::new();
+    for section in KAFKA_OUTCOME_SECTIONS {
+        rows.extend_from_slice(section);
+    }
+
+    assert_eq!(KAFKA_OUTCOMES, rows.as_slice());
+    let emitter = KafkaTopicEmitter::CAPABILITIES
+        .external_code
+        .assured("the Kafka emitter declares the codes its broker answers with");
+    assert_eq!(emitter.outcomes, rows.as_slice());
+    let (record_refusals, ingestor) = rows.split_at(KAFKA_RECORD_REFUSALS.len());
+    assert_eq!(KafkaTopicIngestor::EXTERNAL_OUTCOMES, ingestor);
+    for row in record_refusals {
+        assert_eq!(
+            row.outcome,
+            ConnectorOutcome::RecordRejection,
+            "{}",
+            row.answer
+        );
+    }
+    for row in ingestor {
+        assert_ne!(
+            row.outcome,
+            ConnectorOutcome::RecordRejection,
+            "{}",
+            row.answer
+        );
+    }
+    assert!(KAFKA_OUTCOME_SECTIONS.contains(&KAFKA_AUTHENTICATION_REFUSALS));
+    for row in KAFKA_AUTHENTICATION_REFUSALS {
+        assert_eq!(
+            row.outcome,
+            ConnectorOutcome::Misconfiguration,
+            "{}",
+            row.answer
+        );
+    }
+}
 
 #[test]
 fn topic_declarations_match_the_replayable_log_and_its_producer() {

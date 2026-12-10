@@ -242,14 +242,17 @@ fn ids(indexes: impl IntoIterator<Item = usize>) -> BTreeSet<EmitterRecordId> {
 
 /// Hands `record` to `emitter`'s producer as a confirmed publish does, and returns the answer that
 /// publish would await for it.
-pub(super) fn awaited_hand_over(emitter: &KafkaTopicEmitter, record: EmitterRecord) -> KafkaAnswer {
+pub(super) fn awaited_hand_over(
+    emitter: &KafkaTopicEmitter,
+    record: EmitterRecord,
+) -> KafkaAnswer<'_> {
     let (answer, report) = oneshot::channel();
     let create_time =
         KafkaCreateTime::of(&record).expect("a test record's timestamp is a Kafka record time");
     emitter
         .hand_over(emitter.producer(), &record, create_time, Some(answer), None)
         .expect("the producer takes the record");
-    KafkaAnswer { report }
+    KafkaAnswer { report, emitter }
 }
 
 /// A record like [`record`]'s, whose envelope's `TIMESTAMP` is the RFC 3339 instant `written`.

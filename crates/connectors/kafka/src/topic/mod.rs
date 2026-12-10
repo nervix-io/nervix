@@ -100,6 +100,10 @@ use tracing::warn;
 
 const KAFKA: &str = "kafka";
 
+/// What a Kafka emitter calls the entity it writes to, where it names a topic that does not exist
+/// or that it may not use.
+const TOPIC: &str = "topic";
+
 /// The librdkafka property that bounds how long the producer keeps trying to deliver a record it
 /// took, its own retries included, under the one name a Kafka client accepts for it.
 const DELIVERY_TIMEOUT_PROPERTY: &str = "delivery.timeout.ms";
@@ -607,13 +611,16 @@ impl TryFrom<Timestamp> for KafkaCreateTime {
     }
 }
 
-/// The broker's answer for one record handed to the producer, read from the delivery report
-/// librdkafka gives for it.
-struct KafkaAnswer {
+/// The broker's answer for one record the emitter handed to its producer, read from the delivery
+/// report librdkafka gives for it.
+struct KafkaAnswer<'a> {
     report: oneshot::Receiver<KafkaDeliveryReport>,
+    /// The emitter whose topic the record was written to, which a failure that says the topic
+    /// does not exist names.
+    emitter: &'a KafkaTopicEmitter,
 }
 
-impl Future for KafkaAnswer {
+impl Future for KafkaAnswer<'_> {
     type Output = BrokerAnswer;
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<BrokerAnswer> {
@@ -621,7 +628,10 @@ impl Future for KafkaAnswer {
             Poll::Ready(report) => report,
             Poll::Pending => return Poll::Pending,
         };
-        Poll::Ready(KafkaTopicEmitter::broker_answer(report))
+        Poll::Ready(KafkaTopicEmitter::broker_answer(
+            &self.emitter.topic,
+            report,
+        ))
     }
 }
 
@@ -707,20 +717,13 @@ impl KafkaTopicEmitter {
         let name = self.topic.to_string();
         let context = match emitter_outcome(code) {
             ConnectorOutcome::Misconfiguration if code.is_some_and(names_missing_topic) => {
-                EntityVerificationError::Missing(MissingExternalEntity {
-                    kind: "topic",
-                    name,
-                })
+                EntityVerificationError::Missing(MissingExternalEntity { kind: TOPIC, name })
             }
-            ConnectorOutcome::Misconfiguration => EntityVerificationError::Refused {
-                kind: "topic",
-                name,
-            },
+            ConnectorOutcome::Misconfiguration => {
+                EntityVerificationError::Refused { kind: TOPIC, name }
+            }
             ConnectorOutcome::Transient | ConnectorOutcome::RecordRejection => {
-                EntityVerificationError::Unavailable {
-                    kind: "topic",
-                    name,
-                }
+                EntityVerificationError::Unavailable { kind: TOPIC, name }
             }
         };
         let failure = failure.change_context(context);
@@ -905,7 +908,10 @@ impl KafkaTopicEmitter {
                 KafkaProducerStanding::Trusted => None,
                 KafkaProducerStanding::OnTrial => {
                     let (answer, report) = oneshot::channel();
-                    awaited = Some(KafkaAnswer { report });
+                    awaited = Some(KafkaAnswer {
+                        report,
+                        emitter: self,
+                    });
                     Some(answer)
                 }
             };
@@ -918,7 +924,7 @@ impl KafkaTopicEmitter {
                     continue;
                 }
                 Err(error) => {
-                    let failure = Self::refused_hand_over(error);
+                    let failure = Self::refused_hand_over(&self.topic, error);
                     outcome.fail(Self::explained(producer, failure));
                     return outcome;
                 }
@@ -973,7 +979,7 @@ impl KafkaTopicEmitter {
         settings: AckConfirmation,
         partitions: Option<u32>,
     ) -> PerRecordOutcome<EmitterRecordId> {
-        let mut window: ConfirmationWindow<KafkaAnswer> =
+        let mut window: ConfirmationWindow<KafkaAnswer<'_>> =
             ConfirmationWindow::new(KAFKA, settings, records.len());
         for record in records {
             nervix_primitives::task::consume_budget().await;
@@ -1039,7 +1045,7 @@ impl KafkaTopicEmitter {
     /// the window waits for the reports instead.
     async fn give_up(
         producer: &Retiring<KafkaProducer>,
-        window: ConfirmationWindow<KafkaAnswer>,
+        window: ConfirmationWindow<KafkaAnswer<'_>>,
         failure: Report<EmitterWriteError>,
     ) -> PerRecordOutcome<EmitterRecordId> {
         let failure = Self::explained(producer, failure);
@@ -1050,21 +1056,26 @@ impl KafkaTopicEmitter {
     /// Retries a refused enqueue after settling the oldest outstanding answer. A native callback
     /// may still occupy its place after the last answer was read; only that empty-window wait gets
     /// a separate admission deadline, without extending any handed-over record's deadline.
-    async fn hand_over_confirmed(
-        &self,
+    async fn hand_over_confirmed<'a>(
+        &'a self,
         producer: &Retiring<KafkaProducer>,
         record: &EmitterRecord,
         create_time: Option<KafkaCreateTime>,
-        window: &mut ConfirmationWindow<KafkaAnswer>,
+        window: &mut ConfirmationWindow<KafkaAnswer<'a>>,
         timeout: Duration,
         partitions: Option<u32>,
-    ) -> EmitterWriteResult<KafkaAnswer> {
+    ) -> EmitterWriteResult<KafkaAnswer<'a>> {
         let mut queue_deadline = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             let (answer, report) = oneshot::channel();
             match self.hand_over(producer, record, create_time, Some(answer), partitions) {
-                Ok(()) => return Ok(KafkaAnswer { report }),
+                Ok(()) => {
+                    return Ok(KafkaAnswer {
+                        report,
+                        emitter: self,
+                    });
+                }
                 Err(error @ KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull)) => {
                     if window.settle_next().await?.is_some() {
                         continue;
@@ -1092,7 +1103,7 @@ impl KafkaTopicEmitter {
                         ));
                     }
                 }
-                Err(error) => return Err(Self::refused_hand_over(error)),
+                Err(error) => return Err(Self::refused_hand_over(&self.topic, error)),
             }
         }
     }
@@ -1164,12 +1175,13 @@ impl KafkaTopicEmitter {
         owned_headers
     }
 
-    /// The broker's answer for a record whose delivery report is `report`.
+    /// The broker's answer for a record written to `topic` whose delivery report is `report`.
     ///
     /// A delivered record is confirmed, and a delivery error about the record itself refuses it
     /// for good. Any other ending leaves the record's outcome unknown: the broker, the connection
     /// or the producer failed, or the producer dropped the record without a report.
     fn broker_answer(
+        topic: &str,
         report: Result<KafkaDeliveryReport, oneshot::error::RecvError>,
     ) -> BrokerAnswer {
         match report {
@@ -1192,8 +1204,7 @@ impl KafkaTopicEmitter {
             Ok(KafkaDeliveryReport::Failed(error)) => {
                 let description = format!("kafka delivery failed: {error}");
                 let code = Self::broker_code(&error);
-                let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
-                let mut failure = Report::new(error).change_context(context);
+                let mut failure = Self::unresolved_write_failure(topic, error);
                 if let Some(code) = code {
                     failure = failure.attach(code);
                 }
@@ -1206,13 +1217,38 @@ impl KafkaTopicEmitter {
     }
 
     /// The failure that ends a publish whose record the producer refused to take for a reason
-    /// that is not the record's own, such as a full producer queue.
-    fn refused_hand_over(error: KafkaError) -> Report<EmitterWriteError> {
+    /// that is not the record's own, such as a full producer queue or a topic that does not exist.
+    fn refused_hand_over(topic: &str, error: KafkaError) -> Report<EmitterWriteError> {
         let description = format!("kafka producer refused the record: {error}");
-        let context = Self::unresolved_write(emitter_outcome(error.rdkafka_error_code()));
-        Report::new(error)
-            .change_context(context)
-            .attach_printable(description)
+        Self::unresolved_write_failure(topic, error).attach_printable(description)
+    }
+
+    /// The failure of a write to `topic` that `error` left unresolved, under the outcome the Kafka
+    /// outcome table gives its code.
+    ///
+    /// A code that says the topic does not exist keeps the topic beneath that outcome as a missing
+    /// entity, so a write to a topic that disappeared names it as an emitter whose topic was
+    /// missing from the start does.
+    fn unresolved_write_failure(topic: &str, error: KafkaError) -> Report<EmitterWriteError> {
+        let code = error.rdkafka_error_code();
+        let context = Self::unresolved_write(emitter_outcome(code));
+        let failure = Report::new(error);
+        match Self::missing_topic(topic, code) {
+            Some(missing) => failure.change_context(missing).change_context(context),
+            None => failure.change_context(context),
+        }
+    }
+
+    /// `topic`, as the entity `code` says does not exist, or nothing where it says something else.
+    fn missing_topic(topic: &str, code: Option<RDKafkaErrorCode>) -> Option<MissingExternalEntity> {
+        let code = code?;
+        if !names_missing_topic(code) {
+            return None;
+        }
+        Some(MissingExternalEntity {
+            kind: TOPIC,
+            name: topic.to_owned(),
+        })
     }
 
     fn unresolved_write(outcome: ConnectorOutcome) -> EmitterWriteError {
@@ -1406,6 +1442,7 @@ mod tests {
     use meticulous::ResultExt as _;
     use nervix_connector::{
         AckConfirmation, BrokerPublishingMode, BrokerVerdict, EmitterOpenError, EmitterWriteError,
+        MissingExternalEntity,
     };
     use nervix_models::{ClientConfigEntry, ExternalErrorCode};
     use nervix_primitives::sync::oneshot;
@@ -1415,6 +1452,36 @@ mod tests {
         KafkaDeliveryReport, KafkaMessageTimeout, KafkaMessageTimeoutError, KafkaTopicEmitter,
         LONGEST_MESSAGE_TIMEOUT_MILLIS,
     };
+
+    /// The topic the records of these tests were written to.
+    const TOPIC_NAME: &str = "orders";
+
+    /// The test topic, as the missing entity a failed write names.
+    fn missing_topic() -> MissingExternalEntity {
+        MissingExternalEntity {
+            kind: "topic",
+            name: TOPIC_NAME.to_string(),
+        }
+    }
+
+    /// Whether `failure`'s contexts begin, from the top, with the misconfigured write, the missing
+    /// topic and librdkafka's error. Only the causes librdkafka's error keeps of its own follow.
+    fn names_the_missing_topic_beneath_the_write(failure: &Report<EmitterWriteError>) -> bool {
+        let mut contexts = failure
+            .frames()
+            .filter(|frame| matches!(frame.kind(), FrameKind::Context(_)));
+        let write = contexts.next().is_some_and(|frame| {
+            frame.downcast_ref::<EmitterWriteError>()
+                == Some(&EmitterWriteError::Misconfigured { connector: "kafka" })
+        });
+        let missing = contexts.next().is_some_and(|frame| {
+            frame.downcast_ref::<MissingExternalEntity>() == Some(&missing_topic())
+        });
+        let driver = contexts
+            .next()
+            .is_some_and(|frame| frame.downcast_ref::<KafkaError>().is_some());
+        write && missing && driver
+    }
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -1442,7 +1509,8 @@ mod tests {
 
     #[test]
     fn a_delivered_record_is_confirmed() {
-        let answer = KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Delivered));
+        let answer =
+            KafkaTopicEmitter::broker_answer(TOPIC_NAME, Ok(KafkaDeliveryReport::Delivered));
 
         let Ok(verdict) = answer else {
             panic!("a delivered record has an answer, got {answer:?}");
@@ -1454,8 +1522,10 @@ mod tests {
     fn a_delivery_error_about_the_record_refuses_it_for_good() {
         let error = KafkaError::MessageProduction(RDKafkaErrorCode::MessageSizeTooLarge);
 
-        let answer =
-            KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+        let answer = KafkaTopicEmitter::broker_answer(
+            TOPIC_NAME,
+            Ok(KafkaDeliveryReport::Failed(error.clone())),
+        );
 
         let Ok(verdict) = answer else {
             panic!("a refused record has an answer, got {answer:?}");
@@ -1475,8 +1545,10 @@ mod tests {
     fn a_delivery_error_about_the_record_other_than_its_size_is_refused() {
         let error = KafkaError::MessageProduction(RDKafkaErrorCode::InvalidTimestamp);
 
-        let answer =
-            KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+        let answer = KafkaTopicEmitter::broker_answer(
+            TOPIC_NAME,
+            Ok(KafkaDeliveryReport::Failed(error.clone())),
+        );
 
         let Ok(verdict) = answer else {
             panic!("a refused record has an answer, got {answer:?}");
@@ -1494,8 +1566,10 @@ mod tests {
     fn any_other_delivery_error_leaves_the_record_unknown_under_its_typed_cause() {
         let error = KafkaError::MessageProduction(RDKafkaErrorCode::MessageTimedOut);
 
-        let answer =
-            KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+        let answer = KafkaTopicEmitter::broker_answer(
+            TOPIC_NAME,
+            Ok(KafkaDeliveryReport::Failed(error.clone())),
+        );
 
         let Err(failure) = answer else {
             panic!("a timed out record has no answer, got {answer:?}");
@@ -1522,7 +1596,8 @@ mod tests {
     fn a_delivery_the_broker_failed_keeps_its_code() {
         let error = KafkaError::MessageProduction(RDKafkaErrorCode::NotEnoughReplicas);
 
-        let answer = KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error)));
+        let answer =
+            KafkaTopicEmitter::broker_answer(TOPIC_NAME, Ok(KafkaDeliveryReport::Failed(error)));
 
         let Err(failure) = answer else {
             panic!("a record the broker could not replicate has no answer, got {answer:?}");
@@ -1533,13 +1608,100 @@ mod tests {
         );
     }
 
+    /// A delivery report that says the record's topic does not exist, as librdkafka gives one when
+    /// the topic was deleted while the emitter wrote to it, leaves the record unknown under a
+    /// misconfigured write, with the topic beneath it as a missing entity, so the write names the
+    /// topic an operator has to provision again.
+    #[test]
+    fn a_delivery_whose_topic_does_not_exist_names_the_missing_topic() {
+        for (code, broker_code) in [
+            (
+                RDKafkaErrorCode::UnknownTopicOrPartition,
+                ExternalErrorCode::new("UNKNOWN_TOPIC_OR_PART"),
+            ),
+            (RDKafkaErrorCode::UnknownTopic, None),
+        ] {
+            let error = KafkaError::MessageProduction(code);
+
+            let answer = KafkaTopicEmitter::broker_answer(
+                TOPIC_NAME,
+                Ok(KafkaDeliveryReport::Failed(error.clone())),
+            );
+
+            let Err(failure) = answer else {
+                panic!("a record whose topic does not exist has no answer, got {answer:?}");
+            };
+            assert!(
+                names_the_missing_topic_beneath_the_write(&failure),
+                "{code:?}: {failure:?}"
+            );
+            assert_eq!(failure.downcast_ref::<KafkaError>(), Some(&error));
+            assert_eq!(
+                failure.downcast_ref::<ExternalErrorCode>(),
+                broker_code.as_ref(),
+                "{code:?}"
+            );
+            assert_eq!(
+                description(&failure),
+                Some(format!("kafka delivery failed: {error}"))
+            );
+        }
+    }
+
+    /// A delivery that fails for any other reason names no missing topic, a refused access to the
+    /// topic and a missing partition of it included.
+    #[test]
+    fn a_delivery_that_fails_for_another_reason_names_no_missing_topic() {
+        for code in [
+            RDKafkaErrorCode::TopicAuthorizationFailed,
+            RDKafkaErrorCode::UnknownPartition,
+            RDKafkaErrorCode::NotEnoughReplicas,
+            RDKafkaErrorCode::MessageTimedOut,
+        ] {
+            let answer = KafkaTopicEmitter::broker_answer(
+                TOPIC_NAME,
+                Ok(KafkaDeliveryReport::Failed(KafkaError::MessageProduction(
+                    code,
+                ))),
+            );
+
+            let Err(failure) = answer else {
+                panic!("{code:?} gives the record no answer, got {answer:?}");
+            };
+            assert_eq!(
+                failure.downcast_ref::<MissingExternalEntity>(),
+                None,
+                "{code:?}"
+            );
+        }
+    }
+
+    /// A producer that refuses to take a record because its topic does not exist names the topic
+    /// as a delivery report does.
+    #[test]
+    fn a_hand_over_refused_for_a_topic_that_does_not_exist_names_the_missing_topic() {
+        let error = KafkaError::MessageProduction(RDKafkaErrorCode::UnknownTopic);
+
+        let failure = KafkaTopicEmitter::refused_hand_over(TOPIC_NAME, error.clone());
+
+        assert!(
+            names_the_missing_topic_beneath_the_write(&failure),
+            "{failure:?}"
+        );
+        assert_eq!(failure.downcast_ref::<KafkaError>(), Some(&error));
+        assert_eq!(
+            description(&failure),
+            Some(format!("kafka producer refused the record: {error}"))
+        );
+    }
+
     #[nervix_primitives::test]
     async fn a_report_the_producer_dropped_leaves_the_record_unknown() {
         let (answer, report) = oneshot::channel::<KafkaDeliveryReport>();
         drop(answer);
         let dropped = report.await;
 
-        let answer = KafkaTopicEmitter::broker_answer(dropped);
+        let answer = KafkaTopicEmitter::broker_answer(TOPIC_NAME, dropped);
 
         let Err(failure) = answer else {
             panic!("a record without a report has no answer, got {answer:?}");
@@ -1564,7 +1726,7 @@ mod tests {
     fn a_refused_hand_over_keeps_the_producer_error_beneath_the_publish_failure() {
         let error = KafkaError::MessageProduction(RDKafkaErrorCode::QueueFull);
 
-        let failure = KafkaTopicEmitter::refused_hand_over(error.clone());
+        let failure = KafkaTopicEmitter::refused_hand_over(TOPIC_NAME, error.clone());
 
         assert_eq!(
             failure.current_context(),
@@ -1853,8 +2015,10 @@ mod tests {
             RDKafkaErrorCode::UnknownPartition,
         ] {
             let error = KafkaError::MessageProduction(code);
-            let answer =
-                KafkaTopicEmitter::broker_answer(Ok(KafkaDeliveryReport::Failed(error.clone())));
+            let answer = KafkaTopicEmitter::broker_answer(
+                TOPIC_NAME,
+                Ok(KafkaDeliveryReport::Failed(error.clone())),
+            );
             let Err(failure) = answer else {
                 panic!("{code:?} does not give the record a terminal answer");
             };
@@ -1906,6 +2070,14 @@ mod emitter_retirement_tests;
 )]
 #[path = "producer_end_tests.rs"]
 mod producer_end_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "verification_tests.rs"]
+mod verification_tests;
 
 #[cfg(test)]
 mod destination_properties;

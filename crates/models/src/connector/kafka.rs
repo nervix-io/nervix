@@ -464,20 +464,43 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
-/// The driver names these outcomes with rd_kafka_err2name. Broker codes are positive. The
-/// leading underscores identify errors librdkafka raises itself, which have no broker code.
-const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
-    use crate::ConnectorOutcome::{Misconfiguration, RecordRejection};
+// The driver names the answers of the Kafka outcome table with rd_kafka_err2name. Broker codes are
+// positive. The leading underscores identify errors librdkafka raises itself, which have no broker
+// code. The table is written in sections, and a connector that has to tell one section's answers
+// from the others' reads that section, never a list of its own.
+
+/// The refusals of a produced record itself, each of the one record the broker or librdkafka
+/// judged. Only a producer meets them.
+const KAFKA_RECORD_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::RecordRejection;
     &[
         kafka_outcome("INVALID_MSG", RecordRejection),
         kafka_outcome("INVALID_MSG_SIZE", RecordRejection),
         kafka_outcome("MSG_SIZE_TOO_LARGE", RecordRejection),
         kafka_outcome("INVALID_TIMESTAMP", RecordRejection),
         kafka_outcome("INVALID_RECORD", RecordRejection),
+    ]
+};
+
+/// The refusals of a Kafka client's credentials: its SASL handshake and authentication, and
+/// librdkafka's own authentication failure. They come as the client connects, before it sends a
+/// request, so librdkafka reports one on the client's event queue rather than as the answer to a
+/// request, and a request that waited for the connection ends without an answer of its own.
+pub const KAFKA_AUTHENTICATION_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::Misconfiguration;
+    &[
         kafka_outcome("SASL_AUTHENTICATION_FAILED", Misconfiguration),
         kafka_outcome("_AUTHENTICATION", Misconfiguration),
         kafka_outcome("UNSUPPORTED_SASL_MECHANISM", Misconfiguration),
         kafka_outcome("ILLEGAL_SASL_STATE", Misconfiguration),
+    ]
+};
+
+/// The answers to a connected client's requests that refuse what its role may do, or say that a
+/// topic or a partition it names does not exist.
+const KAFKA_ACCESS_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::Misconfiguration;
+    &[
         kafka_outcome("TOPIC_AUTHORIZATION_FAILED", Misconfiguration),
         kafka_outcome("GROUP_AUTHORIZATION_FAILED", Misconfiguration),
         kafka_outcome("CLUSTER_AUTHORIZATION_FAILED", Misconfiguration),
@@ -490,6 +513,21 @@ const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
     ]
 };
 
+/// The sections of the Kafka outcome table, in its order. A produced record's own refusals come
+/// first, so the ingestor's outcomes are the rows after them.
+const KAFKA_OUTCOME_SECTIONS: &[&[crate::ExternalOutcomeDeclaration]] = &[
+    KAFKA_RECORD_REFUSALS,
+    KAFKA_AUTHENTICATION_REFUSALS,
+    KAFKA_ACCESS_REFUSALS,
+];
+
+/// Every answer a Kafka entity declares an outcome for: the rows of each section, section after
+/// section.
+const KAFKA_OUTCOME_ROWS: [crate::ExternalOutcomeDeclaration;
+    kafka_outcome_count(KAFKA_OUTCOME_SECTIONS)] = kafka_outcome_table(KAFKA_OUTCOME_SECTIONS);
+
+const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = &KAFKA_OUTCOME_ROWS;
+
 const fn kafka_outcome(
     code: &'static str,
     outcome: crate::ConnectorOutcome,
@@ -500,8 +538,44 @@ const fn kafka_outcome(
     }
 }
 
-/// An ingestor handles the common setup refusals. The first five rows describe producer writes.
-const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = KAFKA_OUTCOMES.split_at(5).1;
+/// How many rows `sections` hold together.
+const fn kafka_outcome_count(sections: &[&[crate::ExternalOutcomeDeclaration]]) -> usize {
+    let mut count = 0;
+    let mut section = 0;
+    while section < sections.len() {
+        count += sections[section].len();
+        section += 1;
+    }
+    count
+}
+
+/// The rows of `sections`, section after section, as one table of the `ROWS` rows they hold.
+///
+/// The table starts as copies of its first row, and every place of it is then written with its own
+/// row.
+const fn kafka_outcome_table<const ROWS: usize>(
+    sections: &[&[crate::ExternalOutcomeDeclaration]],
+) -> [crate::ExternalOutcomeDeclaration; ROWS] {
+    assert!(kafka_outcome_count(sections) == ROWS);
+    let mut table = [sections[0][0]; ROWS];
+    let mut filled = 0;
+    let mut section = 0;
+    while section < sections.len() {
+        let mut row = 0;
+        while row < sections[section].len() {
+            table[filled] = sections[section][row];
+            filled += 1;
+            row += 1;
+        }
+        section += 1;
+    }
+    table
+}
+
+/// An ingestor declares every section but a produced record's own refusals, which only a producer
+/// meets.
+const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] =
+    KAFKA_OUTCOMES.split_at(KAFKA_RECORD_REFUSALS.len()).1;
 
 /// A Kafka record's position, key, timestamp and null-value state.
 /// The external partition coordinate, filled from the connector's native position.
