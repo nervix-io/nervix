@@ -30,8 +30,9 @@ An Arrow batch, an external payload, a driver request and a commit are different
 | Iceberg `COMMIT EACH ... MAX SIZE ...` | Publication of staged data files in one catalog commit | Logical staging age and staged Arrow IPC bytes |
 
 Batching adds no collection timer and promises no minimum fill. A flush publishes a partial
-candidate. An empty selection emits nothing; a single member keeps its batch container, including
-array brackets. A smaller byte limit can produce fewer members than `MAX MESSAGES` allows.
+candidate. An empty selection emits nothing. A single member keeps its format's framing, such as
+array brackets for `WIRE JSON` or the value alone for `JAQ JSON`. A smaller byte limit can produce
+fewer members than `MAX MESSAGES` allows.
 
 `MAX MESSAGES` is positive and no greater than the committed `MAX_BATCH_MESSAGES` cap, whose default
 is 65,536. `MAX SIZE` is a positive whole-byte quantity. Both are required when a batching clause
@@ -121,8 +122,10 @@ Without `ON EMITTING BATCH`, the codec writes its members using its format's con
 
 | Codec format | Container |
 | --- | --- |
-| `WIRE JSON`, JAQ JSON | One array, using that codec writer's whitespace and number formatting |
-| `WIRE CBOR`, JAQ CBOR | One definite-length array |
+| `WIRE JSON` | One array using the wire codec's whitespace and number formatting |
+| `JAQ JSON` | Each encoded value in order, with one newline between members |
+| `WIRE CBOR` | One definite-length array |
+| `JAQ CBOR` | Each encoded CBOR item in order |
 | JAQ YAML | One document containing a sequence |
 | `WIRE AVRO` | One array datum whose item schema is the codec's record schema |
 | JAQ TOML | One document with the `batch` key |
@@ -170,8 +173,9 @@ the key, headers and record overhead.
 ## Exact bytes and bounded subdivision
 
 Current codec batching measures by encoding. Its writer refuses the first write beyond `MAX SIZE`
-and does not build an entire oversized payload. Escaping, UTF-8, field names, separators, base64,
-length prefixes and the outer container all count. A completed payload of exactly the limit fits.
+and does not build an entire oversized payload. Escaping, UTF-8, field names, separators (including
+the newline between JAQ JSON members), base64, length prefixes and the outer container all count.
+A completed payload of exactly the limit fits.
 The recorded size bound is that exact length, not a pre-transform Arrow estimate.
 
 An oversized candidate is halved. Its first half is encoded again and its remainder returns to
