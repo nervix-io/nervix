@@ -258,8 +258,10 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
-  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
-  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
+  Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
+  progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
+  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `PER TRANSPORT PARTITION`,
   which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
   MQTT and Redis have no transport partitions, so they take a count; read
   [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
