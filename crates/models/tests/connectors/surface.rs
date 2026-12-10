@@ -7,7 +7,7 @@
 //! example writes its keywords, every requirement names a declared choice, and every generated
 //! Model states only what its entity declares.
 
-use std::{collections::BTreeSet, num::NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use meticulous::OptionExt as _;
 use nervix_arbitrary::{Arbitrary, Domain};
@@ -666,36 +666,37 @@ fn every_client_declares_its_pooling_and_its_current_key_schema() {
 }
 
 #[test]
-fn only_a_client_both_sides_reference_declares_a_key_for_one_side() {
-    let mut read_through = BTreeSet::new();
-    for kind in IngestorEntityKind::all() {
-        if let IngestorReferenceKind::Client(connector) = kind.capabilities().reference {
-            read_through.insert(connector);
-        }
-    }
-    let mut written_through = BTreeSet::new();
-    for kind in EmitterEntityKind::all() {
-        for connector in ConnectorKind::iter() {
-            if kind.capabilities().reference.admits_client(connector) {
-                written_through.insert(connector);
-            }
-        }
-    }
+fn each_config_reader_references_its_client_in_its_declared_block() {
+    use nervix_models::{ClientConfigBlock, ClientConfigEntity};
     for connector in ConnectorKind::iter() {
         let Some(client) = connector.client() else {
             continue;
         };
-        let referenced_from_both_sides =
-            read_through.contains(&connector) && written_through.contains(&connector);
         for key in client.config.keys() {
-            if key.readers == ClientConfigReaders::Every {
+            let ClientConfigReaders::Only(entities) = key.readers else {
                 continue;
-            }
+            };
             assert!(
-                referenced_from_both_sides,
-                "{connector} declares '{}' for one side, but only one side references its client",
+                !entities.is_empty(),
+                "{connector} key '{}' has no reader",
                 key.name
             );
+            for entity in entities {
+                assert!(key.block == ClientConfigBlock::Global || key.block == entity.block());
+                match entity {
+                    ClientConfigEntity::Ingestor(kind) => assert_eq!(
+                        kind.capabilities().reference,
+                        IngestorReferenceKind::Client(connector),
+                        "{connector} key '{}' names an ingestor with a different reference",
+                        key.name,
+                    ),
+                    ClientConfigEntity::Emitter(kind) => assert!(
+                        kind.capabilities().reference.admits_client(connector),
+                        "{connector} key '{}' names an emitter with a different reference",
+                        key.name,
+                    ),
+                }
+            }
         }
     }
 }

@@ -1061,24 +1061,22 @@ Client CONFIG keys below come from the same declaration used by validation, comp
 | CONFIG owner class | Nervix |
 | Statement options | `MAX REQUESTS 16` (positive count); optional; omitted when unset |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `endpoint` | required | URL (http or https) | Nervix; strict | no | none |
-| `follow_redirects` | optional | boolean | Nervix; strict | no | none |
-| `http2_connection_window_bytes` | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `http2_stream_window_bytes` | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `idle_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `proxy` | optional | URL (http or https) | Nervix; strict | no | none |
-| `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `endpoint` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `follow_redirects` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `http2_connection_window_bytes` | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `http2_stream_window_bytes` | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `idle_timeout_ms` | `INGESTOR` | `HTTP REQUEST` ingestor | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `proxy` | `CONFIG` | every use of this block | optional | URL (http or https) | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none. Reserved keys: none.
 
 Secret keys an operator names: `secret.*`, each a confidential string a statement reads by its whole key. Nervix owns them; no driver reads them, and every other key must be declared.
-
-Only its `HTTP REQUEST` ingestors read `idle_timeout_ms`. Every entity that references the client reads its other keys.
 
 ### WEBSOCKETS client
 
@@ -1089,19 +1087,19 @@ Only its `HTTP REQUEST` ingestors read `idle_timeout_ms`. Every entity that refe
 | CONFIG owner class | Nervix |
 | Statement options | `WITH SIGNALING PROTOCOL signaling` (composed clause); optional; omitted when unset |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `endpoint` | required | URL (ws or wss) | Nervix; strict | no | none |
-| `handshake_buffer_capacity` | optional; default `16` | positive integer | Nervix; strict | no | none |
-| `idle_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `max_frame_size` | optional; default `16777216` | positive integer | Nervix; strict | no | none |
-| `max_message_size` | optional; default `67108864` | positive integer | Nervix; strict | no | none |
-| `ping_interval_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `write_buffer_size` | optional; default `131072` | unsigned integer | Nervix; strict | no | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `endpoint` | `CONFIG` | every use of this block | required | URL (ws or wss) | Nervix; strict | no | none |
+| `handshake_buffer_capacity` | `CONFIG` | every use of this block | optional; default `16` | positive integer | Nervix; strict | no | none |
+| `idle_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_frame_size` | `CONFIG` | every use of this block | optional; default `16777216` | positive integer | Nervix; strict | no | none |
+| `max_message_size` | `CONFIG` | every use of this block | optional; default `67108864` | positive integer | Nervix; strict | no | none |
+| `ping_interval_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `wss` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `write_buffer_size` | `CONFIG` | every use of this block | optional; default `131072` | unsigned integer | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1114,34 +1112,34 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | declared keys and driver-delegated property namespaces |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `bootstrap.servers` | required | string | driver; best effort | no | none |
-| `client.id` | optional | string | driver; best effort | no | none |
-| `delivery.timeout.ms` | optional | unsigned integer | driver; best effort | no | none |
-| `fetch.max.bytes` | optional | positive integer | driver; best effort | no | none |
-| `fetch.wait.max.ms` | optional | unsigned integer | driver; best effort | no | none |
-| `heartbeat.interval.ms` | optional | positive integer | driver; best effort | no | none |
-| `linger.ms` | optional | unsigned integer | driver; best effort | no | none |
-| `max.partition.fetch.bytes` | optional; default `1048576` | positive integer | driver; best effort | no | none |
-| `message.max.bytes` | optional | positive integer | driver; best effort | no | none |
-| `queue.buffering.max.kbytes` | optional; default `1048576` | positive integer | driver; best effort | no | none |
-| `queue.buffering.max.messages` | optional | unsigned integer | driver; best effort | no | none |
-| `queued.max.messages.kbytes` | optional; default `65536` | positive integer | driver; best effort | no | none |
-| `queued.min.messages` | optional; default `100000` | positive integer | driver; best effort | no | none |
-| `receive.message.max.bytes` | optional | positive integer | driver; best effort | no | none |
-| `sasl.mechanism` | optional | string | driver; best effort | no | none |
-| `sasl.oauthbearer.config` | optional | string | driver; best effort | yes | none |
-| `sasl.password` | optional | string | driver; best effort | yes | none |
-| `sasl.username` | optional | string | driver; best effort | yes | none |
-| `security.protocol` | optional | string | driver; best effort | no | none |
-| `session.timeout.ms` | optional | positive integer | driver; best effort | no | none |
-| `socket.timeout.ms` | optional | positive, schedulable whole milliseconds | driver; best effort | no | none |
-| `ssl.ca.location` | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
-| `ssl.certificate.location` | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
-| `ssl.key.location` | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
-| `ssl.key.password` | optional | string | driver; best effort | yes | none |
-| `ssl.key.pem` | optional | string | driver; best effort | yes | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `bootstrap.servers` | `CONFIG` | every use of this block | required | string | driver; best effort | no | none |
+| `client.id` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `delivery.timeout.ms` | `EMITTER` | `KAFKA TOPIC` emitter | optional | unsigned integer | driver; best effort | no | none |
+| `fetch.max.bytes` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional | positive integer | driver; best effort | no | none |
+| `fetch.wait.max.ms` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional | unsigned integer | driver; best effort | no | none |
+| `heartbeat.interval.ms` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional | positive integer | driver; best effort | no | none |
+| `linger.ms` | `EMITTER` | `KAFKA TOPIC` emitter | optional | unsigned integer | driver; best effort | no | none |
+| `max.partition.fetch.bytes` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional; default `1048576` | positive integer | driver; best effort | no | none |
+| `message.max.bytes` | `CONFIG` | every use of this block | optional | positive integer | driver; best effort | no | none |
+| `queue.buffering.max.kbytes` | `EMITTER` | `KAFKA TOPIC` emitter | optional; default `1048576` | positive integer | driver; best effort | no | none |
+| `queue.buffering.max.messages` | `EMITTER` | `KAFKA TOPIC` emitter | optional | unsigned integer | driver; best effort | no | none |
+| `queued.max.messages.kbytes` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional; default `65536` | positive integer | driver; best effort | no | none |
+| `queued.min.messages` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional; default `100000` | positive integer | driver; best effort | no | none |
+| `receive.message.max.bytes` | `CONFIG` | every use of this block | optional | positive integer | driver; best effort | no | none |
+| `sasl.mechanism` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `sasl.oauthbearer.config` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `sasl.password` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `sasl.username` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `security.protocol` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `session.timeout.ms` | `INGESTOR` | `KAFKA TOPIC` ingestor | optional | positive integer | driver; best effort | no | none |
+| `socket.timeout.ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | driver; best effort | no | none |
+| `ssl.ca.location` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
+| `ssl.certificate.location` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
+| `ssl.key.location` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | driver; best effort | no | driver file |
+| `ssl.key.password` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `ssl.key.pem` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
 
 Delegated property namespaces: all driver property names. Reserved keys: `auto.offset.reset`, `delivery.report.only.error`, `enable.auto.commit`, `enable.partition.eof`, `group.id`.
 
@@ -1174,16 +1172,16 @@ The driver also strips its `topic.` prefix from a key that names none of its own
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | URL (pulsar or pulsar+ssl) | Nervix; strict | no | none |
-| `auth_token` | optional | string | Nervix; strict | yes | none |
-| `namespace` | optional; default `public/default` | tenant/namespace | Nervix; strict | no | none |
-| `tls_allow_insecure_connection` | optional; requires `addr` to use `pulsar+ssl` | boolean | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_hostname_verification_enabled` | optional; requires `addr` to use `pulsar+ssl` | boolean | Nervix; strict | no | none |
-| `tls_key_file` | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | URL (pulsar or pulsar+ssl) | Nervix; strict | no | none |
+| `auth_token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `namespace` | `CONFIG` | every use of this block | optional; default `public/default` | tenant/namespace | Nervix; strict | no | none |
+| `tls_allow_insecure_connection` | `CONFIG` | every use of this block | optional; requires `addr` to use `pulsar+ssl` | boolean | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_hostname_verification_enabled` | `CONFIG` | every use of this block | optional; requires `addr` to use `pulsar+ssl` | boolean | Nervix; strict | no | none |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `pulsar+ssl` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1196,14 +1194,14 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver address, including its delegated query options | Nervix; strict | no | none |
-| `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
+| `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `amqps` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1216,22 +1214,20 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver address, including its delegated query options | Nervix; strict | no | none |
-| `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `idle_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_idle_timeout_ms` | optional; default `600000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_max_lifetime_ms` | optional; default `1800000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `subscription_buffer_messages` | optional | positive integer | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
+| `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `idle_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_idle_timeout_ms` | `CONFIG` | every use of this block | optional; default `600000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_max_lifetime_ms` | `CONFIG` | every use of this block | optional; default `1800000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `subscription_buffer_messages` | `CONFIG` | every use of this block | optional | positive integer | Nervix; strict | no | none |
+| `timeout_ms` | `EMITTER` | `REDIS PUBSUB` emitter | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
-
-Only its `REDIS PUBSUB` emitters read `timeout_ms`. Every entity that references the client reads its other keys.
 
 ### MQTT client
 
@@ -1242,21 +1238,19 @@ Only its `REDIS PUBSUB` emitters read `timeout_ms`. Every entity that references
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | URL naming only a host and a port (mqtt or mqtts) | Nervix; strict | no | none |
-| `client_id` | optional | string | Nervix; strict | no | none |
-| `keep_alive_ms` | optional; default `60000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `max_packet_size` | optional; default `10240` | positive integer | Nervix; strict | no | none |
-| `password` | optional | string | Nervix; strict | yes | none |
-| `tls_ca_file` | required when `addr` uses `mqtts`; refused otherwise | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `addr` to use `mqtts` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional; requires `addr` to use `mqtts` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `username` | optional | string | Nervix; strict | no | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | URL naming only a host and a port (mqtt or mqtts) | Nervix; strict | no | none |
+| `client_id` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `keep_alive_ms` | `CONFIG` | every use of this block | optional; default `60000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_packet_size` | `INGESTOR` | `MQTT TOPIC` ingestor | optional; default `10240` | positive integer | Nervix; strict | no | none |
+| `password` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | required when `addr` uses `mqtts`; refused otherwise | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `mqtts` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `addr` to use `mqtts` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `username` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
-
-Only its `MQTT TOPIC` ingestors read `max_packet_size`. Every entity that references the client reads its other keys.
 
 ### NATS client
 
@@ -1267,16 +1261,16 @@ Only its `MQTT TOPIC` ingestors read `max_packet_size`. Every entity that refere
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver address, including its delegated query options | Nervix; strict | no | none |
-| `credentials_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file |
-| `nkey_seed` | optional | string | Nervix; strict | yes | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `token` | optional | string | Nervix; strict | yes | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
+| `credentials_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | yes | driver file |
+| `nkey_seed` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1293,13 +1287,13 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | string | Nervix; strict | no | none |
-| `bind` | optional | boolean | Nervix; strict | no | none |
-| `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `max_message_size` | required | positive integer | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `bind` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_message_size` | `CONFIG` | every use of this block | required | positive integer | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1312,15 +1306,15 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `access_key_id` | required | string | Nervix; strict | yes | none |
-| `endpoint` | required | URL (http or https) | Nervix; strict | no | none |
-| `region` | required | string | Nervix; strict | no | none |
-| `secret_access_key` | required | string | Nervix; strict | yes | none |
-| `session_token` | optional | string | Nervix; strict | yes | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `access_key_id` | `CONFIG` | every use of this block | required | string | Nervix; strict | yes | none |
+| `endpoint` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `region` | `CONFIG` | every use of this block | required | string | Nervix; strict | no | none |
+| `secret_access_key` | `CONFIG` | every use of this block | required | string | Nervix; strict | yes | none |
+| `session_token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1333,24 +1327,22 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | host:port | Nervix; strict | no | none |
-| `connect_timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `framing` | optional; requires `protocol` to be tcp or tls | octet-counting or non-transparent | Nervix; strict | no | none |
-| `idle_timeout_ms` | optional; requires `protocol` to be tcp or tls | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `max_connections` | required by its readers when `protocol` is tcp or tls; refused otherwise | positive integer | Nervix; strict | no | none |
-| `max_message_size` | optional; default `131072` | positive integer | Nervix; strict | no | none |
-| `protocol` | required | udp or tcp or tls | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `protocol` to be tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `protocol` to be tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_client_ca_file` | optional; requires `protocol` to be tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_key_file` | optional; requires `protocol` to be tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | host:port | Nervix; strict | no | none |
+| `connect_timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `framing` | `CONFIG` | every use of this block | optional when `protocol` is tcp or tls | octet-counting or non-transparent | Nervix; strict | no | none |
+| `idle_timeout_ms` | `INGESTOR` | `SYSLOG LISTENER` ingestor | optional when `protocol` is tcp or tls | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `max_connections` | `INGESTOR` | `SYSLOG LISTENER` ingestor | required when `protocol` is tcp or tls | positive integer | Nervix; strict | no | none |
+| `max_message_size` | `INGESTOR` | `SYSLOG LISTENER` ingestor | optional; default `131072` | positive integer | Nervix; strict | no | none |
+| `protocol` | `CONFIG` | every use of this block | required | udp or tcp or tls | Nervix; strict | no | none |
+| `timeout_ms` | `EMITTER` | `SYSLOG COLLECTOR` emitter | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `EMITTER` | `SYSLOG COLLECTOR` emitter | optional when `protocol` is tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional when `protocol` is tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_client_ca_file` | `INGESTOR` | `SYSLOG LISTENER` ingestor | optional when `protocol` is tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_key_file` | `CONFIG` | every use of this block | optional when `protocol` is tls | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
-
-Only its `SYSLOG LISTENER` ingestors read `idle_timeout_ms`, `max_connections`, `max_message_size` and `tls_client_ca_file`. Only its `SYSLOG COLLECTOR` emitters read `timeout_ms` and `tls_ca_file`. Every entity that references the client reads its other keys.
 
 ### PROMETHEUS client
 
@@ -1361,15 +1353,15 @@ Only its `SYSLOG LISTENER` ingestors read `idle_timeout_ms`, `max_connections`, 
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | URL (http or https) | Nervix; strict | no | none |
-| `http2_connection_window_bytes` | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `http2_stream_window_bytes` | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `http2_connection_window_bytes` | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `http2_stream_window_bytes` | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1382,15 +1374,15 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `dsn` | required | URL (http or https) | Nervix; strict | yes | none |
-| `http2_connection_window_bytes` | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `http2_stream_window_bytes` | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `dsn` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | yes | none |
+| `http2_connection_window_bytes` | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `http2_stream_window_bytes` | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1403,18 +1395,18 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `compression` | optional | gzip | Nervix; strict | no | none |
-| `endpoint` | required | URL (http or https) | Nervix; strict | no | none |
-| `headers` | optional | comma-separated name=percent-encoded-value pairs | Nervix; strict | yes | none |
-| `http2_connection_window_bytes` | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `http2_stream_window_bytes` | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
-| `protocol` | required | grpc or http/protobuf | Nervix; strict | no | none |
-| `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `compression` | `CONFIG` | every use of this block | optional | gzip | Nervix; strict | no | none |
+| `endpoint` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `headers` | `CONFIG` | every use of this block | optional | comma-separated name=percent-encoded-value pairs | Nervix; strict | yes | none |
+| `http2_connection_window_bytes` | `CONFIG` | every use of this block | optional; default `5242880` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `http2_stream_window_bytes` | `CONFIG` | every use of this block | optional; default `2097152` | positive integer of at most 2147483647 bytes | Nervix; strict | no | none |
+| `protocol` | `CONFIG` | every use of this block | required | grpc or http/protobuf | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `endpoint` to use `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1431,18 +1423,18 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix |
 | Statement options | `MAX REQUESTS 16` (positive count); optional; omitted when unset |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | URL (http or https) | Nervix; strict | no | none |
-| `database` | optional | string | Nervix; strict | no | none |
-| `password` | optional | string | Nervix; strict | yes | none |
-| `pool_idle_timeout_ms` | optional; default `2000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tcp_keepalive_ms` | optional; default `60000` | whole seconds from 1000 through 32767000 milliseconds | Nervix; strict | no | none |
-| `timeout_ms` | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | required when `addr` uses `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `user` | optional | string | Nervix; strict | no | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `database` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `password` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `pool_idle_timeout_ms` | `CONFIG` | every use of this block | optional; default `2000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tcp_keepalive_ms` | `CONFIG` | every use of this block | optional; default `60000` | whole seconds from 1000 through 32767000 milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | required | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | required when `addr` uses `https` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `user` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1455,17 +1447,17 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver URL (postgres or postgresql); Nervix owns `sslmode` set once to disable or verify-full; the driver reads its other query options | Nervix; strict | no | none |
-| `pool_acquire_timeout_ms` | optional; default `30000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_idle_timeout_ms` | optional; default `600000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_max_lifetime_ms` | optional; default `1800000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_test_before_acquire` | optional; default `true` | boolean | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver URL (postgres or postgresql); Nervix owns `sslmode` set once to disable or verify-full; the driver reads its other query options | Nervix; strict | no | none |
+| `pool_acquire_timeout_ms` | `CONFIG` | every use of this block | optional; default `30000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_idle_timeout_ms` | `CONFIG` | every use of this block | optional; default `600000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_max_lifetime_ms` | `CONFIG` | every use of this block | optional; default `1800000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_test_before_acquire` | `CONFIG` | every use of this block | optional; default `true` | boolean | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional; requires `addr` to set `sslmode=verify-full` | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1478,17 +1470,17 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver address, including its delegated query options | Nervix; strict | no | none |
-| `pool_acquire_timeout_ms` | optional; default `30000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_idle_timeout_ms` | optional; default `0` | nonnegative, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_maintenance_interval_ms` | optional; default `1000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `pool_max_lifetime_ms` | optional | positive, schedulable whole seconds written in milliseconds | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
+| `pool_acquire_timeout_ms` | `CONFIG` | every use of this block | optional; default `30000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_idle_timeout_ms` | `CONFIG` | every use of this block | optional; default `0` | nonnegative, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_maintenance_interval_ms` | `CONFIG` | every use of this block | optional; default `1000` | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `pool_max_lifetime_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole seconds written in milliseconds | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1501,13 +1493,13 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | Nervix; address query delegated to driver |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `addr` | required | driver address, including its delegated query options | Nervix; strict | no | none |
-| `database` | optional | string | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `addr` | `CONFIG` | every use of this block | required | driver address, including its delegated query options | Nervix; strict | no | none |
+| `database` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: none; only declared keys are accepted. Reserved keys: none.
 
@@ -1520,22 +1512,22 @@ Delegated property namespaces: none; only declared keys are accepted. Reserved k
 | CONFIG owner class | declared keys and driver-delegated property namespaces |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `access_key_id` | optional | string | Nervix; strict | yes | none |
-| `allow_anonymous` | optional | boolean | Nervix; strict | no | none |
-| `client_region` | optional | string | Nervix; strict | no | none |
-| `disable_config_load` | optional | boolean | Nervix; strict | no | none |
-| `disable_ec2_metadata` | optional | boolean | Nervix; strict | no | none |
-| `endpoint` | optional | URL (http or https) | Nervix; strict | no | none |
-| `path_style_access` | optional | boolean | Nervix; strict | no | none |
-| `region` | optional | string | Nervix; strict | no | none |
-| `secret_access_key` | optional | string | Nervix; strict | yes | none |
-| `session_token` | optional | string | Nervix; strict | yes | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `access_key_id` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `allow_anonymous` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `client_region` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `disable_config_load` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `disable_ec2_metadata` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `endpoint` | `CONFIG` | every use of this block | optional | URL (http or https) | Nervix; strict | no | none |
+| `path_style_access` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `region` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `secret_access_key` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `session_token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: s3.*, client.*. Reserved keys: none.
 
@@ -1548,19 +1540,19 @@ Delegated property namespaces: s3.*, client.*. Reserved keys: none.
 | CONFIG owner class | declared keys and driver-delegated property namespaces |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `allow_anonymous` | optional | boolean | Nervix; strict | no | none |
-| `credentials_json` | optional | string | Nervix; strict | yes | none |
-| `disable_config_load` | optional | boolean | Nervix; strict | no | none |
-| `disable_vm_metadata` | optional | boolean | Nervix; strict | no | none |
-| `no_auth` | optional | boolean | Nervix; strict | no | none |
-| `service_path` | optional | URL (http or https) | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `token` | optional | string | Nervix; strict | yes | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `allow_anonymous` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `credentials_json` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `disable_config_load` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `disable_vm_metadata` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `no_auth` | `CONFIG` | every use of this block | optional | boolean | Nervix; strict | no | none |
+| `service_path` | `CONFIG` | every use of this block | optional | URL (http or https) | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
 
 Delegated property namespaces: gcs.*. Reserved keys: none.
 
@@ -1573,19 +1565,19 @@ Delegated property namespaces: gcs.*. Reserved keys: none.
 | CONFIG owner class | declared keys and driver-delegated property namespaces |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `account_key` | optional | string | Nervix; strict | yes | none |
-| `account_name` | optional | string | Nervix; strict | no | none |
-| `authority_host` | optional | string | Nervix; strict | no | none |
-| `client_id` | optional | string | Nervix; strict | no | none |
-| `client_secret` | optional | string | Nervix; strict | yes | none |
-| `sas_token` | optional | string | Nervix; strict | yes | none |
-| `tenant_id` | optional | string | Nervix; strict | no | none |
-| `timeout_ms` | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `account_key` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `account_name` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `authority_host` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `client_id` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `client_secret` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `sas_token` | `CONFIG` | every use of this block | optional | string | Nervix; strict | yes | none |
+| `tenant_id` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
+| `timeout_ms` | `CONFIG` | every use of this block | optional | positive, schedulable whole milliseconds | Nervix; strict | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
 
 Delegated property namespaces: adls.*. Reserved keys: none.
 
@@ -1598,20 +1590,20 @@ Delegated property namespaces: adls.*. Reserved keys: none.
 | CONFIG owner class | declared keys and driver-delegated property namespaces |
 | Statement options | No entity-specific options. |
 
-| CONFIG key | Presence | Value | Owner | Confidential | File role |
-| --- | --- | --- | --- | --- | --- |
-| `audience` | optional | string | driver; best effort | no | none |
-| `credential` | optional | string | driver; best effort | yes | none |
-| `disable-header-redaction` | optional | boolean | driver; best effort | no | none |
-| `oauth2-server-uri` | optional | URL (http or https) | Nervix; strict | no | none |
-| `prefix` | optional | string | driver; best effort | no | none |
-| `resource` | optional | string | driver; best effort | no | none |
-| `scope` | optional | string | driver; best effort | no | none |
-| `tls_ca_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
-| `tls_cert_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
-| `tls_key_file` | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
-| `token` | optional | string | driver; best effort | yes | none |
-| `uri` | required | URL (http or https) | Nervix; strict | no | none |
-| `warehouse` | optional | string | Nervix; strict | no | none |
+| Key | Block | Readers | Presence | Value | Owner | Confidential | File role |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `audience` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `credential` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `disable-header-redaction` | `CONFIG` | every use of this block | optional | boolean | driver; best effort | no | none |
+| `oauth2-server-uri` | `CONFIG` | every use of this block | optional | URL (http or https) | Nervix; strict | no | none |
+| `prefix` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `resource` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `scope` | `CONFIG` | every use of this block | optional | string | driver; best effort | no | none |
+| `tls_ca_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS trust; follows the connector's documented root policy |
+| `tls_cert_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS certificate; requires tls_key_file |
+| `tls_key_file` | `CONFIG` | every use of this block | optional | file path, with resource mount templates resolved before use | Nervix; strict | no | TLS private key; requires tls_cert_file |
+| `token` | `CONFIG` | every use of this block | optional | string | driver; best effort | yes | none |
+| `uri` | `CONFIG` | every use of this block | required | URL (http or https) | Nervix; strict | no | none |
+| `warehouse` | `CONFIG` | every use of this block | optional | string | Nervix; strict | no | none |
 
 Delegated property namespaces: header.*, s3.*, client.*, gcs.*, adls.*. Reserved keys: none.

@@ -48,23 +48,53 @@ configured_client!(Kafka: unpooled, config CLIENT_CONFIG, CreateClientKafka => K
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
-        ClientConfigKey as K, ClientConfigNamespace, ClientConfigSchema, ClientConfigValue as V,
+        ClientConfigBlock::{Emitter, Ingestor},
+        ClientConfigEntity, ClientConfigKey as K, ClientConfigNamespace, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind, IngestorEntityKind,
     };
+    const CONSUMER: ClientConfigReaders =
+        ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(IngestorEntityKind::Kafka(
+            KafkaIngestorEntity::Topic,
+        ))]);
+    const PRODUCER: ClientConfigReaders =
+        ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(EmitterEntityKind::Kafka(
+            KafkaEmitterEntity::Topic,
+        ))]);
     ClientConfigSchema::new(
         &[
             K::required("bootstrap.servers", V::String).driver(),
             K::optional("client.id", V::String).driver(),
-            K::optional("delivery.timeout.ms", V::UnsignedInteger).driver(),
-            K::optional("fetch.max.bytes", V::PositiveInteger).driver(),
-            K::optional("fetch.wait.max.ms", V::UnsignedInteger).driver(),
-            K::optional("heartbeat.interval.ms", V::PositiveInteger).driver(),
-            K::optional("linger.ms", V::UnsignedInteger).driver(),
-            K::defaulted("max.partition.fetch.bytes", V::PositiveInteger, "1048576").driver(),
+            K::optional("delivery.timeout.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::optional("fetch.max.bytes", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("fetch.wait.max.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("heartbeat.interval.ms", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("linger.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::defaulted("max.partition.fetch.bytes", V::PositiveInteger, "1048576")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
             K::optional("message.max.bytes", V::PositiveInteger).driver(),
-            K::defaulted("queue.buffering.max.kbytes", V::PositiveInteger, "1048576").driver(),
-            K::optional("queue.buffering.max.messages", V::UnsignedInteger).driver(),
-            K::defaulted("queued.max.messages.kbytes", V::PositiveInteger, "65536").driver(),
-            K::defaulted("queued.min.messages", V::PositiveInteger, "100000").driver(),
+            K::defaulted("queue.buffering.max.kbytes", V::PositiveInteger, "1048576")
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::optional("queue.buffering.max.messages", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::defaulted("queued.max.messages.kbytes", V::PositiveInteger, "65536")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::defaulted("queued.min.messages", V::PositiveInteger, "100000")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
             K::optional("receive.message.max.bytes", V::PositiveInteger).driver(),
             K::optional("sasl.mechanism", V::String).driver(),
             K::optional("sasl.oauthbearer.config", V::String)
@@ -73,7 +103,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::optional("sasl.password", V::String).secret().driver(),
             K::optional("sasl.username", V::String).secret().driver(),
             K::optional("security.protocol", V::String).driver(),
-            K::optional("session.timeout.ms", V::PositiveInteger).driver(),
+            K::optional("session.timeout.ms", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
             K::optional("socket.timeout.ms", V::Milliseconds).driver(),
             K::optional(
                 "ssl.ca.location",
@@ -108,20 +140,6 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     }])
     .with_driver_aliases(LIBRDKAFKA_ALIASES, Some(LIBRDKAFKA_TOPIC_PREFIX))
 };
-
-/// The defaulted keys that bound what a consumer prefetches, which a consumer is created with when
-/// its client leaves them out. Each default is librdkafka 2.12.1's own, written explicitly so that
-/// a driver upgrade cannot move it: the operator configures these bounds, and Nervix picks no
-/// number of its own (the human's decision of 2026-12-07 on Node Memory 10).
-pub const KAFKA_CONSUMER_DEFAULTED_KEYS: &[&str] = &[
-    "max.partition.fetch.bytes",
-    "queued.max.messages.kbytes",
-    "queued.min.messages",
-];
-
-/// The defaulted key that bounds what a producer queues, which a producer is created with when its
-/// client leaves it out, as [`KAFKA_CONSUMER_DEFAULTED_KEYS`] are for a consumer.
-pub const KAFKA_PRODUCER_DEFAULTED_KEYS: &[&str] = &["queue.buffering.max.kbytes"];
 
 /// The other names librdkafka reads for its properties, each with the name a Kafka client accepts
 /// instead: the Apache Kafka Java client's, which librdkafka reads as an alias. Sorted by the name
