@@ -276,6 +276,20 @@ mod announced_length_tests;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+mod peer_frame_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod property_ingestor;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 mod tests {
     use std::{
         net::{Ipv4Addr, SocketAddr},
@@ -289,6 +303,14 @@ mod tests {
 
     use super::*;
     use crate::scripted_peer::{AnnouncedFrame, ScriptedPeer, TERABYTE};
+
+    /// How long a test waits for the socket to close a peer's connection, or for a message to
+    /// arrive. Generous, because each wait ends as soon as it is met.
+    const PEER_BOUND: Duration = Duration::from_secs(60);
+
+    /// A client's `max_message_size` with room for 8,192 empty frames, since each frame counts 32
+    /// bytes beyond its own: thousands of frames, more than one read of the socket holds.
+    const ROOM_FOR_8192_EMPTY_FRAMES: &str = "262144";
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -311,6 +333,96 @@ mod tests {
         IngestorBatchRequest {
             max_messages: std::num::NonZeroUsize::MIN,
             batch_timeout: None,
+        }
+    }
+
+    /// A PULL ingestor bound on a free loopback port, with its host and the address its peers
+    /// connect to.
+    struct BoundIngestor {
+        ingestor: ZeroMqPullIngestor,
+        host: IngestorHost,
+        address: SocketAddr,
+    }
+
+    impl BoundIngestor {
+        /// Binds a PULL ingestor whose client admits messages of `max_message_size`.
+        async fn bind(max_message_size: &str) -> Self {
+            let address = free_loopback_address().await;
+            let plan = ZeroMqPullIngestorPlan::new(vec![
+                entry("addr", &format!("tcp://{address}")),
+                entry("bind", "true"),
+                entry("max_message_size", max_message_size),
+            ]);
+            let host = FakeIngestorHost::default().host();
+            let mut ingestor = timeout(PEER_BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
+                .await
+                .assured("opening a plan completes without waiting for the socket")
+                .assured("the plan is valid");
+            timeout(PEER_BOUND, ingestor.resume(&host))
+                .await
+                .assured("a loopback bind completes")
+                .assured("the free loopback port binds");
+            Self {
+                ingestor,
+                host,
+                address,
+            }
+        }
+
+        /// Connects a scripted peer that completes its handshake as a PUSH socket.
+        async fn handshaken_peer(&self) -> ScriptedPeer {
+            let mut peer = ScriptedPeer::connect(self.address).await;
+            peer.greet().await;
+            peer.ready("PUSH").await;
+            peer
+        }
+
+        /// Reads until the socket closes the connection of `hostile`, which `sent` describes, then
+        /// checks that a well-behaved peer's message arrives: the socket drops only the peer whose
+        /// frames it refused, and keeps reading the others.
+        async fn assert_drops_the_peer_and_reads_the_next(
+            &mut self,
+            hostile: &mut ScriptedPeer,
+            sent: &str,
+        ) {
+            // The socket decodes a peer's frames only while the ingestor reads.
+            let cancellation = IngestorReadCancellation::new();
+            let mut read = self
+                .ingestor
+                .next_batch(&self.host, one_message(), &cancellation);
+            select! {
+                _ = &mut read => panic!("a read completed before any well-behaved peer sent a message"),
+                closed = hostile.closed_within(PEER_BOUND) => assert!(
+                    closed,
+                    "the socket keeps the connection of a peer that sent {sent}"
+                ),
+            }
+            let mut well_behaved = PushSocket::new();
+            timeout(
+                PEER_BOUND,
+                well_behaved.connect(&format!("tcp://{}", self.address)),
+            )
+            .await
+            .assured("a loopback connect completes")
+            .assured("a well-behaved peer connects");
+            well_behaved
+                .send(ZmqMessage::from("kept"))
+                .await
+                .assured("a well-behaved peer sends");
+
+            let batch = timeout(PEER_BOUND, read)
+                .await
+                .assured("the well-behaved peer's message arrives")
+                .assured("the read succeeds");
+            let IngestorBatch::Messages(messages) = batch else {
+                panic!("the read returns the well-behaved peer's message");
+            };
+            let payloads: Vec<&[u8]> = messages.iter().map(IngestorMessage::payload).collect();
+            assert_eq!(
+                payloads,
+                vec![b"kept".as_slice()],
+                "the message after a peer that sent {sent}"
+            );
         }
     }
 
@@ -517,55 +629,108 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_peer_announcing_more_than_max_message_size_loses_its_connection_and_other_peers_keep_arriving()
      {
-        const BOUND: Duration = Duration::from_secs(60);
-        let address = free_loopback_address().await;
-        let plan = ZeroMqPullIngestorPlan::new(vec![
-            entry("addr", &format!("tcp://{address}")),
-            entry("bind", "true"),
-            entry("max_message_size", "1024"),
-        ]);
-        let host = FakeIngestorHost::default().host();
-        let mut ingestor = timeout(BOUND, ZeroMqPullIngestor::open(plan, &host, 0))
-            .await
-            .assured("opening a plan completes without waiting for the socket")
-            .assured("the plan is valid");
-        timeout(BOUND, ingestor.resume(&host))
-            .await
-            .assured("a loopback bind completes")
-            .assured("the free loopback port binds");
-        let mut hostile = ScriptedPeer::connect(address).await;
-        hostile.greet().await;
-        hostile.ready("PUSH").await;
+        let mut bound = BoundIngestor::bind("1024").await;
+        let mut hostile = bound.handshaken_peer().await;
         hostile.announce(AnnouncedFrame::Message, TERABYTE).await;
 
-        // The socket decodes a peer's frames only while the ingestor reads.
-        let cancellation = IngestorReadCancellation::new();
-        let mut read = ingestor.next_batch(&host, one_message(), &cancellation);
-        select! {
-            _ = &mut read => panic!("a read completed before any peer sent a message"),
-            closed = hostile.closed_within(BOUND) => assert!(
-                closed,
-                "the socket keeps the connection of a peer that announced a terabyte"
-            ),
-        }
-        let mut well_behaved = PushSocket::new();
-        timeout(BOUND, well_behaved.connect(&format!("tcp://{address}")))
-            .await
-            .assured("a loopback connect completes")
-            .assured("a well-behaved peer connects");
-        well_behaved
-            .send(ZmqMessage::from("kept"))
-            .await
-            .assured("a well-behaved peer sends");
+        bound
+            .assert_drops_the_peer_and_reads_the_next(&mut hostile, "a frame announcing a terabyte")
+            .await;
+    }
 
-        let batch = timeout(BOUND, read)
-            .await
-            .assured("the well-behaved peer's message arrives")
-            .assured("the read succeeds");
+    /// A peer that sends a second `READY` once its handshake is done loses its connection, since a
+    /// command after the handshake breaks the protocol, and the ingestor keeps reading its other
+    /// peers.
+    #[nervix_primitives::test]
+    async fn a_peer_that_sends_a_second_ready_loses_its_connection_and_other_peers_keep_arriving() {
+        let mut bound = BoundIngestor::bind("1024").await;
+        let mut hostile = bound.handshaken_peer().await;
+        hostile.ready("PUSH").await;
+
+        bound
+            .assert_drops_the_peer_and_reads_the_next(&mut hostile, "a second READY")
+            .await;
+    }
+
+    /// A peer that sends an empty command frame, a command without even its name's length, loses
+    /// its connection, and the ingestor keeps reading its other peers.
+    #[nervix_primitives::test]
+    async fn a_peer_that_sends_an_empty_command_loses_its_connection_and_other_peers_keep_arriving()
+    {
+        let mut bound = BoundIngestor::bind("1024").await;
+        let mut hostile = bound.handshaken_peer().await;
+        hostile.send_command_frame(&[]).await;
+
+        bound
+            .assert_drops_the_peer_and_reads_the_next(&mut hostile, "an empty command")
+            .await;
+    }
+
+    /// A peer whose command says its property holds more bytes than the frame has left loses its
+    /// connection, and the ingestor keeps reading its other peers.
+    #[nervix_primitives::test]
+    async fn a_peer_whose_command_property_overruns_its_frame_loses_its_connection_and_other_peers_keep_arriving()
+     {
+        let mut bound = BoundIngestor::bind("1024").await;
+        let mut hostile = bound.handshaken_peer().await;
+        let mut overrun = vec![5];
+        overrun.extend_from_slice(b"READY");
+        overrun.push(11);
+        overrun.extend_from_slice(b"Socket-Type");
+        // The value claims 200 bytes, and the frame ends four bytes later.
+        overrun.extend_from_slice(&200u32.to_be_bytes());
+        overrun.extend_from_slice(b"PUSH");
+        hostile.send_command_frame(&overrun).await;
+
+        bound
+            .assert_drops_the_peer_and_reads_the_next(
+                &mut hostile,
+                "a command whose property overruns its frame",
+            )
+            .await;
+    }
+
+    /// A peer that sends, in one write, twice as many empty frames as the client's
+    /// `max_message_size` admits loses its connection at the first frame past the limit, and the
+    /// ingestor keeps reading its other peers. The socket decodes the frames one after another, so
+    /// the thousands of frames one read holds never deepen the stack of the task that reads them.
+    #[nervix_primitives::test]
+    async fn a_burst_of_empty_frames_past_max_message_size_loses_its_connection_and_other_peers_keep_arriving()
+     {
+        let mut bound = BoundIngestor::bind(ROOM_FOR_8192_EMPTY_FRAMES).await;
+        let mut hostile = bound.handshaken_peer().await;
+        hostile.send_empty_frames(16_384).await;
+
+        bound
+            .assert_drops_the_peer_and_reads_the_next(&mut hostile, "16,384 empty frames")
+            .await;
+    }
+
+    /// A message of thousands of empty frames within the client's `max_message_size` arrives, its
+    /// first frame as the payload, however many of its frames one read of the socket holds.
+    #[nervix_primitives::test]
+    async fn a_message_of_thousands_of_empty_frames_within_max_message_size_arrives() {
+        let mut bound = BoundIngestor::bind(ROOM_FOR_8192_EMPTY_FRAMES).await;
+        let mut peer = bound.handshaken_peer().await;
+        // 8,000 empty frames and the two frames around them count 256,073 bytes, within 262,144.
+        peer.send_message_frame(true, b"first").await;
+        peer.send_empty_frames(8_000).await;
+        peer.send_message_frame(false, b"last").await;
+
+        let cancellation = IngestorReadCancellation::new();
+        let batch = timeout(
+            PEER_BOUND,
+            bound
+                .ingestor
+                .next_batch(&bound.host, one_message(), &cancellation),
+        )
+        .await
+        .assured("a message within the limit arrives")
+        .assured("the read succeeds");
         let IngestorBatch::Messages(messages) = batch else {
-            panic!("the read returns the well-behaved peer's message");
+            panic!("the read returns the message of thousands of frames");
         };
         let payloads: Vec<&[u8]> = messages.iter().map(IngestorMessage::payload).collect();
-        assert_eq!(payloads, vec![b"kept".as_slice()]);
+        assert_eq!(payloads, vec![b"first".as_slice()]);
     }
 }

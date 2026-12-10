@@ -2059,13 +2059,12 @@ See the [PULSAR TOPIC capability and mirror reference](connector-capabilities.md
 
 The emitter uses the same [Pulsar topic names](ingestors.md#pulsar-topic-names) as the ingestor:
 short names use the client's namespace and fully qualified persistent or non-persistent names are
-sent as written. Nervix creates no topic: a broker whose namespace creates topics creates the output
-topic when the emitter's producer first registers on it, which is Pulsar's default. On a broker
-whose namespace creates none, the emitter shows `misconfigured: topic
-'persistent://public/orders/events' does not exist`, keeps its records, and registers again at its
-`RETRY POLICY`'s maximum delay until an operator creates the topic. `SUBSCRIPTION` and `TYPE`
-configure consumption and are unavailable on an emitter. A Pulsar emitter's `INSTANCES`
-clause follows its input list, as every emitter's does; see [emitter instances](#emitter-instances).
+sent as written. The broker can create the output topic when the producer registers, if the
+namespace allows automatic topic creation. If the broker answers `TopicNotFound`, `DESCRIBE
+EMITTER` shows `misconfigured: topic 'persistent://public/orders/events' does not exist`. The
+emitter keeps its records and tries to register again at its `RETRY POLICY`'s maximum delay until
+the topic exists. `SUBSCRIPTION` and `TYPE` are ingestor options. A Pulsar emitter's `INSTANCES`
+clause follows its input list. See [emitter instances](#emitter-instances).
 
 `ACK` waits for each broker receipt, for up to `ACK TIMEOUT` after that record's hand-over. The
 driver uses the same timeout, including values longer than thirty seconds. If a later enqueue
@@ -2080,15 +2079,27 @@ capacity. At that bound, another hand-over waits for a receipt to free a place; 
 records keep their earlier completion point.
 
 A record whose message is larger than the `maxMessageSize` the broker announced for the producer's
-connection, counting its metadata and properties, follows the error arms in either mode: the
-producer refuses it before writing it, because the broker would close the connection and fail every
-message in flight on it. With `ACK`, a message the broker receives and refuses with
-`NotAllowedError`, such as one above the topic's own `maxMessageSize` policy, follows the error arms
-too, while any other broker error is retried.
+connection follows the error arms in either mode. The check counts the payload, metadata and
+properties before the producer writes. Sending an oversized message would cause the broker to
+close the connection and fail the messages already in flight. The `maxMessageSize exceeded`
+outcome in the capability table describes this local refusal. `error.external_code` is null
+because the broker never received the message.
+
+In `ACK`, a broker's `NotAllowedError` rejects the record only when the reason begins with
+`Exceed maximum message size` or `Exceeds max allowed delivery delay`. These reasons identify the
+topic's own size limit and the maximum delivery delay, respectively. The error arms receive
+`NotAllowedError` as `error.external_code`. Other `NotAllowedError` reasons are transient and
+follow the retry policy. In `NO ACK`, the per-record outcome is decided when the producer accepts
+the message. Later broker refusals reach the emitter's finish reporting as described above.
 
 The emitter declares the `KEY`, `PARTITION FROM BRANCH`, `TIMESTAMP` and `DELIVER AFTER` envelope clauses
-and no `PROPERTIES` block: its header writes are a message's properties. A message's ordering key is
-a key rather than an envelope clause, and no statement writes one.
+and no `PROPERTIES` block. The statement's `KEY` clause sets the partition key. Pulsar's separate
+ordering key has no emitter clause.
+
+`write_header` sets a Pulsar message property. The header model is `last_wins` with exact names.
+If two writes compute the same name, the message carries only the last value for it. Names such
+as `Trace` and `trace` remain distinct, and the broker message has no promised order for the
+properties. `CREATE` and `ALTER` refuse repeated literal names.
 
 `TIMESTAMP <expression>` sets the `event_time` each message carries. The expression's `DATETIME`
 counts nanoseconds and a Pulsar message counts whole milliseconds, so Nervix writes the millisecond
@@ -2128,8 +2139,8 @@ the topic:
   broker's clock: a message whose logical delivery time has passed by the broker's clock is delivered
   at once, and one ahead of it waits for that time.
 - A broker's `delayedDeliveryMaxDelayInMillis` or a topic's delayed delivery policy may bound the
-  delay. The broker answers a message past that bound with `NotAllowedError`, so with `ACK` its
-  record follows the error arms.
+  delay. For a message past that bound, the broker can answer `NotAllowedError` with the
+  `Exceeds max allowed delivery delay` reason described above.
 
 Pulsar emitters use the same client config surface as Pulsar ingestors:
 
@@ -2153,14 +2164,13 @@ as and what each TLS key relaxes, and `CREATE PULSAR CLIENT` refuses the five TL
 `pulsar://...` address and a `namespace` that is not exactly a tenant and a namespace.
 
 The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry
-on the emitter's `RETRY POLICY`. A credential the broker refuses, and a role it does not authorize
-for the topic, are the emitter's setup: it shows them as `misconfigured:` with the broker's answer,
-as in `the PULSAR broker refused the connection with AuthenticationError: ...` or `access to topic
-'persistent://public/default/orders' was refused: the PULSAR broker answered AuthorizationError:
-...`, and opens again at that policy's maximum delay until an operator repairs them. An emitter
-whose client cannot connect for another reason shows why as its transient error and opens again on
-that policy. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-emit) list every broker
-answer the emitter takes as its setup's or as a record's rejection.
+on the emitter's `RETRY POLICY`. `DESCRIBE EMITTER` shows `misconfigured:` for `AuthenticationError`
+(a refused credential), `AuthorizationError` (a role without permission) and `TopicNotFound`. It
+shows the refused credential or role with the broker's answer and names a missing topic. The first
+failure in any of these cases waits the policy's maximum delay, as do subsequent attempts until
+the setup is repaired. Other connection or registration failures are transient and use the normal
+backoff. See the [generated Pulsar outcomes](connector-capabilities.md#pulsar-topic-emit) for the
+declared classifications.
 
 An emitter instance opens one producer and keeps it. After a broker restart, a lost connection, or a
 broker that closed the producer to unload or move its topic, the emitter registers the same producer
@@ -3073,6 +3083,14 @@ the ZEROMQ PUSH socket to '<addr>': Codec Error: a message of at least <size> by
 maximum message size of <limit> bytes` until a peer with an ordinary handshake listens there. A
 `READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
 same client needs also admits every ordinary peer.
+
+A peer whose handshake carries something other than a well-formed `READY` command loses its
+connection the same way. Examples are a command the socket cannot parse, such as an empty one or one
+whose property claims more bytes than its frame holds, or a message, however many frames it has.
+In connect mode the connect fails with the driver's refusal, such as `Codec Error: Missing command
+length` or `Failed to confirm ready state`. `DESCRIBE EMITTER` shows it as the transient error
+`failed to connect the ZEROMQ PUSH socket to '<addr>': <refusal>` until a peer with an ordinary
+handshake listens there.
 
 A client that connects rather than binds connects when the emitter starts. The driver retries a
 refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
