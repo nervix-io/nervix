@@ -467,6 +467,8 @@ Feature: HTTP REQUEST emitter lifecycle
     And graceful shutdown drain is enabled
     And the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    # node-1 runs the emitter. Its first retry waits the policy's BACKOFF and each later one its MAX.
+    And node-1 starts with connector-retry-multiplier = 3600
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "http_recovery_{{test_id}}" exists with 1 partitions
     And the leader node is configured with these Plexus commands
@@ -495,7 +497,7 @@ Feature: HTTP REQUEST emitter lifecycle
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
         TO api_client METHOD 'POST' PATH '/events'
-          MODE ACK RETRY POLICY BACKOFF 1s MAX 1s WITHOUT BODY
+          MODE ACK RETRY POLICY BACKOFF 1s MAX 1h WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -509,8 +511,9 @@ Feature: HTTP REQUEST emitter lifecycle
     When node "node-1" is gracefully stopped
     Then the last cluster operation completes within "20s"
     # The save waits for the held request only until the client's timeout ends it and closes its
-    # connection; the request's retry is held work, which the save cuts and reports. The retry is
-    # due a second after the timeout, long after the save has cut it, so it is never sent.
+    # connection; the request's retry is held work, which the save cuts and reports. It is the
+    # emitter's second retry, due an hour after the timeout, so however slowly the host saves, it
+    # cannot come due before the stop completes and is never sent.
     And HTTP receiver "api" eventually sees the client abandon at least 1 unfinished response
     And within "2s" Kafka consumer group "http_recovery_group_{{test_id}}" next offset for topic "http_recovery_{{test_id}}" partition 0 is "below 1"
     When node "node-1" is started

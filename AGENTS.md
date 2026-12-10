@@ -1038,10 +1038,11 @@ apply throughout the transition.
 - A relay's materialized rows and the state each stateful processor keeps for its branches are
   readable through the one typed `StateInspection` envelope by the entity's
   `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
-  generation or a copy its branch task makes between two batches, selects and bounds the page
-  before it crosses the interconnect, redacts it exactly as a subscription would, never carries a
-  guest-state value, and fences its continuation to the cut it read. A read never changes the state
-  it reads, refreshes an expiry, emits, or holds up the work that changes the state.
+  generation or a copy of what its branch task held at the end of its last batch, selects and
+  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would,
+  never carries a guest-state value, and fences its continuation to the cut it read. A read never
+  changes the state it reads, refreshes an expiry, emits, or holds up the work that changes the
+  state, and never waits for that work.
 - A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
   envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
   [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State
