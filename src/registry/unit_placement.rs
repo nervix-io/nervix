@@ -68,7 +68,7 @@ pub(in crate::registry) enum UnitLayout {
 }
 
 impl UnitLayout {
-    /// Whether a branch's partitions divide a node of `kind` into units.
+    /// Whether a parametrizer's partitions divide a node of `kind` into units.
     pub fn divides_by_partitions(kind: ModelKind) -> bool {
         matches!(
             kind,
@@ -103,7 +103,7 @@ impl UnitLayout {
             && let Some(partitions) = node
                 .resolved_parametrization
                 .as_ref()
-                .and_then(|branch| branch.partitions())
+                .and_then(|parametrization| parametrization.partitions())
             && partitions.count().get() > 1
         {
             return Self::Partitions(partitions.count());
@@ -415,11 +415,13 @@ mod tests {
     use super::*;
     use crate::registry::{
         domain_state::DomainState,
-        test_fixtures::{branch, branch_schema, junction, named, relay_parametrized_by, schema},
+        test_fixtures::{
+            branch_schema, junction, named, parametrizer, relay_parametrized_by, schema,
+        },
     };
 
     fn partition_corridor(partitions: NonZeroU16, processors: u8) -> ActiveGraph {
-        let Model::Parametrizer(mut parametrization) = branch("tenants", "tenant_key") else {
+        let Model::Parametrizer(mut parametrization) = parametrizer("tenants", "tenant_key") else {
             unreachable!("the fixture builds a parametrizer declaration");
         };
         parametrization.partitions = ParametrizerPartitions::Direct(partitions);
@@ -470,22 +472,26 @@ mod tests {
                     }
                     let left = &graph.graph[edge.source()];
                     let right = &graph.graph[edge.target()];
-                    let left_branch = left
+                    let left_parametrization = left
                         .resolved_parametrization
                         .as_ref()
                         .assured("a corridor input");
-                    let right_branch = right
+                    let right_parametrization = right
                         .resolved_parametrization
                         .as_ref()
                         .assured("a corridor output");
-                    assert_eq!(left_branch.parametrizer(), Some(&named("tenants")));
-                    assert_eq!(left_branch, right_branch);
+                    assert_eq!(left_parametrization.parametrizer(), Some(&named("tenants")));
+                    assert_eq!(left_parametrization, right_parametrization);
                     let correspondence = UnitCorrespondence::decide(left, right);
                     assert_eq!(correspondence.class, HopClass::Identity);
                     for seed in seeds {
-                        let partition = left_branch.partitions().assured("the layout is resolved");
+                        let partition = left_parametrization
+                            .partitions()
+                            .assured("the layout is resolved");
                         let unit = partition.unit_of(seed);
-                        let target = right_branch.partitions().assured("the layout is resolved");
+                        let target = right_parametrization
+                            .partitions()
+                            .assured("the layout is resolved");
                         assert_eq!(target.unit_of(seed), unit);
                         assert_eq!(
                             correspondence.partners(true, unit).collect::<Vec<_>>(),

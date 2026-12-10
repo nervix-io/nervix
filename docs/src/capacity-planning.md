@@ -268,7 +268,7 @@ The claim does not itself resize executor pools or memory budgets.
   branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
   they start empty. Use the declared maximum to plan placement and the live branch metric to see
   how much of that population is present.
-- Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
+- Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or

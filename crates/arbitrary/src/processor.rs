@@ -16,7 +16,7 @@ use nervix_models::{
 
 use crate::{
     Arbitrary, Domain,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 /// The most items a generated key list, tensor list or tensor shape holds.
@@ -39,9 +39,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             mode: self.ack_mode(),
             filter_where: self.optional_expression(),
             materialized_state: self.materialized_state(),
@@ -57,9 +57,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             deduplicate_on: self.key_expressions(),
             max_time: self.duration(),
             mode: self.ack_mode(),
@@ -77,7 +77,7 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::PerRoute,
+                ParametrizationScope::PerRoute,
             ),
             mode: self.ack_mode(),
             materialized_state: self.materialized_state(),
@@ -95,9 +95,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             correlate_where: self.expression(),
             match_policy: self.entropy.pick([
                 CorrelatorMatchPolicy::Earliest,
@@ -140,9 +140,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             order_by: self.key_expressions(),
             max_time: self.duration(),
             mode: self.ack_mode(),
@@ -172,9 +172,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Absent,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             width: bounds.width,
             step: bounds.step,
             state_limit: if self.entropy.flag() {
@@ -281,9 +281,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             resource: self.name(),
             resource_version: self.requested_version(),
             file: self.string(),
@@ -337,9 +337,9 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Absent,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             resource: self.name(),
             resource_version: self.requested_version(),
             file: self.string(),
@@ -365,12 +365,12 @@ impl Arbitrary<'_> {
             labels: Default::default(),
             name: self.name(),
             materialized_relay: self.name(),
-            parametrized_by: self.branch_selection(),
+            parametrized_by: self.node_parametrization(),
             each: self.clock_period(),
             output_routes: self.processor_outputs(
                 RouteShape::SetOnly,
                 RouteFlush::Required,
-                RouteBranch::NodeWide,
+                ParametrizationScope::NodeWide,
             ),
         }
     }

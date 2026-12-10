@@ -224,7 +224,7 @@ Feature: Inferencer state in backup archives
       | 3            | 1             | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
 
   @inferencer_backup @restore_installation @deloxide_stress @deloxide_stress_restore
-  Scenario Outline: An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes
+  Scenario Outline: An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started

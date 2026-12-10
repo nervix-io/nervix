@@ -21,9 +21,7 @@ use nonzero_ext::nonzero;
 
 use super::*;
 use crate::runtime::{
-    branch_runtime::{
-        evict_branch_instance_instances_to_capacity, expire_branch_instance_instances,
-    },
+    branch_runtime::{evict_branches_to_capacity, expire_branches},
     processor_unit_steps::{
         StepDone, UnitSteps, begin_eviction, begin_expiry, finish_branch_stops,
     },
@@ -246,7 +244,7 @@ async fn an_expiring_entrypoint_branch_ends_only_the_channels_it_publishes_throu
     let mut instances = BranchRegistry::new();
     instances.insert_restored(key.clone(), last_input(), 1, branch);
 
-    let expired = expire_branch_instance_instances(
+    let expired = expire_branches(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("orders_source"),
@@ -272,7 +270,7 @@ async fn an_expiring_entrypoint_preserves_a_second_producers_relay_channel() {
     let mut instances = BranchRegistry::new();
     instances.insert_restored(key.clone(), last_input(), 1, idle);
 
-    let expired = expire_branch_instance_instances(
+    let expired = expire_branches(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("idle_source"),
@@ -330,7 +328,7 @@ async fn an_evicted_entrypoint_branch_ends_only_the_channels_it_publishes_throug
         retained_branch,
     );
 
-    let evicted_keys = evict_branch_instance_instances_to_capacity(
+    let evicted_keys = evict_branches_to_capacity(
         &lane.runtime,
         &lane.domain,
         &named::<IngestorName>("orders_source"),

@@ -105,7 +105,7 @@ nothing for its error route, and `FLUSH IMMEDIATE` releases every carrier as bef
 
 For codec-backed batching, the packer walks released carriers in arrival order and selected rows
 in source order. A candidate can span successive carriers only while the source relay, exact
-named and branch, destination/key, ordered headers, ordering group and envelope agree.
+parametrizer and branch, destination/key, ordered headers, ordering group and envelope agree.
 A SYSLOG member must also share its header apart from timestamp. A rejection or incompatible
 member seals the current run. The packer never skips a boundary to combine later compatible rows.
 Input queues each retain their order, but different ready inputs can interleave at the emitter;

@@ -463,16 +463,16 @@ fn nested_schema_reply(
         sensitive: false,
     };
     let schema = if in_branch {
-        let branch = RowParametrization::new(name("tenants"), vec![field])
+        let parametrization = RowParametrization::new(name("tenants"), vec![field])
             .assured("the branch key has a field");
         RowSchema {
             fields: Vec::new(),
-            branch: Some(branch),
+            parametrization: Some(parametrization),
         }
     } else {
         RowSchema {
             fields: vec![field],
-            branch: None,
+            parametrization: None,
         }
     };
     let reply = Reply {
@@ -587,7 +587,7 @@ fn the_deepest_admitted_nesting_verifies_decodes_and_conforms() {
             optional: false,
             sensitive: false,
         }],
-        branch: None,
+        parametrization: None,
     };
     rows.batch()
         .conform(&schema)

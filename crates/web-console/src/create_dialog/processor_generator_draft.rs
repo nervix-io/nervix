@@ -35,8 +35,8 @@ pub(super) struct GeneratorParts {
 
 impl GeneratorDraft {
     /// Selects `node` as the generator's materialized relay, and reports whether the selection
-    /// changed: the routes were offered by the previous relay's branch, so a change requires them
-    /// again.
+    /// changed: the routes were offered by the previous relay's parametrization, so a change
+    /// requires them again.
     pub(super) fn select_relay(&mut self, node: &NodeRef) -> bool {
         if node.kind != ModelKind::Relay {
             return false;
@@ -70,8 +70,8 @@ impl GeneratorDraft {
     }
 
     /// The generator's materialized relay and period, or the first missing or unreadable one in
-    /// form order. Whether the relay holds materialized state on the generator's branch is the
-    /// registry's rule, which the server applies.
+    /// form order. Whether the relay holds materialized state under the generator's parametrization
+    /// is the registry's rule, which the server applies.
     pub(super) fn build(&self) -> error_stack::Result<GeneratorParts, ProcessorDraftError> {
         let relay = match &self.relay {
             Some(relay) => relay

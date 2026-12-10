@@ -1,4 +1,4 @@
-//! Published channel handles belonging to concrete relay branch lifetimes.
+//! Published channel handles belonging to the lifetimes of branches on a relay.
 //!
 //! Layer: data plane.
 //! - **Owns.** Single-winner binding, routing generations and exact channel retirement.

@@ -546,7 +546,7 @@ generation as committed. Successful replies build no failure context.
 | Registry, placement, and planning | Invalid domain models, references, capabilities, branch relationships, flush contracts, schedules, and placements | Reject the command before activating an invalid graph or refuse a relocation plan. |
 | Runtime installation | A committed revision this node cannot plan or apply, a domain execution it cannot build or change (`RuntimeError::BuildDomainExecution` above the `ExecutionBuildError` step that failed), and ingestors that do not start once their revision is prepared | Plan the retry of each domain from the schedule its execution runs, and report the whole chain with the failed command, the domain's instantiation error and the runtime event. |
 | Backup archive format | Records that do not encode or exceed their size limit, and archives whose structure, record headers, record values, section lengths or digests do not match what the manifest declares | Refuse to write an archive, or refuse a whole archive naming the section and the check that failed. |
-| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
+| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, parametrizer and field of the key. |
 | Interconnect | Authentication, framing, limits, transport, and the class and subject of a remote operation failure | Distinguish a transport failure from a peer's rejection, absence, unreadiness, or executed failure. |
 | Deadlock detector and diagnostic run | A detector that cannot be installed or is installed twice (`InstallError`), a diagnostic run that cannot install it or record its starting evidence (`DiagnosticError`), and evidence that does not encode, decode, fit its bounds, write or read (`EvidenceError`) | Refuse to start a diagnostic process, or refuse a whole evidence file naming the check that failed. A deadlock finding is not one of these errors: it is a diagnostic result that ends the process with its own status. |
 | Native client and its edges | A call that could not connect, was refused or cancelled, was answered outside the protocol, or lost its session (`ClientError`), above the transport status, the codec's report, a local archive's I/O error, or the failure that left a command or upload uncertain | Retry, recover the session, recover an uncertain command or upload by its reference or identity, or display the whole chain; the CLI and the C binding classify from the current context. |
@@ -1944,7 +1944,7 @@ exactly `STRING` or `BYTES`; it neither casts another type nor turns a nullable 
 absent transport key. Its `branch` binding retains the branch schema's sensitivity, including
 during `ALTER`. Omitting `KEY` carries no key. A per-record evaluation failure instead rejects
 that record through the emitter's error arms, retaining the same outcome as other
-computed envelope values. `PARTITION FROM BRANCH` requires a named source branch before the
+computed envelope values. `PARTITION FROM BRANCH` requires a named source parametrizer before the
 emitter can become active. An `SQS QUEUE` emitter that
 writes `DELAY` for a FIFO queue, a `DELAY` other than whole seconds up to 900s, or a
 `DEDUPLICATION ID` for a standard queue is refused with `SqsFifoQueueDelay`, `SqsDelay` or
@@ -2111,14 +2111,14 @@ not lower or compile is a `SubscriptionPredicateCompileError` naming the subscri
 failure beneath, and the failed command renders the whole chain.
 
 Domain activation has typed failures for a relay or codec missing its schema, a codec missing its
-wire definition, a relay missing its branch or carrying an invalid branch TTL, an endpoint missing
-its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration. The
-report identifies the owning relay, codec, endpoint or protocol, and the missing reference or the
-text it could not read with the reason. The control plane builds activation, resources, entrypoints,
-emitters, processors, message-error routes, placement and the ownership fingerprint as one typed
-revision before runtime installation. A planning failure installs nothing, so each domain keeps the
-schedule its execution runs as the predecessor for a retry; runtime installation adds domain
-context and never selects a fallback configuration.
+wire definition, a relay missing its parametrizer or carrying an invalid branch TTL, an endpoint
+missing its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration.
+The report identifies the owning relay, codec, endpoint or protocol, and the missing reference or
+the text it could not read with the reason. The control plane builds activation, resources,
+entrypoints, emitters, processors, message-error routes, placement and the ownership fingerprint as
+one typed revision before runtime installation. A planning failure installs nothing, so each domain
+keeps the schedule its execution runs as the predecessor for a retry; runtime installation adds
+domain context and never selects a fallback configuration.
 
 The background runtime-installation supervisor logs a failed application's complete typed report and
 retries on the admission loop's half-second cadence, or sooner when the committed schedule or domain
@@ -2128,12 +2128,12 @@ successful command outcome, change its classification, or require a new configur
 Successful installation ends the retry cadence, and shutdown ends a pending retry wait.
 
 Resource planning checks the committed lookup key and codec, generator materialized source,
-output branch and route construction, and WASM guest-state generation before runtime binding.
-These failures name the owning node and relevant relay, codec, or field. A missing
-lookup file is rejected during candidate binding validation; malformed records remain a loader
-failure when the pinned file is decoded. A signaling protocol whose pinned version does not describe
-its protobuf messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the
-descriptor failure beneath. None of these failures silently selects another resource version.
+output parametrization and route construction, and WASM guest-state generation before runtime
+binding. These failures name the owning node and relevant relay, codec, or field. A missing lookup
+file is rejected during candidate binding validation; malformed records remain a loader failure when
+the pinned file is decoded. A signaling protocol whose pinned version does not describe its protobuf
+messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the descriptor
+failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, worker refusal, worker panic and inspection timeout. Worker refusal retains the bounded
@@ -2235,12 +2235,12 @@ after its cut's deadline therefore retains the installation refusal beneath the 
 
 Ingestor and reingestor planning has typed failures for an ingestor whose connector is missing or
 resolves to another kind or name, a missing codec, a signaling protocol its client names that the
-domain does not hold, a route or input relay missing from the domain, a route whose declared branch
-is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
-routes, and a filter, route construction or parametrization that cannot be lowered. The report
-names the ingestor or reingestor, the route or input relay where the contract is route-local,
-and the operation. Binding the lowered programs on a node has its own typed failures: a relay or
-branch schema the node has not instantiated, a program that does not compile against the node's schemas,
+domain does not hold, a route or input relay missing from the domain, a route whose parametrizer
+is not the parametrizer of its relay, reingestor inputs whose schemas differ, a node without inputs
+or routes, and a filter, route construction or parametrization that cannot be lowered. The report
+names the ingestor or reingestor, the route or input relay where the contract is route-local, and
+the operation. Binding the lowered programs on a node has its own typed failures: a relay or branch
+schema the node has not instantiated, a program that does not compile against the node's schemas,
 lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
@@ -3870,7 +3870,7 @@ branch or concrete where it runs unparametrized, a key of none of the branches a
 reingestor's routes write, or a key that is not a key of the entity's one branch, with
 `BranchKeyShapeError` naming the missing, undeclared or mistyped field and `RuntimeValueTypeError`
 the declared and found types beneath it. `UndeclaredParametrization` names an entity for which the
-restored schedule resolves no parametrization, with `RestoredBranchDeclarationError` beneath it.
+restored schedule resolves no parametrization, with `RestoreParametrizationError` beneath it.
 Installation repeats both checks before it stages any state and keeps the same chain beneath the
 failed step.
 
