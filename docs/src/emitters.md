@@ -5380,8 +5380,10 @@ a checkpoint that fails negatively acknowledges records whose output an emitter 
 published, and the ingestor redelivers them. See
 [Recovery, Replay And Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates).
 
-A window processor on the path ends the upstream ACK chain. It confirms each input row as it admits
-the row into its state, and each result it emits starts an acknowledgement of its own, so an
+A terminal node on the path ends the upstream ACK chain; [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which node kinds are
+terminal. A window processor is one. It confirms each input row as it admits the row into its
+state, and each result it emits starts an acknowledgement of its own, so an
 `ATTACHED` emitter of a window's results never holds back, fails or retries the source's ACK, and a
 failed result sends no input record again. A crash can lose the rows a window confirmed after its
 newest saved copy; see

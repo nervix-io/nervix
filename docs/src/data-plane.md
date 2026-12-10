@@ -104,6 +104,12 @@ Detached consumers receive the batch without an upstream ACK dependency. The ing
 only when all attached descendants succeed. Any attached failure fails the shared ingestor attempt,
 even when another descendant has already completed an external side effect.
 
+A descendant follows its rows through every pass-through node, which gives each output row shares
+of the input rows it came from. A terminal node ends it: a node that cannot say which input rows a
+result came from, such as a window, answers each input row at its own completion point, and each of
+its results starts an acknowledgement of its own. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) classifies every node kind.
+
 The relay owner holds a dispatch permit while it selects and fans out to attached consumers. If a
 schedule swap has already closed that gate before a buffered batch begins fan-out, the batch waits
 for the swap and then fans out to the consumers the swap published. A sibling attached consumer on
