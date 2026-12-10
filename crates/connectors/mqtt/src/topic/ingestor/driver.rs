@@ -199,7 +199,7 @@ impl IngestorPacket {
     }
 }
 
-fn sum_allocations(bytes: impl IntoIterator<Item = usize>) -> usize {
+fn sum_allocations<const N: usize>(bytes: [usize; N]) -> usize {
     bytes
         .into_iter()
         .try_fold(0_usize, usize::checked_add)

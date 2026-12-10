@@ -43,6 +43,12 @@ impl RequestMemory {
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the iterators walk byte counts and owned protobuf fields to measure storage"
+    )
+)]
 fn sum(bytes: impl IntoIterator<Item = usize>) -> usize {
     bytes
         .into_iter()
@@ -61,6 +67,12 @@ fn elements<T>(values: &Vec<T>, owned: impl Fn(&T) -> usize) -> usize {
     sum(std::iter::once(slots(values)).chain(values.iter().map(owned)))
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "each supplied callback reads the capacity of owned protobuf storage"
+    )
+)]
 fn optional<T>(value: &Option<T>, owned: impl FnOnce(&T) -> usize) -> usize {
     match value {
         Some(value) => owned(value),
@@ -191,11 +203,10 @@ fn metric_data(metric: &Metric) -> usize {
 impl OtelExportRequest {
     /// Count an independent request while its owner holds it.
     pub(super) fn hold_allocations(&self, line: Option<&HeldLine>) -> Option<HeldBytes> {
-        line.map(|line| {
-            let bytes = u64::try_from(self.allocated_bytes())
-                .assured("the export's live allocations fit u64");
-            line.hold(bytes)
-        })
+        let line = line?;
+        let bytes =
+            u64::try_from(self.allocated_bytes()).assured("the export's live allocations fit u64");
+        Some(line.hold(bytes))
     }
 
     /// The exported structure around the records, which the builder adds after the rows.
