@@ -695,10 +695,8 @@ Feature: Entity labels through faults and recovery
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY distinct_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE KAFKA CLIENT kafka_main CONFIG {
-        'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'labelled_rate_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'labelled_rate_{{test_id}}' START AT EARLIEST

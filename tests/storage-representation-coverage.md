@@ -72,7 +72,7 @@ bounded depth. The Model/archive, registry and consensus properties preserve tho
 values, including inferencer state bindings and their initial expressions, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `NERVIX BRANCHMAX` registry signature and `raft_72a5cc4f60d6371b_`
+The `NERVIX CLIENTCFG` registry signature and `raft_22f8f465ecc0c2a0_`
 consensus namespace identify the current Model layout before decoding. The Model and canonical
 Plexus properties preserve `MAX REQUESTS` on HTTP and ClickHouse clients, and the statement
 properties preserve `ALTER CLIENT … SET MAX REQUESTS`. The archive also keeps the `parametrizer` kind text of the
@@ -100,7 +100,7 @@ Kafka's and Pulsar's `SET START AT`, a declared quiesce mode and `SET CLIENT` wh
 or writes through a client. They mix them with the shared operations, the in-place construction
 changes of a route or an emitter, and an emitter's envelope clauses and properties. The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_72a5cc4f60d6371b_` consensus namespace identifies the
+and the `raft_22f8f465ecc0c2a0_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -108,7 +108,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_72a5cc4f60d6371b_` namespace and `ClusterState` encoding 81
+`raft_22f8f465ecc0c2a0_` namespace and `ClusterState` encoding 81
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of
@@ -298,8 +298,10 @@ bounds, explicit typed TCP and pool intervals, lifetimes, checkout deadlines and
 MQTT credentials whose password public inspection redacts, and a Pulsar token, which public
 inspection also redacts, beside its paired client certificate and key files. `mqtt-client-config` separately converts every valid MQTT
 client configuration into its typed broker, transport, identity, credentials, keep-alive and
-admission bound. JSON and archive equality preserve the authored entries; the effective-default
-projection preserves those entries and is idempotent, and public inspection remains idempotent.
+admission bound. JSON and archive equality preserve every authored block and its entry order.
+The property validates each use with its own block and the shared entries. It also checks that
+defaults preserve authored entries in each block and that defaults and public inspection are
+idempotent.
 Scheme-restricted driver addresses include RabbitMQ's `amqps` TLS-file configurations; the
 property retains their complete ordered trust and identity entries through both encodings.
 Driver URLs with Nervix-owned query options include Postgres addresses, which set `sslmode` once
@@ -310,8 +312,9 @@ generated `protocol` to a choice every one of them permits, and `host:port` addr
 SYSLOG's `addr`, written with a name, a literal IPv4 host or a bracketed IPv6 host.
 `syslog-client-sides` separately reads every valid SYSLOG client of either side
 back through the entries that declare it and refuses a key only the other side reads.
-`models-archived-models` includes the typed `DESCRIBE CLIENT` statement and its client identity;
-the Plexus statement targets check its canonical text through both composed statement readers.
+`models-archived-models` includes clients with authored receive and send blocks and the typed
+`DESCRIBE CLIENT` statement with its client identity. The Plexus statement targets check their
+canonical text through both composed statement readers.
 
 ## Error Arm Coverage
 

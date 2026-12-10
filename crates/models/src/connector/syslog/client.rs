@@ -25,8 +25,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use strum::VariantNames as _;
 
-use super::CLIENT_CONFIG;
-use crate::{ClientConfigEntry, ClientConfigSchemaError, ClientConfigSide, HostPort};
+use super::{CLIENT_CONFIG, COLLECTOR_CONFIG_ENTITY, LISTENER_CONFIG_ENTITY};
+use crate::{ClientConfigBlock, ClientConfigEntry, ClientConfigSchemaError, HostPort};
 
 pub(super) const ADDRESS_KEY: &str = "addr";
 pub(super) const CONNECT_TIMEOUT_KEY: &str = "connect_timeout_ms";
@@ -253,8 +253,9 @@ impl<'a> SyslogEntries<'a> {
                 }
             }
             Some(SyslogProtocol::Udp | SyslogProtocol::Tcp) if self.has(CONNECT_TIMEOUT_KEY) => {
-                return Err(Report::new(ClientConfigSchemaError::RequiresChoice {
+                return Err(Report::new(ClientConfigSchemaError::EntityChoice {
                     key: CONNECT_TIMEOUT_KEY,
+                    block: ClientConfigBlock::Global,
                     selector: PROTOCOL_KEY,
                     choices: TLS_PROTOCOL,
                 }));
@@ -290,14 +291,13 @@ impl<'a> SyslogEntries<'a> {
         Some(PathBuf::from(value))
     }
 
-    /// The most connections a stream listener holds at once, which `validate_side` requires of a
-    /// stream listener's client.
+    /// The connection ceiling the declaration requires for a listener using a stream protocol.
     fn max_connections(&self) -> Result<NonZeroU32, Report<ClientConfigSchemaError>> {
         let connections = self
             .values
             .get(MAX_CONNECTIONS_KEY)
             .copied()
-            .verified("validate_side requires max_connections of a stream listener's client");
+            .verified("the binding requires max_connections of a stream listener's client");
         connections.parse::<NonZeroU32>().change_context_lazy(|| {
             ClientConfigSchemaError::InvalidValue {
                 key: MAX_CONNECTIONS_KEY.to_string(),
@@ -321,11 +321,11 @@ impl SyslogListenerClient {
     /// Reads a rendered client for a listener, refusing whatever a listener cannot use.
     pub fn read(config: &[ClientConfigEntry]) -> Result<Self, Report<ClientConfigSchemaError>> {
         CLIENT_CONFIG.validate_rendered(config)?;
-        CLIENT_CONFIG.validate_side(config, ClientConfigSide::Ingestor)?;
+        CLIENT_CONFIG.validate_entity_readers(config, LISTENER_CONFIG_ENTITY)?;
         let effective = CLIENT_CONFIG.effective_entries(config);
         let entries = SyslogEntries::of(&effective);
         entries.validate_listener()?;
-        CLIENT_CONFIG.require_side_keys(config, ClientConfigSide::Ingestor)?;
+        CLIENT_CONFIG.validate_entity_requirements(config, LISTENER_CONFIG_ENTITY)?;
         let protocol = entries
             .protocol()
             .verified("validate_rendered held the required protocol to its declared choices");
@@ -360,7 +360,7 @@ impl SyslogCollectorClient {
     /// Reads a rendered client for a collector, refusing whatever a collector cannot use.
     pub fn read(config: &[ClientConfigEntry]) -> Result<Self, Report<ClientConfigSchemaError>> {
         CLIENT_CONFIG.validate_rendered(config)?;
-        CLIENT_CONFIG.validate_side(config, ClientConfigSide::Emitter)?;
+        CLIENT_CONFIG.validate_entity_readers(config, COLLECTOR_CONFIG_ENTITY)?;
         let entries = SyslogEntries::of(config);
         entries.validate_framing()?;
         let protocol = entries

@@ -2551,13 +2551,13 @@ after `connect_timeout_ms` has passed since its first try. Those tries happen wh
 waits within the same deadline, so a short outage can end before the publish fails; a checkout
 that ends without a connection fails the publish once, and the emitter's `RETRY POLICY` decides
 when it tries again. Redis must answer each command on a command connection, the `PING` and the `PUBLISH`,
-within the client's `timeout_ms`, 500 ms by default. A client whose publishes may wait on a busy
-or distant server sets it higher. A `PUBLISH` answered later fails the publish as transient,
+within `timeout_ms` in the client's `EMITTER` block, with a default of 500 ms. A client whose
+publishes may wait on a busy or distant server sets it higher. A `PUBLISH` answered later fails the publish as transient,
 reported as `Redis's answer to the PUBLISH did not finish within timeout_ms 500ms`, and is
 retried, although Redis may already have delivered it, so its subscribers can receive it twice. A
 `PING` answered later closes that connection, and the checkout takes another one or opens a new
-one within its `connect_timeout_ms`. Only emitters read `timeout_ms`; a Pub/Sub subscription of
-the same client ignores it.
+one within its `connect_timeout_ms`. A Pub/Sub ingestor can share the same client. It uses the
+connection settings in the shared `CONFIG`.
 
 The client's `pool_idle_timeout_ms` and `pool_max_lifetime_ms`, 10 and 30 minutes by default,
 retire a command connection that sat idle or grew old; see
@@ -3176,9 +3176,9 @@ octet-counting by default and may select non-transparent framing; TLS always use
 Success is local socket acceptance and flush, not remote delivery confirmation. The emitter requires
 a codec and rejects header writes. See [Syslog](syslog.md) for client configuration, framing,
 message errors, retry behavior, and limits.
-The statement that binds the collector's client refuses listener-only keys, including
-`max_message_size`, `idle_timeout_ms` and `tls_client_ca_file`; configure its write deadline with
-`timeout_ms`. See the [Syslog client key table](syslog.md#client) for the shared keys and TLS files.
+A collector reads the shared `CONFIG` and its client's `EMITTER` block. Put the collector's
+write deadline, `timeout_ms`, in `EMITTER`. For the shared settings and TLS files, see the
+[Syslog client key table](syslog.md#client).
 
 With `BATCH`, a `SYSLOG` codec encodes one RFC 5424 frame whose `MSG` is a JSON array of the
 members' complete RFC 5424 messages. Members must share every header field except timestamp; the

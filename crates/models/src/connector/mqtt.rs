@@ -78,7 +78,12 @@ const MAX_PACKET_SIZE: ClientConfigKey = ClientConfigKey::defaulted(
     ClientConfigValue::PositiveInteger,
     "10240",
 )
-.read_by_ingestors();
+.in_block(
+    crate::ClientConfigBlock::Ingestor,
+    crate::ClientConfigReaders::Only(&[crate::ClientConfigEntity::Ingestor(
+        crate::IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic),
+    )]),
+);
 /// The password every `CONNECT` carries, which public inspection redacts.
 const PASSWORD: ClientConfigKey =
     ClientConfigKey::optional("password", ClientConfigValue::String).secret();

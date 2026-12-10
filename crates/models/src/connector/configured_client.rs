@@ -15,7 +15,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::{collections::BTreeMap, fmt, num::NonZeroU32};
+use std::{borrow::Cow, collections::BTreeMap, fmt, num::NonZeroU32};
 
 use error_stack::Report;
 use meticulous::OptionExt as _;
@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::{
-    ClientConfigSchema, ClientConfigSchemaError, ClientConfigSide, ClientName, ConnectorKind,
-    Model, OptionDeclaration, OptionForm, OptionPresence, OptionValue, ResourceName,
+    ClientConfigSchema, ClientConfigSchemaError, ClientName, ConnectorKind, Model,
+    OptionDeclaration, OptionForm, OptionPresence, OptionValue, ResourceName,
 };
 
 #[derive(
@@ -34,6 +34,107 @@ use crate::{
 pub struct ClientConfigEntry {
     pub key: String,
     pub value: String,
+}
+
+/// The clause in which an operator writes a client setting.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ClientConfigBlock {
+    #[default]
+    Global,
+    Ingestor,
+    Emitter,
+    Query,
+}
+
+impl ClientConfigBlock {
+    pub const ALL: [Self; 4] = [Self::Global, Self::Ingestor, Self::Emitter, Self::Query];
+
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::Global => "CONFIG",
+            Self::Ingestor => "INGESTOR",
+            Self::Emitter => "EMITTER",
+            Self::Query => "QUERY",
+        }
+    }
+}
+
+impl fmt::Display for ClientConfigBlock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.keyword())
+    }
+}
+
+/// A connector client's authored configuration, including which optional clauses were written.
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub struct ClientConfig {
+    pub global: Vec<ClientConfigEntry>,
+    pub ingestor: Option<Vec<ClientConfigEntry>>,
+    pub emitter: Option<Vec<ClientConfigEntry>>,
+    pub query: Option<Vec<ClientConfigEntry>>,
+}
+
+impl From<Vec<ClientConfigEntry>> for ClientConfig {
+    fn from(global: Vec<ClientConfigEntry>) -> Self {
+        Self {
+            global,
+            ..Self::default()
+        }
+    }
+}
+
+impl ClientConfig {
+    /// The written entries of a clause, in their authored order.
+    pub fn block(&self, block: ClientConfigBlock) -> Option<&[ClientConfigEntry]> {
+        match block {
+            ClientConfigBlock::Global => Some(&self.global),
+            ClientConfigBlock::Ingestor => self.ingestor.as_deref(),
+            ClientConfigBlock::Emitter => self.emitter.as_deref(),
+            ClientConfigBlock::Query => self.query.as_deref(),
+        }
+    }
+
+    pub fn block_mut(&mut self, block: ClientConfigBlock) -> &mut Vec<ClientConfigEntry> {
+        match block {
+            ClientConfigBlock::Global => &mut self.global,
+            ClientConfigBlock::Ingestor => self.ingestor.get_or_insert_with(Vec::new),
+            ClientConfigBlock::Emitter => self.emitter.get_or_insert_with(Vec::new),
+            ClientConfigBlock::Query => self.query.get_or_insert_with(Vec::new),
+        }
+    }
+
+    pub fn blocks(&self) -> impl Iterator<Item = (ClientConfigBlock, &[ClientConfigEntry])> {
+        ClientConfigBlock::ALL.into_iter().filter_map(|block| {
+            let entries = self.block(block)?;
+            Some((block, entries))
+        })
+    }
+
+    /// The explicit settings a use receives, shared entries first.
+    pub fn entries_for(&self, block: ClientConfigBlock) -> Cow<'_, [ClientConfigEntry]> {
+        if block == ClientConfigBlock::Global {
+            return Cow::Borrowed(&self.global);
+        }
+        let Some(entries) = self.block(block).filter(|entries| !entries.is_empty()) else {
+            return Cow::Borrowed(&self.global);
+        };
+        if self.global.is_empty() {
+            return Cow::Borrowed(entries);
+        }
+        let combined = self.global.iter().chain(entries).cloned().collect();
+        Cow::Owned(combined)
+    }
 }
 
 /// Changes the named client in the current domain.
@@ -45,7 +146,7 @@ pub struct AlterClient {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize)]
 pub enum AlterClientOperation {
-    SetConfig(Vec<ClientConfigEntry>),
+    SetConfig(ClientConfig),
     SetMaxRequests(NonZeroU32),
 }
 
@@ -55,7 +156,13 @@ impl fmt::Debug for AlterClient {
         debug.field("client", &self.client);
         match &self.operation {
             AlterClientOperation::SetConfig(config) => {
-                let settings: Vec<_> = config.iter().map(|entry| &entry.key).collect();
+                let settings: Vec<_> = config
+                    .blocks()
+                    .map(|(block, entries)| {
+                        let names: Vec<_> = entries.iter().map(|entry| &entry.key).collect();
+                        (block, names)
+                    })
+                    .collect();
                 debug.field("settings", &settings);
             }
             AlterClientOperation::SetMaxRequests(maximum) => {
@@ -77,7 +184,7 @@ impl fmt::Debug for AlterClient {
 pub enum AlterClientError {
     #[error("ALTER CLIENT '{client}' requires the configured client of that name")]
     WrongClient { client: ClientName },
-    #[error("ALTER CLIENT '{client}' requires at least one CONFIG entry")]
+    #[error("ALTER CLIENT '{client}' requires at least one configuration entry")]
     EmptyPatch { client: ClientName },
     #[error("duplicate client config key '{key}' in ALTER CLIENT '{client}'")]
     DuplicateKey { client: ClientName, key: String },
@@ -141,38 +248,45 @@ impl<Version> Model<Version> {
     fn patch_client_config(
         &mut self,
         client: &ClientName,
-        entries: &[ClientConfigEntry],
+        patch: &ClientConfig,
     ) -> error_stack::Result<(), AlterClientError> {
-        if entries.is_empty() {
+        let mut changes = Vec::new();
+        for (block, entries) in patch.blocks().filter(|(_, entries)| !entries.is_empty()) {
+            let mut remaining = BTreeMap::new();
+            for entry in entries {
+                if remaining.insert(entry.key.as_str(), &entry.value).is_some() {
+                    return Err(Report::new(ClientConfigSchemaError::DuplicateKey {
+                        key: entry.key.clone(),
+                    })
+                    .change_context(AlterClientError::DuplicateKey {
+                        client: client.clone(),
+                        key: entry.key.clone(),
+                    }));
+                }
+            }
+            changes.push((block, entries, remaining));
+        }
+        if changes.is_empty() {
             return Err(Report::new(AlterClientError::EmptyPatch {
                 client: client.clone(),
             }));
         }
 
-        let mut remaining = BTreeMap::new();
-        for entry in entries {
-            if remaining.insert(entry.key.as_str(), &entry.value).is_some() {
-                return Err(Report::new(ClientConfigSchemaError::DuplicateKey {
-                    key: entry.key.clone(),
-                })
-                .change_context(AlterClientError::DuplicateKey {
-                    client: client.clone(),
-                    key: entry.key.clone(),
-                }));
-            }
-        }
         let config = self
             .client_config_mut()
             .verified("the model was checked to be a configured client");
-        for entry in &mut *config {
-            if let Some(value) = remaining.remove(entry.key.as_str()) {
-                entry.value.clone_from(value);
+        for (block, written, mut remaining) in changes {
+            let entries = config.block_mut(block);
+            for entry in &mut *entries {
+                if let Some(value) = remaining.remove(entry.key.as_str()) {
+                    entry.value.clone_from(value);
+                }
             }
-        }
-        // Preserve the order of the existing entries and append new keys in the order written.
-        for entry in entries {
-            if remaining.contains_key(entry.key.as_str()) {
-                config.push(entry.clone());
+            // Preserve existing order and append new keys in the order written.
+            for entry in written {
+                if remaining.contains_key(entry.key.as_str()) {
+                    entries.push(entry.clone());
+                }
             }
         }
         Ok(())
@@ -324,45 +438,15 @@ pub struct ConfiguredClientRef<'a, Version> {
     pub connector: ConnectorKind,
     pub name: &'a ClientName,
     pub mount: Option<&'a ClientResourceMount<Version>>,
-    pub config: &'a [ClientConfigEntry],
+    pub config: &'a ClientConfig,
 }
 
 impl<Version> ConfiguredClientRef<'_, Version> {
-    /// The value this client writes for `key`, where it writes one as a literal. A value that
-    /// still holds a mount or instance template is judged once rendered, before the change
-    /// commits, so it answers nothing here, as does a key the client does not write.
-    pub fn literal_value(&self, key: &str) -> Option<&str> {
-        // A client writes each key once, and only the keys its connector declares, so the scan is
-        // bounded by that declaration.
-        let entry = self.config.iter().find(|entry| entry.key == key)?;
-        if entry.value.contains("{{") {
-            return None;
-        }
-        Some(entry.value.as_str())
-    }
-
-    /// Refuses a key only the other side of this client's connector reads.
-    pub fn validate_side(
-        &self,
-        side: ClientConfigSide,
-    ) -> Result<(), Report<ClientConfigSchemaError>> {
-        let declaration = self
-            .connector
+    pub fn schema(&self) -> ClientConfigSchema {
+        self.connector
             .client()
-            .assured("a configured client has a connector declaration");
-        declaration.config.validate_side(self.config, side)
-    }
-
-    /// Requires the keys the side binding this client reads exactly while a choice selects them.
-    pub fn require_side_keys(
-        &self,
-        side: ClientConfigSide,
-    ) -> Result<(), Report<ClientConfigSchemaError>> {
-        let declaration = self
-            .connector
-            .client()
-            .assured("a configured client has a connector declaration");
-        declaration.config.require_side_keys(self.config, side)
+            .assured("a configured client has a connector declaration")
+            .config
     }
 }
 
@@ -414,7 +498,7 @@ macro_rules! configured_client {
             pub name: $crate::ClientName,
             $(pub $extra: $ty,)*
             pub mount: Option<$crate::ClientResourceMount<Version>>,
-            pub config: Vec<$crate::ClientConfigEntry>,
+            pub config: $crate::ClientConfig,
         }
 
         $crate::connector::configured_client::configured_client!(
@@ -442,7 +526,7 @@ macro_rules! configured_client {
             pub name: $crate::ClientName,
             pub pool: $crate::ClientPoolBounds,
             pub mount: Option<$crate::ClientResourceMount<Version>>,
-            pub config: Vec<$crate::ClientConfigEntry>,
+            pub config: $crate::ClientConfig,
         }
 
         $crate::connector::configured_client::configured_client!(

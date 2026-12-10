@@ -70,7 +70,7 @@ use nervix_connector::{
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalPartition,
     ExternalPartitionAssignment, ExternalPartitionSet, IngestStartPosition, IngestorMetadataType,
-    KAFKA_COMMIT_ANSWER_DEADLINE, KAFKA_CONSUMER_DEFAULTED_KEYS, KafkaTopicName, Timestamp,
+    KAFKA_COMMIT_ANSWER_DEADLINE, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::time::{Instant, sleep_until, timeout};
 use nervix_recovery::{Discarded as _, Reported as _};
@@ -1868,11 +1868,7 @@ fn consumer_config(
     group_id: &str,
     enable_auto_commit: bool,
 ) -> ClientConfig {
-    let mut config = ClientConfig::new();
-    for entry in entries {
-        config.set(&entry.key, &entry.value);
-    }
-    super::set_defaulted_bounds(&mut config, entries, KAFKA_CONSUMER_DEFAULTED_KEYS);
+    let mut config = super::driver_config(entries, nervix_models::ClientConfigBlock::Ingestor);
     let auto_commit = if enable_auto_commit { "true" } else { "false" };
     config.set("group.id", group_id);
     config.set("enable.partition.eof", "false");
