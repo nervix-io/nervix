@@ -362,6 +362,39 @@ where
         evicted
     }
 
+    /// Removes the `count` least recently active branches that `selects` names, least recently
+    /// active first, or every branch it names when it names fewer. Branches it does not name keep
+    /// their place and their order.
+    pub fn evict_lru_matching(
+        &mut self,
+        count: usize,
+        mut selects: impl FnMut(&K) -> bool,
+    ) -> Vec<(K, Arc<V>)> {
+        let mut positions = Vec::with_capacity(count);
+        for (position, key) in self.entries.keys().enumerate() {
+            if positions.len() == count {
+                break;
+            }
+            if selects(key) {
+                positions.push(position);
+            }
+        }
+        let mut evicted = Vec::with_capacity(positions.len());
+        // Removing the later positions first keeps the earlier ones where the scan found them.
+        for position in positions.into_iter().rev() {
+            let (key, entry) = self
+                .entries
+                .shift_remove_index(position)
+                .verified("the scan above found this position in this same map");
+            evicted.push((key, entry.state));
+        }
+        evicted.reverse();
+        if !evicted.is_empty() {
+            self.bump_version();
+        }
+        evicted
+    }
+
     #[cfg(test)]
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
@@ -639,6 +672,53 @@ mod tests {
             vec![("acme".to_string(), 1), ("globex".to_string(), 2)]
         );
         assert_eq!(registry.ordered_keys(), vec!["initech".to_string()]);
+    }
+
+    #[test]
+    fn evict_lru_matching_removes_only_the_oldest_selected_entries() {
+        let mut registry = BranchRegistry::<String, usize>::new();
+
+        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
+        registry.get_or_create_with("abc".to_string(), timestamp(2, 0), |_| 2);
+        registry.get_or_create_with("globex".to_string(), timestamp(3, 0), |_| 3);
+        registry.get_or_create_with("abba".to_string(), timestamp(4, 0), |_| 4);
+        registry.get_or_create_with("initech".to_string(), timestamp(5, 0), |_| 5);
+        let version = registry.version();
+
+        let evicted = registry.evict_lru_matching(2, |key| key.starts_with('a'));
+
+        assert_eq!(
+            evicted
+                .into_iter()
+                .map(|(key, state)| (key, *state))
+                .collect::<Vec<_>>(),
+            vec![("acme".to_string(), 1), ("abc".to_string(), 2)]
+        );
+        assert_eq!(
+            registry.ordered_keys(),
+            vec![
+                "globex".to_string(),
+                "abba".to_string(),
+                "initech".to_string()
+            ]
+        );
+        assert!(registry.version() > version);
+
+        let unchanged = registry.version();
+        assert!(
+            registry
+                .evict_lru_matching(1, |key| key == "missing")
+                .is_empty()
+        );
+        assert_eq!(registry.version(), unchanged);
+        assert_eq!(
+            registry
+                .evict_lru_matching(5, |key| key.starts_with('a'))
+                .into_iter()
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>(),
+            vec!["abba".to_string()]
+        );
     }
 
     #[test]

@@ -14,7 +14,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{collections::BTreeMap, convert::Infallible, num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, convert::Infallible, num::NonZeroU64, time::Duration};
 
 use ahash::HashSet;
 use error_stack::{Report, ResultExt as _};
@@ -123,7 +123,8 @@ pub(super) struct EmitterBranchAdmission {
 struct EmitterSourceBranches {
     partitioning: RelayPartitioning,
     ttl: Duration,
-    capacity: Option<NonZeroUsize>,
+    /// The source parametrizer's `MAX BRANCHES`; each source partition keeps its share of it.
+    max_branches: Option<NonZeroU64>,
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -155,7 +156,7 @@ impl EmitterBranchRetention {
                 EmitterSourceBranches {
                     partitioning: RelayPartitioning::of_partitions(partitions),
                     ttl: retention.ttl,
-                    capacity: Some(retention.max_branches),
+                    max_branches: Some(retention.max_branches),
                     units: BTreeMap::new(),
                 },
             );
@@ -254,7 +255,9 @@ impl EmitterBranchRetention {
             .assured("branch activity tracking constructs no fallible state")
             .created;
         let mut retired = EmitterBranchRetirements::default();
-        if let Some(capacity) = branches.capacity {
+        if let Some(max_branches) = branches.max_branches
+            && let Some(capacity) = branches.partitioning.branch_share(max_branches, unit)
+        {
             #[cfg_attr(
                 nervix_lint,
                 expect(
@@ -583,7 +586,7 @@ mod tests {
             partitions,
             retention: partitions.map(|_| PlannedRelayRetention {
                 ttl: Duration::from_nanos(10),
-                max_branches: NonZeroUsize::MIN,
+                max_branches: NonZeroU64::MIN,
             }),
         }
     }

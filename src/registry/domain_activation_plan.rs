@@ -12,11 +12,13 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
-use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
 use nervix_models::{
     CodecEncodingRule, CodecJaqFormat, CodecJaqTransformations, CodecName, CodecProtobufConfig,
     CreateSignalingProtocol, DomainName, EndpointName, Model, RelayName, ResolvedCodecWireFormat,
@@ -78,7 +80,9 @@ pub(crate) enum DomainActivationPlanError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlannedRelayRetention {
     pub(crate) ttl: Duration,
-    pub(crate) max_branches: NonZeroUsize,
+    /// The parametrizer's `MAX BRANCHES`, its total across its partitions. Each unit applies its
+    /// partition's share of it.
+    pub(crate) max_branches: NonZeroU64,
 }
 
 #[derive(Debug, Clone)]
@@ -317,15 +321,9 @@ impl DomainActivationPlan {
                                         parametrizer: parametrizer_name.clone(),
                                     }
                                 })?;
-                            let max_branches =
-                                NonZeroUsize::new(parametrizer.max_branches.get().arch_into())
-                                    .assured(
-                                        "non-zero configured branch counts fit the supported \
-                                         pointer width",
-                                    );
                             Some(PlannedRelayRetention {
                                 ttl: branch_ttl,
-                                max_branches,
+                                max_branches: parametrizer.max_branches,
                             })
                         }
                     };
@@ -674,7 +672,7 @@ mod tests {
             parametrized.retention,
             Some(PlannedRelayRetention {
                 ttl: Duration::from_secs(420),
-                max_branches: nonzero!(19usize),
+                max_branches: nonzero!(19u64),
             })
         );
         assert!(parametrized.materialized);

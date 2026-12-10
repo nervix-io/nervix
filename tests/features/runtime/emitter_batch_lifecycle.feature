@@ -343,7 +343,7 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER first_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
+      CREATE PARAMETRIZER first_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
       CREATE PARAMETRIZER second_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1 EVICT LRU;
       CREATE RELAY plain_events SCHEMA event UNPARAMETRIZED;
       CREATE RELAY first_events SCHEMA event PARAMETRIZED BY first_tenant;

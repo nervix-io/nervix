@@ -1,7 +1,8 @@
 //! Branch partition declarations and the concrete layouts resolved before execution.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Direct and inherited declarations, resolved nonzero layouts.
+//! - **Owns.** Direct and inherited declarations, resolved nonzero layouts, and the division of
+//!   a parametrizer's `MAX BRANCHES` into the shares of a layout's partitions.
 //! - **Depends on.** Execution unit identities, scalar counts and archive/serialization traits.
 //! - **Must not know.** Grammar, external brokers, registry decisions or runtime records.
 
@@ -10,13 +11,13 @@
     nervix::layer(vocabulary, reason = "owns the partition vocabulary declared above")
 )]
 
-use std::num::NonZeroU16;
+use std::num::{NonZeroU16, NonZeroU64};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{PartitionSeed, Unit};
+use crate::{PartitionSeed, Unit, UnitKind};
 
 /// The partitioning a parametrizer declaration requests. Inherited counts and their external
 /// grouping are resolved from a committed topology before execution units are started.
@@ -163,3 +164,181 @@ impl ResolvedParametrizerPartitions {
         )
     }
 }
+
+/// A parametrizer's `MAX BRANCHES` divided among the partitions of a resolved layout.
+///
+/// `MAX BRANCHES` is the parametrizer's total across all its partitions, whatever their count.
+/// Partition `i` of `P` holds `floor(N / P)` branches, plus one when `i < N mod P`, so the shares
+/// add up to exactly `N`. Every partition needs room for one branch: a declaration with fewer
+/// branches than partitions is refused before it commits, but an inherited count is observed only
+/// after the commit and may exceed `N`. Every partition of such a layout holds one branch, so the
+/// parametrizer then holds up to one branch per partition, more than its `N`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchShares {
+    total: NonZeroU64,
+    partitions: ResolvedParametrizerPartitions,
+}
+
+/// Consecutive partitions that hold the same share: `first` through `last`, both included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BranchShareGroup {
+    pub share: NonZeroU64,
+    pub first: u32,
+    pub last: u32,
+}
+
+/// `MAX BRANCHES` divided by a partition count: what every partition holds, and how many of the
+/// first partitions hold one branch more.
+struct BranchDivision {
+    quotient: u64,
+    remainder: u64,
+}
+
+impl BranchShares {
+    /// The shares of a parametrizer whose `MAX BRANCHES` is `total` across `partitions`.
+    pub const fn new(total: NonZeroU64, partitions: ResolvedParametrizerPartitions) -> Self {
+        Self { total, partitions }
+    }
+
+    /// The parametrizer's declared `MAX BRANCHES`.
+    pub const fn total(self) -> NonZeroU64 {
+        self.total
+    }
+
+    /// The layout the total is divided among.
+    pub const fn partitions(self) -> ResolvedParametrizerPartitions {
+        self.partitions
+    }
+
+    /// The share of the partition numbered `index` from zero, or none for an index the layout has
+    /// no partition for.
+    pub fn of_partition(self, index: u32) -> Option<NonZeroU64> {
+        let index = u64::from(index);
+        if index >= u64::from(self.partitions.count().get()) {
+            return None;
+        }
+        let division = self.division();
+        let share = if index < division.remainder {
+            division.quotient.checked_add(1).assured(
+                "a partition holds one branch above the quotient only while the division leaves a \
+                 remainder, so the quotient is below the total it divides",
+            )
+        } else {
+            division.quotient
+        };
+        Some(Self::at_least_one(share))
+    }
+
+    /// The share of `unit` when the layout schedules it: the one `Single` unit of a layout of one
+    /// partition holds the whole total, and `Partition(i)` holds partition `i`'s share. A unit the
+    /// layout does not schedule holds no share of it.
+    pub fn of_unit(self, unit: Unit) -> Option<NonZeroU64> {
+        if !self.partitions.schedules(unit) {
+            return None;
+        }
+        match unit.kind() {
+            UnitKind::Single => Some(self.total),
+            UnitKind::Partition(index) => self.of_partition(index),
+            UnitKind::Instance(_) => None,
+        }
+    }
+
+    /// Whether the layout has more partitions than `MAX BRANCHES`, which only an observed
+    /// inherited count can have: every partition then holds one branch, and the parametrizer
+    /// holds more branches than its `MAX BRANCHES`.
+    pub fn exceeds_total(self) -> bool {
+        u64::from(self.partitions.count().get()) > self.total.get()
+    }
+
+    /// The most live branches the parametrizer holds across its partitions: its `MAX BRANCHES`, or
+    /// its partition count when the layout has more partitions than that.
+    pub fn effective_total(self) -> NonZeroU64 {
+        let partitions = NonZeroU64::from(self.partitions.count());
+        if partitions > self.total {
+            partitions
+        } else {
+            self.total
+        }
+    }
+
+    /// The partitions grouped by their share, in partition order. The first `N mod P` partitions
+    /// hold one branch more than the rest, so there are at most two groups, and one when every
+    /// partition holds the same share.
+    pub fn groups(self) -> Vec<BranchShareGroup> {
+        let count = u32::from(self.partitions.count().get());
+        let last = count
+            .checked_sub(1)
+            .assured("a resolved layout has at least one partition");
+        let division = self.division();
+        if division.quotient == 0 || division.remainder == 0 {
+            return vec![BranchShareGroup {
+                share: Self::at_least_one(division.quotient),
+                first: 0,
+                last,
+            }];
+        }
+        let larger = u32::try_from(division.remainder)
+            .assured("a remainder modulo a 16-bit partition count fits 32 bits");
+        let larger_share = division.quotient.checked_add(1).assured(
+            "the quotient of a division that leaves a remainder is below the total it divides",
+        );
+        vec![
+            BranchShareGroup {
+                share: Self::at_least_one(larger_share),
+                first: 0,
+                last: larger
+                    .checked_sub(1)
+                    .assured("a division that leaves a remainder leaves at least one"),
+            },
+            BranchShareGroup {
+                share: Self::at_least_one(division.quotient),
+                first: larger,
+                last,
+            },
+        ]
+    }
+
+    fn division(self) -> BranchDivision {
+        let partitions = u64::from(self.partitions.count().get());
+        BranchDivision {
+            quotient: self.total.get() / partitions,
+            remainder: self.total.get() % partitions,
+        }
+    }
+
+    /// A partition that the division of `MAX BRANCHES` leaves nothing still holds one branch:
+    /// every partition needs room for one.
+    fn at_least_one(share: u64) -> NonZeroU64 {
+        match NonZeroU64::new(share) {
+            Some(share) => share,
+            None => NonZeroU64::MIN,
+        }
+    }
+}
+
+/// Renders the shares as `DESCRIBE PARAMETRIZER` shows them, grouping the partitions that hold the
+/// same share: `3 in partitions 0-1, 2 in partitions 2-3`, or `100 in partition 0` for a layout of
+/// one partition.
+impl std::fmt::Display for BranchShares {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (position, group) in self.groups().into_iter().enumerate() {
+            if position > 0 {
+                formatter.write_str(", ")?;
+            }
+            if group.first == group.last {
+                write!(formatter, "{} in partition {}", group.share, group.first)?;
+            } else {
+                write!(
+                    formatter,
+                    "{} in partitions {}-{}",
+                    group.share, group.first, group.last
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "parametrizer_partitions_tests.rs"]
+mod tests;

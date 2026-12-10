@@ -248,7 +248,8 @@ share a name. The preview and submitted command come from the completed semantic
 canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
-then requires a TTL and a positive maximum branch count for each partition. The preview includes
+then requires a TTL and a positive maximum branch count for the whole parametrizer, at least its
+partition count, since every partition holds its share of it. The preview includes
 `MAX BRANCHES <n> EVICT LRU`. The partition count starts at 1 and accepts a whole number from 1
 through 65535. The preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list
 uses the draft's captured domain and the session's attached transaction prefix, so a schema staged

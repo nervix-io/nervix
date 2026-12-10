@@ -16,7 +16,7 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
 
 use arrow_schema::Schema;
 use error_stack::{Report, ResultExt as _};
@@ -25,8 +25,9 @@ use nervix_models::{
     AckMode, Assignment, CodecName, CreateIngestor, CreateReingestor, Expression, FlushPolicy,
     GeneralErrorPolicy, IngestorEntityModel, IngestorName, MessageErrorOperation, Model, ModelKind,
     ModelName, NodeRef, NodeUnitRef, ParametrizerName, ProcessorOutput, ReingestorName, RelayName,
-    ResolvedParametrization, RouteConstruction, RouteParametrization, ScheduledNodes, SchemaName,
-    SignalingProtocolName, Unit, WebsocketsEndpointIngestor,
+    ResolvedParametrization, ResolvedParametrizerPartitions, RouteConstruction,
+    RouteParametrization, ScheduledNodes, SchemaName, SignalingProtocolName, Unit,
+    WebsocketsEndpointIngestor,
 };
 use nervix_primitives::sync::Arc;
 use nervix_vm::{
@@ -346,8 +347,12 @@ pub(crate) struct RouteBranchRetention {
     pub(crate) parametrizer: ParametrizerName,
     /// How long a branch stays without traffic before it expires.
     pub(crate) ttl: Duration,
-    /// How many branches a partition keeps before it evicts one.
-    pub(crate) max_branches: NonZeroUsize,
+    /// The parametrizer's `MAX BRANCHES`, its total across its partitions: each partition keeps
+    /// its share of it before it evicts one of its branches.
+    pub(crate) max_branches: NonZeroU64,
+    /// The layout the relay's partitions follow, which places each key the route constructs in
+    /// its partition; none while an inherited topology is awaited.
+    pub(crate) partitions: Option<ResolvedParametrizerPartitions>,
 }
 
 impl RouteBranchRetention {
@@ -360,6 +365,7 @@ impl RouteBranchRetention {
             parametrizer: parametrizer.clone(),
             ttl: retention.ttl,
             max_branches: retention.max_branches,
+            partitions: relay.parametrization.partitions(),
         }
     }
 }
@@ -792,7 +798,8 @@ mod tests {
         RouteBranchRetention {
             parametrizer: parametrizer_name_for_relay("by_value"),
             ttl: Duration::from_secs(300),
-            max_branches: nonzero_ext::nonzero!(1024usize),
+            max_branches: nonzero_ext::nonzero!(1024u64),
+            partitions: Some(nervix_models::ResolvedParametrizerPartitions::ONE),
         }
     }
 
@@ -906,7 +913,8 @@ mod tests {
             Some(&RouteBranchRetention {
                 parametrizer: parametrizer_name_for_relay("by_value"),
                 ttl: Duration::from_secs(90),
-                max_branches: nonzero_ext::nonzero!(8usize),
+                max_branches: nonzero_ext::nonzero!(8u64),
+                partitions: Some(nervix_models::ResolvedParametrizerPartitions::ONE),
             })
         );
     }

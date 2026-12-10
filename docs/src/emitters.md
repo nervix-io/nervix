@@ -136,7 +136,8 @@ exact-branch compatible with every source. Consequently, an emitter whose inputs
 parametrizers cannot configure one branch-bound dependency or error relay across those inputs.
 
 Nervix applies each source's declared branch TTL and `MAX BRANCHES ... EVICT LRU` to the work
-this emitter still holds for that source, with the branch limit applied per source partition.
+this emitter still holds for that source, each source partition within its share of the branch
+limit.
 Equal keys from different source relays remain separate. An unparametrized source has no branches
 to expire. An upstream relay and another emitter keep their own branch lifetimes. See
 [TTL](relay.md#ttl).

@@ -309,6 +309,11 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "route_branch_limit"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "subscription_row_encoding"
 required-features = ["benchmarks"]
 

@@ -2,8 +2,8 @@
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
 processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
-EVICT LRU` clause limits the live branch population of each parametrizer partition, and `TTL`
-determines when an idle branch expires. The capacity-planning contract
+EVICT LRU` clause limits the live branch population of each parametrizer across its partitions,
+each partition holding its share, and `TTL` determines when an idle branch expires. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -262,10 +262,13 @@ The claim does not itself resize executor pools or memory budgets.
   population reflects the TTL plus that scan latency. See [TTL](relay.md#ttl).
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
-  A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
-  branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
-  they start empty. Use the declared maximum to plan placement and the live branch metric to see
-  how much of that population is present.
+  The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
+  `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
+  adding partitions divides the same total rather than raising it. Partitions start empty. A
+  parametrizer whose observed inherited partitions outnumber its `MAX BRANCHES` holds one branch per
+  partition; see [Inherited Partitions](partitioning.md#the-branch-maximum-of-an-observed-count). Use
+  the declared maximum to plan placement and the live branch metric to see how much of that
+  population is present.
 - Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through

@@ -1058,6 +1058,7 @@ fn processor_instance_materialization_requires_an_input_relay() {
         &node,
         Unit::SINGLE,
         &ProcessorUnitRevision::Stateless,
+        None,
         &HashMap::default(),
         &HashMap::default(),
         None,

@@ -552,7 +552,7 @@ Feature: Relay partitions
       CREATE SCHEMA tenant_branch ( tenant STRING );
 
       CREATE PARAMETRIZER by_tenant
-        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 1 EVICT LRU;
+        SCHEMA tenant_branch TTL 5m PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
 
       CREATE PARAMETRIZER by_tenant_short
         SCHEMA tenant_branch TTL 3s PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
@@ -593,7 +593,8 @@ Feature: Relay partitions
       """
     Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "<reader>" contains
       """
-      max branches: 1
+      max branches: 2
+      partition shares: 1 in partitions 0-1
       """
     And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
       """

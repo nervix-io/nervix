@@ -252,7 +252,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
 - Isolation: unparametrized or a branch key, the parametrizer's branch TTL and required positive
-  `MAX BRANCHES <n> EVICT LRU` per partition, and partition count when one relay owner would
+  `MAX BRANCHES <n> EVICT LRU`, the total its partitions share (at least the partition count;
+  `ALTER PARAMETRIZER ... SET MAX BRANCHES <n>` changes it), and partition count when one relay owner would
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).

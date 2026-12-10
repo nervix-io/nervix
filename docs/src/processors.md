@@ -100,8 +100,10 @@ is removed on every node, so a processor created later under the same name start
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
 owned unit per partition. A concrete key selects the same partition index throughout the branch.
 Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a parametrized graph.
+and state replicas. Branch TTL applies inside each unit's registry, and each unit holds at most
+its partition's share of the parametrizer's `MAX BRANCHES` (see
+[The Branch Maximum](relay.md#the-branch-maximum)); the shares of all partitions add up to
+`MAX BRANCHES`.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -509,8 +511,9 @@ input and argument allocations, row handles, branch keys, and the reserved capac
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
 fail, is refused before it changes the window: the refusal is logged and the row is not
 acknowledged. Sketches require this clause and duration `WIDTH` and `STEP`. The parametrizer's
-required `MAX BRANCHES` bounds live sketch state in each partition to
-`MAX STATE SIZE * MAX BRANCHES`. An unparametrized window has one state.
+required `MAX BRANCHES` bounds live sketch state across all its partitions to
+`MAX STATE SIZE * MAX BRANCHES`, and each partition to `MAX STATE SIZE` times its share. An
+unparametrized window has one state.
 A sketch's pane size is the greatest common divisor of its width and step, aligned to the Unix
 epoch. Each pane includes its starting timestamp and excludes the next pane's starting timestamp.
 Stepping removes records strictly before the step cutoff; records exactly at that cutoff remain.

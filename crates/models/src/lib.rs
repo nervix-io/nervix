@@ -391,7 +391,9 @@ pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
     OperationResolution, ResolveOperation, ShowOperations, WaitingOperation, WaitingOperationKind,
 };
-pub use parametrizer_partitions::{ParametrizerPartitions, ResolvedParametrizerPartitions};
+pub use parametrizer_partitions::{
+    BranchShareGroup, BranchShares, ParametrizerPartitions, ResolvedParametrizerPartitions,
+};
 pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,

@@ -4095,6 +4095,7 @@ coverage-model-runner:
 bench *args: build-web-console
     cargo bench --package nervix-primitives --features native --bench ordinary_cost -- {{ args }}
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+    cargo bench --package nervix-server --bench route_branch_limit --features benchmarks -- {{ args }}
     cargo bench --package nervix-branches --bench owned_branches -- {{ args }}
     cargo bench --package nervix-server --bench subscription_row_encoding --features benchmarks -- {{ args }}
     cargo bench --package nervix-server --bench wasm_checkpoint --features benchmarks -- {{ args }}
@@ -4112,6 +4113,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-primitives --features native --bench ordinary_cost -- --test
     cargo bench --profile dev --package nervix-relay-channel --bench weighted -- --test
     cargo bench --profile dev --package nervix-server --bench relay_interaction --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench route_branch_limit --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench admitted_work --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench emitter_flush --features benchmarks -- --rows 1 --iterations 1 --trials 1 --warmup 0
     cargo bench --profile dev --package nervix-branches --bench owned_branches -- --test
@@ -4206,6 +4208,12 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 # one batch at 1, 64, and 1,024 rows. Extra arguments are forwarded to Criterion.
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+
+# Measure branch creation at an ingestor or reingestor route's limit with 1, 100 and 10,000 live
+# keys: the registry-wide eviction beside the partition-local one, at the limit and below it.
+# Extra arguments are forwarded to Criterion.
+bench-route-branch-limit *args: build-web-console
+    cargo bench --package nervix-server --bench route_branch_limit --features benchmarks -- {{ args }}
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.

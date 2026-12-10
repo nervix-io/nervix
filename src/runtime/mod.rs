@@ -375,6 +375,10 @@ mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
 pub mod revision_index_inspection;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod route_branch_limit_benchmark;
+mod route_branch_shares;
 pub(crate) use resources::RuntimeResourceError;
 mod connector_host_settings;
 mod runtime_lifecycle;

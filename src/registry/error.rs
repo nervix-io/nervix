@@ -12,7 +12,10 @@
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::fmt;
+use std::{
+    fmt,
+    num::{NonZeroU16, NonZeroU64},
+};
 
 use error_stack::{Context, Report};
 use nervix_models::{
@@ -623,6 +626,16 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         parametrizer: ModelName,
         field: FieldName,
+    },
+    #[error(
+        "parametrizer '{parametrizer}' in domain '{domain}' declares MAX BRANCHES {max_branches} \
+         for {partitions} partitions; every partition needs room for at least one branch"
+    )]
+    BranchMaximumBelowPartitions {
+        domain: DomainName,
+        parametrizer: ModelName,
+        max_branches: NonZeroU64,
+        partitions: NonZeroU16,
     },
     #[error("lookup '{lookup}' in domain '{domain}' cannot read BYTES field '{field}'")]
     LookupFieldContainsBytes {

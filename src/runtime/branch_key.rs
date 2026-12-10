@@ -1,7 +1,9 @@
+use std::num::{NonZeroU64, NonZeroUsize};
+
 use error_stack::ResultExt as _;
 use nervix_models::{
-    ExternalPartition, InheritedPartitionOrigin, InheritedRemoteBranchKey, RemoteBranchKey,
-    SchemaField,
+    BranchShares, ExternalPartition, InheritedPartitionOrigin, InheritedRemoteBranchKey,
+    RemoteBranchKey, SchemaField,
 };
 use nervix_primitives::sync::{ArcUnion, ArcUnionBorrow};
 
@@ -186,6 +188,54 @@ impl RelayPartitioning {
 
     pub(super) fn is_inherited(self) -> bool {
         matches!(self, Self::Partitioned(partitions) if partitions.is_inherited())
+    }
+
+    /// The partitioning of a relay whose resolved layout is `layout`, or of one whose inherited
+    /// topology is still awaited.
+    pub(crate) fn of_layout(layout: Option<ResolvedParametrizerPartitions>) -> Self {
+        match layout {
+            Some(partitions) => Self::of_partitions(partitions),
+            None => Self::AwaitingTopology,
+        }
+    }
+
+    /// The layout this partitioning divides keys by: the one partition of a whole relay, and none
+    /// while its inherited topology is awaited.
+    pub(crate) fn layout(self) -> Option<ResolvedParametrizerPartitions> {
+        match self {
+            Self::Whole => Some(ResolvedParametrizerPartitions::ONE),
+            Self::AwaitingTopology => None,
+            Self::Partitioned(partitions) => Some(partitions),
+        }
+    }
+
+    /// The most branches `unit` holds of a parametrizer whose `MAX BRANCHES` is `max_branches`:
+    /// its partition's share under this partitioning, or none when this partitioning does not
+    /// schedule it.
+    pub(crate) fn branch_share(self, max_branches: NonZeroU64, unit: Unit) -> Option<NonZeroUsize> {
+        let layout = self.layout()?;
+        let share = BranchShares::new(max_branches, layout).of_unit(unit)?;
+        Some(super::relay_boundary::addressable_count(share))
+    }
+
+    /// The most branches `unit` holds while keys may still lie where the `previous` partitioning of
+    /// a partition transition placed them: its share under this partitioning when this one
+    /// schedules it, and otherwise its share under the previous one, which keeps it for the keys it
+    /// placed there. A unit neither schedules holds only keys waiting to move or expire and takes
+    /// no new key, so no share applies to it.
+    pub(crate) fn unit_branch_share(
+        self,
+        previous: Option<Self>,
+        max_branches: NonZeroU64,
+        unit: Unit,
+    ) -> Option<NonZeroUsize> {
+        if let Some(share) = self.branch_share(max_branches, unit) {
+            return Some(share);
+        }
+        match previous {
+            Some(previous) => previous.branch_share(max_branches, unit),
+            None => None,
+        }
     }
 
     /// The units such a relay is scheduled as, in partition order.

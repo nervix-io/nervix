@@ -464,7 +464,7 @@ pub(super) fn ParametrizerEditor(
                 } />
         </label>
         <label class="create-field">
-            <span>"Maximum branches per partition"</span>
+            <span>"Maximum branches"</span>
             <input class="create-max-branches" type="text" inputmode="numeric" autocomplete="off"
                 aria-required="true"
                 prop:value=move || signals.structured.get().parametrizer.max_branches

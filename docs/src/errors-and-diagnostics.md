@@ -2060,6 +2060,16 @@ moves its exact hard group; an unqualified member selects all its declared units
 [Control Plane](./control-plane.md) for activation and [Typed States And Validation
 Boundaries](./typed-states.md) for required state.
 
+A parametrizer whose `MAX BRANCHES` is smaller than its declared partition count, direct or
+grouped inherited, is refused before anything is committed with
+`RegistryError::BranchMaximumBelowPartitions`, which names the domain, the parametrizer and both
+numbers, such as `parametrizer 'by_tenant' in domain 'payments' declares MAX BRANCHES 3 for 4
+partitions; every partition needs room for at least one branch`. `CREATE PARAMETRIZER`,
+`ALTER PARAMETRIZER ... SET PARTITIONS` and `ALTER PARAMETRIZER ... SET MAX BRANCHES` meet it alike,
+since registry validation reads the declaration they leave. An automatic inherited count is
+observed after the commit and is never refused; see
+[Inherited Partitions](./partitioning.md#the-branch-maximum-of-an-observed-count).
+
 `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` to a count other than the current one, while the
 parametrizer's previous partition count still has keys to move, is refused before anything is
 committed with `TransactionPlanningError::ParametrizerPartitionsStillMoving`, which names the

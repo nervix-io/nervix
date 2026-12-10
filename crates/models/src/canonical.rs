@@ -1543,6 +1543,9 @@ impl AlterParametrizer {
                 AlterParametrizerOperation::SetPartitions { partitions } => {
                     format!("SET PARTITIONS {partitions}")
                 }
+                AlterParametrizerOperation::SetMaxBranches { max_branches } => {
+                    format!("SET MAX BRANCHES {max_branches}")
+                }
             })
             .collect::<Vec<_>>()
             .join(", ");

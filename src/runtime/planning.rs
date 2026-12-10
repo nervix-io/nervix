@@ -10,7 +10,7 @@ use nervix_models::{ModelName, parse_duration_text};
 #[cfg(test)]
 use nervix_models::{ProcessorInputWhere, ProcessorInputs};
 
-use super::*;
+use super::{branch_key::RelayPartitioning, route_branch_shares::RouteBranchLimit, *};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum WindowDurationSetting {
@@ -645,15 +645,20 @@ pub(in crate::runtime) fn materialize_ingestor_route_template(
         wasm_state_reset: None,
         partition_transition: None,
     };
+    let mut branch_limit = None;
     if let Some(retention) = route.parametrization.retention() {
         branch.parametrizer = Some(retention.parametrizer.clone());
         branch.branch_ttl = Some(retention.ttl);
-        branch.branch_max_branches = Some(retention.max_branches);
+        branch_limit = Some(RouteBranchLimit::new(
+            retention.max_branches,
+            RelayPartitioning::of_layout(retention.partitions),
+        ));
     }
     Ok(IngestorRouteTemplate {
         branch,
         ack_boundary: route.ack_boundary,
         flush_policy,
+        branch_limit,
     })
 }
 
@@ -664,10 +669,28 @@ pub(in crate::runtime) struct ProcessorTemplateSettings {
     pub immediate_flush_minimum: Duration,
 }
 
+/// The most branches `unit` of the processor `spec` describes keeps: its partition's share of its
+/// parametrizer's `MAX BRANCHES` under the count that schedules it, current or, while keys move,
+/// previous. An unparametrized processor keeps no branch limit.
+fn processor_unit_branch_share(
+    spec: &ParametrizedProcessorNodeSpec,
+    node: &ExecutionNode,
+    unit: Unit,
+) -> Option<NonZeroUsize> {
+    let policy = spec.branch_policy.as_ref()?;
+    let current = RelayPartitioning::of(node.resolved_parametrization.as_ref());
+    let previous = match node.partition_transition.as_ref() {
+        Some(transition) => Some(RelayPartitioning::of_partitions(transition.previous)),
+        None => None,
+    };
+    current.unit_branch_share(previous, policy.max_branches, unit)
+}
+
 pub(in crate::runtime) fn materialize_processor_instance_template(
     node: &ParametrizedProcessorNodeSpec,
     unit: Unit,
     unit_revision: &ProcessorUnitRevision,
+    branch_share: Option<NonZeroUsize>,
     relay_schemas: &HashMap<RelayName, Arc<CompiledSchema>>,
     relay_services: &HashMap<RelayName, Arc<RelayBoundaryServices>>,
     udfs: Option<&UdfExecutor>,
@@ -711,7 +734,7 @@ pub(in crate::runtime) fn materialize_processor_instance_template(
             spec.kind,
             &spec.processor,
         )?,
-        branch_max_branches: branch_policy.map(|policy| addressable_count(policy.max_branches)),
+        branch_max_branches: branch_share,
         general_error_policy: spec.general_error_policy.clone(),
         relays,
         processors,
@@ -734,6 +757,10 @@ pub(in crate::runtime) async fn bound_test_template(
         node,
         Unit::SINGLE,
         &ProcessorUnitRevision::Stateless,
+        // The one unit of a branch of one partition keeps the whole maximum.
+        node.branch_policy
+            .as_ref()
+            .map(|policy| addressable_count(policy.max_branches)),
         relay_schemas,
         relay_services,
         None,
@@ -1248,10 +1275,12 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
             let owner = NodeUnitRef::new(identity.clone(), unit);
             let unit_revision = ProcessorUnitRevision::of(node, unit)?;
             let partition_transition = partition_claims::UnitPartitionTransition::of(node, unit);
+            let branch_share = processor_unit_branch_share(spec, node, unit);
             if let Some(published) = previous.get(&owner)
                 && spec.reuses_prepared_revision(Some(&published.source))
                 && published.unit_revision == unit_revision
                 && published.template.partition_transition == partition_transition
+                && published.template.branch_max_branches == branch_share
             {
                 plans.insert(owner, published.clone());
                 continue;
@@ -1264,12 +1293,14 @@ pub(in crate::runtime) async fn bind_published_processor_plans(
                 template.revision = ProcessorPlanRevision::new();
                 template.wasm_state_reset = unit_revision.reset().cloned();
                 template.partition_transition = partition_transition;
+                template.branch_max_branches = branch_share;
                 template
             } else {
                 let mut template = materialize_processor_instance_template(
                     spec,
                     unit,
                     &unit_revision,
+                    branch_share,
                     relay_schemas,
                     relay_services,
                     udfs,
