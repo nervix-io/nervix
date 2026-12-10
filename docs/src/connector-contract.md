@@ -3287,15 +3287,17 @@ inference or compilation retains its typed VM report beneath a `MappedValuesErro
 connector and the emitter, then the emitter-initialization context. The emitter follows its existing
 initialization retry policy; the connector never receives a partially compiled mapping.
 
-The ClickHouse row emitter uses the shared columnar JSON writer for `JSONEachRow`. Its validated
-table locator holds one or two case-preserving parts; the connector quotes each part with backticks
-in the insert SQL. The client requires a positive `timeout_ms`; an HTTPS address requires mounted
-CA trust, while an HTTP address refuses TLS file keys. The required request deadline covers DNS,
-connection, TLS, upload, and the response. The emitter prepares typed column readers and string
-escape masks once for each carrier of a write, then writes each selected
-row in mapping order without building per-row JSON values. It selects the writer's octet encoding
-for binary columns, so a `String` column stores a `BYTES` value's own octets rather than base64
-text. It keeps the host's request cadence and per-record outcomes.
+The ClickHouse row emitter reads the mapped columns' destination types with `DESCRIBE TABLE`
+and gives those types and values to the RowBinary writer. It prepares one
+`RowBinaryWithNamesAndTypes` header and encodes each selected row in mapping order. A `String`
+column receives the original bytes, at any array depth. Values that do not fit their destination
+follow the emitter's validation error arms, with the mapped field identified. The cache refreshes
+when an answer indicates the columns may have changed.
+
+The table locator holds one or two case-preserving parts, which the connector quotes individually.
+The client requires a positive `timeout_ms`. An HTTPS address requires mounted CA trust, while an
+HTTP address refuses TLS file keys. The deadline covers DNS, connection, TLS, upload, and the
+response. The emitter keeps the host's request cadence and per-record outcomes.
 
 An ordering group exists only where the emitter plan declares one; today that is the SQS
 `FIFO GROUP`. The host binds the lowered declaration, evaluates it once per filtered source batch, and
@@ -3903,9 +3905,10 @@ the row, a `refused` error of the `publish` operation. Every request answers for
 rows and every later request's unresolved for the host to retry. The host retains per-row outcomes,
 while the connector divides the unresolved rows on the next attempt.
 
-The database emitters divide the whole run. ClickHouse measures the `JSONEachRow` body of an insert,
-each row's line encoded once and sent as a slice of one buffer, before its driver compresses the body
-with LZ4. Postgres measures the one `unnest` statement every insert of the write executes and the
+The database emitters divide the whole run. ClickHouse measures the complete binary body,
+including the column names and types sent with each insert. Rows are encoded once and reused when
+the write is divided or a refused batch is isolated. The driver compresses the body with LZ4.
+Postgres measures the one `unnest` statement every insert of the write executes and the
 native parameters it binds, including the bounds of each list within its typed array, exactly as
 the driver encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
 protocol message the server reads, so the measure also bounds the Bind message that carries the
@@ -5073,24 +5076,21 @@ scheduled, so a capped hint reads shorter there.
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
-  instead: `needs_resume` holds until `verify_entity` has asked `EXISTS TABLE`, with each part of
-  the table quoted by the driver's identifier escaping and within `timeout_ms`, and found the table,
-  and again after an answer that the table or its database does not exist. An answer of `0` is the
-  missing table by its declared name. A lookup ClickHouse refuses with an exception the entity
-  declares a misconfiguration is a refused access, a missing client database is reported by the
-  name the client declares, and any other failure leaves the table undecided, beneath the declared
-  exception's name and never ClickHouse's text, as
-  [Verification of provisioned entities](#verification-of-provisioned-entities) lists. A confirmed
-  table stays confirmed through a lost connection. `finish` answers that it holds nothing, because
-  each insert is answered before its publish returns.
+  with `DESCRIBE TABLE`. The lookup goes through the same client and uses the same request-place
+  and `timeout_ms` policy as the insert. It retains the types of the mapped columns. The emitter
+  reports a missing table or database by its declared name. A refused lookup is a misconfiguration
+  when its declared exception says so, and other failures leave the table undecided. The emitter
+  refreshes its cached description when an insert reports a missing table, column or mismatched
+  header. [Verification of provisioned entities](#verification-of-provisioned-entities) describes
+  the host's handling of these outcomes. A connection loss alone leaves the cached description
+  usable. `finish` reports that the connector holds nothing, because each insert is answered
+  before its publish returns.
 
-  A write encodes each of its rows once, as the `JSONEachRow` line the ClickHouse paragraph under
-  [Emitter boundary](#emitter-boundary) describes, and divides them by the contract's rule for a row
-  emitter's run, which that section also describes, measuring each candidate insert at the exact
-  body it would send. Each insert sends `INSERT INTO <table> (<columns>) FORMAT JSONEachRow`, naming
-  every mapped column so that ClickHouse refuses a column its table lacks with
-  `NO_SUCH_COLUMN_IN_TABLE` rather than skipping the value, with the table's parts and the columns
-  quoted by the driver's identifier escaping, and as its body a slice of the write's lines, which the driver compresses with LZ4;
+  A write encodes its rows once and divides them by the rule for a row emitter's run, measuring
+  every candidate insert at the exact size it would send. Each insert names the mapped columns in
+  SQL and includes their names and types at the front of the body. ClickHouse checks the header and
+  refuses a missing column with `NO_SUCH_COLUMN_IN_TABLE`. The driver quotes the table parts and
+  columns and compresses the insert body with LZ4.
   `timeout_ms` bounds its send and its answer. The inserts go one at a time and in order. A row
   whose own insert exceeds `MAX SIZE` is rejected without reaching ClickHouse. An insert ClickHouse
   stores delivers its rows. An insert refused for a row rejects that row when it carried no other,
@@ -5112,11 +5112,11 @@ scheduled, so a capped hint reads shorter there.
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
 
   The entity declares `MODE ACK` as its only mode, that it may run as several instances, a required
-  `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `JSONEachRow`, a
+  `BATCH` with no protocol maximum, no headers, a `VALUES` body written as `RowBinaryWithNamesAndTypes`, a
   case-preserving `TABLE` of one or two parts, no options, envelope clauses or `PROPERTIES` keys, no
   connector events, no buffer between its transport and the host, and three waits: for room to run
   a request when the client sets `MAX REQUESTS`, unbounded, and for an insert with its connection,
-  TLS, upload and answer and for the `EXISTS TABLE` verification with its connection, TLS and
+  TLS, upload and answer and for the `DESCRIBE TABLE` verification with its connection, TLS and
   answer, which the required `timeout_ms` bounds each; and the exception table
   `CLICKHOUSE_EXCEPTION_NAMES` as its external outcomes.
   [ClickHouse emission](./emitters.md#clickhouse) defines the public behavior.
@@ -5505,7 +5505,7 @@ lookup. The permissions for sending, receiving and committing work are additiona
 | `ICEBERG TABLE` | The emitter loads table metadata from the catalog. When the catalog reports an absent table, the emitter reads namespace metadata to identify which entity is missing. | The catalog grants access to table and namespace metadata. [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) |
 | `POSTGRES TABLE` | The emitter reads whether its table exists and the declared type of each mapped column from `pg_attribute`, and keeps the types until an answer says the table changed; each insert checks them again within its own statement. | Read access on the system catalogs, which every role has by default. |
 | `MONGODB COLLECTION` | None. The emitter sends its first insert or upsert directly, allowing MongoDB to create a missing collection. A later `NamespaceNotFound` answer fails the write and is retried without a lookup. | Permission to insert, and to update under `ON CONFLICT`; server authorization determines whether the write may create a missing collection. |
-| `CLICKHOUSE TABLE` | The emitter asks `EXISTS TABLE` for its table before it first writes, and again after an answer that its table or database does not exist. | `SHOW TABLES` on the table, which the `INSERT` privilege the emitter writes with implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
+| `CLICKHOUSE TABLE` | The emitter reads the mapped column types with `DESCRIBE TABLE` before its first write and after an answer that invalidates the cached definition. | `SHOW COLUMNS` on the table, which the emitter’s `INSERT` privilege implies. [ClickHouse SHOW privileges](https://clickhouse.com/docs/sql-reference/statements/grant#show) |
 | `MYSQL TABLE` | The emitter prepares its insert for one row, which the server answers as it would the insert without storing anything, and keeps that until an insert's answer says the setup is wrong. When the answer is a missing column, it reads the table's columns from `information_schema.COLUMNS` to name it. | The insert's own privileges: `INSERT` on the table or on its mapped columns, and `UPDATE` under `ON CONFLICT`. Naming a missing column reads only the columns the client may see. |
 | `MQTT TOPIC`, `NATS SUBJECT`, `REDIS PUBSUB` | The connector uses the subject or channel directly. | Publish or subscribe access as appropriate. |
 | `HTTP REQUEST`, `WEBSOCKETS CONNECTION`, `PROMETHEUS QUERY`, `SENTRY EVENT`, `OTEL LOGS`, `OTEL TRACES`, `OTEL METRICS`, `SYSLOG COLLECTOR` | The operation addresses a service endpoint. | Access to the external service. |
