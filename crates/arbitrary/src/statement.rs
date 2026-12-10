@@ -275,8 +275,7 @@ impl StatementVariant {
 }
 
 /// Why an offered envelope operation finds a clause or property to write.
-const OFFERED_ENVELOPE_IS_DECLARED: &str =
-    "emitter_operation_forms offers an envelope operation in Plexus only where the entity \
+const OFFERED_ENVELOPE_IS_DECLARED: &str = "emitter_operation_forms offers an envelope operation in Plexus only where the entity \
      declares a clause or property, and the vocabulary draws from every clause and any property";
 
 #[derive(Clone, Copy)]

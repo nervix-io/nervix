@@ -1220,3 +1220,293 @@ async fn scheduled_processor_handoff_reports_a_failed_task_join() {
         ScheduledNodeHandoffError::TaskJoin
     ));
 }
+
+mod beside_a_waiting_batch {
+    //! A real processor branch answering its commands while one of its batches waits for a
+    //! data-path permit: the semaphore the batch's program runs behind is held full, so the batch
+    //! waits for as long as the test keeps it full.
+
+    use nervix_models::DiscardedWorkKind;
+
+    use super::*;
+    use crate::{
+        runtime::{
+            processor_branch_benchmark::{
+                FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
+            },
+            processor_state_inspection::{BranchStateRead, read_branch_state},
+        },
+        runtime_ack::{AckCompletion, AckOutcome},
+    };
+
+    /// How long a test waits for something the branch must do now.
+    const PROMPTLY: Duration = Duration::from_secs(10);
+    /// How long a test watches something that must not happen.
+    const MEANWHILE: Duration = Duration::from_millis(300);
+
+    fn every_row() -> BranchStateRead {
+        BranchStateRead {
+            skip: 0,
+            max_rows: usize::MAX,
+            max_bytes: u64::MAX,
+        }
+    }
+
+    /// A branch of `processor` whose every program runs behind the one data-path permit of its
+    /// executor.
+    async fn branch_on_one_permit(
+        processor: FixtureProcessor,
+    ) -> (ProcessorBranchFixture, nervix_execution::Executor) {
+        let executor = single_worker_executor();
+        let fixture = ProcessorBranchFixture::start(
+            processor,
+            FixtureExecution {
+                executor: executor.clone(),
+                behind_data_path: true,
+            },
+        )
+        .await;
+        (fixture, executor)
+    }
+
+    /// Holds the data-path semaphore full, hands `batch` to the branch, and returns once the batch's
+    /// program waits behind the fill for the semaphore's one permit.
+    async fn hand_a_batch_that_waits(
+        fixture: &ProcessorBranchFixture,
+        executor: &nervix_execution::Executor,
+        batch: RelayRecordBatch,
+    ) -> FilledCpuPlace {
+        let filled = FilledCpuPlace::fill(executor, nervix_execution::CpuSemaphore::DataPath).await;
+        let waiting_before = executor.snapshot().data_path.waiting;
+        fixture.hand(0, batch).await;
+        timeout(PROMPTLY, async {
+            while executor.snapshot().data_path.waiting <= waiting_before {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the batch's program waits for the data-path permit");
+        assert!(fixture.holds_accepted_work());
+        filled
+    }
+
+    /// Rows whose acknowledgements the test observes, and their completions.
+    fn observed_batch(
+        fixture: &ProcessorBranchFixture,
+        first: i64,
+    ) -> (RelayRecordBatch, Vec<AckCompletion>) {
+        let mut completions = Vec::new();
+        let batch = fixture.batch(
+            first,
+            2,
+            |row| 10 - row,
+            || {
+                let (acks, completion) = AckSet::root();
+                completions.push(completion);
+                acks
+            },
+        );
+        (batch, completions)
+    }
+
+    async fn checkpoint(
+        fixture: &ProcessorBranchFixture,
+        purpose: ProcessorCheckpointPurpose,
+    ) -> oneshot::Receiver<OwnershipHandoffResult<()>> {
+        let (response, answer) = oneshot::channel();
+        fixture
+            .task
+            .commands
+            .send(ProcessorBranchCommand::Checkpoint { purpose, response })
+            .await
+            .expect("the branch takes commands while its batch waits");
+        answer
+    }
+
+    /// A reorderer branch whose batch waits for a data-path permit still answers an inspection, with the
+    /// whole batches it held before that batch, and both checkpoints, which publish nothing for a
+    /// reorderer. A planned stop sent meanwhile waits for the batch, and the branch keeps
+    /// answering inspections until the batch has finished.
+    #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reorderer_answers_inspections_and_checkpoints_while_its_batch_waits_for_a_permit() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
+            max_time: "1h",
+            flush: FixtureFlush::Hourly,
+        })
+        .await;
+        fixture
+            .hand(0, fixture.batch(0, 2, |row| 10 - row, AckSet::empty))
+            .await;
+        fixture.settled().await;
+        let filled = hand_a_batch_that_waits(
+            &fixture,
+            &executor,
+            fixture.batch(2, 2, |row| 20 - row, AckSet::empty),
+        )
+        .await;
+
+        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+            .await
+            .expect("an inspection does not wait for the batch's permit")
+            .expect("a reorderer branch answers an inspection");
+        assert_eq!(
+            copy.events, 1,
+            "the copy names the state before the waiting batch"
+        );
+        assert_eq!(
+            copy.held.rows, 2,
+            "the copy holds the first batch whole, nothing of the second"
+        );
+        for purpose in [
+            ProcessorCheckpointPurpose::BackupCut,
+            ProcessorCheckpointPurpose::OwnershipHandoff,
+        ] {
+            let answer = checkpoint(&fixture, purpose).await;
+            timeout(PROMPTLY, answer)
+                .await
+                .expect("a reorderer's checkpoint does not wait for the batch's permit")
+                .expect("the branch answers its checkpoint")
+                .expect("a reorderer's checkpoint publishes nothing and succeeds");
+        }
+
+        timeout(
+            PROMPTLY,
+            fixture
+                .task
+                .commands
+                .send(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Evict)),
+        )
+        .await
+        .expect("the branch takes a stop while its batch waits")
+        .expect("the branch takes commands until it stops");
+        let copy = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+            .await
+            .expect("a branch keeping a stop for its batch's end still answers inspections")
+            .expect("a reorderer branch answers an inspection");
+        assert_eq!(copy.events, 1);
+        timeout(MEANWHILE, fixture.settled())
+            .await
+            .expect_err("a planned stop waits for the batch in hand");
+
+        filled.release().await;
+        timeout(PROMPTLY, fixture.settled())
+            .await
+            .expect("the batch finishes once its permit is free");
+        let ended = fixture
+            .task
+            .task
+            .lock()
+            .take()
+            .expect("the branch's task handle is still held");
+        timeout(PROMPTLY, ended)
+            .await
+            .expect("the stop ends the branch once its batch finished")
+            .expect("the branch ends without a panic");
+        fixture.end().await;
+    }
+
+    /// A deduplicator's checkpoint publishes its keyspace, which holds part of a batch while one
+    /// runs: it is answered once the waiting batch has finished, while an inspection, which a
+    /// deduplicator does not support, is refused at once.
+    #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deduplicator_checkpoint_waits_for_its_batch_while_inspections_are_answered() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Deduplicator).await;
+        let filled = hand_a_batch_that_waits(
+            &fixture,
+            &executor,
+            fixture.batch(0, 2, |row| row, AckSet::empty),
+        )
+        .await;
+        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::BackupCut).await;
+        let refused = timeout(PROMPTLY, read_branch_state(&fixture.task, every_row()))
+            .await
+            .expect("an inspection does not wait for the batch's permit")
+            .expect_err("a deduplicator holds no rows an inspection reads");
+        assert!(matches!(
+            refused.current_context(),
+            BranchStateReadError::Unsupported
+        ));
+        timeout(MEANWHILE, &mut answer)
+            .await
+            .expect_err("the checkpoint waits for the batch whose keys it publishes");
+        filled.release().await;
+        timeout(PROMPTLY, answer)
+            .await
+            .expect("the checkpoint is answered once the batch finished")
+            .expect("the branch answers its checkpoint")
+            .expect("the deduplicator publishes its keyspace");
+        fixture
+            .stop(
+                ProcessorBranchStopMode::Evict,
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            )
+            .await;
+    }
+
+    /// The drop that destroys the processor ends a branch whose batch waits for a data-path permit at
+    /// once: the rows the branch held are released as done and counted, while the waiting batch is
+    /// thrown away and its messages refused, so their source can send them again.
+    #[nervix_primitives::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_drop_ends_a_branch_whose_batch_waits_for_a_permit_at_once() {
+        let (fixture, executor) = branch_on_one_permit(FixtureProcessor::Reorderer {
+            max_time: "1h",
+            flush: FixtureFlush::Hourly,
+        })
+        .await;
+        let (held, held_completions) = observed_batch(&fixture, 0);
+        fixture.hand(0, held).await;
+        fixture.settled().await;
+        let (waiting, waiting_completions) = observed_batch(&fixture, 2);
+        let filled = hand_a_batch_that_waits(&fixture, &executor, waiting).await;
+
+        let (response, answer) = oneshot::channel();
+        timeout(
+            PROMPTLY,
+            stop_processor_branch_task(
+                &fixture.domain,
+                fixture.processor.clone(),
+                &None,
+                &fixture.task,
+                ProcessorBranchStopMode::Discard(response),
+                TaskStopWait::Finish {
+                    report_after: PROMPTLY,
+                },
+            ),
+        )
+        .await
+        .expect("a drop does not wait for the batch's permit");
+        let released = answer
+            .await
+            .expect("the dropped branch reports what it released");
+        assert_eq!(
+            released
+                .into_discarded(&NodeRef::new(ModelKind::Reorderer, &fixture.processor))
+                .into_iter()
+                .map(|work| (work.kind, work.items))
+                .collect::<Vec<_>>(),
+            vec![(DiscardedWorkKind::HeldRows, 2)],
+            "the drop counts the rows the branch held, not the batch it threw away"
+        );
+        for completion in held_completions {
+            assert_eq!(
+                completion.wait().await,
+                AckOutcome::Ack,
+                "held rows are released as done"
+            );
+        }
+        for completion in waiting_completions {
+            assert!(
+                matches!(completion.wait().await, AckOutcome::NoAck(_)),
+                "the thrown-away batch's messages are refused"
+            );
+        }
+        assert!(
+            !fixture.holds_accepted_work(),
+            "the thrown-away batch is no longer held"
+        );
+        filled.release().await;
+        fixture.end().await;
+    }
+}

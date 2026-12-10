@@ -775,16 +775,21 @@ enum ReadAdmission {
 }
 
 /// Takes `bytes` of the bulk class for a read that holds nothing yet, so it may wait for room: the
-/// room it waits for can free whatever the read does. It waits until `deadline`, and a size even
+/// room it waits for can free whatever the read does. It waits until `deadline`, or for as long as
+/// room takes when the read has none, and a size even
 /// the whole class could never hold is refused at once rather than waited for.
 async fn admit_read(
     executor: &Executor,
     bytes: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<ReadAdmission, Report<StatePageExchangeError>> {
     let waiting = executor.reserve(MemoryClass::Bulk, bytes);
-    let Ok(admitted) = nervix_primitives::time::timeout_at(deadline, waiting).await else {
-        return Ok(ReadAdmission::Refused(StateInspectionRejection::Deadline));
+    let admitted = match deadline {
+        Some(deadline) => match nervix_primitives::time::timeout_at(deadline, waiting).await {
+            Ok(admitted) => admitted,
+            Err(_) => return Ok(ReadAdmission::Refused(StateInspectionRejection::Deadline)),
+        },
+        None => waiting.await,
     };
     match admitted {
         Ok(reservation) => Ok(ReadAdmission::Admitted(reservation)),
@@ -817,7 +822,7 @@ async fn read_descriptor<R: RkyvMessage>(
     executor: &Executor,
     stream: &mut impl PageStream,
     max_bytes: u64,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Result<PageDescriptor<R>, StateInspectionRejection>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
     let header_bound = PoolClass::Bulk.payload_limit(executor);
@@ -885,7 +890,7 @@ pub(crate) async fn receive_materialized_page(
     mut stream: impl PageStream,
     schema: &StdArc<arrow_schema::Schema>,
     request: &ReadMaterializedStatePage,
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<
     Result<ReceivedMaterializedPage, StateInspectionRejection>,
     Report<StatePageExchangeError>,
@@ -1017,7 +1022,7 @@ pub(crate) async fn receive_processor_page(
     mut stream: impl PageStream,
     request: &ReadProcessorStatePage,
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
-    deadline: Instant,
+    deadline: Option<Instant>,
 ) -> Result<Result<ReceivedProcessorPage, StateInspectionRejection>, Report<StatePageExchangeError>>
 {
     let framing = || Report::new(StatePageExchangeError::Framing);

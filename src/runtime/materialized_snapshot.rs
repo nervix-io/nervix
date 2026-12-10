@@ -44,8 +44,8 @@ pub(in crate::runtime) use container_memory::{
 };
 use container_memory::{
     EncodingCharges, GroupFill, GroupOpening, IdentityTally, column_decoding, column_encoding,
-    empty_section_length, header_bytes, identity_decode_scratch, identity_kept_bound,
-    identity_kept_bytes,
+    empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
+    identity_open_scratch,
 };
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -1476,7 +1476,7 @@ impl RestoredMaterializedSnapshot {
                     executor,
                     SealedSectionKind::RecordIdentities,
                     identity_limit,
-                    identity_decode_scratch,
+                    identity_open_scratch,
                 )
                 .await?;
             let identity_length = u64::try_from(identities.len()).map_err(|_| too_large())?;

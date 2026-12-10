@@ -39,10 +39,10 @@ use nervix_primitives::sync::StdArc;
 use thiserror::Error;
 
 use super::{
-    CompiledSchema, RuntimeRecordBatch, batch_payload_bytes,
+    ARROW_BUFFER_ALIGNMENT, CompiledSchema, RuntimeRecordBatch, batch_payload_bytes,
     ipc_stream::{IpcFramingDefect, IpcMessages, IpcStreamError},
 };
-use crate::std_collection_memory::std_shared_allocation_bytes;
+use crate::std_collection_memory::{grown_vector_peak, std_shared_allocation_bytes};
 
 /// Why a relay body could not be produced or consumed.
 #[derive(Debug, Error)]
@@ -153,6 +153,26 @@ pub(crate) struct SectionEncoding {
 }
 
 impl SectionEncoding {
+    /// The section's padded body, the measured empty section, and one extra alignment for the
+    /// lengths a non-empty batch adds to its message.
+    pub(crate) fn encoded_bound(body: u64, empty_section: u64) -> Option<u64> {
+        empty_section
+            .checked_add(ARROW_BUFFER_ALIGNMENT)?
+            .checked_add(body)
+    }
+
+    /// The charge for sized columns beside their output section and the writer's temporary IPC
+    /// buffers. The writer can hold both allocations while growing its copy of the body.
+    pub(crate) fn with_growing_writer(projection: u64, encoded: u64) -> Option<Self> {
+        let written = usize::try_from(encoded).ok()?;
+        let writer = grown_vector_peak(written)?.arch_into();
+        Some(Self {
+            projection,
+            writer,
+            encoded,
+        })
+    }
+
     /// What the projection and the writer hold beside the section, which comes back once the
     /// section is written. Nothing when that does not fit a `u64`.
     pub(crate) fn working(&self) -> Option<u64> {
@@ -737,7 +757,9 @@ pub(crate) fn write_ipc_stream(
 /// behind.
 #[cfg_attr(
     nervix_lint,
-    nervix::dispatch(reason = "the caller supplies the projection of the rows the section encodes")
+    nervix::dispatch(
+        reason = "the caller supplies the projection of the rows the section encodes"
+    )
 )]
 fn project_and_write<E: error_stack::Context>(
     project: &mut impl FnMut() -> error_stack::Result<RuntimeRecordBatch, E>,

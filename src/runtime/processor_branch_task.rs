@@ -29,6 +29,7 @@ use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
     entity_drop,
     materialized_read::MaterializedStateWait,
+    processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
         ProcessorBranchSlot, ProcessorBranches, ProcessorPartitionMoves, begin_holder_step,
@@ -125,10 +126,10 @@ pub(super) enum ProcessorBranchCommand {
         purpose: ProcessorCheckpointPurpose,
         response: oneshot::Sender<OwnershipHandoffResult<()>>,
     },
-    /// An operator inspection of the rows the branch holds, answered between two batches.
+    /// An operator inspection of the rows the branch holds, answered at once with what the branch
+    /// held at the end of its last event, which the reader copies from.
     Inspect {
-        read: BranchStateRead,
-        response: oneshot::Sender<error_stack::Result<BranchStateCopy, BranchStateReadError>>,
+        response: oneshot::Sender<BranchStateView>,
     },
     Stop(ProcessorBranchStopMode),
 }
@@ -150,9 +151,9 @@ pub(super) struct ProcessorBranchInput {
     pub(super) work: NodeQuiesceWorkGuard,
 }
 
-struct ProcessorBranchRunIdentity {
-    processor: ModelName,
-    incarnation: u64,
+pub(super) struct ProcessorBranchRunIdentity {
+    pub(super) processor: ModelName,
+    pub(super) incarnation: u64,
 }
 
 /// A snapshot task asking the branch task to publish the live state it owns.
@@ -1552,11 +1553,11 @@ pub(super) async fn run_processor_node_runtime(
         );
     }
     if let Some(response) = handoff_response {
-        let handoffs = match pending_restore {
-            // The successor restores the branches this task never installed.
-            Some(restore) => restore.into_handoffs(),
-            None => {
-                nervix_primitives::expect_lint!(
+        let handoffs =
+            match pending_restore {
+                // The successor restores the branches this task never installed.
+                Some(restore) => restore.into_handoffs(),
+                None => nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the ownership transfer transition captures and detaches its retained branch \
                      generations",
@@ -1568,9 +1569,8 @@ pub(super) async fn run_processor_node_runtime(
                         &mut instances,
                     )
                 )
-                .await
-            }
-        };
+                .await,
+            };
         response
             .send(handoffs)
             .means_peer_left("processor handoff requester");
@@ -2372,10 +2372,12 @@ async fn run_processor_branch_task(
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
     mut input: mpsc::Receiver<ProcessorBranchInput>,
-    mut command_rx: mpsc::Receiver<ProcessorBranchCommand>,
+    command_rx: mpsc::Receiver<ProcessorBranchCommand>,
     quiesce_counters: Arc<NodeQuiesceCounters>,
     mut snapshot: ProcessorSnapshotTask,
 ) {
+    // Commands are answered beside every event the branch runs (`processor_branch_events`).
+    let mut commands = BranchCommands::new(&context, &identity, &branch, command_rx);
     let ProcessorBranchRunIdentity {
         processor,
         incarnation,
@@ -2408,6 +2410,15 @@ async fn run_processor_branch_task(
     let mut events = HandledEvents::default();
     loop {
         nervix_primitives::task::consume_budget().await;
+        // Commands kept for the end of the last event come before every other, in arrival order,
+        // and a drop that threw the last event away ends the branch here.
+        if commands.keeps_commands()
+            && let Some(stop) = commands.answer_kept(&mut branch, events).await
+        {
+            handoff_execution_snapshot = stop.handoff_snapshot;
+            stop_mode = Some(stop.mode);
+            break;
+        }
         let freeze = ownership_freeze.observe();
         let ownership_frozen = freeze.is_frozen();
         let execution_snapshot = match domain_clock.snapshot() {
@@ -2447,8 +2458,9 @@ async fn run_processor_branch_task(
                     .next_deadline()
                     .is_some_and(|deadline| deadline <= now))
         {
-            events.record();
-            branch.tick(&execution_snapshot).await;
+            beside_commands!(commands, branch, events, now, |node| {
+                branch.tick_processor(node, &execution_snapshot)
+            });
             quiesce_gauges.observe(&branch, &processor);
             continue;
         }
@@ -2471,51 +2483,20 @@ async fn run_processor_branch_task(
         let has_pending_materialized = branch.processor_has_pending_materialized(&processor);
         nervix_primitives::select! {
             biased;
-            command = command_rx.recv() => {
+            command = commands.recv() => {
                 match command {
                     Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
-                        let result = match domain_clock.snapshot() {
-                            Ok(snapshot) => {
-                                branch
-                                    .checkpoint_processor_live_state(
-                                        &processor,
-                                        snapshot.now(),
-                                        purpose,
-                                    )
-                                    .await
-                            }
-                            Err(error) => Err(OwnershipHandoffError::checkpoint(format!(
-                                "processor branch '{}' in domain '{}' lost its clock: {error:#}",
-                                processor.as_str(),
-                                domain.as_str(),
-                            ))),
-                        };
-                        response
-                            .send(result)
-                            .means_peer_left("processor branch checkpoint requester");
+                        // The loop's next turn runs it, beside further commands.
+                        commands.keep_checkpoint(purpose, response);
                     }
-                    Some(ProcessorBranchCommand::Inspect { read, response }) => {
-                        let held = branch.copy_processor_held_rows(&processor, read, now);
+                    Some(ProcessorBranchCommand::Inspect { response }) => {
+                        let held = commands.held(&mut branch, now);
                         answer_branch_state(response, incarnation, events, held);
                     }
                     Some(ProcessorBranchCommand::Stop(mode)) => {
-                        if let ProcessorBranchStopMode::Handoff(_) = &mode {
-                            let execution_snapshot = match domain_clock.snapshot() {
-                                Ok(snapshot) => snapshot,
-                                Err(error) => {
-                                    runtime_handle.events().report_error(format!(
-                                        "processor branch '{}' in domain '{}' lost its clock: \
-                                         {error:#}",
-                                        processor.as_str(),
-                                        domain.as_str(),
-                                    ));
-                                    stop_mode = Some(ProcessorBranchStopMode::Detach);
-                                    break;
-                                }
-                            };
-                            handoff_execution_snapshot = Some(execution_snapshot);
-                        }
-                        stop_mode = Some(mode);
+                        let stop = commands.stop(&branch, mode);
+                        handoff_execution_snapshot = stop.handoff_snapshot;
+                        stop_mode = Some(stop.mode);
                         break;
                     }
                     None => {
@@ -2544,13 +2525,13 @@ async fn run_processor_branch_task(
             received = input.recv(), if !ownership_frozen => {
                 match received {
                     Some(ProcessorBranchInput { relay, batch, work }) => {
-                        events.record();
-                        runtime_handle.inner.fault_injection
-                            .run_accepted_processor_input(
-                                &branch.owner.node.in_domain(&domain),
-                                branch.execute_processor_input(&processor, &relay, batch),
+                        let accepting = branch.owner.node.in_domain(&domain);
+                        beside_commands!(commands, branch, events, now, |node| {
+                            runtime_handle.inner.fault_injection.run_accepted_processor_input(
+                                &accepting,
+                                branch.accept_processor_input(&processor, node, &relay, batch),
                             )
-                            .await;
+                        });
                         quiesce_gauges.observe(&branch, &processor);
                         drop(work);
                     }
@@ -2566,11 +2547,10 @@ async fn run_processor_branch_task(
                     _ = sleep(runtime_handle.inner.state_replication_poll_interval) => {}
                 }
             }, if has_pending_materialized && !ownership_frozen => {
-                events.record();
                 materialized_wait.register_again();
-                branch
-                    .retry_processor_pending_materialized(&processor)
-                    .await;
+                beside_commands!(commands, branch, events, now, |node| {
+                    branch.retry_processor_parked(node)
+                });
                 quiesce_gauges.observe(&branch, &processor);
             }
             completion = force_flush.changed(), if !ownership_frozen => {
@@ -2591,17 +2571,22 @@ async fn run_processor_branch_task(
                         break;
                     }
                 };
-                events.record();
                 // A generation releases everything the branch can release now, including parked
-                // messages whose materialized dependency arrived after they were parked.
+                // messages whose materialized dependency arrived after they were parked, which the
+                // flush retries first.
                 if branch.processor_has_pending_materialized(&processor) {
                     materialized_wait.register_again();
-                    branch
-                        .retry_processor_pending_materialized(&processor)
-                        .await;
                 }
-                branch.force_flush(&flush_snapshot).await;
+                let now = flush_snapshot.now();
+                let flushed = beside_commands!(commands, branch, events, now, |node| {
+                    branch.force_flush_processor(node, &flush_snapshot)
+                });
                 quiesce_gauges.observe(&branch, &processor);
+                // A dropped branch owes the flush nothing: dropping its completion gives the
+                // generation's claim back, and the loop's next turn ends the branch.
+                let Some(()) = flushed else {
+                    continue;
+                };
                 #[cfg(feature = "testing")]
                 runtime_handle.inner.fault_injection
                     .pause_processor_flush_completion_if_armed(branch.owner.node.in_domain(&domain))
@@ -2645,19 +2630,14 @@ async fn run_processor_branch_task(
         .fault_injection
         .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
         .await;
-    let mut released = entity_drop::DiscardedWorkCounts::default();
-    while let Ok(ProcessorBranchInput { relay, batch, work }) = input.try_recv() {
-        if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
-            released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
-            drop(work);
-            continue;
-        }
-        branch
-            .execute_processor_input(&processor, &relay, batch)
-            .await;
-        quiesce_gauges.observe(&branch, &processor);
-        drop(work);
-    }
+    let mut released = finish_queued_input(
+        &mut branch,
+        &processor,
+        &mut input,
+        &stop_mode,
+        &mut quiesce_gauges,
+    )
+    .await;
     // A detached and a handed-off branch both finish with nothing accepted left inside them, so both
     // publish through the one finalizing flush below: collected input, guest buffers and route
     // output. Only eviction drops branch-local work, which is its contract.
@@ -2733,6 +2713,39 @@ async fn run_processor_branch_task(
         }
         Some(ProcessorBranchStopMode::Detach) | None => {}
     }
+}
+
+/// Takes up the input still queued for a branch whose loop ended in `stop_mode`. A drop releases
+/// each batch as done and counts it in what the drop reports; every other end runs it, so the
+/// branch finishes with nothing accepted left in its channel.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the retained processor branch runs or releases the input still queued at its end"
+    )
+)]
+async fn finish_queued_input(
+    branch: &mut BranchRuntime,
+    processor: &ModelName,
+    input: &mut mpsc::Receiver<ProcessorBranchInput>,
+    stop_mode: &Option<ProcessorBranchStopMode>,
+    quiesce_gauges: &mut BranchQuiesceGauges,
+) -> entity_drop::DiscardedWorkCounts {
+    let mut released = entity_drop::DiscardedWorkCounts::default();
+    while let Ok(ProcessorBranchInput { relay, batch, work }) = input.try_recv() {
+        if let Some(ProcessorBranchStopMode::Discard(_)) = stop_mode {
+            released.release_batch(DiscardedWorkKind::UnprocessedMessages, batch);
+            drop(work);
+            continue;
+        }
+        branch
+            .execute_processor_input(processor, &relay, batch)
+            .await;
+        quiesce_gauges.observe(branch, processor);
+        drop(work);
+    }
+    released
 }
 
 #[cfg_attr(

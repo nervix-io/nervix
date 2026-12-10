@@ -1373,8 +1373,7 @@ fn comparison_schema() -> StdArc<Schema> {
     ]))
 }
 
-const COMPARISON_SOURCE: &str =
-    "SET int_less = input.int_left < input.int_right, int_equal = input.int_left = \
+const COMPARISON_SOURCE: &str = "SET int_less = input.int_left < input.int_right, int_equal = input.int_left = \
      input.int_right, float_less = input.float_left < input.float_right, float_equal = \
      input.float_left = input.float_right, float_at_least = input.float_left >= input.float_right";
 
@@ -1426,8 +1425,7 @@ fn numeric_unary_schema() -> StdArc<Schema> {
     ]))
 }
 
-const NUMERIC_UNARY_SOURCE: &str =
-    "SET negated = -input.int_value, magnitude = abs(input.int_value), float_negated = \
+const NUMERIC_UNARY_SOURCE: &str = "SET negated = -input.int_value, magnitude = abs(input.int_value), float_negated = \
      -input.float_value, float_magnitude = abs(input.float_value), ceiling = \
      ceil(input.float_value), floored = floor(input.float_value), rounded = \
      round(input.float_value), root = sqrt(input.positive)";
@@ -1491,8 +1489,7 @@ fn transcendental_schema() -> StdArc<Schema> {
     ]))
 }
 
-const TRANSCENDENTAL_SOURCE: &str =
-    "SET exponential = exp(input.angle), natural = ln(input.positive), decimal = \
+const TRANSCENDENTAL_SOURCE: &str = "SET exponential = exp(input.angle), natural = ln(input.positive), decimal = \
      log(input.positive), based = log(input.base, input.positive), power = pow(input.base, \
      input.angle), cosine = cos(input.angle), tangent = tan(input.angle), arc_cosine = \
      acos(input.unit), arc_sine = asin(input.unit), arc_tangent = atan(input.angle), count_root = \
@@ -1559,8 +1556,7 @@ fn float_function_schema() -> StdArc<Schema> {
     ]))
 }
 
-const FLOAT_CLASSIFICATION_SOURCE: &str =
-    "SET not_a_number = is_nan(input.value), finite = is_finite(input.value), infinite = \
+const FLOAT_CLASSIFICATION_SOURCE: &str = "SET not_a_number = is_nan(input.value), finite = is_finite(input.value), infinite = \
      is_infinite(input.value), signed = sign(input.value), truncated = trunc(input.value)";
 
 fn float_classification_outputs() -> [(&'static str, DataType); 5] {

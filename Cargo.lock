@@ -3135,8 +3135,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd39579123e45bf762716bb893d43886ed1cabe6289455be29a4f1d4e37afb06"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=d4680bb841c388f15aeeca44279673f4ccb2b8b6#d4680bb841c388f15aeeca44279673f4ccb2b8b6"
 dependencies = [
  "cc",
  "libc",
@@ -7500,6 +7499,7 @@ dependencies = [
  "nervix-connector-fake",
  "nervix-models",
  "nervix-primitives",
+ "nervix-test-environment",
  "sqlx",
  "thiserror 2.0.21",
  "tracing",
@@ -8326,6 +8326,7 @@ dependencies = [
  "clap",
  "cucumber",
  "error-stack",
+ "faster-hex",
  "fjall",
  "flatbuffers",
  "flate2",
@@ -10865,7 +10866,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10882,7 +10883,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=CU-86bcxvhdj_FIPS-Release-01-Prove-Kafka-password-and-token-signin-through-public-scenarios_Gleb-Pomykalov#feb687dfb85b32c0e3116b32aef4f6451eaa2539"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
 dependencies = [
  "aws-lc-sys",
  "cmake",
@@ -15605,7 +15606,7 @@ dependencies = [
 [[package]]
 name = "zeromq"
 version = "0.4.1"
-source = "git+https://github.com/nervix-io/zmq.rs.git?rev=924bb1da86bcc6ed623524835527baa132706f14#924bb1da86bcc6ed623524835527baa132706f14"
+source = "git+https://github.com/nervix-io/zmq.rs.git?rev=ba134a1df44410f6feebffe346aabfec570baf94#ba134a1df44410f6feebffe346aabfec570baf94"
 dependencies = [
  "async-trait",
  "asynchronous-codec",

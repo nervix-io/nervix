@@ -257,6 +257,20 @@ regroup the payload, resend an already confirmed member or add later arrivals. N
 that reconstruct a request retain their unresolved row set and accepted execution snapshot;
 MongoDB's identified successes are excluded even when the write concern was not met.
 
+A transfer that breaks partway leaves the members of what it wrote with no outcome at all. Its
+connector names, in the order it wrote them, every payload or request the transfer had at least
+partly written: the frames of a Syslog write, the records a Core NATS write handed to its client,
+the messages of a RabbitMQ write, the request of a ClickHouse insert. The host checks that list
+against the write like any other answer, at most once, so a payload is in flight as a whole, with
+every member it carries, while a member that another answer of the write already resolved keeps that
+answer. The emitter's `ON LOST IN FLIGHT` then settles those members as the table above states. A
+`RESEND` retry writes the same bytes and members again, together with the payloads the transfer
+never reached, and the members stay in their unit, whose `GIVE UP AFTER` clock keeps running from
+its first failed attempt. An `ASSUME DELIVERED` member is acknowledged as a confirmed member is, and
+a `FAIL` member receives an error of its own. Only an entity that declares a partial transfer
+reports one; [Transfers that break partway](./connector-contract.md#transfers-that-break-partway)
+owns the host boundary and [Lost in flight](./emitters.md#lost-in-flight) the public contract.
+
 Giving up keeps this membership whole. The host decides between attempts, so an attempt in flight
 when a unit's limit passes still applies its answers first, and a member it confirmed is delivered
 rather than failed. Giving up never splits a retained payload: when one carrier's limit passes, every

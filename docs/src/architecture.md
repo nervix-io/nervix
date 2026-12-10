@@ -228,6 +228,17 @@ Canonical rendering writes the clause explicitly there. The supported `SET ATTAC
 DETACHED` operations change the same property; this does not introduce an `ALTER` statement for
 window processors, correlators, inferencers or WASM processors.
 
+An emitter's publishing `MODE` is one body clause: the mode with its own settings, then its retry
+policy, the optional `GIVE UP AFTER` and, where its entity takes one, the `ON LOST IN FLIGHT RESEND
+| ASSUME DELIVERED | FAIL` action. The entity's declaration requires the action in a mode and over
+a client transport where a transfer of several messages can break after part of it was written, and
+refuses it everywhere else; the registry checks that on the complete result of every change. `SET
+MODE` replaces the whole clause, `SET ON LOST IN FLIGHT <action>` changes only the action, and a
+change that makes the action required or refused, such as `SET CLIENT` to another transport, writes
+the action change in the same statement. The [emitters manual](emitters.md#lost-in-flight) owns the
+contract, and the [connector contract](connector-contract.md#transfers-that-break-partway) the
+declaration and its host boundary.
+
 A supported kinded `ALTER` repeats the stored kind. For example, an ingestor or emitter alteration
 retains its connector and entity, and a wire-schema alteration retains its format. Changing a
 kind requires dropping and creating the entity. Endpoints and codecs currently have no `ALTER`.

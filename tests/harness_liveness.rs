@@ -5822,7 +5822,9 @@ mod tests {
             "{summary}"
         );
         assert!(
-            section.contains(&row("an undeclared attempt still running after two minutes")),
+            section.contains(&row(
+                "an undeclared attempt still running after two minutes"
+            )),
             "an attempt still in its body counts as long as it has run so far:\n{summary}"
         );
         assert!(
@@ -6178,6 +6180,35 @@ mod http_receiver_tests {
             .assured("the receiver closes a connection its script ends")
             .assured("reading from a loopback connection succeeds");
         response
+    }
+
+    #[test]
+    fn the_receiver_answers_while_the_scenario_runtime_is_stalled() {
+        let scenario = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the scenario runtime starts");
+        let receiver = scenario.block_on(start(ReceiverTransport::Plain));
+        receiver.script(script("respond 204"));
+
+        // Only the client runtime is driven during this exchange. A receiver on the scenario
+        // runtime cannot accept the connection, read the request or answer it.
+        let client = nervix_primitives::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .assured("the client runtime starts");
+        let response = client.block_on(exchange(
+            &receiver,
+            b"POST /events HTTP/1.1\r\nhost: receiver\r\nconnection: close\r\ncontent-length: 0\r\n\r\n",
+        ));
+        assert!(
+            response.starts_with(b"HTTP/1.1 204 No Content\r\n"),
+            "{}",
+            String::from_utf8_lossy(&response)
+        );
+        assert_eq!(receiver.captured().len(), 1);
+        let stopped = scenario.block_on(receiver.stop());
+        assert!(!stopped.was_forced(), "{stopped}");
     }
 
     #[nervix_primitives::test]
