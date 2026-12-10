@@ -32794,6 +32794,37 @@ async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: 
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
 }
 
+#[given(expr = "MongoDB collection {string} is absent")]
+async fn given_mongodb_collection_is_absent(world: &mut ScenarioWorld, collection: String) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to ensure MongoDB collection is absent");
+    world.mongodb_collection = Some(prepared);
+}
+
+#[when("the MongoDB collection is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .expect("the scenario named the MongoDB collection");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to drop MongoDB collection");
+}
+
 #[given(expr = "MongoDB collection {string} with unique user id exists")]
 async fn given_mongodb_collection_with_unique_user_id_exists(
     world: &mut ScenarioWorld,

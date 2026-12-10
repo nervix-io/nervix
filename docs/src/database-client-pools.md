@@ -110,10 +110,9 @@ metadata work. For Postgres the unit is one bounded insert: the metadata lookup 
 its first insert's connection, and an insert the database refuses for one of its rows writes those
 rows one at a time on the same connection before returning it. MySQL likewise keeps one connection
 for a bounded insert and the isolation of any rows it refuses. For Redis the unit is one publish
-and its response. For MongoDB the driver checks a connection out for each command it sends — the
-collection check, which an emitter instance makes before it becomes ready and again after a write
-MongoDB answered with `NamespaceNotFound`, and each insert or bulk-write command — and returns it
-when the command answers. A flush containing several inserts releases capacity between them so
+and its response. For MongoDB the driver checks a connection out for each insert or bulk-write
+command and returns it when the command answers. A flush containing several inserts releases
+capacity between them so
 other emitters can make progress. An emitter waiting out a flush interval or a retry backoff holds
 no connection at all.
 
@@ -139,7 +138,7 @@ covers both the line and a pending checkout. The status clears when the checkout
 or is cancelled. Completed waits contribute to `nervix_emitter_pool_waits_total` and
 `nervix_emitter_pool_wait_seconds_total` for that emitter.
 
-MongoDB emitters report `WAITING` while the driver's checkout for a collection check, insert or
+MongoDB emitters report `WAITING` while the driver's checkout for an insert or
 bulk write remains pending. They exclude that observed wait from `GIVE UP AFTER`. The driver
 reports checkout as one interval and may open a connection during it. Server selection and the
 reply to the command are separate. The driver's connection deadline applies throughout its

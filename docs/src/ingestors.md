@@ -235,8 +235,8 @@ or keeping a connection alive while the ingestor holds a payload back.
 - A batch the ingestor took in and confirmed returns the wait to `BACKOFF`. Connecting again does
   not, so a peer that accepts a connection and closes it at once is not tried at the shortest wait
   over and over.
-- A failure that only a change of the external setup repairs, shown as `misconfigured:`, waits `MAX`
-  from the first one.
+- A failure that only a change of the external setup repairs, shown as `misconfigured:`, also
+  starts at `BACKOFF` and grows to `MAX` after further failures.
 - Stopping the ingestor ends a wait, and so does a change of its quiesce state.
 
 `DESCRIBE INGESTOR` shows the failure on its `transient error:` or `misconfigured:` line, the wait
@@ -2039,7 +2039,7 @@ Nervix creates no topic. A broker whose namespace creates topics creates one whe
 consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
 ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
 topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
-policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
+policy's growing delay from `BACKOFF` to `MAX`, and goes on once an operator creates the topic. Choose its subscription
 ownership separately as described below.
 
 #### Received message metadata
@@ -2098,7 +2098,7 @@ it as:
   instance checks that it does, without creating it. A missing subscription is the ingestor's
   setup: `DESCRIBE INGESTOR` shows `misconfigured: PULSAR subscription 'readers' of topic
   'persistent://public/default/orders' does not exist`, and the instance checks again at its retry
-  policy's maximum delay until the operator provisions it. A missing subscription does not keep
+policy's growing delay from `BACKOFF` to `MAX` until the operator provisions it. A missing subscription does not keep
   the ingestor or its domain from starting.
 
 `START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
@@ -2140,7 +2140,7 @@ or for a topic the broker has not yet loaded, does not keep the ingestor or its 
 A role the broker does not authorize for the topic is the ingestor's setup instead: its join or the
 lookup before it shows `misconfigured: the PULSAR broker refused a consumer of subscription 'readers'
 of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
-again at its retry policy's maximum delay until an operator grants the role.
+again on its retry policy's growing delay from `BACKOFF` to `MAX` until an operator grants the role.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the
@@ -2238,7 +2238,7 @@ The ingestor connects and joins its subscription in the background. `DESCRIBE IN
 connection or subscription failure as the ingestor's transient error, and Nervix retries on its
 [retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
 instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
-…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
+…`, and Nervix retries from `BACKOFF`, growing to the retry policy's `MAX` until the credential is repaired. A
 failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
 and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
 list the broker answers the ingestor takes as its setup's.
@@ -2633,8 +2633,8 @@ only receives records, so these failures describe its connection to Redis.
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first failure
-until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
+`--runtime-reconnect-max` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
 `PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
 other than 0.
 
@@ -2736,7 +2736,7 @@ receives publishes, so these answers describe its connection and its subscriptio
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it waits the cadence's `MAX` from the first failure, until an operator repairs the
+misconfigured one it waits from `BACKOFF`, increasing up to the cadence's `MAX` until an operator repairs the
 setup. The ingestor stays unready until it has a valid subscription, and after a refused
 subscription its next attempt first retires the broker session, as [MQTT sessions and delivery
 modes](#mqtt-sessions-and-delivery-modes) describes.
@@ -3483,7 +3483,7 @@ For example, an access refusal on a poll reports
 `SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
 also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
 queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
-`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operation
+`misconfigured:` line. The host retries from `BACKOFF`, increasing to the `RETRY POLICY`'s `MAX` until the operation
 succeeds. An `ExpiredToken` refusal calls for replacing the client's configured `session_token`.
 A missing-queue code in a refusal of a whole receive, delete or visibility change request also
 makes the instance look up its queue again before it receives anything more.
@@ -4423,8 +4423,8 @@ the permission, the client's certificates or what the client sends first. `DESCR
 | A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
 
 After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
-After a misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first
-failure until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+After a misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
+`--runtime-reconnect-max` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
 Close during signaling clears once a connection is ready. A server that closes a ready connection with
 `1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
 

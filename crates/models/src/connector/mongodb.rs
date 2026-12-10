@@ -186,19 +186,18 @@ const MONGODB_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Driver("30 s"),
         },
         DeclaredWait {
-            wait: "the handshake, a pool wait, verification at open or after a missing namespace \
-                   answer, and a write",
+            wait: "the handshake, a pool wait, and a write",
             bound: WaitBound::Unbounded,
         },
     ],
     driver_limits: &[
         "A document above the declared BSON document limit is rejected.",
-        "The driver sends a write, or the collection lookup at open, again by itself: once after \
-         a network error or a retryable server error, a write only on a replica set or sharded \
-         cluster, and up to twice with its own backoff after an error the server labels as \
-         overload. A resent write carries the same transaction number, so the server applies each \
-         document once. The connection string's retryWrites, retryReads and maxAdaptiveRetries \
-         change this, and RETRY POLICY retries what the driver leaves unresolved.",
+        "The driver sends a write again by itself: once after a network error or a retryable \
+         server error on a replica set or sharded cluster, and up to twice with its own backoff \
+         after an error the server labels as overload. A resent write carries the same \
+         transaction number, so the server applies each document once. The connection string's \
+         retryWrites, retryReads and maxAdaptiveRetries change this, and RETRY POLICY retries \
+         what the driver leaves unresolved.",
     ],
 };
 

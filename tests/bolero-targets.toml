@@ -5008,10 +5008,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mongodb/src/collection/__fuzz__/collection__tests__bolero_mongodb_command_codes_keep_their_declared_outcomes/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "mongodb-command-outcomes"
-invariant = "All declared MongoDB codes and arbitrary signed driver codes reach the expected declared outcome through a failed insert. The command settles no document, preserves its code, exposes no driver response text, and invalidates collection verification only for NamespaceNotFound."
+invariant = "All declared MongoDB codes and arbitrary signed driver codes reach the expected declared outcome through a failed insert. The command settles no document, preserves its code, exposes no driver response text, and attaches a missing-collection cause only for NamespaceNotFound."
 manifest = "Cargo.toml"
 max_input_bytes = 16
 package = "nervix-connector-mongodb"
