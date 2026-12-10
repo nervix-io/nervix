@@ -2463,7 +2463,7 @@ class ReleaseBinaryTests(CheckTestCase):
                     'nervix_primitives::product_binary!("probe");\nfn main() {}\n'
                 ),
             },
-            manifests={"Dockerfile.debian": self.DOCKERFILE},
+            manifests={"Dockerfile.al2023": self.DOCKERFILE},
         )
         self.assertEqual(status, 0, report)
 
@@ -2477,7 +2477,7 @@ class ReleaseBinaryTests(CheckTestCase):
                     'nervix_primitives::product_binary!("probe");\nfn main() {}\n'
                 ),
             },
-            manifests={"Dockerfile.debian": self.DOCKERFILE},
+            manifests={"Dockerfile.al2023": self.DOCKERFILE},
         )
         self.assertEqual(status, 0, report)
 
@@ -2489,7 +2489,7 @@ class ReleaseBinaryTests(CheckTestCase):
                 ),
                 "crates/engine/src/bin/probe.rs": "fn main() {}\n",
             },
-            manifests={"Dockerfile.debian": self.DOCKERFILE},
+            manifests={"Dockerfile.al2023": self.DOCKERFILE},
         )
         self.assertEqual(status, 1)
         self.assertIn(
@@ -2503,7 +2503,7 @@ class ReleaseBinaryTests(CheckTestCase):
         status, report = self.check(
             {"crates/engine/src/serve.rs": 'nervix_primitives::product_binary!("other");\n'},
             manifests={
-                "Dockerfile.debian": self.DOCKERFILE,
+                "Dockerfile.al2023": self.DOCKERFILE,
                 "crates/engine/Cargo.toml": ENGINE
                 + '\n[[bin]]\nname = "serve"\npath = "src/serve.rs"\n',
             },
@@ -2515,12 +2515,12 @@ class ReleaseBinaryTests(CheckTestCase):
         status, report = self.check(
             {},
             manifests={
-                "Dockerfile.debian": "RUN cargo build --release --package nervix-missing\n"
+                "Dockerfile.al2023": "RUN cargo build --release --package nervix-missing\n"
             },
         )
         self.assertEqual(status, 1)
         self.assertIn(
-            "Dockerfile.debian:1: primitive boundary: the release build names package "
+            "Dockerfile.al2023:1: primitive boundary: the release build names package "
             "`nervix-missing`, which no manifest declares",
             report,
         )

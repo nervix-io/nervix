@@ -963,8 +963,8 @@ These are three different claims, and the implementation makes them separately:
 - **Compiler vectorization.** A buffer loop is written so that LLVM *can* widen it to the vector
   instructions of the CPU the binary targets, and its result is the same whether or not it does.
   The effective compiler flags determine the baseline: local `target-cpu=native` builds use the
-  compiling host's features, while untuned builds use the compiler target's baseline. The Debian
-  image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
+  compiling host's features, while untuned builds use the compiler target's baseline. The Amazon
+  Linux 2023 image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
   compiler-vectorized loop needs inspection of the generated instructions for the particular build
   before claiming a specific instruction set.
 - **Explicit SIMD.** The VM hands typed buffers to `nervix-simd-kernels` for failure packing and

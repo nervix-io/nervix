@@ -17,9 +17,9 @@ Keep that chapter current with every change to this directory.
 
 ```bash
 just chaos list
-just chaos run baseline --image nervix:debian
-just chaos run restore-fault --image nervix:debian --fault leader-crash
-just chaos run restore-volume --image nervix:debian
+just chaos run baseline --image nervix:al2023
+just chaos run restore-fault --image nervix:al2023 --fault leader-crash
+just chaos run restore-volume --image nervix:al2023
 just chaos suite smoke --image ghcr.io/nervix-io/nervix@sha256:<digest>
 just chaos replay target/chaos/<run-id>
 just chaos cleanup --run-id <run-id>
