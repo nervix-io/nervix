@@ -270,10 +270,10 @@ checklists.
   and the composition root asserts plan-to-implementation kinds at compile time.
 - Every connector and entity fact a statement can name lives in its vocabulary declaration:
   reference kind, external locator and name rule, ordered options and required choices, delivery
-  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, bounds
-  and waits. Grammar, registry, planning, completion, console and documentation consume that
-  declaration; the host executes its typed projection in the plan. No reader keeps a second case
-  table or default, and the registry names no connector crate
+  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, transfers
+  that can break partway, bounds and waits. Grammar, registry, planning, completion, console and
+  documentation consume that declaration; the host executes its typed projection in the plan. No
+  reader keeps a second case table or default, and the registry names no connector crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
   `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
@@ -319,8 +319,12 @@ checklists.
   decode rejection through the ingestor's general error policy, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
-  confirmed record. A delivery defect is fixed red first: a public scenario through the real
-  transport and, for an interleaving, a Shuttle check over the production owner.
+  confirmed record. An emitter entity whose transfer can break partway declares it with its
+  transfer unit, modes and client transports, its connector reports what such a transfer wrote, and
+  only the statement's `ON LOST IN FLIGHT` settles that, never a fixed rule ([Transfers that break
+  partway](docs/src/connector-contract.md#transfers-that-break-partway)). A delivery defect is fixed
+  red first: a public scenario through the real transport and, for an interleaving, a Shuttle check
+  over the production owner.
 - Before closing a connector epic, review landed parallel work against both standards and record
   evidence and compliance tasks on ClickUp. Check coverage of host interactions, typed outcomes and
   event reporting, metric ownership, labels, declared constants and inspection placement. A connector
