@@ -329,8 +329,9 @@ The claim does not itself resize executor pools or memory budgets.
   each of its streams up to `http2_stream_window_bytes` (2 MiB). Lower these keys on a node that
   runs many such entities.
 - Size a TCP or TLS Syslog listener's contribution to `ingest` using `max_connections` and
-  `max_message_size`. Each held connection can have an assembly buffer and a completed frame,
-  and the listener can hold more completed frames in its shared intake queue.
+  `max_message_size` in the client's `INGESTOR` block. Each held connection can have an assembly
+  buffer and a completed frame, and the listener can hold more completed frames in its shared
+  intake queue.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
