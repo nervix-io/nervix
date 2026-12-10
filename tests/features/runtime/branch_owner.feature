@@ -48,7 +48,8 @@ Feature: One decision for the branches of a parametrizer partition
 
   # The first processor sees the repeated A record but does not forward it. Its local activity
   # order therefore differs from the second processor's until a partition owner shares the one
-  # decision. B must be removed from both processors when C needs room.
+  # decision. B must be removed from both processors when C needs room. Saved deduplication state
+  # still suppresses B's old record when B returns; its next record must flow.
   @branch_owner
   Scenario Outline: An upstream filter cannot leave a downstream branch alive after eviction
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -116,9 +117,103 @@ Feature: One decision for the branches of a parametrizer partition
       """
       {"tenant":"B","seq":1}
       """
+    Then the relay subscription does not receive a payload within "500ms"
+    When http payload is posted to node "node-1" with host "branch-owner-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"B","seq":2}
+      """
     Then the relay subscription receives a payload
       """
-      "seq":1,"tenant":"B"
+      "seq":2,"tenant":"B"
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The route and deduplicator must stop the same live branch at a one-tenant limit. Saved
+  # deduplication state still survives a branch eviction, as it does after expiry.
+  @branch_owner
+  Scenario Outline: A route eviction removes its downstream deduplicator branch on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE VHOST edge branch-one-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR first_seen FROM events
+        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION observed TO unique_events;
+      START;
+      """
+    When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription receives a payload
+      """
+      "seq":1,"tenant":"acme"
+      """
+    When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Then the relay subscription receives a payload
+      """
+      "seq":1,"tenant":"beta"
+      """
+    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      parametrizer="tenants"
+      physical_node_id="node-1"
+      reason="lru"
+      """
+    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      parametrizer="tenants"
+      physical_node_id="node-1"
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    When these Plexus commands are attempted on node "node-1"
+      """
+      DESCRIBE DEDUPLICATOR first_seen;
+      """
+    Then the last command output contains
+      """
+      branches: 2
+      """
+    When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":1}
+      """
+    Then the relay subscription does not receive a payload within "1s"
+    When http payload is posted to node "node-1" with host "branch-one-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"acme","seq":2}
+      """
+    Then the relay subscription receives a payload
+      """
+      "seq":2,"tenant":"acme"
       """
 
     Examples:
@@ -128,7 +223,8 @@ Feature: One decision for the branches of a parametrizer partition
 
   # With two partitions, eta, theta and lambda land in partition 0; beta and gamma land in
   # partition 1. The first filter sees a repeat of eta, but the second does not. The owner must
-  # remove theta from every step in partition 0, while partition 1 keeps beta's state.
+  # remove theta from every step in partition 0, while partition 1 keeps beta's state. Saved
+  # deduplication state still suppresses theta's old record when it returns.
   @branch_owner
   Scenario Outline: A full partition removes only one of its own branches
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -217,9 +313,14 @@ Feature: One decision for the branches of a parametrizer partition
       """
       {"tenant":"theta","seq":1}
       """
+    Then the relay subscription does not receive a payload within "500ms"
+    When http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"theta","seq":2}
+      """
     Then the relay subscription receives a payload
       """
-      "seq":1,"tenant":"theta"
+      "seq":2,"tenant":"theta"
       """
 
     Examples:

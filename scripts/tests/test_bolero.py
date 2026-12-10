@@ -706,7 +706,7 @@ class InventoryTests(unittest.TestCase):
             "runtime-checkpoint-listing-malformed": 6,
             "runtime-checkpoint-listing-owner": 6,
             "runtime-state-store-checkpoints": 36,
-            "scheduled-units": 39,
+            "scheduled-units": 40,
             "wasm-stored-checkpoints": 33,
             "wasm-stored-checkpoints-malformed": 7,
             "backup-partition-topology": 3,

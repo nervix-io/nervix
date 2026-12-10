@@ -1453,7 +1453,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/src/__fuzz__/schedule__tests__bolero_scheduled_units_round_trip_through_current_storage_shape/corpus"
-domain_version = 39
+domain_version = 40
 features = []
 id = "scheduled-units"
 invariant = "The current Models of a domain, including schedulable parametrizer partition units, and the partition epochs of its branches keep every identity, epoch number, count and transition; each committed unit record keeps its generation, placement and state lifetime through archive encoding."
