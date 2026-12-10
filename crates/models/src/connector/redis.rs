@@ -16,7 +16,7 @@
     nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
 )]
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -31,10 +31,10 @@ use super::{
     external_name::{ExternalNameError, external_names, require_length},
 };
 use crate::{
-    AcknowledgementConfirmation, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
-    DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm, EmitterClientReference,
-    EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities, EmitterReference,
-    EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    AcknowledgementConfirmation, ClientDeadline, ClientName, ConnectorKind, ConnectorOutcome,
+    DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
+    EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
+    EmitterReference, EmitterReferenceKind, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
     ExternalResponseCode, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
     IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
     IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
@@ -55,6 +55,7 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "600000"),
             K::defaulted("pool_max_lifetime_ms", V::Milliseconds, "1800000"),
             K::optional("subscription_buffer_messages", V::PositiveInteger),
+            K::TIMEOUT.read_by_emitters(),
             K::TLS_CA,
             K::TLS_CERT,
             K::TLS_KEY,
@@ -219,6 +220,26 @@ const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// How long a command connection waits for Redis to answer one command, the checkout's `PING` or a
+/// `PUBLISH`, where the client leaves `timeout_ms` out: the half second the Redis driver gives an
+/// answer of its own accord.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Emitters manual and the connector contract publish 500 ms as the Redis \
+                  answer deadline where a client leaves timeout_ms out, and the key is how a \
+                  client changes it"
+    )
+)]
+pub const DEFAULT_REDIS_COMMAND_TIMEOUT: Duration = Duration::from_millis(500);
+
+const _: () = assert!(
+    !DEFAULT_REDIS_COMMAND_TIMEOUT.is_zero()
+        && DEFAULT_REDIS_COMMAND_TIMEOUT.as_nanos() <= ClientDeadline::LONGEST.as_nanos(),
+    "the default answer deadline is a deadline a client could write"
+);
+
 /// What the connector of a REDIS PUBSUB emitter holds and how long it waits.
 const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[DeclaredBuffer {
@@ -243,7 +264,10 @@ const REDIS_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
         DeclaredWait {
             wait: "the answer to the checkout's PING and to the PUBLISH",
-            bound: WaitBound::Driver("500 ms"),
+            bound: WaitBound::Key {
+                key: DeadlineKey::Timeout,
+                omitted: OmittedDeadline::Default(DEFAULT_REDIS_COMMAND_TIMEOUT),
+            },
         },
     ],
     driver_limits: &[
