@@ -1,12 +1,15 @@
-//! Branch-state inspections racing a branch task's batches and its end, explored under Shuttle.
+//! Branch-state inspections racing a branch task's batches, the waits of those batches and the
+//! task's end, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The protocol invariants of a branch-state inspection: a request the branch task
 //!   takes is answered once, with a copy of whole batches in the order they arrived; a request the
-//!   task no longer takes is refused rather than left waiting; and a task that has ended answers
-//!   nothing.
+//!   task takes while a batch waits for capacity is answered without waiting for that batch; a
+//!   request the task no longer takes is refused rather than left waiting; a task that has ended
+//!   answers nothing; a drop throws away a batch that waits, while a planned stop waits for it.
 //! - **Depends on.** The production inspection request and answer, the production reorderer buffer
-//!   and its bounded copy, the boundary's channels and the server Shuttle runner.
+//!   and its ready copy, the production driver that answers commands beside a batch, the
+//!   boundary's channels and the server Shuttle runner.
 //! - **Must not know.** Owner pages, Row frames, sessions or the interconnect.
 
 #![cfg_attr(
@@ -17,12 +20,18 @@
 // Unmodeled atomics are not Shuttle scheduling points, so the end the branch task records changes in
 // the same scheduling step as the loop exit it records.
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::{ParseAsType, Timestamp};
+use nervix_models::{ModelKind, ParseAsType, Timestamp};
 use nervix_primitives::unmodeled::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
 use crate::{
-    runtime::processor_branch_task::ProcessorBranchStopMode,
+    runtime::{
+        processor_branch_events::{
+            CheckpointsWithoutLiveState, DeferredCommand, DeferredCommands, EventBoundary,
+            EventEnd, run_beside_commands,
+        },
+        processor_branch_task::ProcessorBranchStopMode,
+    },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -57,59 +66,171 @@ fn batch(first: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
     (batch, Arc::new(order))
 }
 
-/// A reorderer branch task served the way the production one serves its channels: it prefers its
-/// commands to its next batch, answers an inspection from the production copy of its buffer with
-/// the production answer, and ends on `Stop`.
+/// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with.
+fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
+    HeldRowsView::Reorderer(ReordererHeldRows {
+        key: None,
+        max_time: Duration::from_secs(600),
+        taken_at: Timestamp::from_unix_nanos(0),
+        routes: vec![ReordererRouteHeld {
+            batches: buffer.held_snapshot(),
+            flush: Some(RouteFlush::Unarmed),
+        }],
+    })
+}
+
+/// What one batch waits for before its route takes it, as a batch's program waits for a worker.
+enum Capacity {
+    /// The batch yields once to the scheduler and goes on.
+    Free,
+    /// The batch waits until the test grants it room; the first batch announces its wait first.
+    Held {
+        waiting: Option<oneshot::Sender<()>>,
+        room: Option<oneshot::Receiver<()>>,
+    },
+}
+
+impl Capacity {
+    async fn wait(&mut self) {
+        match self {
+            Self::Free => nervix_primitives::task::yield_now().await,
+            Self::Held { waiting, room } => {
+                if let Some(waiting) = waiting.take() {
+                    waiting
+                        .send(())
+                        .assured("the test waits for the batch to wait for room");
+                }
+                if let Some(room) = room.take() {
+                    // A test that never grants room drops its side, and the batch goes on only if
+                    // the branch is not dropped first.
+                    room.await
+                        .discarded("a test that never grants room has dropped the branch first");
+                }
+            }
+        }
+    }
+}
+
+/// How a model branch task ended.
+#[derive(Debug, PartialEq, Eq)]
+enum BranchEnd {
+    /// A stop, or the end of the command channel, ended it after its last batch.
+    Stopped,
+    /// A drop ended it, throwing away the batch it was running.
+    Dropped,
+}
+
+/// A reorderer branch task served the way the production one serves its channels: between batches
+/// it prefers its commands to its next batch and answers an inspection from the ready copy of its
+/// buffer; it runs each batch through the production driver beside its commands, answering an
+/// inspection from the copy it took as the batch began and keeping every stop but a drop for the
+/// batch's end; and it ends on a stop or a drop.
 async fn branch_task(
     mut commands: mpsc::Receiver<ProcessorBranchCommand>,
     mut input: mpsc::Receiver<(RelayRecordBatch, Arc<Vec<ReordererRowOrder>>)>,
+    mut capacity: Capacity,
     ended: StdArc<AtomicBool>,
-) {
+) -> (BranchEnd, ReordererOutputBuffer) {
     let mut buffer = ReordererOutputBuffer::default();
     let mut events = HandledEvents::default();
+    let mut deferred = DeferredCommands::new();
     let mut receiving = true;
-    loop {
+    let checkpoints = CheckpointsWithoutLiveState::of(ModelKind::Reorderer);
+    let end = loop {
         nervix_primitives::task::consume_budget().await;
+        if let Some(command) = deferred.next() {
+            match command {
+                DeferredCommand::Stop(_) | DeferredCommand::Closed => break BranchEnd::Stopped,
+                DeferredCommand::Checkpoint { .. } => {
+                    panic!("a reorderer answers every checkpoint beside its batch");
+                }
+            }
+        }
         nervix_primitives::select! {
             biased;
             command = commands.recv() => match command {
-                Some(ProcessorBranchCommand::Inspect { read, response }) => {
-                    let mut budget = HeldRowsBudget::new(read);
-                    let mut copied = Vec::new();
-                    let held = buffer
-                        .copy_held(0, Timestamp::from_unix_nanos(0), &mut budget, &mut copied)
-                        .map(|()| HeldBranchRows {
-                            rows: buffer.held_rows(),
-                            bytes: buffer.estimated_bytes(),
-                            copied_bytes: budget.copied_bytes,
-                            kind: HeldRowsKind::Reorderer {
-                                key_fields: Vec::new(),
-                                rows: copied,
-                            },
-                        });
-                    answer_branch_state(response, 1, events, held);
+                Some(ProcessorBranchCommand::Inspect { response }) => {
+                    answer_branch_state(response, 1, events, held_view(&mut buffer));
                 }
-                Some(ProcessorBranchCommand::Stop(_)) | None => break,
+                Some(ProcessorBranchCommand::Stop(_)) | None => break BranchEnd::Stopped,
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
-                    panic!("the model never asks its branch for a checkpoint");
+                    panic!("the model never asks its branch for a checkpoint between batches");
                 }
             },
             received = input.recv(), if receiving => match received {
                 Some((batch, order)) => {
-                    buffer.push(batch, order, Timestamp::from_unix_nanos(1));
+                    let boundary = EventBoundary {
+                        incarnation: 1,
+                        events,
+                        held: held_view(&mut buffer),
+                        checkpoints,
+                    };
                     events.record();
+                    let end = {
+                        let event = std::pin::pin!(async {
+                            capacity.wait().await;
+                            buffer.push(batch, order, Timestamp::from_unix_nanos(1));
+                        });
+                        run_beside_commands(event, &mut commands, &boundary, &mut deferred).await
+                    };
+                    if let EventEnd::Dropped(response) = end {
+                        response
+                            .send(entity_drop::DiscardedWorkCounts::default())
+                            .means_peer_left("model drop requester");
+                        break BranchEnd::Dropped;
+                    }
                 }
                 None => receiving = false,
             },
         }
-    }
+    };
     ended.store(true, Ordering::Relaxed);
+    (end, buffer)
 }
 
-/// Inspections racing the batches and the task's end: each one is answered with whole batches in
-/// arrival order, or refused once the task no longer takes it, and never answered after the end.
-fn inspections_racing_batches_and_the_end() {
-    shuttle::future::block_on(async {
+/// A read of every row a branch holds.
+fn unbounded_read() -> BranchStateRead {
+    BranchStateRead {
+        skip: 0,
+        max_rows: usize::MAX,
+        max_bytes: u64::MAX,
+    }
+}
+
+/// Asserts that `copy` holds exactly the whole batches the branch had handled when it took the
+/// copy, every row in the order the batches arrived.
+fn assert_whole_batches_in_arrival_order(copy: BranchStateCopy) {
+    let HeldRowsKind::Reorderer { rows, .. } = copy.held.kind else {
+        panic!("a reorderer answers with reorderer rows");
+    };
+    let copied = u64::try_from(rows.len()).assured("bounded rows fit u64");
+    assert_eq!(copied, copy.held.rows, "an unbounded copy holds every row");
+    assert_eq!(
+        copied,
+        copy.events * ROWS_PER_BATCH,
+        "the copy holds exactly the whole batches the task had handled"
+    );
+    for (position, row) in rows.iter().enumerate() {
+        let arrival = u64::try_from(position).assured("bounded rows fit u64");
+        assert_eq!(
+            row.key,
+            vec![ReorderKeyPart::UInt64(arrival)],
+            "the copy keeps the arrival order of the batches it holds"
+        );
+    }
+}
+
+/// The branch handle a reader inspects through, the model task it reaches, and the task's end.
+struct ModelBranch {
+    task: StdArc<ProcessorBranchTask>,
+    commands: mpsc::Sender<ProcessorBranchCommand>,
+    batches: mpsc::Sender<(RelayRecordBatch, Arc<Vec<ReordererRowOrder>>)>,
+    branch: nervix_primitives::task::JoinHandle<(BranchEnd, ReordererOutputBuffer)>,
+    ended: StdArc<AtomicBool>,
+}
+
+impl ModelBranch {
+    fn start(capacity: Capacity) -> Self {
         let (commands, command_requests) = mpsc::channel(1);
         let (unused_input, _unused_receiver) = mpsc::channel(1);
         let task = StdArc::new(ProcessorBranchTask {
@@ -123,8 +244,32 @@ fn inspections_racing_batches_and_the_end() {
         let branch = nervix_primitives::task::spawn(branch_task(
             command_requests,
             batch_requests,
+            capacity,
             ended.clone(),
         ));
+        Self {
+            task,
+            commands,
+            batches,
+            branch,
+            ended,
+        }
+    }
+}
+
+/// Inspections racing the batches and the task's end: each one is answered with whole batches in
+/// arrival order, also while a batch is under way, or refused once the task no longer takes it, and
+/// never answered after the end.
+fn inspections_racing_batches_and_the_end() {
+    shuttle::future::block_on(async {
+        let model = ModelBranch::start(Capacity::Free);
+        let ModelBranch {
+            task,
+            commands,
+            batches,
+            branch,
+            ended,
+        } = model;
         let source = nervix_primitives::task::spawn(async move {
             for index in 0..BATCHES {
                 batches
@@ -139,36 +284,13 @@ fn inspections_racing_batches_and_the_end() {
             nervix_primitives::task::spawn(async move {
                 for _ in 0..INSPECTIONS {
                     let ended_before = ended.load(Ordering::Relaxed);
-                    let read = BranchStateRead {
-                        skip: 0,
-                        max_rows: usize::MAX,
-                        max_bytes: u64::MAX,
-                    };
-                    match read_branch_state(&task, read).await {
+                    match read_branch_state(&task, unbounded_read()).await {
                         Ok(copy) => {
                             assert!(
                                 !ended_before,
                                 "a branch task that ended before the request answered it"
                             );
-                            let HeldRowsKind::Reorderer { rows, .. } = copy.held.kind else {
-                                panic!("a reorderer answers with reorderer rows");
-                            };
-                            let copied = u64::try_from(rows.len()).assured("bounded rows fit u64");
-                            assert_eq!(copied, copy.held.rows, "an unbounded copy holds every row");
-                            assert_eq!(
-                                copied,
-                                copy.events * ROWS_PER_BATCH,
-                                "the copy holds exactly the whole batches the task had taken"
-                            );
-                            for (position, row) in rows.iter().enumerate() {
-                                let arrival =
-                                    u64::try_from(position).assured("bounded rows fit u64");
-                                assert_eq!(
-                                    row.key,
-                                    vec![ReorderKeyPart::UInt64(arrival)],
-                                    "the copy keeps the arrival order of the batches it holds"
-                                );
-                            }
+                            assert_whole_batches_in_arrival_order(copy);
                         }
                         Err(error) => assert!(
                             matches!(error.current_context(), BranchStateReadError::Ended),
@@ -185,7 +307,8 @@ fn inspections_racing_batches_and_the_end() {
             ))
             .await
             .assured("the branch task takes commands until it stops");
-        branch.await.assured(MODEL_TASK_JOINS);
+        let (end, _) = branch.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(end, BranchEnd::Stopped);
         assert!(ended.load(Ordering::Relaxed));
         inspector.await.assured(MODEL_TASK_JOINS);
         let late = read_branch_state(
@@ -211,4 +334,120 @@ fn inspections_racing_batches_and_the_end() {
 fn shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end()
 {
     check_interleavings(inspections_racing_batches_and_the_end);
+}
+
+/// What the test sends a branch while its first batch waits for room.
+#[derive(Debug, Clone, Copy)]
+enum WhileWaiting {
+    /// Only an inspection: room is granted once it is answered.
+    Inspection,
+    /// An inspection, then a planned stop, which waits for the batch until room is granted.
+    PlannedStop,
+    /// An inspection, then the drop that destroys the processor, which room is never granted to.
+    Drop,
+}
+
+/// A branch whose first batch waits for room the test grants only once the branch answered an
+/// inspection taken during that wait: the branch must answer it beside the batch, or no task can go
+/// on. The answer holds what the branch held before the batch, nothing of the batch itself. A
+/// planned stop sent during the wait ends the branch only after the batch, with the batch held; a
+/// drop ends it at once, without the batch.
+fn an_inspection_and_a_stop_while_a_batch_waits_for_room(while_waiting: WhileWaiting) {
+    shuttle::future::block_on(async move {
+        let (waiting, is_waiting) = oneshot::channel();
+        let (room, granted) = oneshot::channel();
+        let model = ModelBranch::start(Capacity::Held {
+            waiting: Some(waiting),
+            room: Some(granted),
+        });
+        model
+            .batches
+            .send(batch(0))
+            .await
+            .assured("the branch takes its first batch");
+        is_waiting.await.assured("the first batch waits for room");
+        let copy = read_branch_state(&model.task, unbounded_read())
+            .await
+            .assured("a branch answers an inspection while its batch waits for room");
+        assert_eq!(
+            copy.events, 0,
+            "the copy names the state before the waiting batch"
+        );
+        assert_whole_batches_in_arrival_order(copy);
+        match while_waiting {
+            WhileWaiting::Inspection => {
+                room.send(())
+                    .assured("the waiting batch takes the room it waited for");
+                model
+                    .commands
+                    .send(ProcessorBranchCommand::Stop(
+                        ProcessorBranchStopMode::Detach,
+                    ))
+                    .await
+                    .assured("the branch takes commands until it stops");
+                let (end, buffer) = model.branch.await.assured(MODEL_TASK_JOINS);
+                assert_eq!(end, BranchEnd::Stopped);
+                assert_eq!(buffer.held_rows(), ROWS_PER_BATCH);
+            }
+            WhileWaiting::PlannedStop => {
+                model
+                    .commands
+                    .send(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Evict))
+                    .await
+                    .assured("the branch takes a stop while its batch waits");
+                // The stop is kept for the batch's end, and the branch still answers inspections.
+                let copy = read_branch_state(&model.task, unbounded_read())
+                    .await
+                    .assured("a branch keeping a stop for its batch's end still answers");
+                assert_eq!(copy.events, 0);
+                assert!(
+                    !model.ended.load(Ordering::Relaxed),
+                    "a planned stop waits for the batch in hand"
+                );
+                room.send(())
+                    .assured("the waiting batch takes the room it waited for");
+                let (end, buffer) = model.branch.await.assured(MODEL_TASK_JOINS);
+                assert_eq!(end, BranchEnd::Stopped);
+                assert_eq!(
+                    buffer.held_rows(),
+                    ROWS_PER_BATCH,
+                    "a planned stop lets the batch in hand finish"
+                );
+            }
+            WhileWaiting::Drop => {
+                let (response, answer) = oneshot::channel();
+                model
+                    .commands
+                    .send(ProcessorBranchCommand::Stop(
+                        ProcessorBranchStopMode::Discard(response),
+                    ))
+                    .await
+                    .assured("the branch takes a drop while its batch waits");
+                answer
+                    .await
+                    .assured("a drop is answered without the room the batch waits for");
+                let (end, buffer) = model.branch.await.assured(MODEL_TASK_JOINS);
+                assert_eq!(end, BranchEnd::Dropped);
+                assert_eq!(
+                    buffer.held_rows(),
+                    0,
+                    "a drop throws the waiting batch away"
+                );
+                drop(room);
+            }
+        }
+    });
+}
+
+#[test]
+fn shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room() {
+    for while_waiting in [
+        WhileWaiting::Inspection,
+        WhileWaiting::PlannedStop,
+        WhileWaiting::Drop,
+    ] {
+        check_interleavings(move || {
+            an_inspection_and_a_stop_while_a_batch_waits_for_room(while_waiting)
+        });
+    }
 }
