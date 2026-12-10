@@ -56,9 +56,11 @@ Feature: Web console cluster events
     Then selector ".node-panel" contains "node '{{departing}}' left"
     When node "{{departing}}" is started
     Then selector ".node-panel" contains "node '{{departing}}' joined (incarnation "
+    And selector ".node-panel .node-event" contains "node '{{departing}}' left" exactly 1 times
+    And selector ".node-panel .node-event" contains "node '{{departing}}' joined (incarnation " exactly 1 times
     And selector ".node-panel .node-event[data-occurrences='1']" contains "node '{{departing}}' left" exactly 1 times
+    And selector ".node-panel .node-event[data-occurrences='1']" contains "node '{{departing}}' joined (incarnation " exactly 1 times
+    And selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".terminal" contains "connected to leader '{{observer}}'"
-    And selector ".terminal .term-line.info" shows exactly these lines in any order
-      """
-      connected to leader '{{observer}}'
-      """
+    And selector ".terminal" does not contain "node '{{departing}}' left"
+    And selector ".terminal" does not contain "node '{{departing}}' joined (incarnation "

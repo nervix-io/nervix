@@ -1005,6 +1005,11 @@ impl TestSession {
                 .push(*record, &self.limits)
                 .map_err(io::Error::other);
         }
+        // A streamed DESCRIBE's parts precede its terminal outcome, which repeats the complete
+        // description, so a raw session files only that outcome.
+        if let ReplyBody::DescribeRecord(_) = body {
+            return Ok(());
+        }
         self.transfers.remove(&request_id);
         if let Some(read) = self.wasm_reads.remove(&request_id)
             && let ReplyBody::Command(outcome) = &mut body

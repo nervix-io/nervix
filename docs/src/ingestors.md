@@ -1759,6 +1759,12 @@ Kafka keeps headers in the order the producer wrote them, including repeated nam
 match exactly, including letter case. [`read_header`](filter-map-functions.md#header-functions)
 returns the first value for a name, and `read_headers` returns all values for that name in order.
 
+A Kafka header name is read whole. Kafka allows a zero byte in a name, so `tenant` and a name
+made of `tenant`, a zero byte and `id` are two names, and
+`read_header(bytes_to_utf8(hex_decode('74656e616e74006964')))` reads only the second. Kafka does
+not check that a header name is UTF-8 text. A header whose name is not is skipped, since no
+`STRING` can name it, and the record and its other headers are read as usual.
+
 If a Kafka fetch fails while the ingestor is collecting a batch, Nervix first hands over the
 records it already read. The next read reports the Kafka error. `DESCRIBE INGESTOR` shows the reason
 and the ingestor's retry status.
@@ -2029,12 +2035,12 @@ Both ingestion and emission write a quoted, case-preserving `TOPIC` name. A loca
 A topic name is 1 to 1,024 UTF-8 bytes, without whitespace or control characters. A local name has
 no slash; a qualified name has exactly three nonempty levels after `persistent://` or
 `non-persistent://`: tenant, namespace and topic. `CREATE` and `ALTER` refuse other shapes.
-Nervix creates no topic. A broker whose namespace creates topics creates one when a producer or a
-consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
-ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
-topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
-policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
-ownership separately as described below.
+Nervix leaves topic creation to the broker. If the namespace allows automatic topic creation, the
+broker can create the topic when a producer or consumer first uses it. If the broker answers
+`TopicNotFound`, `DESCRIBE INGESTOR` names the missing topic, for example `misconfigured: PULSAR
+topic 'persistent://public/orders/events' does not exist`. The ingestor tries again at the maximum
+delay of its [retry cadence](#retry-cadence) and can begin reading once the topic exists. Topic
+creation and subscription ownership are separate decisions.
 
 #### Received message metadata
 
@@ -2057,7 +2063,10 @@ Combine `topic` and `message_id` when identifying messages across topics. An abs
 renders as Pulsar's `-1`. The acknowledgement retains the complete broker id independently of
 this display. The key is the stored text, including base64 text when the producer marks it encoded;
 `ordering_key` preserves its bytes. Missing keys read as null, while present empty keys stay empty.
-Properties remain available through `read_header` and `read_headers` with their order and repeats.
+The [header model](#header-context) is `ordered_repeats` with exact names. Pulsar carries headers
+as message properties. The ingestor keeps every property in the order it received it, including
+repeated names. For example, `read_headers("trace")` returns both values of a repeated `trace`
+property in their original order. `Trace` is a different name.
 
 For batched messages, a member's sequence id and event time take precedence when present,
 including zero. An omitted member field uses the corresponding batch value. Event time is null
@@ -2221,21 +2230,21 @@ one on connect. A client with neither presents no credential.
 
 #### Acknowledgements and recovery
 
-The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry.
-An ingestor that loses its broker shows the failure as its transient error and reconnects on its
-[retry cadence](#retry-cadence). A consumer of one partition of a
-partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
-partitions it did not lose keep flowing.
-
 Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
-The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
-connection or subscription failure as the ingestor's transient error, and Nervix retries on its
-[retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
-instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
-…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
-failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
-and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
-list the broker answers the ingestor takes as its setup's.
+The ingestor connects and joins its subscription in the background. The Pulsar driver makes one
+attempt per connection or operation. Nervix schedules retries using the ingestor's `RETRY POLICY`
+in an `ACK` mode and the node's reconnect policy in `MODE NO ACK`.
+
+`DESCRIBE INGESTOR` shows `misconfigured:` for a refused credential (`AuthenticationError`), a
+role without permission (`AuthorizationError`), a missing topic (`TopicNotFound`), or a missing
+subscription (`SubscriptionNotFound` or a provisioned-subscription check that finds no
+subscription). These failures wait the maximum delay from the first attempt. A lost connection or
+busy consumer is a `transient error:` and follows the normal [retry cadence](#retry-cadence).
+Connection and TLS handshake failures report the driver's cause. A consumer can rejoin its own
+partition while the remaining partitions keep flowing. Each topic lookup or subscribe on the
+rejoin uses the driver's 30-second operation timeout. See the
+[generated Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest) for the declared broker
+answers.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
@@ -2266,7 +2275,8 @@ expiry remain in force. If an owned subscription expires, resume creates it agai
 `START AT` position: `EARLIEST` can deliver retained earlier messages again, while `LATEST` skips
 the backlog present at recreation. What the topic no longer retains from the suspension window
 is lost.
-A provisioned subscription that expires is the ingestor's transient error until the operator
+If a `PROVISIONED` subscription expires, the next join checks for it again. A missing subscription
+is reported as `misconfigured:` and checked at the maximum retry delay until the operator
 provisions it again.
 
 ### RabbitMQ
@@ -3255,8 +3265,9 @@ admit from a peer. The key has no default, and `CREATE CLIENT` refuses a client 
 value that is not a positive whole number, or a value above 9223372036854775807, the most one
 allocation can hold. A message counts the bytes of all of its frames, the discarded ones included,
 plus 32 bytes for each frame, the handle the driver keeps for it, so a peer cannot grow a message
-without bound by sending empty frames. Each frame of the opening handshake, a peer's `READY`
-command included, counts the same way on its own. A ZMTP frame begins with its length, and the
+without bound by sending empty frames. The socket decodes a message's frames one after another, so
+a message of thousands of frames, all of them in one read, is read like any other. Each frame of
+the opening handshake, a peer's `READY` command included, counts the same way on its own. A ZMTP frame begins with its length, and the
 socket checks that length before it reserves any room for the frame: a peer that announces a frame
 taking its message past `max_message_size` loses its connection, and nothing of that message
 reaches the ingestor. The socket keeps reading its other peers, and the ingestor reports no error.
@@ -3291,8 +3302,12 @@ connection it made: when the peer closes it or goes away, the driver reports not
 connect again, so the ingestor stays ready and receives nothing more until it is started again by
 an alteration, a move to another node or a restart of its node. Where a peer can restart, bind the
 ingestor's socket and let the pushing peers connect to it. The driver also understands no ZMTP
-command after the handshake, so it closes the connection of a peer that sends a heartbeat at the
-first one; leave heartbeats off on the peers. A message still in a connection when it ends is lost.
+command after the handshake, so it closes the connection of a peer that sends one, a heartbeat or a
+second `READY`, at the first one; leave heartbeats off on the peers. It closes the connection of a
+peer whose command it cannot parse the same way, such as an empty command or one whose property
+claims more bytes than its frame holds, during the handshake too. The socket keeps reading its
+other peers, and the ingestor reports no error. A message still in a connection when it ends is
+lost.
 
 `SUSPEND` keeps the socket open but unread, so transport buffers fill and the peer's own
 high-water-mark policy determines whether sends queue, block, or drop. Buffered transport data is

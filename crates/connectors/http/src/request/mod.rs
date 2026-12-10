@@ -1,14 +1,14 @@
-//! HTTP paced ingestor and request emitter connectors.
+//! The HTTP request ingestor, outbound request emitter and their shared request rules.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** HTTP client configuration interpretation, polling and the redirects a poll follows,
-//!   response bodies, response-header semantics, the back-off hint a poll answer asking to slow
-//!   down states, and ingestor-boundary arrival observation for the ingestor; sending prepared
-//!   requests and answering for each of them for the emitter.
-//! - **Depends on.** The connector contract, HTTP client settings, the client transport both
-//!   entities share, the node DNS resolver's operation budget, vocabulary configuration and request
-//!   fields, and `reqwest`.
+//! - **Owns.** The paced ingestor's HTTP polling, response-body and response-header semantics,
+//!   redirect handling, back-off hints and ingestor-boundary arrival observation; the emitter's
+//!   physical request and per-request outcome; and the declared headers and client-transport rules
+//!   both entities use.
+//! - **Depends on.** The connector host handles and shared HTTP client settings, typed vocabulary
+//!   plans and request fields, the node DNS resolver's operation budget, Reqwest for ingestor
+//!   polling, and Hyper, Tokio and rustls for outbound emission.
 //! - **Must not know.** Domain clocks, runtime collectors, relays, branches, schedules, registry
 //!   state, or placement computation.
 
