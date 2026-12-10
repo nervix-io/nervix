@@ -335,10 +335,11 @@ lifecycle observations under `destination:`. Use `incoming_edges` for traffic fr
 [Connector Interaction Metrics](metrics-and-observability.md#connector-interaction-metrics)
 inventory defines the matching Prometheus families and their counting points.
 
-A connector that verifies a provisioned destination checks it before publishing. A missing
-destination appears by kind and name in `DESCRIBE EMITTER`. See
-[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
-for the checks and their permissions.
+Before publishing, a connector checks a destination that must already exist where the external
+service offers a read-only lookup. A confirmed missing destination appears by kind and name under
+`misconfigured:` in `DESCRIBE EMITTER`. The per-entity
+[verification table](connector-contract.md#verification-of-provisioned-entities) lists the checks,
+their permissions and when a service can provision the destination as part of its own behavior.
 
 ## Publishing modes
 
@@ -361,15 +362,23 @@ The shared variables are:
   duplicate on this path.
 - `RETRY POLICY BACKOFF <duration> MAX <duration> [GIVE UP AFTER <duration>] [ON LOST IN FLIGHT
   RESEND | ASSUME DELIVERED | FAIL]` is required by every mode, `ON LOST IN FLIGHT` where
-  [a transfer can break partway](#lost-in-flight) and nowhere else. Infrastructure retry delays
-  begin at `BACKOFF`, double on each attempt, and cap at `MAX`. A
-  server-requested delay, such as an HTTP rate-limit interval, can extend an individual transient
-  delay up to `MAX`. A misconfigured destination also starts at `BACKOFF`, grows to `MAX`, and ignores
-  server-requested delays. `DESCRIBE EMITTER` shows the delay the server asked for and the field it was
-  stated in on its `server back-off:` line, such as `server back-off: Retry-After 1h`, beside the
-  `reconnect backoff:` it actually waits. Without `GIVE UP AFTER`, retries
-  continue with backpressure until the external system recovers or an operator repairs its
-  provisioning. [Giving up](#giving-up) describes the limit `GIVE UP AFTER` puts on them.
+  [a transfer can break partway](#lost-in-flight) and nowhere else. Retry delays for pending work
+  start at `BACKOFF`, double on further attempts by default and cap at `MAX`.
+
+### Failed writes
+
+The per-entity `External outcomes` rows come from each connector's declaration. A definitive
+record rejection goes to the emitter's [error arms](#error-arms). Other records keep their own
+outcomes. An attempt that fails transiently leaves its unanswered records pending. A setup problem,
+such as an HTTP `403 Forbidden`, also keeps those records pending and appears under
+`misconfigured:` in `DESCRIBE EMITTER` and in connector-interaction metrics. See the
+[shared outcome rules](connector-contract.md#failure-and-observation).
+
+A [server back-off hint](connector-contract.md#back-off-hints) can extend a transient wait up to
+`MAX`. `DESCRIBE EMITTER` shows what the server asked for and the source on its `server back-off:`
+line, for example `server back-off: Retry-After 1h`. The `reconnect backoff:` line shows the
+scheduled delay. A setup problem uses the configured delay without a hint. Pending work applies
+backpressure while the emitter retries. [Giving up](#giving-up) explains how to bound that wait.
 
 ### Giving up
 
@@ -420,12 +429,6 @@ MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s GIVE UP A
 - `GIVE UP AFTER` belongs to emitters only. An ingestor's retry policy paces how soon a payload is
   presented again, and writing `GIVE UP AFTER` on it is a parse error, as
   [Delivery Modes](ingestors.md#delivery-modes) explains.
-
-A destination that refuses the writes as it is configured, such as an HTTP service answering
-`403`, leaves the rows pending. The emitter waits from `BACKOFF`, growing to the retry policy's
-`MAX` after further failures.
-`DESCRIBE EMITTER` shows the reason on its `misconfigured:` line, and the connector-interaction
-metrics count those attempts as `misconfigured`. `GIVE UP AFTER` still counts the wait.
 
 `DESCRIBE EMITTER` writes the clause on its `mode:` line and shows `give up in:` with how long
 remains before the emitter gives up the oldest unit it retries, or `-` while no unit's clock runs.
@@ -1538,24 +1541,13 @@ preserves the emitter's accepted configuration.
 
 ### Values a store does not hold
 
-Each database and Iceberg emitter declares, for every Plexus type at the top level and as a list
-element, the representation it writes and the values that representation holds exactly; the
-emitter's capability table below shows the declaration. A store either holds a value exactly or
-refuses its row, and never writes another value in its place. A mapped value outside what its store
-holds, at the top level or anywhere in a list, refuses its row before the write: the row follows the
-emitter's error arms with a `validation` error of operation `values`, whose message names the
-mapping and what the store does not hold, never the value, such as `MONGODB VALUES key 'at' holds a
-DATETIME finer than whole milliseconds, which the store does not hold`, and whose affected field is
-`<connector>.<column>`. Every other row of the write is unaffected, and the refusal is permanent, so
-the row does not retry. A null is stored as the null it is.
-
-| Store | Values it refuses |
-| --- | --- |
-| `POSTGRES TABLE` | A `U64` above `i64::MAX`, a `DATETIME` finer than whole microseconds, or a list that the destination cannot hold as a PostgreSQL array |
-| `MYSQL TABLE` | A `DATETIME` finer than whole microseconds at the top level, or a NaN or infinite float at the top level or as a list element |
-| `CLICKHOUSE TABLE` | A NaN or infinite float, at the top level or as a list element |
-| `MONGODB COLLECTION` | A `U64` above `i64::MAX`, and a `DATETIME` finer than whole milliseconds |
-| `ICEBERG TABLE` | A `DATETIME` finer than whole microseconds |
+Each database and Iceberg emitter follows the [row-store encoding rule](connector-contract.md#row-store-encodings).
+The generated `VALUES held at the top level` and `VALUES held in a list` rows in its capability
+table give the exact types and values it can write. A value outside that range follows the
+emitter's error arms before the write. The `validation` error of operation `values` names the
+affected field as `<connector>.<column>` and the constraint it failed, for example `MONGODB VALUES key 'at' holds a
+DATETIME finer than whole milliseconds, which the store does not hold`. The rejected value
+stays out of the message. Other rows keep their own outcomes. A null is stored as null.
 
 To store a value a store would refuse, write the conversion in `VALUES`, such as
 `date_trunc('microsecond', input.at)` for MySQL or `date_trunc('millisecond', input.at)` for MongoDB;
@@ -1963,9 +1955,9 @@ let the client write idempotently at all. Only a client whose `CONFIG` sets
 record any more, so the emitter destroys it and opens another one at its next attempt. It recovers
 by itself once the broker does, without `STOP` and `START`. Until an attempt succeeds,
 `DESCRIBE EMITTER` shows librdkafka's reason, as the transient error or, while the broker refuses
-the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`, where every attempt waits the retry
-policy's `MAX`. A record the emitter gives up meanwhile names the broker's code, such as
-`OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
+the client (`CLUSTER_AUTHORIZATION_FAILED`), as `misconfigured`. The emitter follows the
+[shared retry rule for setup failures](#failed-writes). A record the emitter gives up meanwhile
+names the broker's code, such as `OUT_OF_ORDER_SEQUENCE_NUMBER`, as `error.external_code`.
 
 The broker gives the new producer an id of its own, so it takes the new producer's records whatever
 it holds against the ended one, and it cannot tell that one of them is a record the ended producer
@@ -4131,8 +4123,8 @@ insert names only the mapped columns, so every other column of the row takes its
 When it opens, the emitter checks that the table and every mapped column exist and reads each
 mapped column's declared type. A missing table or column appears in `DESCRIBE EMITTER` as
 misconfigured with its name, for example `misconfigured: column 'events.action' does not exist`.
-Create the table and columns in Postgres. The emitter checks again at its `RETRY POLICY` maximum
-delay until they exist.
+Create the table and columns in Postgres. The emitter checks again on its
+[configured retry schedule for setup failures](#failed-writes) until they exist.
 
 The emitter keeps the types it read. Each insert checks those types within its own statement and
 writes its rows only if they still match. If the check finds a type has changed, the statement

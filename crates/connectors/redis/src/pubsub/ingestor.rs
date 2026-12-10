@@ -35,7 +35,7 @@
         tls_policy,
         reason = "the Redis Pub/Sub ingestor dials its subscription through its node's resolver \
                   under the node's outward TLS policy, and reads TLS files on the node's bounded \
-                  executor"
+                  executor, which also tracks the subscription's message allocations"
     )
 )]
 
@@ -52,7 +52,7 @@ use std::num::NonZeroUsize;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, HostTrustReading, IngestMessageHeaders,
+    BrokerIngestorConnector, ConfiguredDeadline, HeldLine, HostTrustReading, IngestMessageHeaders,
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
     IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
@@ -179,6 +179,7 @@ struct Subscriber {
     server: RedisServer,
     subscription: RedisSubscriptionTarget,
     bounds: SubscriptionBounds,
+    buffer_memory: Option<HeldLine>,
 }
 
 impl Subscriber {
@@ -203,6 +204,7 @@ impl Subscriber {
             server,
             subscription: plan.subscription.clone(),
             bounds,
+            buffer_memory: host.held_buffer_line(),
         })
     }
 
@@ -224,6 +226,7 @@ impl Subscriber {
                 &self.subscription,
                 self.bounds.buffer_messages,
                 self.bounds.idle_timeout,
+                self.buffer_memory.clone(),
             ),
         )
         .await;
@@ -568,9 +571,15 @@ mod tests {
     }
 
     impl Delivery {
-        /// The reply Redis sends for this delivery.
-        fn reply(&self) -> redis::Value {
-            let bulk = |bytes: &[u8]| redis::Value::BulkString(bytes.to_vec());
+        /// The reply Redis sends for this delivery and the capacity of the fields it hands over.
+        fn reply(&self) -> (redis::Value, usize) {
+            let mut capacity = 0_usize;
+            let mut bulk = |bytes: &[u8]| {
+                let mut stored = Vec::with_capacity(bytes.len() + 1);
+                stored.extend_from_slice(bytes);
+                capacity += stored.capacity();
+                redis::Value::BulkString(stored)
+            };
             let mut parts = Vec::new();
             if let Some(pattern) = &self.pattern {
                 parts.push(bulk(pattern));
@@ -581,11 +590,13 @@ mod tests {
                 Some(_) => (redis::PushKind::PMessage, b"pmessage"),
                 None => (redis::PushKind::Message, b"message"),
             };
-            if self.pushed {
-                return redis::Value::Push { kind, data: parts };
-            }
-            parts.insert(0, bulk(name));
-            redis::Value::Array(parts)
+            let reply = if self.pushed {
+                redis::Value::Push { kind, data: parts }
+            } else {
+                parts.insert(0, redis::Value::BulkString(name.to_vec()));
+                redis::Value::Array(parts)
+            };
+            (reply, capacity)
         }
 
         /// What the metadata visit hands over for `bytes`: their text, or null where they are not
@@ -600,8 +611,9 @@ mod tests {
         /// The ingestor hands over exactly the delivered bytes, and the channel and pattern as the
         /// declaration orders them.
         fn check(&self) {
+            let (reply, capacity) = self.reply();
             let message = RedisPubSubIngestorMessage {
-                message: DeliveredMessage::from_value(self.reply())
+                message: DeliveredMessage::from_value(reply)
                     .assured("every framed channel or pattern delivery is a delivered message"),
                 position: (),
                 headers: NoIngestHeaders,
@@ -609,6 +621,10 @@ mod tests {
             assert_eq!(message.payload(), self.payload);
             assert_eq!(message.message.channel(), self.channel);
             assert_eq!(message.message.pattern(), self.pattern.as_deref());
+            assert_eq!(
+                message.message.allocated_bytes(),
+                u64::try_from(capacity).assured("a generated size fits u64")
+            );
             let pattern = match &self.pattern {
                 Some(pattern) => Self::text_or_null(pattern),
                 None => nervix_connector::RetainedIngestMetadataValue::Absent,
