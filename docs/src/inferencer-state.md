@@ -336,9 +336,10 @@ continues from: the newest snapshot on the node's own storage after a restart, t
 copy after an owner loss, everything admitted before the freeze after a planned handoff, and everything admitted
 before a graceful stop. It is not an exactly-once guarantee:
 
-- inference releases its acknowledgement share of an input after dispatch, so after a restart or
-  an owner loss the inputs admitted after the restored snapshot are not replayed and the state
-  skips them, unless another attached consumer still holds the ingestor's position;
+- inference hands an input's acknowledgement share on with the output row it dispatches for it, so
+  after a restart or an owner loss an input admitted after the restored snapshot is not replayed,
+  and the state skips it, when that row and every other attached consumer of the input had already
+  finished; an input whose work was still in motion is redelivered;
 - an input that is redelivered invokes the model again, even when the restored state already
   reflects it;
 - after a failover, a survivor can refuse the output of a branch whose state already advanced,

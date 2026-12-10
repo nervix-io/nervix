@@ -60,10 +60,11 @@ The shared [inspection block](connector-contract.md#shared-entity-presentation) 
 envelope, batching, output flush policies, general error policy and every route's numbered error
 arms. `SHOW INGESTORS` prints the pair alone, such as `from=KAFKA TOPIC`.
 
-A connector that verifies a provisioned input checks it before reading. If the input is missing,
-`DESCRIBE INGESTOR` names it and shows a misconfiguration. See
-[Verification of provisioned entities](connector-contract.md#verification-of-provisioned-entities)
-for the checks and their permissions.
+Before reading, a connector checks an input that must already exist where the external service
+offers a read-only lookup. A confirmed missing input appears by kind and name under
+`misconfigured:` in `DESCRIBE INGESTOR`. The per-entity
+[verification table](connector-contract.md#verification-of-provisioned-entities) lists the checks,
+their permissions and when a service can provision the input as part of its own behavior.
 
 Every ingestor defines:
 
@@ -253,9 +254,10 @@ policy, paces what happens between polls: taking its transport up again, and pol
 misconfiguration. Its shown failure clears once its transport is up again or a poll succeeds, and a
 poll that succeeds returns the wait to its start.
 
-The cadence paces the ingestor's own attempts. Where a driver would connect or ask again by itself,
-Nervix turns that off wherever the driver can be told to; a driver that still does, such as Kafka's
-or ZeroMQ's, keeps the schedule its section below states.
+The cadence paces the ingestor's own attempts. Nervix disables independent driver retries or
+configures them from the same policy where the driver allows it. The per-entity driver limits
+describe any retries the driver still owns. See the
+[shared retry cadence](connector-contract.md#retry-cadence).
 
 ## Rate Limits
 
@@ -912,26 +914,18 @@ Some ingestors receive transport metadata alongside the decoded payload body. Th
 - `read_headers(name)` returns a required `LIST<STRING>` in the order the connector's header model
   keeps the values, or an empty list when the header is absent
 
-The `name` argument can be any expression that returns `STRING`. Both functions are available in top-level `FILTER WHERE` and in per-route `SET` / `WHERE` expressions for these ingestors:
+The `name` argument can be any expression that returns `STRING`. The ingestors in the generated
+table support both functions in top-level `FILTER WHERE` and in per-route `SET` and `WHERE`
+expressions. Each entity's declared [header model](./connector-contract.md#header-models) decides
+name matching, order and repeated values. `DESCRIBE INGESTOR` shows the model on its `headers:` line.
 
-- `HTTP ENDPOINT` and `HTTP REQUEST` expose HTTP headers with UTF-8 values; an `HTTP ENDPOINT`
-  drops a request header value that is not UTF-8 and counts it in
-  `nervix_ingestor_header_values_dropped_total`
-- `WEBSOCKETS ENDPOINT` exposes UTF-8 headers from the opening HTTP upgrade request, dropping and
-  counting a value that is not UTF-8 the same way
-- `WEBSOCKETS CONNECTION` exposes printable ASCII headers from its opening HTTP upgrade response
-- `KAFKA TOPIC` exposes Kafka record headers
-- `MQTT TOPIC` exposes MQTT 5 user properties
-- `NATS SUBJECT` exposes message headers
-- `NATS STREAM` exposes the headers each message was published with
-- `PULSAR TOPIC` exposes message properties
-- `RABBITMQ QUEUE` exposes AMQP message headers, converting typed AMQP values to strings
-- `SQS QUEUE` exposes message attributes as text: a `String` or `Number` attribute's value as SQS
-  carries it, and a `Binary` attribute's bytes read as UTF-8, each invalid sequence replaced by
-  U+FFFD
-
-Each of these ingestors declares a [header model](./connector-contract.md#header-models), which
-`DESCRIBE INGESTOR` shows as its `headers:` line. The model decides what the two functions find:
+`HTTP ENDPOINT` and `WEBSOCKETS ENDPOINT` expose UTF-8 request headers, from the opening HTTP
+upgrade in the WebSocket case. They count dropped non-UTF-8 values in
+`nervix_ingestor_header_values_dropped_total`. `HTTP REQUEST` exposes UTF-8 response headers.
+`WEBSOCKETS CONNECTION` exposes printable ASCII headers from its upgrade response.
+`RABBITMQ QUEUE` converts typed AMQP headers to strings. `SQS QUEUE` reads `String` and `Number`
+attributes as the service sends them and decodes `Binary` attributes as UTF-8, replacing invalid
+sequences with U+FFFD.
 
 <!-- connector-matrix:ingest-headers:start -->
 | Ingestor | Header model | What `read_header` and `read_headers` find |
@@ -2435,10 +2429,10 @@ The queue ingestor treats reply codes `403 ACCESS_REFUSED` and `404 NOT_FOUND` a
 For example, if the broker refuses the login or denies read access to the queue, `DESCRIBE INGESTOR`
 shows the refusal on its `misconfigured:` line. If the queue is missing, for example after it
 expired, it shows
-`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance waits the longest delay in its
-retry cadence before each new attempt, starting with the first failure. A failure such as a lost
-connection, an expired deadline or an unclassified reply is transient and uses the ordinary
-schedule. See [retry cadence](#retry-cadence).
+`RABBITMQ QUEUE '<name>' does not exist` on that line. The instance uses its
+[configured retry cadence](#retry-cadence), starting at the initial delay and growing to its
+maximum. A lost connection, an expired deadline or an unclassified reply is a transient failure
+and uses the same cadence.
 
 #### Suspension and reconnects
 

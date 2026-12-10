@@ -55,6 +55,7 @@ impl ClickHouseTableEmitterPlan {
         ClickHouseTableEmitterConfig {
             config: self.client.config.entries.clone(),
             table: self.table.clone(),
+            target_columns: self.mapping.columns.clone(),
             batch: self.batch,
         }
     }
