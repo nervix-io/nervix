@@ -405,19 +405,37 @@ impl EndpointSignalingDataEmitter<'_> {
         websocket: &mut WebsocketSessionSocket<'_, S>,
         phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
-        // The frame is a payload the endpoint holds before decoding, until it is answered.
+        let answer = self.dispatch_and_reply(&frame, websocket, phase);
+        Self::await_frame_answer(&frame, &self.held_frames, answer).await
+    }
+
+    /// Counts the frame from before dispatch until its answer has been sent or the wait ends.
+    async fn await_frame_answer(
+        frame: &WebsocketDataFrame,
+        held_frames: &nervix_execution::HeldLine,
+        answer: impl Future<Output = error_stack::Result<bool, WebsocketSignalingError>>,
+    ) -> error_stack::Result<bool, WebsocketSignalingError> {
         let payload_bytes: u64 = frame.payload().len().arch_into();
-        let _held = self.held_frames.hold(payload_bytes);
+        let _held = held_frames.hold(payload_bytes);
+        answer.await
+    }
+
+    async fn dispatch_and_reply<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        &self,
+        frame: &WebsocketDataFrame,
+        websocket: &mut WebsocketSessionSocket<'_, S>,
+        phase: EndpointFramePhase,
+    ) -> error_stack::Result<bool, WebsocketSignalingError> {
         let received_at = websocket
             .take_deferred_arrival()
             .unwrap_or_else(Instant::now);
         let outcome = if self.watch_pause {
-            self.dispatch_until_reply_or_close(&frame, received_at, websocket)
+            self.dispatch_until_reply_or_close(frame, received_at, websocket)
                 .await?
         } else {
             let outcome = self
                 .connection
-                .dispatch(self.runtime, &frame, received_at, self.shutdown, None)
+                .dispatch(self.runtime, frame, received_at, self.shutdown, None)
                 .await;
             EndpointFrameOutcome::Dispatched(outcome)
         };
@@ -920,8 +938,47 @@ pub(in crate::application) async fn serve_https(
 
 #[cfg(test)]
 mod tests {
+    use nervix_execution::HeldMemory;
+    use nervix_models::HeldMemoryHolder;
+    use nervix_primitives::sync::oneshot;
+
     use super::*;
     use crate::application::listener_settings::ListenerOverrides;
+
+    #[nervix_primitives::test]
+    async fn websocket_frame_counts_in_ingest_memory_until_its_answer_arrives() {
+        let memory = HeldMemory::new();
+        let ingest = HeldMemoryHolder::Ingest;
+        let held_frames = memory.line(ingest);
+        let frame = WebsocketDataFrame::Text("café".into());
+        let (send_answer, answer) = oneshot::channel();
+        let respond =
+            EndpointSignalingDataEmitter::await_frame_answer(&frame, &held_frames, async {
+                answer.await.assured("the test sends the frame's answer");
+                Ok(true)
+            });
+        let mut respond = std::pin::pin!(respond);
+
+        assert!(futures_util::poll!(respond.as_mut()).is_pending());
+        assert_eq!(
+            memory.report().bytes_of(ingest),
+            Some(5),
+            "the pending frame counts its UTF-8 bytes in ingest memory"
+        );
+
+        send_answer
+            .send(())
+            .assured("the response is still waiting for the answer");
+        assert!(matches!(
+            futures_util::poll!(respond.as_mut()),
+            std::task::Poll::Ready(Ok(true))
+        ));
+        assert_eq!(
+            memory.report().bytes_of(ingest),
+            Some(0),
+            "the answered frame releases its count before the response future is dropped"
+        );
+    }
 
     #[test]
     fn an_endpoint_websocket_writes_within_its_declared_buffer_and_message_bound() {

@@ -33,13 +33,13 @@ use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchRuntime, BranchScope,
-    BranchStateReadError, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
-    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererRow, HeldRowsBudget,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
-    held_row_bytes,
+    CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest, CorrelatorBranchState,
+    DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot, HeldReordererBatch,
+    HeldRowsJournal, HeldRowsSnapshot, KeyPartErrors, PendingMaterializedBatch,
+    RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
+    ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
+    RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState, WindowResultRoots,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -305,6 +305,10 @@ pub(super) enum RelayProcessorOperationNode {
         compiled_aggregates: Vec<CompiledWindowAggregateProgram>,
         state: WindowProcessorState,
         replicated_state: Arc<ReplicatedWindowProcessorState>,
+        result_roots: WindowResultRoots,
+        /// When the branch continued from a running copy, the domain time it was published at,
+        /// until the restore that built the branch takes it to report the recovery.
+        continued_from: Option<Timestamp>,
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
@@ -554,9 +558,9 @@ impl CompiledInferencerInputProgram {
 }
 
 impl RelayProcessorOperationNode {
-    /// Rows a reorderer holds until their release time, records a correlator holds until their
-    /// partner arrives, or rows a window retains whose acknowledgements stay pending until further
-    /// input fills it; other operations hold none this way.
+    /// Rows a reorderer holds until their release time, or records a correlator holds until their
+    /// partner arrives; other operations hold none this way. A window's rows are state it
+    /// confirmed as it took them in.
     pub(super) fn held_rows(&self) -> usize {
         match self {
             Self::Reorderer { output_buffers, .. } => {
@@ -570,13 +574,9 @@ impl RelayProcessorOperationNode {
                 }
                 rows
             }
-            Self::Correlator { state, .. } => state
-                .pending_left
-                .len()
-                .checked_add(state.pending_right.len())
-                .assured("records a node holds in memory are fewer than usize::MAX"),
-            Self::WindowProcessor { state, .. } => state.rows_with_pending_acknowledgements(),
+            Self::Correlator { state, .. } => state.waiting_records(),
             Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
@@ -878,6 +878,9 @@ pub(super) struct ReordererOutputBuffer {
     /// The rows of every batch the route holds, kept as batches arrive and leave, so the branch
     /// reports them without walking its batches.
     held_rows: u64,
+    /// What an inspection reads of the batches the route holds, kept in step with `pending`, so
+    /// the branch answers one with a copy taken in constant time at any event boundary.
+    held: HeldRowsJournal<HeldReordererBatch>,
 }
 
 impl ReordererOutputBuffer {
@@ -897,6 +900,8 @@ impl ReordererOutputBuffer {
             .held_rows
             .checked_add(batch_rows)
             .assured("rows a node holds in memory are fewer than 2^64");
+        self.held
+            .hold(HeldReordererBatch::of(&batch, &row_order, received_at));
         self.pending.push(ReordererPendingBatch {
             received_at,
             row_order,
@@ -921,43 +926,10 @@ impl ReordererOutputBuffer {
         self.held_rows
     }
 
-    /// Copies the rows this route holds in arrival order, within `budget`: each row after those the
-    /// budget still skips, with its order key, its arrival time and the route's `release_at`. The
-    /// copies are views over the held batches; no value is rebuilt.
-    pub(super) fn copy_held(
-        &self,
-        output: u32,
-        release_at: Timestamp,
-        budget: &mut HeldRowsBudget,
-        copied: &mut Vec<HeldReordererRow>,
-    ) -> error_stack::Result<(), BranchStateReadError> {
-        for pending in &self.pending {
-            if budget.is_full() {
-                break;
-            }
-            let rows = pending.batch.record_batch().num_rows();
-            let skipped = budget.skip(rows);
-            for index in skipped..rows {
-                let Some(order) = pending.row_order.get(index) else {
-                    return Err(Report::new(BranchStateReadError::OrderKey));
-                };
-                let row = pending
-                    .batch
-                    .runtime_row(index)
-                    .change_context(BranchStateReadError::Row)?;
-                if !budget.admit(held_row_bytes(&row)) {
-                    break;
-                }
-                copied.push(HeldReordererRow {
-                    row,
-                    output,
-                    key: order.key.clone(),
-                    received_at: pending.received_at,
-                    release_at,
-                });
-            }
-        }
-        Ok(())
+    /// The batches this route holds now, as an inspection reads them; later changes of the route
+    /// never reach it.
+    pub(super) fn held_snapshot(&mut self) -> HeldRowsSnapshot<HeldReordererBatch> {
+        self.held.snapshot()
     }
 
     pub(super) fn acks(&self) -> impl Iterator<Item = &AckSet> {
@@ -984,6 +956,7 @@ impl ReordererOutputBuffer {
         self.pending.clear();
         self.estimated_bytes = 0;
         self.held_rows = 0;
+        self.held.clear();
     }
 
     pub(super) fn take_ordered_batch(
@@ -993,6 +966,7 @@ impl ReordererOutputBuffer {
         // the drained batches back and their ACKs stay owned by exactly one place.
         self.estimated_bytes = 0;
         self.held_rows = 0;
+        self.held.clear();
         let pending = std::mem::take(&mut self.pending);
 
         // Every buffered batch must carry one ordering key per Arrow row. Walking the buffer in
@@ -1136,19 +1110,6 @@ impl ReorderKeyPart {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct CorrelatorBranchState {
-    pub(super) pending_left: Vec<CorrelatorPendingMessage>,
-    pub(super) pending_right: Vec<CorrelatorPendingMessage>,
-}
-
-#[derive(Debug)]
-pub(super) struct CorrelatorPendingMessage {
-    pub(super) received_at: Timestamp,
-    pub(super) message: RelayMessage,
-    pub(super) materialized_state: Arc<HashMap<String, RuntimeValue>>,
-}
-
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WindowBounds {
     pub(super) width_messages: Option<usize>,
@@ -1164,6 +1125,7 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
+    pub(super) result_roots: &'a WindowResultRoots,
     pub(super) execution_now: Timestamp,
 }
 

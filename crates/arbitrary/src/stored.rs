@@ -1020,7 +1020,6 @@ impl Arbitrary<'_> {
             StopCutKind::RelayAdmitting,
             StopCutKind::EmitterRecordsInMotion,
             StopCutKind::PublishOnTheWire,
-            StopCutKind::WindowAcknowledgements,
             StopCutKind::ReordererRows,
             StopCutKind::CorrelatorRecords,
             StopCutKind::RequiredWaitMessages,
@@ -1063,7 +1062,6 @@ impl Arbitrary<'_> {
         self.entropy.pick([
             DiscardedWorkKind::UndeliveredRecords,
             DiscardedWorkKind::HeldRows,
-            DiscardedWorkKind::WindowRows,
             DiscardedWorkKind::WaitingRecords,
             DiscardedWorkKind::WaitingMessages,
             DiscardedWorkKind::RetainedPayloads,

@@ -729,8 +729,9 @@ Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes t
 The backup drain reads admitted work on every live node and every node the schedule assigns the
 domain's work to, and uses a separate confirming force-flush
 round after the cluster first appears quiet. A parked materialized-state wait is reported but does
-not keep the cut open, and neither do the rows a window retains, which the cut captures as window
-state. If work reappears, the leader drains and confirms again. Each drain request
+not keep the cut open. The rows a window retains hold no acknowledgement, and the cut captures
+them as window state, a final copy of each window. If work reappears, the leader drains and
+confirms again. Each drain request
 is bound to the authenticated coordinator process; a successor cannot reuse its cut identity.
 The cut captures each materialized relay's fresh Arrow views and scalar identities under its
 assignment barrier. Paused generators release their admitted-work guard after flushing, so the
@@ -976,7 +977,7 @@ emitters, whatever their `FLUSH EACH` cadence, until no work in motion remains, 
 flush confirms that nothing is still moving, so work an upstream flush publishes after a downstream
 node finished its own flush is not left behind. Held work, which only a timer or further input
 could move, never holds the save open: a pending `REQUIRED WAIT` record, the records an emitter
-holds for a retry, and the rows a reorderer, correlator or window holds. The save cuts the held work
+holds for a retry, and the rows a reorderer or correlator holds. The save cuts the held work
 whose kind has no saved form yet, reports each cut by domain, entity and kind, and then stops every
 domain's execution, which writes its final checkpoints. What it cut is negatively acknowledged: an
 ingestor with external acknowledgements redelivers it after restart, and a `MODE NO ACK` ingestor

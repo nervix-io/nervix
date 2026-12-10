@@ -177,7 +177,7 @@ class OnnxRuntimeDownloadTests(unittest.TestCase):
             "KACHE_S3_ACCESS_KEY": "test-key",
             "KACHE_S3_SECRET_KEY": "test-secret",
         }
-        for recipe, target in (("docker-build-debian", "cpu"), ("docker-build-cuda", "cuda")):
+        for recipe, target in (("docker-build-al2023", "cpu"), ("docker-build-cuda", "cuda")):
             with self.subTest(recipe=recipe):
                 self.calls.unlink(missing_ok=True)
                 result = subprocess.run(

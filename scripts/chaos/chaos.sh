@@ -37,6 +37,7 @@ Usage:
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocate-leader-loss --image IMAGE [--seed N] [--outage-seconds N]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
   just chaos replay RUN_DIRECTORY [--artifacts DIR] [--run-id ID] [--timeout SECONDS]
@@ -193,6 +194,10 @@ relocate-leader-loss  A deduplicator and a window processor relocated between tw
                       named once by the window results, no negative acknowledgement, no error event,
                       and every RELOCATE answered once with an answer that matches where its units
                       ended (three-node)
+window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka source into an
+                 attached window through RELOCATE, DRAIN NODE, a graceful restart, a quiesced
+                 backup and restore, and failing results, judged by an exact result ledger
+                 (three-node)
 EOF
 }
 
@@ -241,7 +246,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | relocate-leader-loss)
+            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | relocate-leader-loss)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)

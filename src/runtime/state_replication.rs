@@ -2920,3 +2920,10 @@ mod transferred_install_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod unit_restore_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod window_processor_state_tests;

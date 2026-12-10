@@ -92,6 +92,19 @@ pub struct WindowStateDescriptor {
     pub groups: u32,
     /// What each aggregate structure keeps beyond the retained rows, in demand order.
     pub accumulators: Vec<WindowAccumulatorRecord>,
+    /// Whether the archived window holds every row its window confirmed.
+    pub copy: WindowCopyRecord,
+}
+
+/// Whether an archived window holds every row its window confirmed to a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCopyRecord {
+    /// A quiesced cut's copy, or the last copy before the branch stopped: the window confirmed
+    /// nothing after it.
+    Final,
+    /// A copy the branch published while it kept running, at `published_at` in its domain's time.
+    /// A restored branch continues from it without the rows confirmed after it.
+    Running { published_at: Timestamp },
 }
 
 /// What one aggregate structure of a window keeps beyond the rows the window retains.
@@ -141,6 +154,13 @@ struct WindowDescriptorWire {
     rows: Vec<WindowRowWire>,
     groups: u32,
     accumulators: Vec<WindowAccumulatorWire>,
+    copy: WindowCopyWire,
+}
+
+#[derive(Archive, Serialize, Deserialize)]
+enum WindowCopyWire {
+    Final,
+    Running { published_at_unix_nanos: i64 },
 }
 
 #[derive(Archive, Serialize, Deserialize)]
@@ -227,7 +247,7 @@ impl ArchiveRecord for WindowStateDescriptor {
             reason = "the record header fences the one supported window state descriptor shape"
         )
     )]
-    const VERSION: u16 = 5;
+    const VERSION: u16 = 6;
 
     fn encode(&self) -> Result<Vec<u8>, Report<ArchiveWriteError>> {
         let mut rows = Vec::with_capacity(self.rows.len());
@@ -262,6 +282,12 @@ impl ArchiveRecord for WindowStateDescriptor {
                 rows,
                 groups: self.groups,
                 accumulators,
+                copy: match self.copy {
+                    WindowCopyRecord::Final => WindowCopyWire::Final,
+                    WindowCopyRecord::Running { published_at } => WindowCopyWire::Running {
+                        published_at_unix_nanos: published_at.unix_nanos(),
+                    },
+                },
             },
         )
     }
@@ -323,6 +349,14 @@ impl ArchiveRecord for WindowStateDescriptor {
             rows: retained,
             groups: wire.groups,
             accumulators,
+            copy: match wire.copy {
+                WindowCopyWire::Final => WindowCopyRecord::Final,
+                WindowCopyWire::Running {
+                    published_at_unix_nanos,
+                } => WindowCopyRecord::Running {
+                    published_at: Timestamp::from_unix_nanos(published_at_unix_nanos),
+                },
+            },
         })
     }
 }
@@ -477,6 +511,7 @@ mod tests {
                     bucket: 2,
                 }],
             }],
+            copy: WindowCopyRecord::Final,
         };
         crate::archive_properties::assert_record(&empty);
         let row = RemoteRuntimeRecordMetadata {

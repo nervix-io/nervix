@@ -297,7 +297,7 @@ Feature: MongoDB emission
     Then the MongoDB collection eventually contains 5 documents across at least 3 inserts of at most 2 documents
     When 2 JSON messages with user id 43 are rapidly published to "MQTT" input "mongodb_batch_in_{{test_id}}"
     Then the MongoDB collection eventually contains 7 documents across at least 4 inserts of at most 2 documents
-    And MongoDB recorded exactly 1 lookup of the collection
+    And MongoDB recorded exactly 0 lookup of the collection
 
     Examples:
       | cluster_size |
@@ -305,14 +305,19 @@ Feature: MongoDB emission
       | 3            |
 
   @mongodb_collection_verification
-  Scenario Outline: A missing MongoDB collection is named before the first write
+  Scenario Outline: MongoDB creates a missing collection on the first write and after a drop
     Given MongoDB is running
+    And MongoDB collection "missing_{{test_id}}" is absent
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (seq I64);
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR events_in
+        FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
+        RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
+        TIMESTAMP NOW TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{mongodb_addr}}',
         'database' = 'nervix'
@@ -323,12 +328,16 @@ Feature: MongoDB emission
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
-    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+    And client "publisher" is connected to the leader node
+    When client "publisher" opens producer "events" on ingestor "events_in" expecting fields "seq I64"
+    And producer "events" submits batch "first" with rows
+      | seq |
+      | 1   |
+    Then the MongoDB collection eventually contains a document
       """
-      misconfigured: collection 'missing_{{test_id}}' does not exist
+      {"mongodb_user_id":1,"mongodb_action":""}
       """
-    Given MongoDB collection "missing_{{test_id}}" exists
-    Then within "20s" DESCRIBE EMITTER "checked" on the leader node contains
+    And within "20s" DESCRIBE EMITTER "checked" on the leader node contains
       """
       status: OK
       """
@@ -336,6 +345,15 @@ Feature: MongoDB emission
       """
       misconfigured: -
       """
+    When the MongoDB collection is dropped
+    And producer "events" submits batch "second" with rows
+      | seq |
+      | 2   |
+    Then the MongoDB collection eventually contains a document
+      """
+      {"mongodb_user_id":2,"mongodb_action":""}
+      """
+    And the MongoDB collection eventually contains exactly 1 documents
 
     Examples:
       | cluster_size |

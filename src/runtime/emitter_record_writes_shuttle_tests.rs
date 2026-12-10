@@ -129,7 +129,7 @@ fn answered(records: &[EmitterRecord]) -> PerRecordOutcome<EmitterRecordId> {
 }
 
 #[test]
-fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_backoff() {
+fn shuttle_a_misconfigured_destination_retries_the_retained_payload_with_growing_backoff() {
     check_interleavings(|| {
         shuttle::future::block_on(async {
             let (ack, completion) = AckSet::root();
@@ -162,7 +162,7 @@ fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_b
                 nervix_connector::RetryBackoffSettings::default(),
             );
 
-            for _ in 0..2 {
+            for expected in [10, 20] {
                 let write = retained.next_write();
                 assert_eq!(write.records[0].payload, CONFIRMED_PAYLOAD);
                 let outcome = connector.publish(write.records).await;
@@ -173,7 +173,10 @@ fn shuttle_a_misconfigured_destination_retries_the_retained_payload_at_maximum_b
                 let error = answers
                     .unresolved
                     .assured("the setup refusal leaves the record unresolved");
-                assert_eq!(emitter_retry_wait(&mut backoff, &error).wait, maximum);
+                assert_eq!(
+                    emitter_retry_wait(&mut backoff, &error).wait,
+                    std::time::Duration::from_millis(expected)
+                );
                 assert_eq!(batches[0].resolved_rows(), [false]);
                 nervix_primitives::task::yield_now().await;
             }

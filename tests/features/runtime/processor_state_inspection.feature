@@ -557,3 +557,165 @@ Feature: Bounded typed reorderer and correlator state inspection
       | cluster_size |
       | 1            |
       | 3            |
+
+  @processor_state_inspection
+  Scenario Outline: A reorderer answers inspections while one branch's batch waits for a data worker on <cluster_size> nodes
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification ( region STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE SCHEMA region_key ( region STRING );
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE VHOST edge waiting-batch-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE REORDERER held_notifications
+        FROM incoming
+        BY input.sequence
+        MAX TIME 10m
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION ordered_evidence TO ordered;
+      START;
+      """
+    And http payload is posted to node "node-1" with host "waiting-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":3}
+      """
+    And http payload is posted to node "node-1" with host "waiting-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"west","sequence":2}
+      """
+    And http payload is posted to node "node-1" with host "waiting-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":1}
+      """
+    And http payload is posted to node "node-1" with host "waiting-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"west","sequence":1}
+      """
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
+    Given processor "reorderer" "held_notifications" pauses around its accepted input's first poll
+    When http payload is posted to node "node-1" with host "waiting-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":2}
+      """
+    Then processor "reorderer" "held_notifications" has accepted its paused input
+    When accepted-work CPU place "data" is full on every node
+    And processor "reorderer" "held_notifications" first polls its paused input
+    And processor "reorderer" "held_notifications" resumes its paused input
+    # The east branch's batch waits for a data worker for its order key. Its branch answers every
+    # read at once with the rows it held before that batch, while the batch keeps waiting.
+    Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
+    And the last processor state counts 4 rows in 2 branches
+    And the last processor state section "pending" rows match
+      """
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"output":0,"order_key_1":3}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"output":0,"order_key_1":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"output":0,"order_key_1":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"output":0,"order_key_1":1}}
+      """
+    When inspection client "reader" connects away from the last relay owner when possible
+    Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
+    When accepted-work CPU places are released on every node
+    Then within "30s" client "reader" sees reorderer "held_notifications" hold 5 rows
+    And the last processor state counts 5 rows in 2 branches
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @processor_state_inspection
+  Scenario: A reorderer's relocation waits for a batch that waits for a data worker while its branches keep answering inspections
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    # Every entity starts on node-1, so the relocation below moves the reorderer to another node.
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA notification ( region STRING, sequence I64 );
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE SCHEMA region_key ( region STRING );
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
+      CREATE VHOST edge moving-batch-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE REORDERER held_notifications
+        FROM incoming
+        BY input.sequence
+        MAX TIME 10m
+        PARAMETRIZED BY by_region
+        TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And http payload is posted to node "node-1" with host "moving-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":3}
+      """
+    And http payload is posted to node "node-1" with host "moving-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"west","sequence":2}
+      """
+    Given client "reader" is connected to node "node-3"
+    Then within "30s" client "reader" sees reorderer "held_notifications" hold 2 rows
+    Given processor "reorderer" "held_notifications" pauses around its accepted input's first poll
+    When http payload is posted to node "node-1" with host "moving-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":1}
+      """
+    Then processor "reorderer" "held_notifications" has accepted its paused input
+    When accepted-work CPU place "data" is full on every node
+    And processor "reorderer" "held_notifications" first polls its paused input
+    And processor "reorderer" "held_notifications" resumes its paused input
+    # A planned move costs backpressure, never data: the relocation drains the batch the east branch
+    # accepted, so it waits for that batch's data worker. Meanwhile both branches keep answering
+    # every read with the rows they held before that batch.
+    When these Plexus commands begin executing in the background as "move"
+      """
+      RELOCATE REORDERER held_notifications ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then within "5s" client "reader" sees reorderer "held_notifications" hold 2 rows
+    And the last processor state counts 2 rows in 2 branches
+    And background Plexus execution "move" is still running after "2s"
+    And within "5s" client "reader" sees reorderer "held_notifications" hold 2 rows
+    When accepted-work CPU places are released on every node
+    Then within "60s" background Plexus execution "move" reaches a successful outcome

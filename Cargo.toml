@@ -334,12 +334,22 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "processor_branches"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "window_sketches"
 required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
 name = "window_collection"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
+name = "window_row_admission"
 required-features = ["benchmarks"]
 
 [[bench]]

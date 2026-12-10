@@ -1559,13 +1559,22 @@ impl Application {
                                 else {
                                     continue;
                                 };
-                                let current_domain = current_schedule.domain(&domain);
+                                let Some(current) = current_schedule.domain(&domain) else {
+                                    continue;
+                                };
+                                let graph = match graph.with_committed_models(&current.schedule) {
+                                    Ok(graph) => graph,
+                                    Err(error) => {
+                                        warn!(domain = domain.as_str(), error = %format_args!("{error:#}"), "failed to build the graph from committed Models");
+                                        continue;
+                                    }
+                                };
                                 #[cfg(feature = "testing")]
                                 let schedule = graph.schedule_for_domain_with_mode(
                                     &domain,
                                     &schedulable_node_ids,
                                     usize::try_from(automatic_schedule_input.runtime_state().parameters.verified("scheduling starts after parameter seeding").values.replica_count()).assured("the committed replica count fits a supported target"),
-                                    current_domain,
+                                    Some(current),
                                     scheduler_mode,
                                  &scheduling_records,);
                                 #[cfg(not(feature = "testing"))]
@@ -1573,7 +1582,7 @@ impl Application {
                                     &domain,
                                     &schedulable_node_ids,
                                     usize::try_from(automatic_schedule_input.runtime_state().parameters.verified("scheduling starts after parameter seeding").values.replica_count()).assured("the committed replica count fits a supported target"),
-                                    current_domain,
+                                    Some(current),
                                     &scheduling_records,
                                 );
                                 let mut schedule = match schedule {
@@ -1589,47 +1598,45 @@ impl Application {
                                     Ok(targets) => targets,
                                     Err(error) => { warn!(domain = domain.as_str(), error = %format_args!("{error:#}"), "failed to judge the domain's node rules"); continue; }
                                 };
-                                let mut failover_existing = current_domain.cloned();
-                                if let Some(existing) = &mut failover_existing {
-                                    let failover_moves =
-                                        SessionServiceImpl::failover_unavailable_scheduled_nodes(
-                                            existing,
-                                            Some(&schedule),
-                                            &live_voter_set,
-                                            &targets,
+                                let mut failover_existing = current.clone();
+                                let failover_moves =
+                                    SessionServiceImpl::failover_unavailable_scheduled_nodes(
+                                        &mut failover_existing,
+                                        Some(&schedule),
+                                        &live_voter_set,
+                                        &targets,
+                                    );
+                                for failover_move in &failover_moves {
+                                    if let Some(replica) = failover_move.promoted_replica.as_ref() {
+                                        info!(
+                                            domain = domain.as_str(),
+                                            node = failover_move.label,
+                                            promoted_replica = %replica,
+                                            "failover promoted live replica to primary"
                                         );
-                                    for failover_move in &failover_moves {
-                                        if let Some(replica) = failover_move.promoted_replica.as_ref() {
-                                            info!(
-                                                domain = domain.as_str(),
-                                                node = failover_move.label,
-                                                promoted_replica = %replica,
-                                                "failover promoted live replica to primary"
-                                            );
-                                        } else if let Some(fallback_node) =
-                                            failover_move.fallback_node.as_ref()
-                                        {
-                                            warn!(
-                                                domain = domain.as_str(),
-                                                node = failover_move.label,
-                                                %fallback_node,
-                                                "failover found no live replica; moving scheduled node \
-                                                 without local replicated state"
-                                            );
-                                        }
+                                    } else if let Some(fallback_node) =
+                                        failover_move.fallback_node.as_ref()
+                                    {
+                                        warn!(
+                                            domain = domain.as_str(),
+                                            node = failover_move.label,
+                                            %fallback_node,
+                                            "failover found no live replica; moving scheduled node \
+                                             without local replicated state"
+                                        );
                                     }
                                 }
                                 SessionServiceImpl::merge_existing_schedule_data(
                                     &mut schedule,
-                                    failover_existing.as_ref(),
+                                    Some(&failover_existing),
                                     &live_voters,
                                 );
-                                if current_domain == Some(&schedule) {
+                                if current == &schedule {
                                     continue;
                                 }
                                 automatic_decision_published = service_for_reconcile
                                     .publish_automatic_schedule(
-                                        &publication, current_domain, schedule, "membership or schedulability change",
+                                        &publication, Some(current), schedule, "membership or schedulability change",
                                     )
                                     .await;
                                 break;

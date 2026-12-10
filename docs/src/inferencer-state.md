@@ -351,9 +351,10 @@ before a graceful stop. It is not an exactly-once guarantee:
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover));
 - an ingestor without acknowledgements redelivers nothing.
 
-This is the window and deduplicator contract, and it suits a derived model state. A model that must
-not count an input twice recognizes it itself, and exactly-once external effects need an emitter
-whose writes are idempotent.
+This is the window and deduplicator contract ([Window Acknowledgements And
+Recovery](./processors.md#window-acknowledgements-and-recovery)), and it suits a derived model
+state. A model that must not count an input twice recognizes it itself, and exactly-once external
+effects need an emitter whose writes are idempotent.
 
 ## Observability
 

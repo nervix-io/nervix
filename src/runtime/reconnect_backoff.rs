@@ -11,15 +11,6 @@ use nervix_connector::ParsedRetryPolicy;
 
 use super::*;
 
-/// Selects the host's retry interval after it classifies a connector failure.
-pub(super) fn connector_retry_delay(
-    misconfigured: bool,
-    ordinary: Duration,
-    maximum: Duration,
-) -> Duration {
-    if misconfigured { maximum } else { ordinary }
-}
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -170,12 +161,13 @@ impl AcknowledgementKeepalive for [CorrelatorPendingMessage] {
 
 impl AcknowledgementKeepalive for CorrelatorBranchState {
     fn needs_keepalive(&self) -> bool {
-        !self.pending_left.is_empty() || !self.pending_right.is_empty()
+        self.waiting_records() != 0
     }
 
     fn keep_alive(&self) {
-        self.pending_left.as_slice().keep_alive();
-        self.pending_right.as_slice().keep_alive();
+        let (left, right) = self.waiting();
+        left.keep_alive();
+        right.keep_alive();
     }
 }
 

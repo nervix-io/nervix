@@ -8,10 +8,8 @@
 # The domain chaos_move installs fixtures/relocate-leader-loss.plexus: both sources read their own
 # topic into one relay, a deduplicator keyed on the event id feeds an emitter and a window processor
 # that pairs each branch's records two by two, and a second emitter writes the pairs. The window
-# takes its rows from the relay's fan-out, DETACHED: an attached window holds each row's
-# acknowledgement until it steps past the row, and the acknowledged source, which reads one payload
-# at a time, would wait on the first row of a pair whose second row it has not read yet. The rows the
-# window holds therefore live only in its saved state, which every move must carry.
+# takes its rows from the relay's fan-out, DETACHED, and confirms each row as it admits it, so the
+# rows the window holds live only in its saved state, which every move must carry.
 #
 # A leader that is killed fails over every unit it runs, which is at least once by contract and a
 # strict verdict cannot judge, so no unit of any domain runs on the leader when it is killed: every

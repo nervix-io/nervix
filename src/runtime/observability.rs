@@ -199,6 +199,23 @@ impl Runtime {
         }
     }
 
+    /// Count a restore of `window` in which branches continued from running copies.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one processor restore or partition claim reports its window recoveries once"
+        )
+    )]
+    pub(super) fn observe_window_state_recovery(&self, domain: &DomainName, window: &ModelName) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_window_state_recovery(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1431,6 +1448,82 @@ mod tests {
                 && line.contains("total=19")),
             "expected persisted branch-aggregated metrics despite current stale LSM in \
              {rendered:?}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_checkpoint(false)]
+    #[case::zero_series(true)]
+    fn describing_a_new_ingestor_instance_keeps_its_send_recorders(#[case] has_zero_series: bool) {
+        let dir = tempdir().assured("the test can create a state directory");
+        let db = Database::builder(dir.path())
+            .open()
+            .assured("the fixture database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_millis(100))
+            .assured("the runtime opens the fixture state store");
+        let domain = domain("default");
+        let ingestor = named::<IngestorName>("inherited_reader");
+        let identifier = ModelName::from(&ingestor);
+        let unit = Unit::try_instance(13).assured("partition 13 fits the instance range");
+        let owner = ClusterNodeName::parse("node-2").assured("the fixture names a valid owner");
+        let relay = named("events");
+        let resolve_route = |metrics: &RuntimeMetrics| {
+            metrics.resolve_node_batch_metrics(NodeBatchMetricsSpec {
+                unit,
+                domain: &domain,
+                kind: ModelKind::Ingestor,
+                node: &identifier,
+                relay: &relay,
+                physical_node_id: Some(&owner),
+                direction: "sent",
+                branch: None,
+            })
+        };
+        let placement = RuntimeStatePlacement {
+            domain: domain.clone(),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Ingestor,
+            identifier: identifier.clone(),
+            unit,
+            branch_key: None,
+        };
+        let prepared_metrics = RuntimeMetrics::default();
+        if has_zero_series {
+            resolve_route(&prepared_metrics);
+        }
+        // Both prepared checkpoints precede the new instance's first measurement.
+        let checkpoint = BranchAggregatedRuntimeStateSnapshot {
+            metrics: prepared_metrics.snapshot_global_unit(
+                &domain,
+                ModelKind::Ingestor,
+                &identifier,
+                unit,
+            ),
+        };
+        let payload = encode_branch_aggregated_snapshot(&checkpoint)
+            .assured("the prepared checkpoint encodes");
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the fixture runtime has a state store")
+            .persist_latest_snapshot(&placement, 7, &payload)
+            .assured("the prepared checkpoint is written before activation");
+        let state = runtime
+            .replicated_branch_aggregated_state(placement, Some(owner.clone()))
+            .assured("the new instance installs the prepared checkpoint");
+        let route = resolve_route(&runtime.inner.metrics);
+
+        runtime.describe_ingestor_unit_metrics(&domain, &ingestor, unit);
+        route.observe(3, 57, None);
+        state.mark_metrics_updated();
+
+        let report = runtime.describe_ingestor_unit_metrics(&domain, &ingestor, unit);
+        assert!(
+            report.iter().any(|line| line.trim_start().starts_with(
+                "messages_total sent relay=events instance=13 physical_node=node-2 total=3 "
+            )),
+            "expected all three sends on the new instance after inspecting it: {report:?}"
         );
     }
 

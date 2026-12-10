@@ -235,8 +235,8 @@ or keeping a connection alive while the ingestor holds a payload back.
 - A batch the ingestor took in and confirmed returns the wait to `BACKOFF`. Connecting again does
   not, so a peer that accepts a connection and closes it at once is not tried at the shortest wait
   over and over.
-- A failure that only a change of the external setup repairs, shown as `misconfigured:`, waits `MAX`
-  from the first one.
+- A failure that only a change of the external setup repairs, shown as `misconfigured:`, also
+  starts at `BACKOFF` and grows to `MAX` after further failures.
 - Stopping the ingestor ends a wait, and so does a change of its quiesce state.
 
 `DESCRIBE INGESTOR` shows the failure on its `transient error:` or `misconfigured:` line, the wait
@@ -938,7 +938,7 @@ Each of these ingestors declares a [header model](./connector-contract.md#header
 | --- | --- | --- |
 | `HTTP REQUEST` | `repeats_by_name`, lowercase names | every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | `HTTP ENDPOINT` | `repeats_by_name`, lowercase names | every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
-| `KAFKA TOPIC` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| `KAFKA TOPIC` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | `PULSAR TOPIC` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `MQTT TOPIC` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `NATS SUBJECT` | `ordered_repeats`, exact names | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
@@ -1725,7 +1725,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Locator and validation rule | TOPIC 'orders' (kafka_topic) |
 | Modes (complete bodies after MODE) | NO ACK<br>ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s<br>ACK PARALLEL MAX 8 BATCH TIMEOUT 100ms ACK TIMEOUT 5s RETRY POLICY BACKOFF 1s MAX 30s |
 | Options in statement order | `OFFSET BY DOMAIN` (keyword choice); `OFFSET BY CONSUMER GROUP 'readers' START AT EARLIEST` (string literal checked by kafka_consumer_group); `OFFSET BY CONSUMER GROUP 'readers' START AT LATEST` (string literal checked by kafka_consumer_group); required<br>`INSTANCES 2` (positive count); `INSTANCES PER TRANSPORT PARTITION` (keyword choice); optional; default 1 |
-| Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| Headers | `read_header`, `read_headers`; `ordered_repeats`, exact names: every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | Connector events | None declared. |
 | Instancing | per_transport_partition |
 | External partitions | Enumerable; native coordinate from metadata.partition |
@@ -1764,6 +1764,12 @@ made of `tenant`, a zero byte and `id` are two names, and
 `read_header(bytes_to_utf8(hex_decode('74656e616e74006964')))` reads only the second. Kafka does
 not check that a header name is UTF-8 text. A header whose name is not is skipped, since no
 `STRING` can name it, and the record and its other headers are read as usual.
+
+For a header whose name is readable, Nervix reads the value as UTF-8 and replaces each invalid
+sequence with the replacement character `�` (U+FFFD). A null value and an empty byte value both
+read as an empty string. These entries keep their positions among repeated names. If the first
+`route` header has an unreadable value and the second says `orders`, `read_header('route')`
+returns the first value with replacements and `read_headers('route')` returns both.
 
 If a Kafka fetch fails while the ingestor is collecting a batch, Nervix first hands over the
 records it already read. The next read reports the Kafka error. `DESCRIBE INGESTOR` shows the reason
@@ -2035,12 +2041,14 @@ Both ingestion and emission write a quoted, case-preserving `TOPIC` name. A loca
 A topic name is 1 to 1,024 UTF-8 bytes, without whitespace or control characters. A local name has
 no slash; a qualified name has exactly three nonempty levels after `persistent://` or
 `non-persistent://`: tenant, namespace and topic. `CREATE` and `ALTER` refuse other shapes.
-Nervix creates no topic. A broker whose namespace creates topics creates one when a producer or a
-consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
-ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
-topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
-policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
-ownership separately as described below.
+
+Nervix leaves topic creation to the broker. If the namespace allows automatic topic creation, the
+broker can create the topic when a producer or consumer first uses it. If the broker answers
+`TopicNotFound`, `DESCRIBE INGESTOR` names the missing topic, for example `misconfigured: PULSAR
+topic 'persistent://public/orders/events' does not exist`. The ingestor tries again using its
+[retry cadence](#retry-cadence), starting at the initial delay and growing to its maximum, and can
+begin reading once the topic exists. Topic creation and subscription ownership are separate
+decisions.
 
 #### Received message metadata
 
@@ -2063,7 +2071,10 @@ Combine `topic` and `message_id` when identifying messages across topics. An abs
 renders as Pulsar's `-1`. The acknowledgement retains the complete broker id independently of
 this display. The key is the stored text, including base64 text when the producer marks it encoded;
 `ordering_key` preserves its bytes. Missing keys read as null, while present empty keys stay empty.
-Properties remain available through `read_header` and `read_headers` with their order and repeats.
+The [header model](#header-context) is `ordered_repeats` with exact names. Pulsar carries headers
+as message properties. The ingestor keeps every property in the order it received it, including
+repeated names. For example, `read_headers("trace")` returns both values of a repeated `trace`
+property in their original order. `Trace` is a different name.
 
 For batched messages, a member's sequence id and event time take precedence when present,
 including zero. An omitted member field uses the corresponding batch value. Event time is null
@@ -2098,7 +2109,7 @@ it as:
   instance checks that it does, without creating it. A missing subscription is the ingestor's
   setup: `DESCRIBE INGESTOR` shows `misconfigured: PULSAR subscription 'readers' of topic
   'persistent://public/default/orders' does not exist`, and the instance checks again at its retry
-  policy's maximum delay until the operator provisions it. A missing subscription does not keep
+policy's growing delay from `BACKOFF` to `MAX` until the operator provisions it. A missing subscription does not keep
   the ingestor or its domain from starting.
 
 `START` and `CREATE INGESTOR` in a running domain can complete before Pulsar creates the
@@ -2140,7 +2151,7 @@ or for a topic the broker has not yet loaded, does not keep the ingestor or its 
 A role the broker does not authorize for the topic is the ingestor's setup instead: its join or the
 lookup before it shows `misconfigured: the PULSAR broker refused a consumer of subscription 'readers'
 of topic 'persistent://public/default/orders' with AuthorizationError: ...`, and the instance joins
-again at its retry policy's maximum delay until an operator grants the role.
+again on its retry policy's growing delay from `BACKOFF` to `MAX` until an operator grants the role.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the
@@ -2227,31 +2238,33 @@ one on connect. A client with neither presents no credential.
 
 #### Acknowledgements and recovery
 
-The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry.
-An ingestor that loses its broker shows the failure as its transient error and reconnects on its
-[retry cadence](#retry-cadence). A consumer of one partition of a
-partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
-partitions it did not lose keep flowing.
-
 Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
-The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
-connection or subscription failure as the ingestor's transient error, and Nervix retries on its
-[retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
-instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
-…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
-failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
-and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
-list the broker answers the ingestor takes as its setup's.
+The ingestor connects and joins its subscription in the background. The Pulsar driver makes one
+attempt per connection or operation. Nervix schedules retries using the ingestor's `RETRY POLICY`
+in an `ACK` mode and the node's reconnect policy in `MODE NO ACK`.
+
+`DESCRIBE INGESTOR` shows `misconfigured:` for a refused credential (`AuthenticationError`), a
+role without permission (`AuthorizationError`), a missing topic (`TopicNotFound`), or a missing
+subscription (`SubscriptionNotFound` or a provisioned-subscription check that finds no
+subscription). These failures use the normal [retry cadence](#retry-cadence): `BACKOFF` first in
+`ACK` mode or the node's reconnect initial delay in `MODE NO ACK`, growing to the applicable
+maximum after further attempts. A lost connection or busy consumer is a `transient error:` and
+follows the same cadence.
+Connection and TLS handshake failures report the driver's cause. A consumer can rejoin its own
+partition while the remaining partitions keep flowing. Each topic lookup or subscribe on the
+rejoin uses the driver's 30-second operation timeout. See the
+[generated Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest) for the declared broker
+answers.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
 timeout. An acknowledgement the broker refuses shows its server error and reason as the transient
-error, as in `the Pulsar broker refused an acknowledgement with NotAllowedError: ...`, and one it
-does not answer in time, or whose connection closes first, shows `the Pulsar broker did not confirm
+error, as in `the PULSAR broker refused an acknowledgement with NotAllowedError: ...`, and one it
+does not answer in time, or whose connection closes first, shows `the PULSAR broker did not confirm
 an acknowledgement`. Either way the messages are rejected and delivered again. A rejection asks the
 broker to redeliver the messages and returns once the consumer sent that request, because the
 broker does not answer it; a request the consumer cannot send, such as while it reconnects to a
-broker it cannot reach, shows `the Pulsar consumer did not confirm sending a redelivery request`,
+broker it cannot reach, shows `the PULSAR consumer did not confirm sending a redelivery request`,
 and the broker redelivers the messages once the consumer reconnects. `MODE NO ACK` acknowledges
 each message without waiting for the broker's answer.
 
@@ -2272,8 +2285,9 @@ expiry remain in force. If an owned subscription expires, resume creates it agai
 `START AT` position: `EARLIEST` can deliver retained earlier messages again, while `LATEST` skips
 the backlog present at recreation. What the topic no longer retains from the suspension window
 is lost.
-A provisioned subscription that expires is the ingestor's transient error until the operator
-provisions it again.
+If a `PROVISIONED` subscription expires, the next join checks for it again. A missing subscription
+is reported as `misconfigured:` and checked on the growing [retry cadence](#retry-cadence) until
+the operator provisions it again.
 
 ### RabbitMQ
 
@@ -2633,8 +2647,8 @@ only receives records, so these failures describe its connection to Redis.
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first failure
-until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
+misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
+`--runtime-reconnect-max` until an operator repairs the setup. The user it logs in as needs permission for `SUBSCRIBE` or
 `PSUBSCRIBE` and its channel or pattern, for `PING`, and for `SELECT` when `addr` names a database
 other than 0.
 
@@ -2736,7 +2750,7 @@ receives publishes, so these answers describe its connection and its subscriptio
 
 `DESCRIBE INGESTOR` shows `misconfigured: <failure>` or `transient error: <failure>`. After a
 transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence). After a
-misconfigured one it waits the cadence's `MAX` from the first failure, until an operator repairs the
+misconfigured one it waits from `BACKOFF`, increasing up to the cadence's `MAX` until an operator repairs the
 setup. The ingestor stays unready until it has a valid subscription, and after a refused
 subscription its next attempt first retires the broker session, as [MQTT sessions and delivery
 modes](#mqtt-sessions-and-delivery-modes) describes.
@@ -3048,8 +3062,9 @@ platform's native roots, or only against `tls_ca_file` when it is set, and prese
 An unreadable or malformed credentials file is a configuration failure. A server that refuses the
 client's login answers `Authorization Violation`, which makes every NATS ingestor and emitter of the
 client misconfigured: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Authorization
-Violation`, and the instance waits the `MAX` of its [retry cadence](#retry-cadence) between
-attempts until an operator repairs the client's identity. A server that lets the client log in can still refuse its user a
+Violation`, and the instance waits from the initial delay of its [retry cadence](#retry-cadence),
+increasing to the maximum between attempts until an operator repairs the client's identity. A
+server that lets the client log in can still refuse its user a
 subject or a JetStream request; it answers that only with a notice that names the subject, and
 each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
 accounts or users on the broker.
@@ -3061,8 +3076,8 @@ shifted to other members.
 A server that refuses the client's user the subscription delivers nothing to it and says so in a
 notice of its own. The notice ends the subscription once the messages received before it were
 read: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Permissions Violation for
-Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again after
-the `MAX` of its [retry cadence](#retry-cadence).
+Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again on
+its growing [retry cadence](#retry-cadence), starting at the initial delay.
 
 A lost connection to the server ends the instance's subscription, and so does a server that stops
 answering the client's pings, once two of them go unanswered. Messages the client received before
@@ -3132,9 +3147,9 @@ A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by n
 `misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
 reports `misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice. A
 push consumer, which delivers to a subject of its own, is also misconfigured, as is a consumer
-with a different acknowledgement policy. The instance tries those checks again at its
-`RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer, for example
-because the connection drops, Nervix treats it as transient and retries on its normal cadence.
+with a different acknowledgement policy. The instance tries those checks again from `BACKOFF`,
+increasing to its `RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer,
+for example because the connection drops, Nervix treats it as transient and retries on its normal cadence.
 The instance stays unready and makes no pull request until the check succeeds.
 
 A refused pull request, acknowledgement or subscription to the inbox the deliveries arrive on
@@ -3488,7 +3503,7 @@ For example, an access refusal on a poll reports
 `SQS ReceiveMessage failed: the queue service answered AccessDenied`. An access refusal on a lookup
 also names the queue, as in `access to SQS queue 'orders' was refused: SQS GetQueueUrl failed: the
 queue service answered AccessDenied`. `DESCRIBE INGESTOR` shows misconfigurations on its
-`misconfigured:` line. The host retries at the `RETRY POLICY`'s maximum delay until the operation
+`misconfigured:` line. The host retries from `BACKOFF`, increasing to the `RETRY POLICY`'s `MAX` until the operation
 succeeds. An `ExpiredToken` refusal calls for replacing the client's configured `session_token`.
 A missing-queue code in a refusal of a whole receive, delete or visibility change request also
 makes the instance look up its queue again before it receives anything more.
@@ -3686,9 +3701,10 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
   `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
-  answers every query the same way until then, so the next one first waits the longest wait of the
-  ingestor's [retry cadence](#retry-cadence), its node's `--runtime-reconnect-max`, which `DESCRIBE
-  INGESTOR` shows as `reconnect backoff:`, and coalesces the occurrences it missed meanwhile.
+  answers every query the same way until then, so the next one waits the initial delay of the
+  ingestor's [retry cadence](#retry-cadence), the node's `--runtime-reconnect-initial`, and later
+  waits grow to `--runtime-reconnect-max`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
+  backoff:`, and Nervix coalesces the query occurrences it missed meanwhile.
 
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
 after a transient failure to the instant it names, by at most one `EVERY` interval, as for
@@ -4428,8 +4444,8 @@ the permission, the client's certificates or what the client sends first. `DESCR
 | A message a `FAIL JAQ` guard of the signaling protocol rejects, or a handshake that outlasts its `TIMEOUT` | transient error | `signaling rejected by FAIL JAQ matcher '.error': subscription refused` |
 
 After a transient failure the ingestor waits the next wait of its [retry cadence](#retry-cadence).
-After a misconfigured one it waits the longest, the node's `--runtime-reconnect-max`, from the first
-failure until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
+After a misconfigured one it starts at the node's `--runtime-reconnect-initial` and grows toward
+`--runtime-reconnect-max` until an operator repairs the setup. A setup refused by the upgrade's answer, by TLS or by a
 Close during signaling clears once a connection is ready. A server that closes a ready connection with
 `1008` lets each new one in first, so that failure stays shown until the ingestor takes in a batch.
 

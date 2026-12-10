@@ -183,12 +183,7 @@ pub(super) fn snapshot_charge(
                 decoded
             }
         };
-        let message = RelayMessage {
-            key: entry.key.clone(),
-            record: entry.record.clone(),
-            acks: AckSet::empty(),
-        };
-        charge.admit(&message, &columns);
+        charge.admit(&entry.key, &entry.record, &columns);
     }
     let bytes = charge
         .finish()

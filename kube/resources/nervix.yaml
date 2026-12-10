@@ -290,7 +290,7 @@ spec:
                       path: node-3/tls.key
       containers:
         - name: nervix
-          image: ghcr.io/nervix-io/nervix:20260505051615-debian
+          image: ghcr.io/nervix-io/nervix:20261210081653-al2023
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false

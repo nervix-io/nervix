@@ -411,9 +411,13 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     waits: &[
         DeclaredWait {
-            wait: "topic verification or PARTITION FROM BRANCH metadata, including connector \
-                   executor admission",
-            bound: WaitBound::Driver("socket.timeout.ms, 60 s; maximum 300 s"),
+            wait: "commands memory and a connector worker before topic verification or PARTITION \
+                   FROM BRANCH metadata (node backpressure)",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "the Kafka metadata call for topic verification or PARTITION FROM BRANCH",
+            bound: WaitBound::Driver("socket.timeout.ms (60 s by default, maximum 300 s)"),
         },
         DeclaredWait {
             wait: "a produce request",
@@ -442,12 +446,14 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
          checks the topic with the producer's allow.auto.create.topics setting before publishing; \
          librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.",
         KAFKA_DRIVER_RECONNECT,
-        "librdkafka sends a failed produce request again by itself, up to \
-         message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK \
-         the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record \
-         librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or \
-         max.in.flight.requests.per.connection=1, a resend can put one key's records out of order \
-         under NO ACK and ACK PARALLEL.",
+        "librdkafka can resend a failed produce request up to retries times, until the record's \
+         delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY can then retry \
+         unresolved records. Under NO ACK a record librdkafka gives up is lost. With idempotence \
+         off, a resend after a lost answer can store the same record twice. With more than one \
+         request in flight, a resend can also put one key's records out of order under NO ACK and \
+         ACK PARALLEL. enable.idempotence=true lets the broker discard resent copies from the \
+         same producer and preserves their order. max.in.flight.requests.per.connection=1 \
+         preserves order alone.",
         "librdkafka ends an idempotent producer for good once it can no longer keep its promise, \
          such as when the broker lost records it had confirmed or does not let the client write \
          idempotently. The emitter opens another producer at its next attempt. Idempotence holds \
@@ -526,7 +532,13 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::IngestorInstancingCapability::PerTransportPartition,
         // A Kafka record carries its headers as a list, in the order written, repeats included.
-        headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
+        headers: Some(
+            HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
+                "Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A \
+                 null value reads as an empty string. Both keep the header in its original \
+                 position.",
+            ),
+        ),
         metadata: KAFKA_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
         host: IngestorHostPolicy {

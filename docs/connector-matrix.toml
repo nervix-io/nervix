@@ -23,7 +23,7 @@ mirror = "Consumption tracks replayable log offsets and consumer groups, and ACK
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."PULSAR TOPIC"]
-mirror = "SUBSCRIPTION, TYPE and INSTANCES configure ingestion only: subscription ownership and an owned subscription's EARLIEST or LATEST position govern creation, while existing cursors prevail. TIMESTAMP and DELIVER AFTER are emitter envelope clauses; an ingestor selects a received time with TIMESTAMP AT. Ingestion reads ordered, repeated properties, while publication keeps the last value written for each property name and uses a producer receipt. Both directions use the same quoted, case-preserving local or fully qualified Pulsar topic names and the same client configuration."
+mirror = "Both directions use the same client configuration and quoted, case-preserving topic names. Topic creation follows the broker's namespace policy. SUBSCRIPTION and TYPE configure ingestion. An owned subscription's EARLIEST or LATEST position applies at creation. Existing subscriptions keep their cursors. Both directions can declare INSTANCES. Ingestion can assign readers by transport partition. The emitter writes its instance clause after its inputs. Emitters write TIMESTAMP and DELIVER AFTER. Ingestors select a received time with TIMESTAMP AT. Ingestion keeps all properties in wire order. Publication keeps the last value per exact property name. ACK publication waits for a broker receipt. NO ACK completes when the producer accepts the message. The emitter matches the two declared NotAllowedError reasons at the start of the broker's text. The client's maxMessageSize exceeded outcome carries no broker code. See the [Pulsar ingestor manual](ingestors.md#pulsar) and [Pulsar emitter manual](emitters.md#pulsar)."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."MQTT TOPIC"]
@@ -152,7 +152,7 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 [entity."MONGODB COLLECTION"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The MongoDB connector writes mapped documents to an existing collection; it declares no change-stream ingestor."
+mirror = "The MongoDB connector writes mapped documents to a collection; MongoDB can create it on the first write. The connector declares no change-stream ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."ICEBERG TABLE"]

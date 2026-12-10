@@ -1025,7 +1025,7 @@ Feature: Client wire failure regressions
       """
     Then within "5s" DESCRIBE INGESTOR "relocation_offset_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus commands are executed on the leader node
       """
@@ -1045,7 +1045,7 @@ Feature: Client wire failure regressions
     When Kafka topic "relocation_offsets_{{test_id}}" partition count is changed to 2
     Then within "5s" DESCRIBE INGESTOR "relocation_offset_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     When the relocation publication pause for domain "{{domain}}" is released
     Then the background Plexus execution fails with "schedule changed"
@@ -1055,7 +1055,7 @@ Feature: Client wire failure regressions
       """
     Then the last command output contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
 
   @client_wire_subscription_restore
