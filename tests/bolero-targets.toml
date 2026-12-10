@@ -5593,7 +5593,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/connectors/mysql/src/table/__fuzz__/table__tests__bolero_mysql_insert_measure_matches_binary_parameters/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "mysql-insert-measures"
 invariant = "A bounded MySQL insert measures its complete quoted statement and the bytes the driver's binary encoder writes for its parameters, for every nonempty row range, null pattern, member rotation and conflict action."

@@ -1,4 +1,78 @@
 Feature: MySQL emission
+  Scenario Outline: MySQL stores native datetime and bytes while refusing values it cannot hold
+    Given MySQL is running
+    And a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    And MySQL table "native_values_{{test_id}}" exists with columns "tenant text, id text, happened_at datetime(6), payload_bytes varbinary(8), ratio double"
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA reading ( tenant STRING, id STRING, at STRING, data STRING, ratio STRING );
+      CREATE SCHEMA refusal ( tenant STRING, id STRING, error_class STRING, error_operation STRING, error_message STRING );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, id string, at string, data string, ratio string );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY refusals SCHEMA refusal PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge mysql-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT intake ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR reading_ingestor
+        FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE MYSQL CLIENT mysql_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
+      CREATE MYSQL TABLE EMITTER to_mysql FROM readings TO mysql_client TABLE 'native_values_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        VALUES { "tenant" = input.tenant, "id" = input.id,
+                 "happened_at" = input.at AS DATETIME,
+                 "payload_bytes" = base64_decode(input.data),
+                 "ratio" = input.ratio AS F64 }
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
+        ON VALIDATION ERROR SEND TO refusals
+          SET tenant = input.tenant, id = input.id, error_class = error.class,
+              error_operation = error.operation, error_message = error.message
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION refusals_subscription TO refusals;
+      START;
+      """
+    When endpoint request "alpha whole" is posted on node "node-1" host "mysql-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"alpha","id":"alpha-whole","at":"2024-01-01T00:00:00.123456Z","data":"AP8=","ratio":"1.5"}
+      """
+    And endpoint request "beta fine" is posted on node "node-1" host "mysql-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","id":"beta-fine","at":"2024-01-01T00:00:00.123456789Z","data":"AQ==","ratio":"2"}
+      """
+    And endpoint request "alpha nan" is posted on node "node-1" host "mysql-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"alpha","id":"alpha-nan","at":"2024-01-01T00:00:00.123456Z","data":"AA==","ratio":"NaN"}
+      """
+    And endpoint request "beta whole" is posted on node "node-1" host "mysql-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"beta","id":"beta-whole","at":"2024-01-01T00:00:00.654321Z","data":"AAEC/w==","ratio":"-2.25"}
+      """
+    Then endpoint request "alpha whole" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "beta fine" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "alpha nan" answers HTTP 200 with "completed" cause "none"
+    And endpoint request "beta whole" answers HTTP 200 with "completed" cause "none"
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "id":"beta-fine" | "error_class":"validation" | "error_operation":"values" | "error_message":"MYSQL VALUES key 'happened_at' holds a DATETIME finer than whole microseconds, which the store does not hold"
+      key={"tenant":"alpha"} | "id":"alpha-nan" | "error_class":"validation" | "error_operation":"values" | "error_message":"MYSQL VALUES key 'ratio' holds a NaN or infinite float, which the store does not hold"
+      """
+    And the MySQL table "native_values_{{test_id}}" eventually holds exact datetime and bytes rows
+      """
+      alpha | alpha-whole | 2024-01-01 00:00:00.123456 | 00FF
+      beta | beta-whole | 2024-01-01 00:00:00.654321 | 000102FF
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @domain_execution_time @retained_task_handles
   Scenario Outline: MySQL emitter inserts mapped rows from a relay
     Given MQTT is running
