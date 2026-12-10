@@ -2035,6 +2035,10 @@ mod tests {
     }
 
     fn read_written_headers(written: &[(String, String)]) -> Vec<(String, String)> {
+        read_native_headers(crate::KafkaTopicEmitter::owned_headers(written))
+    }
+
+    fn read_native_headers(headers: rdkafka::message::OwnedHeaders) -> Vec<(String, String)> {
         let message = rdkafka::message::OwnedMessage::new(
             Some(b"{}".to_vec()),
             None,
@@ -2042,7 +2046,7 @@ mod tests {
             rdkafka::Timestamp::NotAvailable,
             0,
             0,
-            Some(crate::KafkaTopicEmitter::owned_headers(written)),
+            Some(headers),
         );
         let message = KafkaTopicIngestorMessage::from_message(message)
             .assured("offset zero has a next offset");
@@ -2099,26 +2103,49 @@ mod tests {
                 value: Some(value),
             });
         }
-        let message = rdkafka::message::OwnedMessage::new(
-            Some(b"{}".to_vec()),
-            None,
-            "events".to_string(),
-            rdkafka::Timestamp::NotAvailable,
-            0,
-            0,
-            Some(headers),
-        );
-        let message = KafkaTopicIngestorMessage::from_message(message)
-            .assured("offset zero has a next offset");
-        let mut visited = Vec::new();
-        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
         let expected = [
             ("route", "primary"),
             ("tenant\0id", "orders"),
             ("route", "secondary"),
         ]
         .map(|(name, value)| (name.to_string(), value.to_string()));
-        assert_eq!(visited, expected);
+        assert_eq!(read_native_headers(headers), expected);
+    }
+
+    #[test]
+    fn unreadable_and_null_header_values_keep_their_positions_among_repeats() {
+        use rdkafka::message::{OwnedHeaders, RawHeader};
+
+        let headers = OwnedHeaders::new()
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b"bad-\xf0\x9f/value"),
+            })
+            .insert_raw(RawHeader {
+                key: b"label",
+                value: Some("café".as_bytes()),
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: None,
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b""),
+            })
+            .insert_raw(RawHeader {
+                key: b"route",
+                value: Some(b"orders"),
+            });
+        let expected = [
+            ("route", "bad-\u{fffd}/value"),
+            ("label", "café"),
+            ("route", ""),
+            ("route", ""),
+            ("route", "orders"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_native_headers(headers), expected);
     }
 
     #[derive(Debug, bolero::TypeGenerator)]
