@@ -364,6 +364,8 @@ pub(crate) fn alignment_padding<T>() -> usize {
 /// IPC writer writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeShape {
+    /// A null array has a length and no buffers.
+    Null,
     /// Values of a fixed width, in bytes: an integer, a float, a timestamp or a duration.
     Fixed(u64),
     /// One bit per value: a boolean.
@@ -395,6 +397,7 @@ impl LayoutNode {
     /// at its exact size, of an array whose values may be null.
     fn projected_buffers(&self) -> Option<u64> {
         let mut bytes = match self.shape {
+            NodeShape::Null => 0,
             NodeShape::Fixed(width) => allocated(self.elements.checked_mul(width)?)?,
             NodeShape::Bits => allocated(self.elements.div_ceil(8))?,
             NodeShape::Bytes => {
@@ -404,7 +407,7 @@ impl LayoutNode {
             NodeShape::FixedList(_) => 0,
         };
         if self.may_be_null {
-            bytes = bytes.checked_add(self.elements.div_ceil(8))?;
+            bytes = bytes.checked_add(allocated(self.elements.div_ceil(8))?)?;
         }
         Some(bytes)
     }
@@ -414,6 +417,7 @@ impl LayoutNode {
     /// and the validity bitmap of an array whose values may be null.
     fn body_bytes(&self) -> Option<u64> {
         let mut bytes = match self.shape {
+            NodeShape::Null => 0,
             NodeShape::Fixed(width) => padded(self.elements.checked_mul(width)?)?,
             NodeShape::Bits => padded(self.elements.div_ceil(8))?,
             NodeShape::Bytes => {
@@ -433,7 +437,7 @@ impl LayoutNode {
         let own = match self.shape {
             NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::List => 1,
             NodeShape::Bytes => 2,
-            NodeShape::FixedList(_) => 0,
+            NodeShape::Null | NodeShape::FixedList(_) => 0,
         };
         own + u64::from(self.may_be_null)
     }
@@ -520,14 +524,53 @@ impl RowsLayout {
         })
     }
 
+    /// The layout for columns built directly from scalar values and null lists. `value_bytes`
+    /// gives each top-level column's text or binary payload. An all-null variable-length list
+    /// has no child elements. An all-null fixed-size list still has its full number of children.
+    pub(crate) fn for_scalar_columns(
+        schema: &ArrowSchema,
+        rows: u64,
+        value_bytes: &[u64],
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let mut layout = Self::new(schema)?;
+        if layout.columns.len() != value_bytes.len() {
+            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
+                expected: layout.columns.len(),
+                found: value_bytes.len(),
+            }));
+        }
+        layout.rows = rows;
+        for (column, &start) in layout.columns.iter().enumerate() {
+            let next = column
+                .checked_add(1)
+                .assured("the index into the vector of columns is below usize::MAX");
+            let end = match layout.columns.get(next) {
+                Some(&next) => next,
+                None => layout.nodes.len(),
+            };
+            layout.nodes[start].value_bytes = value_bytes[column];
+            let mut elements = rows;
+            for node in &mut layout.nodes[start..end] {
+                node.elements = elements;
+                elements = match node.shape {
+                    NodeShape::FixedList(width) => elements
+                        .checked_mul(width)
+                        .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
+                    _ => 0,
+                };
+            }
+        }
+        Ok(layout)
+    }
+
     /// Appends the arrays `field` lays out, its own and those of the item fields it nests.
     fn push_nodes(
         nodes: &mut Vec<LayoutNode>,
         field: &ArrowField,
         within_nullable: bool,
     ) -> error_stack::Result<(), RuntimeSchemaError> {
-        let may_be_null = within_nullable || field.is_nullable();
         let (shape, item) = match field.data_type() {
+            ArrowDataType::Null => (NodeShape::Null, None),
             ArrowDataType::Boolean => (NodeShape::Bits, None),
             ArrowDataType::Utf8 | ArrowDataType::Binary => (NodeShape::Bytes, None),
             ArrowDataType::List(item) => (NodeShape::List, Some(item)),
@@ -548,6 +591,7 @@ impl RowsLayout {
                 }
             },
         };
+        let may_be_null = shape != NodeShape::Null && (within_nullable || field.is_nullable());
         nodes.push(LayoutNode {
             shape,
             may_be_null,
@@ -639,7 +683,7 @@ impl RowsLayout {
             .checked_add(count)
             .ok_or_else(out_of_bounds)?;
         match entry.shape {
-            NodeShape::Fixed(_) | NodeShape::Bits => Ok(()),
+            NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits => Ok(()),
             NodeShape::Bytes => {
                 let offsets = if let Some(text) = array.as_string_opt::<i32>() {
                     text.value_offsets()
@@ -696,6 +740,18 @@ impl RowsLayout {
         Some(bytes)
     }
 
+    /// What directly constructing the columns holds: their buffers and shared array allocations,
+    /// and the temporary array data and buffer lists used to build null list columns.
+    pub(crate) fn direct_projection_bytes(&self) -> Option<u64> {
+        let buffers = self.projected_buffers()?;
+        let arrays = self.projected_arrays()?;
+        let data_buffers = arrow_body::ARRAY_DATA_BUFFERS
+            .checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?;
+        let array_data = std::mem::size_of::<arrow_data::ArrayData>().checked_add(data_buffers)?;
+        let scratch: u64 = self.nodes.len().checked_mul(array_data)?.arch_into();
+        buffers.checked_add(arrays)?.checked_add(scratch)
+    }
+
     /// What gathering the counted rows into new arrays holds beside the arrays' buffers, at most,
     /// counting every row as a batch of its own, which is the most sources a gather can have:
     /// - the row selections, sized for every row; the list of sources and the table that finds a
@@ -712,7 +768,7 @@ impl RowsLayout {
         let rows = usize::try_from(self.rows).ok()?;
         self.row_bookkeeping(rows)?
             .checked_add(self.column_working(rows)?.arch_into())?
-            .checked_add(self.gathered_arrays()?)
+            .checked_add(self.projected_arrays()?)
     }
 
     /// What a gather of `rows` rows keeps for the rows themselves: their selections, the list of
@@ -758,9 +814,9 @@ impl RowsLayout {
         Some(most)
     }
 
-    /// What the gathered arrays hold beside their buffers: every array's own shared allocation,
+    /// What the projected arrays hold beside their buffers: every array's own shared allocation,
     /// the shared handle of each of its buffers, and the batch's list of columns.
-    fn gathered_arrays(&self) -> Option<u64> {
+    fn projected_arrays(&self) -> Option<u64> {
         let array: u64 = arrow_body::decoded_array_bytes()?.arch_into();
         let mut arrays = 0_u64;
         for node in &self.nodes {
@@ -855,7 +911,9 @@ impl RowsLayout {
         let entry = self.nodes.get(node)?;
         let elements = usize::try_from(entry.elements).ok()?;
         match entry.shape {
-            NodeShape::Fixed(_) | NodeShape::Bits => Some(Capacities::Array(elements)),
+            NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits => {
+                Some(Capacities::Array(elements))
+            }
             NodeShape::Bytes => Some(Capacities::Binary(
                 elements,
                 Some(usize::try_from(entry.value_bytes).ok()?),

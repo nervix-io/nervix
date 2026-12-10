@@ -120,6 +120,8 @@ Feature: Pulsar emission
       START;
       """
     Then Kafka consumer group "pulsar_boundary_group_{{test_id}}" eventually has 1 consumers
+    # The emitter's producer must exist before the endpoint pauses: without one, nothing accepts the record.
+    And within "30s" Pulsar topic "pulsar_boundary_out_{{test_id}}" has one producer, remembered as "the emitter's"
     When the stallable endpoint "pulsar" is paused
     And Kafka message is published to topic "pulsar_boundary_in_{{test_id}}"
       """

@@ -44,10 +44,10 @@ use super::{
 };
 use crate::{
     runtime_schema::{
-        ARROW_BUFFER_ALIGNMENT, REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY,
-        RowsLayout, RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
+        REMOTE_DATETIME_TEXT_CAPACITY, REMOTE_DATETIME_WRITER_CAPACITY, RowsLayout,
+        RuntimeRecordBatch, SectionDecoding, SectionEncoding, alignment_padding,
     },
-    std_collection_memory::{grown_vector_peak, hash_set_bytes, shared_allocation_bytes},
+    std_collection_memory::{hash_set_bytes, shared_allocation_bytes},
 };
 
 /// The bytes rkyv's serializer arena heads each of its blocks with: the pointer to the next block
@@ -234,13 +234,22 @@ pub(super) fn identity_decoded_bound(
     length.checked_mul(expansion.decoded).ok_or_else(too_large)
 }
 
-/// What decoding an identity section of `length` bytes takes on the bulk class while it decodes:
-/// the aligned copy of the section rkyv reads from, and the remote identities it decodes into.
+/// What decoding an identity section of `length` bytes takes on the bulk class: the aligned copy
+/// of the section rkyv reads from, and the remote identities it decodes into.
 pub(super) fn identity_decode_scratch(
     length: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
     identity_decoded_bound(length)?
         .checked_add(length)
+        .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
+}
+
+/// What opening an identity section takes while its decoded remote identities become branch keys:
+/// decode scratch plus one scalar text writer. Only one key converts at a time, and its canonical
+/// text is written into its final buffer, so this bound does not grow with the number of fields.
+pub(super) fn identity_open_scratch(length: u64) -> Result<u64, Report<MaterializedSnapshotError>> {
+    identity_decode_scratch(length)?
+        .checked_add(super::super::branch_key::KEY_CONVERSION_TRANSIENT_BYTES)
         .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))
 }
 
@@ -417,13 +426,7 @@ pub(super) fn column_encoding(
         .checked_add(layout.gather_working().ok_or_else(too_large)?)
         .ok_or_else(too_large)?;
     let encoded = section_bound(layout, framing)?;
-    let written = usize::try_from(encoded).map_err(|_| too_large())?;
-    let writer = grown_vector_peak(written).ok_or_else(too_large)?;
-    Ok(SectionEncoding {
-        projection,
-        writer: writer.arch_into(),
-        encoded,
-    })
+    SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)
 }
 
 /// The column section a group of `layout`'s rows encodes to, at most, for a schema whose empty
@@ -433,11 +436,8 @@ fn section_bound(
     framing: u64,
 ) -> Result<u64, Report<MaterializedSnapshotError>> {
     let too_large = || Report::new(MaterializedSnapshotError::Admission);
-    framing
-        .checked_add(ARROW_BUFFER_ALIGNMENT)
-        .ok_or_else(too_large)?
-        .checked_add(layout.body_bytes().ok_or_else(too_large)?)
-        .ok_or_else(too_large)
+    let body = layout.body_bytes().ok_or_else(too_large)?;
+    SectionEncoding::encoded_bound(body, framing).ok_or_else(too_large)
 }
 
 /// The shape of a sealed container that a reader admits memory for before it holds any of the
@@ -516,7 +516,7 @@ impl MaterializedRecordLayout {
 /// section's decoding draws while it decodes, and what the opened rows keep of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct GroupOpening {
-    /// The aligned copy and the remote identities the identity section decodes into.
+    /// The aligned copy and remote identities, plus one key's temporary scalar text.
     pub(super) identity_scratch: u64,
     /// What the column section's decoding borrows beside what its batch keeps.
     pub(super) column_scratch: u64,
@@ -535,7 +535,7 @@ impl GroupOpening {
         let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
         let decoding = column_decoding(schema, columns)?;
         Ok(Self {
-            identity_scratch: identity_decode_scratch(identities)?,
+            identity_scratch: identity_open_scratch(identities)?,
             column_scratch: decoding.scratch,
             kept: identity_kept_bound(identities)?
                 .checked_add(decoding.kept)
@@ -1107,23 +1107,15 @@ impl ResidentEncodingPlan {
         let layout = RowsLayout::bound(schema, rows, bytes)
             .change_context(MaterializedSnapshotError::Admission)?;
         let framing = empty_section_length(schema)?;
-        let encoded = framing
-            .checked_add(ARROW_BUFFER_ALIGNMENT)
-            .ok_or_else(too_large)?
-            .checked_add(layout.body)
+        let encoded = SectionEncoding::encoded_bound(layout.body, framing)
             .ok_or_else(too_large)?
             .min(section_limit);
-        let written = usize::try_from(encoded).map_err(|_| too_large())?;
-        let columns = SectionEncoding {
-            projection: layout
-                .projected
-                .checked_add(layout.gather)
-                .ok_or_else(too_large)?,
-            writer: grown_vector_peak(written)
-                .ok_or_else(too_large)?
-                .arch_into(),
-            encoded,
-        };
+        let projection = layout
+            .projected
+            .checked_add(layout.gather)
+            .ok_or_else(too_large)?;
+        let columns =
+            SectionEncoding::with_growing_writer(projection, encoded).ok_or_else(too_large)?;
         let steps = GroupSteps::of(0, &identities, &columns, section_limit)?;
         GroupSteps::with_container(steps.peak, steps.kept, steps.framed)
     }
