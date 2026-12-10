@@ -1174,7 +1174,7 @@ Feature: Kafka emission
       """
     Then within "30s" the active session observes a server error containing
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
 
     And node "{{unsent_owner}}" observability metric "nervix_emitter_finishes_total" with labels eventually equals 1
@@ -1272,7 +1272,7 @@ Feature: Kafka emission
     When client "owner" attempts to commit its transaction
     Then the last command error contains
       """
-      kafka emitter's transport client still held 3 records when its finish deadline passed
+      KAFKA emitter's transport client still held 3 records when its finish deadline passed
       """
     And transaction "{{swap_transaction}}" eventually has state "FAILED"
     Examples:
