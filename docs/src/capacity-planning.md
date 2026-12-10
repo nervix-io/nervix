@@ -329,8 +329,11 @@ defaults.
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
   by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
   The lines overlap where holders share a batch and need not add up to the total.
+  The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
+  bodies and Redis and MQTT read-ahead. The `emitters` figure includes OTLP export request
+  storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
-  command asks that node.
+  command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

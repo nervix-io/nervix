@@ -1,5 +1,6 @@
 //! OTLP statuses against the outcomes the OTEL emitters declare, and the division of an Export
 //! request a receiver refused as a whole against the records, resource and scope it carried.
+//! Checks the size of the export's owned storage separately from its serialized size.
 //!
 //! Layer: test harness.
 //! - **Owns.** Bounded statuses and Export requests of every signal drawn from bytes, the reference
@@ -14,7 +15,7 @@
     nervix::layer(harness, reason = "owns the refusal harness declared above")
 )]
 
-use std::num::NonZeroUsize;
+use std::{mem::size_of, num::NonZeroUsize};
 
 use nervix_connector::EmitterRecordId;
 use nervix_models::{ConnectorOutcome, ExternalResponseCode, OTEL_EXPORT_STATUS_CODES};
@@ -371,7 +372,7 @@ fn bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope
             let drawn = drawn_request(&mut draw);
             let id = EmitterRecordId::new(usize::from(draw.byte()));
 
-            let division = drawn.service.divide(id, &drawn.request);
+            let division = drawn.service.divide(id, &drawn.request, None);
 
             assert_eq!(division.id, id);
             assert_eq!(
@@ -386,5 +387,42 @@ fn bolero_a_divided_export_request_keeps_each_record_with_its_resource_and_scope
                     "part {index} carries its record alone, exactly as the request carried it"
                 );
             }
+
+            assert_export_storage(&mut draw);
         });
+}
+
+fn assert_export_storage(draw: &mut Draw<'_>) {
+    let text = draw.text();
+    let text_bytes = text.capacity();
+    let mut values = Vec::with_capacity(usize::from(draw.byte() % 8) + 1);
+    values.push(AnyValue {
+        value: Some(any_value::Value::StringValue(text)),
+    });
+    let array_bytes = values.capacity() * size_of::<AnyValue>();
+    let records = vec![LogRecord {
+        body: Some(AnyValue {
+            value: Some(any_value::Value::ArrayValue(ArrayValue { values })),
+        }),
+        ..LogRecord::default()
+    }];
+    let record_bytes = records.capacity() * size_of::<LogRecord>();
+    let scopes = vec![ScopeLogs {
+        log_records: records,
+        ..ScopeLogs::default()
+    }];
+    let scope_bytes = scopes.capacity() * size_of::<ScopeLogs>();
+    let resources = vec![ResourceLogs {
+        scope_logs: scopes,
+        ..ResourceLogs::default()
+    }];
+    let resource_bytes = resources.capacity() * size_of::<ResourceLogs>();
+    let export = OtelExportRequest::Logs(ExportLogsServiceRequest {
+        resource_logs: resources,
+    });
+
+    assert_eq!(
+        export.allocated_bytes(),
+        resource_bytes + scope_bytes + record_bytes + array_bytes + text_bytes
+    );
 }

@@ -16,6 +16,7 @@
 use std::{ops::RangeInclusive, time::Duration};
 
 use cucumber::then;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::time::{Instant, sleep};
 
 use crate::{
@@ -253,6 +254,37 @@ async fn node_reports_held_memory(
 ) {
     let node = expand_placeholders(world, &node);
     metric_within(world, vec![node], &figure, low, high).await;
+}
+
+#[then(
+    expr = "node {string} counts both owned copies of the request held by HTTP receiver {string}"
+)]
+async fn node_counts_the_pending_request(
+    world: &mut ScenarioWorld,
+    node: String,
+    receiver: String,
+) {
+    let node = expand_placeholders(world, &node);
+    let receiver = expand_placeholders(world, &receiver);
+    let captured = crate::http_receiver(world, &receiver).captured();
+    let [request] = captured.as_slice() else {
+        panic!(
+            "the receiver should hold one request, got {}",
+            captured.len()
+        );
+    };
+    assert!(
+        !request.body.is_empty(),
+        "the request carries an encoded body"
+    );
+    // The host keeps the prepared bytes for retry, and the current HTTP export owns an
+    // independent copy of those bytes until it has an answer.
+    let bytes = u32::try_from(request.body.len())
+        .assured("the fixture sends one log record in a request bounded by 1 MiB")
+        .checked_mul(2)
+        .assured("two copies of a request bounded by 1 MiB fit u32");
+    metric_within(world, vec![node.clone()], "emitters", bytes, u32::MAX).await;
+    metric_within(world, vec![node], "total", bytes, u32::MAX).await;
 }
 
 #[then(expr = "every node eventually reports held memory {string} between {int} and {int} bytes")]

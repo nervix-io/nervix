@@ -134,6 +134,7 @@ pub use ingestor::{
     IngestorResume, IngestorResumeOutcome, IngestorSettlement, IngestorSettlementOperation,
     IngestorSettlementOutcome, IngestorSuspendCause, PacedIngestorConnector,
 };
+pub use nervix_execution::{HeldBytes, HeldLine};
 pub use nervix_tls::OutwardTlsPolicy;
 pub use partition_inspector::PartitionInspectorHost;
 pub use pool_minimum::{KeptPool, PoolMinimum};

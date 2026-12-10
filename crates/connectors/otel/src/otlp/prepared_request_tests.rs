@@ -187,6 +187,41 @@ fn bodies(records: &[LogRecord]) -> Vec<String> {
 }
 
 #[nervix_primitives::test]
+async fn a_yielding_export_preparation_counts_the_request_until_handover() {
+    use std::{
+        future::{Future as _, poll_fn},
+        pin::pin,
+    };
+
+    let mut connector = logs_emitter("http://127.0.0.1:9", "http/protobuf", None, None).await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let memory = host.executor().held_memory().clone();
+    connector.buffer_memory = host.held_buffer_line();
+    let batch = mapped_logs(&vec![Some("one log record"); 1024]);
+    nervix_primitives::task::spawn(async move {
+        let mut observed = false;
+        let mut prepare = pin!(prepare_all(&mut connector, &batch));
+        let requests = poll_fn(|context| {
+            let prepared = prepare.as_mut().poll(context);
+            if prepared.is_pending() && memory.report().total_bytes > 0 {
+                observed = true;
+            }
+            prepared
+        })
+        .await;
+        assert!(
+            observed,
+            "the request owns storage while its builder yields"
+        );
+        assert_eq!(requests.requests.len(), 1);
+        drop(requests);
+        assert_eq!(memory.report().total_bytes, 0);
+    })
+    .await
+    .assured("the preparation task completes");
+}
+
+#[nervix_primitives::test]
 async fn prepared_requests_divide_records_by_count_and_share_one_observed_time() {
     let mut connector = logs_emitter(
         "http://127.0.0.1:9",
@@ -394,7 +429,13 @@ async fn numeric_metrics_require_a_start_time_only_for_delta_sums() {
             ..entity_metric()
         };
         let exported = mapped
-            .metric(&metric, &carrier, &mut positions, &mut rejected)
+            .metric(
+                &metric,
+                &carrier,
+                &mut positions,
+                &mut rejected,
+                &mut RequestMemory::new(None),
+            )
             .await;
         let points = match (aggregation, exported.data) {
             (None, Some(metric::Data::Gauge(gauge))) => gauge.data_points,
@@ -849,6 +890,9 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
         Some(batch_limits(3, 1024 * 1024)),
     )
     .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let executor = host.executor();
+    connector.buffer_memory = host.held_buffer_line();
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
     assert_eq!(preparation.requests.len(), 2);
@@ -857,6 +901,7 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
         .publish(handed_over(&preparation))
         .await
         .into_parts();
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
 
     let Some(RowRequestWriteEnd::Divide(division)) = end else {
         panic!("a refused request of three records is divided");
