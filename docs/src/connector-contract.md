@@ -3136,8 +3136,10 @@ as the answer to the lookup it interrupts: a refusal whose code the authenticati
 Kafka outcome table declares explains that lookup, and no list beside the table picks those codes.
 A write whose delivery report or refused record says the topic does not exist keeps the topic as
 `MissingExternalEntity` beneath its misconfigured failure, as
-[Verification of provisioned entities](#verification-of-provisioned-entities) requires. The host's
-retry policy paces the next attempt.
+[Verification of provisioned entities](#verification-of-provisioned-entities) requires. Any other
+answer stays as librdkafka gave it, even for a topic deleted under the write, which librdkafka can
+report as an unknown partition (`_UNKNOWN_PARTITION`); the verification before the next attempt
+then names the missing topic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never

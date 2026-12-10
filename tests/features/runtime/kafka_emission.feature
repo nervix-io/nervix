@@ -161,6 +161,67 @@ Feature: Kafka emission
       | 1            | NO ACK                         |
       | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
 
+  # A topic deleted while an emitter writes to it fails the write that reaches it with the driver's
+  # own answer. Before its next attempt the emitter looks the topic up again, as it does before it
+  # first publishes, and reports the missing topic by name. The broker creates no topic, so neither
+  # the producer nor that lookup brings the deleted one back.
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a topic deleted while it writes to it as missing
+    Given a scenario-owned Kafka broker with topic auto-creation disabled is running
+    And the scenario-owned Kafka broker has topic "vanishing_{{test_id}}"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-vanishing-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{owned_kafka_addr}}',
+        'socket.timeout.ms' = '2000'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'vanishing_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the scenario-owned Kafka broker has stored these payloads of topic "vanishing_{{test_id}}", each at least once
+      """
+      {"seq":1}
+      """
+    When the scenario-owned Kafka broker deletes topic "vanishing_{{test_id}}"
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "120s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'vanishing_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "vanishing_{{test_id}}" does not exist
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @kafka_client_authentication
   Scenario Outline: Kafka connectors report a refused password and recover when the operator changes just the password
     Given Kafka is running
