@@ -2280,8 +2280,8 @@ expiry remain in force. If an owned subscription expires, resume creates it agai
 the backlog present at recreation. What the topic no longer retains from the suspension window
 is lost.
 If a `PROVISIONED` subscription expires, the next join checks for it again. A missing subscription
-is reported as `misconfigured:` and checked at the maximum retry delay until the operator
-provisions it again.
+is reported as `misconfigured:` and checked on the growing [retry cadence](#retry-cadence) until
+the operator provisions it again.
 
 ### RabbitMQ
 
@@ -3056,8 +3056,9 @@ platform's native roots, or only against `tls_ca_file` when it is set, and prese
 An unreadable or malformed credentials file is a configuration failure. A server that refuses the
 client's login answers `Authorization Violation`, which makes every NATS ingestor and emitter of the
 client misconfigured: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Authorization
-Violation`, and the instance waits the `MAX` of its [retry cadence](#retry-cadence) between
-attempts until an operator repairs the client's identity. A server that lets the client log in can still refuse its user a
+Violation`, and the instance waits from the initial delay of its [retry cadence](#retry-cadence),
+increasing to the maximum between attempts until an operator repairs the client's identity. A
+server that lets the client log in can still refuse its user a
 subject or a JetStream request; it answers that only with a notice that names the subject, and
 each ingestor shows the notice as misconfigured too, as described below. Nervix does not create
 accounts or users on the broker.
@@ -3069,8 +3070,8 @@ shifted to other members.
 A server that refuses the client's user the subscription delivers nothing to it and says so in a
 notice of its own. The notice ends the subscription once the messages received before it were
 read: `DESCRIBE INGESTOR` shows `misconfigured: NATS answered: Permissions Violation for
-Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again after
-the `MAX` of its [retry cadence](#retry-cadence).
+Subscription to "<subject>" using queue "<queue group>"`, and the instance subscribes again on
+its growing [retry cadence](#retry-cadence), starting at the initial delay.
 
 A lost connection to the server ends the instance's subscription, and so does a server that stops
 answering the client's pings, once two of them go unanswered. Messages the client received before
@@ -3140,9 +3141,9 @@ A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by n
 `misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
 reports `misconfigured: access to NATS consumer 'nervix' was refused` with the server's notice. A
 push consumer, which delivers to a subject of its own, is also misconfigured, as is a consumer
-with a different acknowledgement policy. The instance tries those checks again at its
-`RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer, for example
-because the connection drops, Nervix treats it as transient and retries on its normal cadence.
+with a different acknowledgement policy. The instance tries those checks again from `BACKOFF`,
+increasing to its `RETRY POLICY`'s `MAX` while the setup issue lasts. If the lookup gets no answer,
+for example because the connection drops, Nervix treats it as transient and retries on its normal cadence.
 The instance stays unready and makes no pull request until the check succeeds.
 
 A refused pull request, acknowledgement or subscription to the inbox the deliveries arrive on
@@ -3694,9 +3695,10 @@ the poll met decides how `DESCRIBE INGESTOR` shows it and when the next query ru
   `transient error: failed to read from PROMETHEUS ingestor: <failure>`. The next query runs at the
   next due instant.
 - A failure only a change of the setup repairs is shown as `misconfigured: <failure>`. The server
-  answers every query the same way until then, so the next one first waits the longest wait of the
-  ingestor's [retry cadence](#retry-cadence), its node's `--runtime-reconnect-max`, which `DESCRIBE
-  INGESTOR` shows as `reconnect backoff:`, and coalesces the occurrences it missed meanwhile.
+  answers every query the same way until then, so the next one waits the initial delay of the
+  ingestor's [retry cadence](#retry-cadence), the node's `--runtime-reconnect-initial`, and later
+  waits grow to `--runtime-reconnect-max`. `DESCRIBE INGESTOR` shows the current wait as `reconnect
+  backoff:`, and Nervix coalesces the query occurrences it missed meanwhile.
 
 A `429 Too Many Requests` or `503 Service Unavailable` with one valid `Retry-After` defers the query
 after a transient failure to the instant it names, by at most one `EVERY` interval, as for

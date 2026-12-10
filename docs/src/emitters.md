@@ -2890,10 +2890,10 @@ nothing, so a delivered record can still be lost if its connection fails before 
 it, or if the server refuses it. A server that refuses the client's login, or the subject to a user
 who may not publish to it, makes the emitter misconfigured: `DESCRIBE EMITTER` shows
 `misconfigured: NATS answered: Authorization Violation` or `misconfigured: NATS answered:
-Permissions Violation for Publish to "<subject>"`, the records wait, and the emitter tries again at
-its `RETRY POLICY`'s `MAX`. The server sends a refused publish's notice only after it read the
-publish, so the records of a write flushed before the notice arrived count as delivered, and the
-next write is the first the emitter holds. If the connection is replaced before a write's flush
+Permissions Violation for Publish to "<subject>"`, the records wait, and the emitter tries again
+from `BACKOFF`, increasing the delay to its `RETRY POLICY`'s `MAX`. The server sends a refused
+publish's notice only after it read the publish, so the records of a write flushed before the
+notice arrived count as delivered, and the next write is the first the emitter holds. If the connection is replaced before a write's flush
 completes, the records that write handed to the client have an unknown outcome. A replacement
 connection's flush cannot certify bytes discarded with the failed connection. Nervix applies the
 emitter's `ON LOST IN FLIGHT` action to precisely those records: `RESEND` writes them again and
@@ -2967,9 +2967,10 @@ See the [NATS STREAM capability and mirror reference](connector-capabilities.md#
 `DESCRIBE EMITTER` shows `misconfigured: NATS stream '<stream>' does not exist` with its reconnect
 backoff. A denied lookup shows `misconfigured: access to NATS stream '<stream>' was refused` with
 the server's notice. A refused login shows `misconfigured: NATS answered: Authorization
-Violation`. The records wait while the host retries these setup failures at its `RETRY POLICY`'s
-`MAX`. When the server gives no answer to the lookup, the emitter stays unready and retries on
-its normal transient schedule. Nervix only reads the stream configuration during this check.
+Violation`. The records wait while the host retries these setup failures from `BACKOFF`, increasing
+the delay to its `RETRY POLICY`'s `MAX`. When the server gives no answer to the lookup, the emitter
+stays unready and retries on its normal transient schedule. Nervix only reads the stream
+configuration during this check.
 
 Once open, its client reconnects after it loses its server as a `NATS SUBJECT` emitter's client
 does. A stopping emitter has nothing to finish because each publish ends with each record
@@ -2979,8 +2980,9 @@ The message carries `Nats-Expected-Stream` with the stream's name so JetStream s
 that stream. All messages share the same stream and subject. If no stream captures the subject,
 or a different stream captures it (JetStream code `10060`), the emitter is misconfigured and
 holds every message. A publish denied by the server also makes the emitter misconfigured.
-`DESCRIBE EMITTER` shows the server's answer. The emitter looks up its stream again at the
-`RETRY POLICY`'s `MAX` and delivers the waiting records once an operator repairs the setup.
+`DESCRIBE EMITTER` shows the server's answer. The emitter looks up its stream again on the
+`RETRY POLICY`, starting at `BACKOFF` and increasing the delay to `MAX`. It delivers the waiting
+records once an operator repairs the setup.
 `GIVE UP AFTER` still ends the records it holds, with JetStream's code as `error.external_code`
 where the answer carried one. A message larger than the stream's maximum message size (JetStream
 error code 10054) or the server's `max_payload` is rejected alone through the error arms, with class
@@ -3852,8 +3854,9 @@ many records the request contains.
 | HTTP `413 Payload Too Large`, several records | Nervix keeps the request for retry and reports a misconfiguration that names the emitter's `BATCH MAX SIZE`. Declare `BATCH` with a `MAX SIZE` the receiver accepts. |
 | HTTP `401`, `403` or `404`, gRPC `UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND` or `UNIMPLEMENTED`, or any other non-success status | Nervix keeps the request for retry and reports a misconfiguration. |
 
-For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Each retry
-waits the retry policy's `MAX` until the receiver accepts the request or `GIVE UP AFTER` passes.
+For a misconfiguration, `DESCRIBE EMITTER` reports `misconfigured:` with the status. Retries start
+at `BACKOFF` and grow to the retry policy's `MAX` until the receiver accepts the request or
+`GIVE UP AFTER` passes.
 An oversized request reported by gRPC as `RESOURCE_EXHAUSTED` follows the retry rule in the first
 row. A collector's `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status remains a collector answer; the
 local response-size failure is never treated as either status.
@@ -4994,8 +4997,8 @@ successful check.
 | The catalog rejects the credentials or refuses access | `misconfigured: access to table 'Analytics.Events.orders' was refused`, with the cause |
 | The lookup cannot reach a verdict during an outage | `transient error: could not verify table 'Analytics.Events.orders'`, with the cause |
 
-A failed namespace lookup names the namespace in place of the table. The emitter waits the maximum
-delay of its retry policy for a misconfiguration and uses ordinary backoff for a temporary failure;
+A failed namespace lookup names the namespace in place of the table. The emitter uses the retry
+policy's growing backoff for both misconfigurations and temporary failures;
 [Iceberg answers and outcomes](#iceberg-answers-and-outcomes) gives the outcome of every answer.
 The emitter checks the table again before its next write attempt when a failed commit finds the
 table or its namespace gone, or another table under the same name in the catalog, as after the
@@ -5207,11 +5210,11 @@ store ignores it.
 
 The emitter's declared `RETRY POLICY` is the only retry of a failed table check, staging write or
 commit, and of an open that failed for another reason than a refused configuration, which Nervix
-does not try again. The emitter waits the policy's backoff before the next attempt, or its `MAX`
-after a misconfiguration, and keeps the acknowledgements of its staged rows alive meanwhile. The
-catalog library's own commit retries are disabled, and the REST catalog's HTTP
-client sends each catalog request once. An object-store call makes one attempt too: OpenDAL has no
-retry layer, and the object-store HTTP client resends no request.
+does not try again. The emitter waits from the policy's `BACKOFF`, increasing to `MAX` after further
+failures, and keeps the acknowledgements of its staged rows alive meanwhile. The catalog library's
+own commit retries are disabled, and the REST catalog's HTTP client sends each catalog request
+once. An object-store call makes one attempt too: OpenDAL has no retry layer, and the object-store
+HTTP client resends no request.
 
 Set `timeout_ms` in the `S3`, `GCS` or `AZURE_BLOB` client's `CONFIG` to bound each object-store
 operation, including DNS, connection, TLS and credential requests. It also bounds each read or

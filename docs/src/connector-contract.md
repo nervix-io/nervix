@@ -4860,9 +4860,9 @@ scheduled, so a capped hint reads shorter there.
   it before the emitter opens. The emitter's `open` takes that lease and the counter of its declared
   event from its handle and performs no I/O. Opening the pool establishes its `POOL SIZE MIN`
   connections; one that cannot be established fails the emitter's initialization, and the host opens
-  the pool again on the emitter's `RETRY POLICY`, after its `MAX` where Redis refused the login, the
-  database or the `PING`. The open's failure carries Redis's prefix as the external code. Each
-  record borrows one command connection for its `PUBLISH` through `PooledClientLease::checkout` and
+  the pool again on the emitter's `RETRY POLICY`, from `BACKOFF` up to `MAX` where Redis refused the
+  login, the database or the `PING`. The open's failure carries Redis's prefix as the external code.
+  Each record borrows one command connection for its `PUBLISH` through `PooledClientLease::checkout` and
   returns it with Redis's answer. The emitter therefore holds no connection between publishes, its
   `suspend` and `resume` have none to end or acquire, and its `finish` has nothing to send. A
   connection that broke fails the `PING` of a later checkout, and the pool replaces it. That test
