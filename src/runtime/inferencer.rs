@@ -182,7 +182,7 @@ pub(crate) enum OnnxEnvironmentError {
 
 /// The library every inference path is allowed to open. The ordinary build follows the ORT
 /// loader's path rules. The FIPS image selects the library covered by its image evidence.
-pub(crate) fn onnx_runtime_library_path() -> Result<PathBuf, OnnxEnvironmentError> {
+pub(crate) fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
     let mode = module_mode();
     // Real-process scenarios can exercise the stricter policy on an ordinary test build.
     #[cfg(feature = "testing")]
@@ -197,13 +197,13 @@ pub(crate) fn onnx_runtime_library_path() -> Result<PathBuf, OnnxEnvironmentErro
 fn select_onnx_runtime_library(
     mode: ModuleMode,
     configured: Option<&OsStr>,
-) -> Result<PathBuf, OnnxEnvironmentError> {
+) -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
     if mode == ModuleMode::Fips {
         if let Some(path) = configured
             && !path.is_empty()
             && path != OsStr::new(PACKAGED_ONNX_RUNTIME)
         {
-            return Err(OnnxEnvironmentError::UnqualifiedLibrary);
+            return Err(Report::new(OnnxEnvironmentError::UnqualifiedLibrary));
         }
         return Ok(PathBuf::from(PACKAGED_ONNX_RUNTIME));
     }
@@ -800,9 +800,12 @@ mod tests {
             "libonnxruntime.so",
             "/usr/local/lib/../lib/libonnxruntime.so",
         ] {
+            let refusal =
+                select_onnx_runtime_library(ModuleMode::Fips, Some(OsStr::new(replacement)))
+                    .expect_err("the FIPS build refuses a replacement library");
             assert!(matches!(
-                select_onnx_runtime_library(ModuleMode::Fips, Some(OsStr::new(replacement))),
-                Err(OnnxEnvironmentError::UnqualifiedLibrary)
+                refusal.current_context(),
+                OnnxEnvironmentError::UnqualifiedLibrary
             ));
         }
     }
@@ -813,9 +816,11 @@ mod tests {
         use std::os::unix::ffi::OsStrExt as _;
 
         let replacement = OsStr::from_bytes(b"/opt/ort/\xff");
+        let refusal = select_onnx_runtime_library(ModuleMode::Fips, Some(replacement))
+            .expect_err("the FIPS build refuses a non-text override");
         assert!(matches!(
-            select_onnx_runtime_library(ModuleMode::Fips, Some(replacement)),
-            Err(OnnxEnvironmentError::UnqualifiedLibrary)
+            refusal.current_context(),
+            OnnxEnvironmentError::UnqualifiedLibrary
         ));
         let ordinary = select_onnx_runtime_library(ModuleMode::Ordinary, Some(replacement))
             .expect("the ordinary ORT loader uses the platform name when the override is not text");
