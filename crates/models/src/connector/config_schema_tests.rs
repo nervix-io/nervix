@@ -110,6 +110,18 @@ fn defaulted_keys_preserve_authored_configuration_and_explicit_values() {
 }
 
 #[test]
+fn an_http2_window_is_positive_and_within_the_protocols_largest_window() {
+    let key = ClientConfigKey::HTTP2_STREAM_WINDOW;
+    for value in ["1", "65535", "2097152", "2147483647"] {
+        key.validate(value)
+            .assured("a window within the protocol's range");
+    }
+    for value in ["0", "2147483648", "-1", "1.5", "2MiB", ""] {
+        assert!(key.validate(value).is_err(), "{value}");
+    }
+}
+
+#[test]
 fn tcp_keepalive_values_fit_the_socket_option_without_truncation() {
     let key = ClientConfigKey::optional(
         "tcp_keepalive_ms",
@@ -782,92 +794,114 @@ fn a_key_conditioned_on_an_owned_choice_requires_its_address_to_set_it() {
     ));
 }
 
-#[test]
-fn a_key_is_read_by_every_entity_of_its_client_unless_declared_for_one_side() {
-    let shared = ClientConfigKey::optional("addr", ClientConfigValue::String);
-    assert_eq!(shared.readers, ClientConfigReaders::Every);
-    assert!(shared.readers.read_on(ClientConfigSide::Ingestor));
-    assert!(shared.readers.read_on(ClientConfigSide::Emitter));
+const NATS_STREAM_READER: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(crate::NatsIngestorEntity::Stream));
+const NATS_SUBJECT_READER: ClientConfigEntity =
+    ClientConfigEntity::Ingestor(IngestorEntityKind::Nats(crate::NatsIngestorEntity::Subject));
+const NATS_STREAM_READERS: ClientConfigReaders = ClientConfigReaders::Only(&[NATS_STREAM_READER]);
 
-    let intake = ClientConfigKey::IDLE_TIMEOUT.read_by_ingestors();
-    assert_eq!(intake.readers, ClientConfigReaders::Ingestors);
-    assert!(intake.readers.read_on(ClientConfigSide::Ingestor));
-    assert!(!intake.readers.read_on(ClientConfigSide::Emitter));
-
-    let publication = ClientConfigKey::TIMEOUT.read_by_emitters();
-    assert_eq!(publication.readers, ClientConfigReaders::Emitters);
-    assert!(!publication.readers.read_on(ClientConfigSide::Ingestor));
-    assert!(publication.readers.read_on(ClientConfigSide::Emitter));
-
-    // The side that reads a key changes nothing else the key declares.
-    assert_eq!(
-        ClientConfigKey {
-            readers: ClientConfigReaders::Every,
-            ..intake
-        },
-        ClientConfigKey::IDLE_TIMEOUT
-    );
-    assert_eq!(
-        ClientConfigKey {
-            readers: ClientConfigReaders::Every,
-            ..publication
-        },
-        ClientConfigKey::TIMEOUT
-    );
-}
-
-const SIDED_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+const SCOPED_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
     &[
-        ClientConfigKey::TIMEOUT.read_by_emitters(),
         ClientConfigKey::optional("transport", ClientConfigValue::Choice(&["plain", "secure"])),
-        ClientConfigKey::optional("window", ClientConfigValue::PositiveInteger).read_by_ingestors(),
+        ClientConfigKey::required("window", ClientConfigValue::PositiveInteger)
+            .only_for_choice("transport", &["secure"])
+            .in_block(ClientConfigBlock::Ingestor, NATS_STREAM_READERS),
     ],
     &[ClientConfigNamespace::Prefix("driver.")],
     &[],
 );
 
 #[test]
-fn a_side_refuses_a_key_only_the_other_side_reads() {
-    let intake = [entry("transport", "plain"), entry("window", "4")];
-    SIDED_SCHEMA
-        .validate_side(&intake, ClientConfigSide::Ingestor)
-        .expect("ingestors read every key of this client");
-    let refused = SIDED_SCHEMA
-        .validate_side(&intake, ClientConfigSide::Emitter)
-        .expect_err("emitters do not read the window");
+fn an_entity_must_read_each_key_in_its_own_block() {
+    let config = ClientConfig {
+        global: vec![entry("transport", "secure")],
+        ingestor: Some(vec![entry("window", "4")]),
+        ..ClientConfig::default()
+    };
+    SCOPED_SCHEMA
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .unwrap();
+    let intake = config.entries_for(ClientConfigBlock::Ingestor);
+    SCOPED_SCHEMA
+        .validate_entity_readers(&intake, NATS_STREAM_READER)
+        .unwrap();
+    let refused = SCOPED_SCHEMA
+        .validate_entity_readers(&intake, NATS_SUBJECT_READER)
+        .unwrap_err();
     assert_eq!(
         refused.current_context(),
-        &ClientConfigSchemaError::ReadByOtherSide {
+        &ClientConfigSchemaError::KeyNotRead {
             key: "window",
-            readers: ClientConfigReaders::Ingestors,
+            block: ClientConfigBlock::Ingestor,
+            entity: NATS_SUBJECT_READER,
         }
     );
-    assert_eq!(
-        refused.current_context().to_string(),
-        "client config key 'window' is read only by ingestors"
-    );
 
-    let publication = [entry("timeout_ms", "1000")];
-    SIDED_SCHEMA
-        .validate_side(&publication, ClientConfigSide::Emitter)
-        .expect("emitters read the timeout");
-    let refused = SIDED_SCHEMA
-        .validate_side(&publication, ClientConfigSide::Ingestor)
-        .expect_err("ingestors do not read the timeout");
+    let missing = SCOPED_SCHEMA
+        .validate_entity_requirements(&config.global, NATS_STREAM_READER)
+        .unwrap_err();
     assert_eq!(
-        refused.current_context().to_string(),
-        "client config key 'timeout_ms' is read only by emitters"
+        missing.current_context(),
+        &ClientConfigSchemaError::MissingEntityKey {
+            key: "window",
+            block: ClientConfigBlock::Ingestor,
+            entity: NATS_STREAM_READER,
+        }
+    );
+    SCOPED_SCHEMA
+        .validate_entity_requirements(&config.global, NATS_SUBJECT_READER)
+        .unwrap();
+    SCOPED_SCHEMA
+        .validate_entity_requirements(&[entry("transport", "plain")], NATS_STREAM_READER)
+        .unwrap();
+}
+
+#[test]
+fn raw_driver_keys_are_independent_by_use_and_cannot_shadow_shared_settings() {
+    let mut config = ClientConfig {
+        ingestor: Some(vec![entry("driver.bound", "4")]),
+        emitter: Some(vec![entry("driver.bound", "8")]),
+        ..ClientConfig::default()
+    };
+    SCOPED_SCHEMA
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .unwrap();
+    assert_eq!(
+        config.entries_for(ClientConfigBlock::Ingestor).as_ref(),
+        &[entry("driver.bound", "4")]
+    );
+    assert_eq!(
+        config.entries_for(ClientConfigBlock::Emitter).as_ref(),
+        &[entry("driver.bound", "8")]
+    );
+    config.global.push(entry("driver.bound", "16"));
+    let refused = SCOPED_SCHEMA
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .unwrap_err();
+    assert_eq!(
+        refused.current_context(),
+        &ClientConfigSchemaError::DuplicateKey {
+            key: "driver.bound".to_string(),
+        }
     );
 }
 
 #[test]
-fn a_side_leaves_keys_it_does_not_judge_to_the_schema() {
-    let entries = [entry("driver.anything", "1"), entry("undeclared", "1")];
-    for side in [ClientConfigSide::Ingestor, ClientConfigSide::Emitter] {
-        SIDED_SCHEMA
-            .validate_side(&entries, side)
-            .expect("delegated and undeclared keys are not a side's to refuse");
-    }
+fn query_requires_a_declared_query_key_even_for_a_raw_driver() {
+    let config = ClientConfig {
+        query: Some(vec![entry("driver.bound", "4")]),
+        ..ClientConfig::default()
+    };
+    let refused = SCOPED_SCHEMA
+        .validate_blocks(ConnectorKind::Nats, &config)
+        .unwrap_err();
+    assert_eq!(
+        refused.current_context(),
+        &ClientConfigSchemaError::UnsupportedBlock {
+            connector: ConnectorKind::Nats,
+            block: ClientConfigBlock::Query,
+        }
+    );
 }
 
 const CHOICE_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
@@ -1154,6 +1188,8 @@ fn http_declares_one_strict_client_transport_contract() {
         [
             "endpoint",
             "follow_redirects",
+            "http2_connection_window_bytes",
+            "http2_stream_window_bytes",
             "idle_timeout_ms",
             "proxy",
             "timeout_ms",
@@ -1276,8 +1312,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
     }
 
     let schemas: Vec<_> = ConnectorKind::iter()
-        .filter_map(|kind| kind.client())
-        .map(|client| client.config)
+        .filter_map(|kind| kind.client().map(|client| (kind, client.config)))
         .collect();
     bolero::check!()
         .with_iterations(256)
@@ -1287,7 +1322,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
             let index = arbitrary
                 .entropy()
                 .index(NonZeroUsize::new(schemas.len()).assured("clients declare schemas"));
-            let schema = schemas[index];
+            let (connector, schema) = schemas[index];
             /// One Nervix-owned query option of one address key.
             #[derive(PartialEq, Eq, PartialOrd, Ord)]
             struct OwnedOptionOf {
@@ -1298,15 +1333,13 @@ fn bolero_schema_checked_client_entries_round_trip() {
             let mut address_choices = BTreeMap::new();
             let mut conditioned_choices: BTreeMap<&str, Vec<&[&str]>> = BTreeMap::new();
             for key in schema.keys() {
+                if let Some(ClientConfigChoice { selector, choices }) = key.choice {
+                    conditioned_choices
+                        .entry(selector)
+                        .or_default()
+                        .push(choices);
+                }
                 match key.presence {
-                    // Every key is generated, so a key conditioned on a choice narrows that
-                    // choice to what every such key permits.
-                    ClientConfigPresence::OptionalForChoice { selector, choices } => {
-                        conditioned_choices
-                            .entry(selector)
-                            .or_default()
-                            .push(choices);
-                    }
                     // The generator writes every key, so a key bound to a scheme decides the scheme
                     // its address uses.
                     ClientConfigPresence::OptionalForScheme { address, scheme }
@@ -1325,7 +1358,7 @@ fn bolero_schema_checked_client_entries_round_trip() {
                     _ => {}
                 }
             }
-            let mut entries = Vec::new();
+            let mut config = ClientConfig::default();
             let mut selected_exclusive = None;
             if let Some(keys) = schema.mutually_exclusive_keys()
                 && arbitrary.entropy().flag()
@@ -1377,6 +1410,10 @@ fn bolero_schema_checked_client_entries_round_trip() {
                             .as_millis()
                             .to_string()
                     }
+                    ClientConfigValue::Http2WindowBytes => arbitrary
+                        .entropy()
+                        .boundary_biased(1..=u64::from(HTTP2_MAX_WINDOW_BYTES))
+                        .to_string(),
                     ClientConfigValue::TcpKeepaliveMilliseconds => {
                         Duration::from_secs(arbitrary.entropy().boundary_biased(1..=32_767))
                             .as_millis()
@@ -1471,11 +1508,11 @@ fn bolero_schema_checked_client_entries_round_trip() {
                         levels.join("/")
                     }
                 };
-                entries.push(entry(key.name, &value));
+                config.block_mut(key.block).push(entry(key.name, &value));
                 assert_eq!(schema.key(key.name), Some(key));
             }
             if let Some(prefix) = schema.secret_key_prefix() {
-                entries.push(entry(
+                config.global.push(entry(
                     &format!("{prefix}fixture_secret"),
                     &arbitrary.string(),
                 ));
@@ -1486,36 +1523,53 @@ fn bolero_schema_checked_client_entries_round_trip() {
                     ClientConfigNamespace::All => "driver.",
                     ClientConfigNamespace::Prefix(prefix) => prefix,
                 };
-                entries.push(entry(
+                let raw_block = arbitrary.entropy().pick([
+                    ClientConfigBlock::Global,
+                    ClientConfigBlock::Ingestor,
+                    ClientConfigBlock::Emitter,
+                ]);
+                config.block_mut(raw_block).push(entry(
                     &format!("{prefix}fixture_property"),
                     &arbitrary.string(),
                 ));
             }
             schema
-                .validate_rendered(&entries)
+                .validate_blocks(connector, &config)
                 .assured("the generator stays in the declaration's value domain");
-            let json = serde_json::to_vec(&entries).assured("configuration entries serialize");
-            let decoded: Vec<ClientConfigEntry> =
-                serde_json::from_slice(&json).assured("serialized entries decode");
-            assert_eq!(decoded, entries);
-            let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&entries)
-                .assured("configuration entries archive");
-            let decoded =
-                rkyv::from_bytes::<Vec<ClientConfigEntry>, rkyv::rancor::Error>(&archived)
-                    .assured("archived entries decode");
-            assert_eq!(decoded, entries);
-            schema
-                .validate_rendered(&decoded)
-                .assured("round trips preserve the schema's accepted value");
-            let inspected = schema.inspection_entries(&decoded);
-            assert_eq!(schema.inspection_entries(&inspected), inspected);
-            let effective = schema.effective_entries(&decoded);
-            assert_eq!(&effective[..decoded.len()], decoded);
-            assert_eq!(schema.effective_entries(&effective), effective);
-            schema
-                .validate_rendered(&effective)
-                .assured("default projection retains schema acceptance");
-            let inspected = schema.inspection_entries(&effective);
-            assert_eq!(schema.inspection_entries(&inspected), inspected);
+            let json = serde_json::to_vec(&config).assured("configuration blocks serialize");
+            let decoded: ClientConfig =
+                serde_json::from_slice(&json).assured("serialized blocks decode");
+            assert_eq!(decoded, config);
+            let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&config)
+                .assured("configuration blocks archive");
+            let decoded = rkyv::from_bytes::<ClientConfig, rkyv::rancor::Error>(&archived)
+                .assured("archived blocks decode");
+            assert_eq!(decoded, config);
+            let mut effective = ClientConfig::default();
+            for block in ClientConfigBlock::ALL {
+                if !schema.supports_block(block) {
+                    continue;
+                }
+                let authored = decoded.block(block).unwrap_or_default();
+                let with_defaults = schema.effective_block_entries(block, authored);
+                assert_eq!(&with_defaults[..authored.len()], authored);
+                assert_eq!(
+                    schema.effective_block_entries(block, &with_defaults),
+                    with_defaults
+                );
+                for entries in [authored, &with_defaults] {
+                    let inspected = schema.inspection_entries(entries);
+                    assert_eq!(schema.inspection_entries(&inspected), inspected);
+                }
+                *effective.block_mut(block) = with_defaults;
+            }
+            for (block, _) in effective.blocks() {
+                schema
+                    .validate_rendered(&decoded.entries_for(block))
+                    .assured("each authored projection remains valid");
+                schema
+                    .validate_rendered(&effective.entries_for(block))
+                    .assured("the defaults keep each projection valid");
+            }
         });
 }

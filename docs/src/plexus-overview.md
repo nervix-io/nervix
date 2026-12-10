@@ -840,38 +840,60 @@ is not acknowledged; no arm is tried for that second failure. General and global
 node-wide and do not inherit a route-local `FLUSH` policy.
 
 Plexus names a client's connector in its head, such as `CREATE KAFKA CLIENT` or
-`CREATE HTTP CLIENT`. Configuration remains an ordered key-value block. A client may mount a
-resource for file-backed settings such as TLS material:
+`CREATE HTTP CLIENT`. Put the settings every use shares in `CONFIG`. Put settings that apply
+to receiving, sending, or querying in the optional `INGESTOR`, `EMITTER`, or `QUERY` block.
+An entity reads `CONFIG` and its own block. A client may mount a resource for settings that
+read files, such as TLS material.
 
 ```plexus,ignore
 CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>
   [MOUNT <resource> VERSION <n>|LATEST]
-  CONFIG {
-    '<key>' = '<value>'
-  };
+  CONFIG { '<key>' = '<value>' [, ...] }
+  [INGESTOR { '<key>' = '<value>' [, ...] }]
+  [EMITTER { '<key>' = '<value>' [, ...] }]
+  [QUERY { '<key>' = '<value>' [, ...] }];
 ```
+
+A Kafka client can give an ingestor a fetch size and an emitter a queue limit while both use
+the same broker address and reply size limit.
+
+```plexus
+CREATE KAFKA CLIENT kafka_main
+  CONFIG { 'bootstrap.servers' = 'localhost:9092', 'receive.message.max.bytes' = '100000000' }
+  INGESTOR { 'fetch.max.bytes' = '10485760' }
+  EMITTER { 'queue.buffering.max.kbytes' = '1024' };
+```
+
+The [client key reference](connector-capabilities.md#clients) shows each key's block
+and readers. Nervix refuses misplaced keys and refuses a binding whose client configuration is
+missing a required key or supplies a key the entity cannot read. Only a connector that declares
+query settings accepts `QUERY`. A driver property in a connector's declared pass-through
+namespace goes to the driver for the block that contains it.
 
 `POSTGRES`, `MYSQL`, `MONGODB`, and `REDIS` clients require `POOL SIZE MIN <n> MAX <n>` after the
 name and before the optional mount. See [Database Client Connection Pools](database-client-pools.md).
 `HTTP` and `CLICKHOUSE` clients accept `MAX REQUESTS <n>` in that position to limit simultaneous
 requests per node. See [Limiting active requests](database-client-pools.md#limiting-active-requests).
 `ALTER CLIENT`, `DROP CLIENT`, `SHOW CREATE CLIENT`, and `DESCRIBE CLIENT` address the client's name
-without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and effective CONFIG,
-marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>` preserves
-authored configuration. Both inspection commands redact confidential values.
+without a connector in their head. `DESCRIBE CLIENT <name>` reports the connector and the effective
+settings by block, marking declared defaults supplied for omitted keys. `SHOW CREATE CLIENT <name>`
+preserves the blocks and their authored settings. Both inspection commands redact confidential values.
 
 ### Altering client settings
 
-Use `ALTER CLIENT` to change individual `CONFIG` entries on a named client.
+Use `ALTER CLIENT` to change individual settings in one or more blocks. After `SET`, write the
+blocks in the same order as in `CREATE CLIENT`. Include only the blocks you need to change.
 
 ```plexus
-ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-reader' };
+ALTER CLIENT kafka_main SET CONFIG { 'client.id' = 'orders-client' }
+  INGESTOR { 'fetch.max.bytes' = '20971520' };
 ```
 
 Each supplied key replaces its value or adds the entry if the key was absent. The client keeps every
 other setting, along with its connector, name, labels, resource mount, pool bounds and request limit. Write each
-key at most once. Nervix checks the resulting configuration against the same rules as
-`CREATE <CONNECTOR> CLIENT`. A rejected change leaves the stored client definition in effect.
+key at most once in the settings any single use receives. Nervix checks the resulting configuration
+and the entities that already use it before saving. A rejected change leaves the stored client
+definition in effect.
 
 Use `SET MAX REQUESTS` to set a new positive request limit for a named `HTTP` or `CLICKHOUSE` client.
 
@@ -1074,19 +1096,20 @@ protocol an endpoint still binds or a hash map an expression still reads.
 A drop is a hard operation: it waits for nothing and takes no clause. Every node that runs the
 entity first disconnects it from the relays it reads, so no further message reaches it and the
 relays' other consumers keep their pace, then destroys it at once with everything it holds: records
-an emitter buffered, retried or staged, rows a reorderer or a window holds, records a correlator
-holds for a partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay
-or a processor took in and had not passed on. The entity's share of each such message is released as
+an emitter buffered, retried or staged, rows a reorderer holds, records a correlator holds for a
+partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay or a
+processor took in and had not passed on. The entity's share of each such message is released as
 done, as it is for a message that arrives after the drop: a source whose message the relay's other
 consumers delivered hears it acknowledged, and no error record is written. A processor's branch that
 is running a batch, a tick or a flush when the drop arrives throws that work away where it waits,
-without finishing it: whatever the work already passed on stays passed on, and the processor's share
-of each message the work was handling, the batch's own and any row the work had taken out of what
-the branch holds, is refused rather than released, so a source that redelivers sends that message
-again and the relay's other consumers may receive it twice. The entity's stored state is removed on
-every node, a node that applies the drop later included, so an entity created later under the same
-name starts empty. Parametrizers, signaling protocols and the other kinds that run nowhere by
-themselves remove no runtime.
+without finishing it: whatever the work already passed on stays passed on, as does a window's
+confirmation of each row it already admitted, and the processor's share of each other message the
+work was handling, the batch's own and any row the work had taken out of what the branch holds, is
+refused rather than released, so a source that redelivers sends that message again and the relay's
+other consumers may receive it twice. The entity's stored state is removed on every node, a node
+that applies the drop later included, so an entity created later under the same name starts empty.
+Parametrizers, signaling protocols and the other kinds that run nowhere by themselves remove no
+runtime.
 
 A model run that only drops entities pauses, drains and rebuilds nothing, and every other entity
 keeps running (see [Transaction Quiescence And Impact
@@ -1096,10 +1119,12 @@ then destroyed as above.
 
 The answer reports, for every dropped entity that runs on nodes, what the nodes discarded, summed
 by kind, and that its state was removed, such as `emitter 'published' discarded undelivered
-records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. The
-messages of work a processor's branch threw away are refused, not discarded, so the answer does not
-count them. A node that did not report in time, has left, or restarted after the drop is named as
-not reporting. The command's outcome carries the same facts as a typed [drop
+records (2), state removed` or `deduplicator 'dedup_txns' discarded nothing, state removed`. A
+window confirmed its rows as it admitted them, so its rows are state and a dropped window reports
+`window_processor 'latency_windows' discarded nothing, state removed`. The messages of work a
+processor's branch threw away are refused, not discarded, so the answer does not count them. A node
+that did not report in time, has left, or restarted after the drop is named as not reporting. The
+command's outcome carries the same facts as a typed [drop
 report](client-session-protocol.md#drop-and-stop-reports), so a program reads what was discarded
 without reading the answer's text. A model run that drops an entity and creates it again leaves it
 as it was or changes it and does not drop it, so its answer reports nothing for that entity.

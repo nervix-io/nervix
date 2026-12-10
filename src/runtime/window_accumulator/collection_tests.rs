@@ -96,7 +96,10 @@ async fn collection_shares_first_last_arguments_and_orders_steps_and_restores() 
     );
     let snapshot = window
         .state
-        .to_snapshot()
+        .to_snapshot(
+            crate::runtime::WindowCopy::Final,
+            crate::runtime::WindowSavePace::Interval,
+        )
         .assured("the fixture holds valid evaluated arguments");
     window.state =
         WindowProcessorState::from_snapshot(&window.plan, &window.input_schema, &snapshot)

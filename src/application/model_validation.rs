@@ -399,10 +399,12 @@ impl SessionServiceImpl {
         pace: DomainPace,
         planned: &crate::registry::PlannedMutations,
     ) -> error_stack::Result<(), ModelBindingValidationError> {
-        for model in planned.execution_changed_models() {
+        let changed_models = planned.execution_changed_models();
+        for &model in &changed_models {
             nervix_primitives::task::consume_budget().await;
             if let Some(client) = model.configured_client() {
-                self.validate_client_configuration(domain, client).await?;
+                self.validate_client_configuration(domain, client, None)
+                    .await?;
             }
             match model {
                 Model::Ingestor(ingestor) => {
@@ -478,7 +480,8 @@ impl SessionServiceImpl {
                 _ => {}
             }
         }
-        Ok(())
+        self.validate_rendered_syslog_bindings(domain, planned, &changed_models)
+            .await
     }
 
     /// Compiles the UDF family the batch would leave active. A UDF body is only usable once every
@@ -749,22 +752,21 @@ impl SessionServiceImpl {
                     model_file = %processor_file,
                     "ONNX metadata inspection worker started"
                 );
-                let configured_image = std::env::var_os("ORT_DYLIB_PATH");
+                let configured_image = crate::runtime::onnx_runtime_library_path()
+                    .change_context_lazy(|| InferencerBindingValidationError::SessionBuilder {
+                        node: processor_name.clone(),
+                    })?;
                 tracing::debug!(
                     node = %processor_name,
                     model_file = %processor_file,
                     "ONNX metadata native image preparing"
                 );
-                Self::prepare_onnx_metadata_image(
-                    configured_image.as_deref(),
-                    &charge,
-                    cancellation,
-                )
-                .change_context_lazy(|| {
-                    InferencerBindingValidationError::InspectionCancelled {
-                        node: processor_name.clone(),
-                    }
-                })?;
+                Self::prepare_onnx_metadata_image(&configured_image, &charge, cancellation)
+                    .change_context_lazy(|| {
+                        InferencerBindingValidationError::InspectionCancelled {
+                            node: processor_name.clone(),
+                        }
+                    })?;
                 tracing::debug!(
                     node = %processor_name,
                     model_file = %processor_file,
@@ -799,19 +801,14 @@ impl SessionServiceImpl {
     /// code pages one at a time during global and kernel-registry initialization. Read an explicit
     /// image sequentially on the same admitted worker before entering that initialization.
     ///
-    /// This is advisory I/O. The external loader still selects the image and owns load errors,
-    /// including relative names and an image already loaded by another caller. No process-global
-    /// initializer or cache is added here, and preparation stays inside the inspection's deadline.
+    /// This is advisory I/O. The shared environment selects the allowed path and the external
+    /// loader owns load errors. Preparation stays inside the inspection's deadline.
     fn prepare_onnx_metadata_image(
-        configured: Option<&std::ffi::OsStr>,
+        path: &std::path::Path,
         charge: &Reservation,
         cancellation: &Cancellation,
     ) -> Result<(), Cancelled> {
         cancellation.check()?;
-        let Some(configured) = configured else {
-            return cancellation.check();
-        };
-        let path = std::path::Path::new(configured);
         if !path.is_absolute() {
             return cancellation.check();
         }
@@ -1200,11 +1197,10 @@ mod tests {
         let image = directory.path().join("native-image");
         std::fs::write(&image, vec![1; 20_000]).assured("the fixture writes its private image");
         for configured in [
-            None,
-            Some(std::path::PathBuf::from("native-image")),
-            Some(directory.path().join("unavailable-image")),
-            Some(directory.path().to_path_buf()),
-            Some(image.clone()),
+            std::path::PathBuf::from("native-image"),
+            directory.path().join("unavailable-image"),
+            directory.path().to_path_buf(),
+            image.clone(),
         ] {
             let executor = nervix_execution::Executor::default();
             let charge = executor
@@ -1216,7 +1212,7 @@ mod tests {
             executor
                 .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
                     SessionServiceImpl::prepare_onnx_metadata_image(
-                        configured.as_deref().map(std::path::Path::as_os_str),
+                        &configured,
                         &charge,
                         cancellation,
                     )

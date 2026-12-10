@@ -5,8 +5,9 @@
 
 use std::io::Write as _;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use error_stack::ResultExt as _;
+use nervix_models::CodecJaqFormat;
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::admitted_work_benchmark::EmitterFlushBenchmark;
 
@@ -23,6 +24,24 @@ struct Arguments {
     trials: u8,
     #[arg(long, default_value_t = 50, value_parser = clap::value_parser!(u16).range(0..=100))]
     warmup: u16,
+    /// Publish the flush as one JAQ JSON or CBOR batch.
+    #[arg(long, value_enum)]
+    batch_codec: Option<BatchCodec>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum BatchCodec {
+    Json,
+    Cbor,
+}
+
+impl From<BatchCodec> for CodecJaqFormat {
+    fn from(codec: BatchCodec) -> Self {
+        match codec {
+            BatchCodec::Json => Self::Json,
+            BatchCodec::Cbor => Self::Cbor,
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -46,7 +65,8 @@ fn main() -> error_stack::Result<(), MeasurementError> {
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
     for trial in 0..args.trials {
-        let mut driver = EmitterFlushBenchmark::new(usize::from(args.rows));
+        let mut driver =
+            EmitterFlushBenchmark::new(usize::from(args.rows), args.batch_codec.map(Into::into));
         for _ in 0..args.warmup {
             assert_eq!(driver.flush(), u64::from(args.rows));
         }

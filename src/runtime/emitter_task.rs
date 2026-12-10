@@ -1682,11 +1682,7 @@ impl EmitterTaskLoop<'_> {
                             .await;
                         let kind = self.state.connector.installation_retry_kind();
                         if self.state.retry.is_active() {
-                            let backoff = if kind == EmitterRetryKind::Misconfigured {
-                                self.state.backoff.max_delay()
-                            } else {
-                                self.state.backoff.next_delay()
-                            };
+                            let backoff = self.state.backoff.next_delay();
                             self.context.record_retry(
                                 reason.clone(),
                                 backoff,

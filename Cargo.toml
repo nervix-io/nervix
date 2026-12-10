@@ -350,6 +350,11 @@ required-features = ["benchmarks"]
 
 [[bench]]
 harness = false
+name = "window_row_admission"
+required-features = ["benchmarks"]
+
+[[bench]]
+harness = false
 name = "inferencer"
 required-features = ["benchmarks"]
 

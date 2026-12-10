@@ -42,7 +42,8 @@ fn an_http_request_head_is_checked_against_its_body_origin_and_client() {
             entry("endpoint", "https://api.example.com"),
             entry("timeout_ms", "5000"),
             entry("secret.api_token", "Bearer token"),
-        ],
+        ]
+        .into(),
     };
     let origin = super::validate_http_emitter_client(&domain, &identifier, &client)
         .expect("the client names an origin and a timeout");

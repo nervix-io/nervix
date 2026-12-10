@@ -155,17 +155,24 @@ enum PulsarRecordError {
     /// The client refused the message before writing it, because its metadata and payload
     /// together exceed the maximum message size the broker announced for the connection.
     #[error(
-        "Pulsar message of {message_bytes} bytes, counting its metadata and properties, exceeds \
-         the broker's maximum message size of {maximum} bytes"
+        "{connector} message of {message_bytes} bytes, counting its metadata and properties, \
+         exceeds the broker's maximum message size of {maximum} bytes",
+        connector = ConnectorKind::Pulsar
     )]
     MessageTooLarge { message_bytes: usize, maximum: u32 },
     /// The broker received the message and refused it as larger than the topic's own
     /// `maxMessageSize` policy allows, which only the broker applies.
-    #[error("the Pulsar broker does not allow the message: {reason}")]
+    #[error(
+        "the {connector} broker does not allow the message: {reason}",
+        connector = ConnectorKind::Pulsar
+    )]
     AboveTopicMaximum { reason: String },
     /// The broker received the message and refused it as due further ahead than its namespace's or
     /// topic's maximum delivery delay allows.
-    #[error("the Pulsar broker does not allow the message: {reason}")]
+    #[error(
+        "the {connector} broker does not allow the message: {reason}",
+        connector = ConnectorKind::Pulsar
+    )]
     DelayAboveMaximum { reason: String },
     /// The record's envelope sets a time its message cannot carry.
     #[error(transparent)]
@@ -1140,7 +1147,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "Pulsar message of 1200163 bytes, counting its metadata and properties, exceeds the \
+            "PULSAR message of 1200163 bytes, counting its metadata and properties, exceeds the \
              broker's maximum message size of 1048576 bytes"
         );
         assert_eq!(
@@ -1165,7 +1172,7 @@ mod tests {
         );
         assert_eq!(
             refused.to_string(),
-            "the Pulsar broker does not allow the message: Exceed maximum message size"
+            "the PULSAR broker does not allow the message: Exceed maximum message size"
         );
         assert_eq!(
             refused.external_code(),
@@ -1955,6 +1962,47 @@ mod tests {
         assert!(outcome.rejected.is_empty());
     }
 
+    /// A receipt the broker does not send within the declared timeout leaves its record neither
+    /// delivered nor rejected: the attempt fails, so the host's retry sends the record again.
+    #[nervix_primitives::test]
+    async fn a_receipt_the_broker_does_not_send_in_time_leaves_its_record_to_the_retry() {
+        let release = CancellationToken::new();
+        let mut broker = FakeBroker::start(None, AnswerOrder::OnRelease(release.clone())).await;
+        let mode = BrokerPublishingMode::Ack(AckConfirmation {
+            max_in_flight: NonZeroUsize::new(1).assured("one record is a nonempty window"),
+            timeout: Duration::from_millis(200),
+        });
+        let mut connector = connector(&broker, mode).await;
+
+        let outcome = connector
+            .publish(vec![record(0, b"unanswered".to_vec())])
+            .await
+            .into_parts();
+        release.cancel();
+
+        assert_eq!(broker.next_payload().await, b"unanswered");
+        assert!(outcome.delivered.is_empty(), "{:?}", outcome.delivered);
+        assert!(
+            outcome.rejected.is_empty(),
+            "{:?}",
+            rejected_messages(&outcome.rejected)
+        );
+        assert!(
+            outcome.lost_in_flight.is_empty(),
+            "{:?}",
+            outcome.lost_in_flight
+        );
+        let failure = outcome
+            .infrastructure_error
+            .expect("a receipt missing at the declared timeout fails the attempt");
+        assert_eq!(
+            *failure.current_context(),
+            EmitterWriteError::Publish {
+                connector: ConnectorKind::Pulsar.keyword()
+            }
+        );
+    }
+
     #[nervix_primitives::test]
     async fn a_timeout_past_the_clock_range_is_refused_before_the_driver_uses_it() {
         let broker = FakeBroker::start(None, AnswerOrder::OnArrival).await;
@@ -2011,7 +2059,7 @@ mod tests {
                 vec![RejectedErrorClass::DestinationLimit],
                 "{mode:?}"
             );
-            assert!(message.starts_with("Pulsar message of 50"), "{message}");
+            assert!(message.starts_with("PULSAR message of 50"), "{message}");
             assert!(
                 message.ends_with("exceeds the broker's maximum message size of 4096 bytes"),
                 "{message}"
@@ -2047,7 +2095,7 @@ mod tests {
             rejected_messages(&outcome.rejected),
             vec![(
                 EmitterRecordId::new(0),
-                "the Pulsar broker does not allow the message: Exceed maximum message size"
+                "the PULSAR broker does not allow the message: Exceed maximum message size"
                     .to_string()
             )]
         );

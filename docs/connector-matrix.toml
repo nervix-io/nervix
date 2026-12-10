@@ -152,7 +152,7 @@ properties = "This entity declares no typed PROPERTIES block; any encoded record
 [entity."MONGODB COLLECTION"]
 emit_headers = "The protocol writes structured values or rows; transport headers are not a per-record mapping in this entity."
 envelope = "This implementation maps payloads; it declares no additional per-record envelope clauses for this entity."
-mirror = "The MongoDB connector writes mapped documents to an existing collection; it declares no change-stream ingestor."
+mirror = "The MongoDB connector writes mapped documents to a collection; MongoDB can create it on the first write. The connector declares no change-stream ingestor."
 properties = "This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping."
 
 [entity."ICEBERG TABLE"]

@@ -72,7 +72,7 @@ fn bolero_rabbitmq_ingestor_plan() {
                 labels: Default::default(),
                 name: named("broker"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             });
             let entity = IngestorEntity::RabbitMq(RabbitMqIngestor::Queue(RabbitMqQueueIngestor {
                 client: named("broker"),

@@ -38,6 +38,15 @@ impl PublishedBranchState {
     }
 
     /// Ask the selected state owner to publish its branch task's changed live state.
+    /// Whether the state published last asks to be persisted at the snapshot task's next poll
+    /// rather than on its interval: a window's first running copy after a final one.
+    pub(super) fn persists_promptly(&self) -> bool {
+        match self {
+            Self::Deduplicator(_) | Self::Inferencer(_) => false,
+            Self::WindowProcessor(state) => state.persists_promptly(),
+        }
+    }
+
     pub(super) async fn request_publication(
         &self,
         snapshot_requests: &mpsc::Sender<ProcessorSnapshotRequest>,

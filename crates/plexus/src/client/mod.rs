@@ -15,13 +15,14 @@ use std::num::NonZeroU32;
 use chumsky::prelude::*;
 use meticulous::OptionExt as _;
 use nervix_models::{
-    AlterClient, AlterClientOperation, ClientConfigEntry, ClientConfigSchema, ClientName,
-    ClientPoolBounds, ClientResourceMount, CreateClientAzureBlob, CreateClientClickHouse,
-    CreateClientGcs, CreateClientHttp, CreateClientIcebergRest, CreateClientKafka,
-    CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats, CreateClientOtel,
-    CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq,
-    CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs, CreateClientSyslog,
-    CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model, RequestedResourceVersion,
+    AlterClient, AlterClientOperation, ClientConfig, ClientConfigBlock, ClientConfigEntry,
+    ClientConfigSchema, ClientName, ClientPoolBounds, ClientResourceMount, CreateClientAzureBlob,
+    CreateClientClickHouse, CreateClientGcs, CreateClientHttp, CreateClientIcebergRest,
+    CreateClientKafka, CreateClientMongoDb, CreateClientMqtt, CreateClientMySql, CreateClientNats,
+    CreateClientOtel, CreateClientPostgres, CreateClientPrometheus, CreateClientPulsar,
+    CreateClientRabbitMq, CreateClientRedis, CreateClientS3, CreateClientSentry, CreateClientSqs,
+    CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq, CreateStatement, Model,
+    RequestedResourceVersion,
 };
 
 use crate::{
@@ -30,7 +31,7 @@ use crate::{
         LexedInput, ParseError, boxed_choice, client_name, client_ref, if_not_exists_clause,
         into_parse_error, kw, kw_phrase2, kw_phrase3, lex_input, nonzero_u32_value, resource_ref,
         resource_version_clause, signaling_protocol_clause, string_lit, suggest_from, tok,
-        u32_value, word_raw,
+        u32_value, unlabelled_kw, word_raw,
     },
     schema::ParseFromSourceError,
 };
@@ -46,9 +47,13 @@ fn scalar_value<'src>()
 
 fn config_key<'src>(
     schema: ClientConfigSchema,
+    block: ClientConfigBlock,
 ) -> impl Parser<'src, &'src [Token], String, extra::Err<ParseError<'src>>> + Clone {
     let mut alternatives = Vec::new();
     for key in schema.keys() {
+        if key.block != block {
+            continue;
+        }
         let name = key.name.to_string();
         alternatives.push(just(Token::StringLiteral(name.clone())).to(name).boxed());
     }
@@ -56,6 +61,46 @@ fn config_key<'src>(
     // general literal in this composed grammar lets it diagnose an unknown key at CREATE.
     alternatives.push(string_lit().labelled("config_key").boxed());
     choice(alternatives)
+}
+
+fn config_block_keyword(block: ClientConfigBlock) -> Identifier {
+    match block {
+        ClientConfigBlock::Global => Identifier::Config,
+        ClientConfigBlock::Ingestor => Identifier::Ingestor,
+        ClientConfigBlock::Emitter => Identifier::Emitter,
+        ClientConfigBlock::Query => Identifier::Query,
+    }
+}
+
+fn create_config_block<'src>(
+    schema: ClientConfigSchema,
+    block: ClientConfigBlock,
+) -> impl Parser<'src, &'src [Token], Vec<ClientConfigEntry>, extra::Err<ParseError<'src>>> + Clone
+{
+    let keyword = config_block_keyword(block);
+    let head = if schema.supports_block(block) {
+        kw(keyword).boxed()
+    } else {
+        // Accept explicit input so the registry can name the unsupported block or misplaced key.
+        unlabelled_kw(keyword).boxed()
+    };
+    head.ignore_then(transport_config(config_key(schema, block), 0))
+}
+
+fn create_config<'src>(
+    schema: ClientConfigSchema,
+) -> impl Parser<'src, &'src [Token], ClientConfig, extra::Err<ParseError<'src>>> + Clone {
+    create_config_block(schema, ClientConfigBlock::Global)
+        .then(create_config_block(schema, ClientConfigBlock::Ingestor).or_not())
+        .then(create_config_block(schema, ClientConfigBlock::Emitter).or_not())
+        .then(create_config_block(schema, ClientConfigBlock::Query).or_not())
+        .map(|(((global, ingestor), emitter), query)| ClientConfig {
+            global,
+            ingestor,
+            emitter,
+            query,
+        })
+        .boxed()
 }
 
 fn config_value<'src>()
@@ -126,7 +171,7 @@ fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone 
         ClientName,
         B,
         Option<ClientResourceMount<RequestedResourceVersion>>,
-        Vec<ClientConfigEntry>,
+        ClientConfig,
     ) -> T
     + Clone
     + 'src,
@@ -138,8 +183,7 @@ fn create_client_parser<'src, B: 'src, T: nervix_models::EntityMetadata + Clone 
             .then(client_name())
             .then(before_mount)
             .then(client_mount())
-            .then_ignore(kw(Identifier::Config))
-            .then(transport_config(config_key(schema), 0))
+            .then(create_config(schema))
             .map(move |((((if_not_exists, name), between), mount), config)| {
                 CreateStatement::new(build(name, between, mount, config), if_not_exists)
             })
@@ -351,10 +395,55 @@ fn transport_config<'src>(
 
 pub(crate) fn alter_client_parser<'src>()
 -> impl Parser<'src, &'src [Token], AlterClient, extra::Err<ParseError<'src>>> + Clone {
+    use ClientConfigBlock::{Emitter, Global, Ingestor, Query};
+    let values = transport_config(string_lit().labelled("config_key"), 1).boxed();
+    let leading = |block| {
+        kw_phrase2(Identifier::Set, config_block_keyword(block)).ignore_then(values.clone())
+    };
+    let tail = |block| {
+        kw(config_block_keyword(block))
+            .ignore_then(values.clone())
+            .or_not()
+    };
+    let patch = choice((
+        leading(Global)
+            .then(tail(Ingestor))
+            .then(tail(Emitter))
+            .then(tail(Query))
+            .map(|(((global, ingestor), emitter), query)| ClientConfig {
+                global,
+                ingestor,
+                emitter,
+                query,
+            })
+            .boxed(),
+        leading(Ingestor)
+            .then(tail(Emitter))
+            .then(tail(Query))
+            .map(|((ingestor, emitter), query)| ClientConfig {
+                ingestor: Some(ingestor),
+                emitter,
+                query,
+                ..ClientConfig::default()
+            })
+            .boxed(),
+        leading(Emitter)
+            .then(tail(Query))
+            .map(|(emitter, query)| ClientConfig {
+                emitter: Some(emitter),
+                query,
+                ..ClientConfig::default()
+            })
+            .boxed(),
+        leading(Query)
+            .map(|query| ClientConfig {
+                query: Some(query),
+                ..ClientConfig::default()
+            })
+            .boxed(),
+    ));
     let operation = choice((
-        kw_phrase2(Identifier::Set, Identifier::Config)
-            .ignore_then(transport_config(string_lit().labelled("config_key"), 1))
-            .map(AlterClientOperation::SetConfig),
+        patch.map(AlterClientOperation::SetConfig),
         kw_phrase3(Identifier::Set, Identifier::Max, Identifier::Requests)
             .ignore_then(max_requests_value())
             .map(AlterClientOperation::SetMaxRequests),
@@ -432,11 +521,11 @@ mod tests {
         let parsed = parse_create_client_kafka_tokens(&tokens).expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "kafka_main");
-        assert_eq!(parsed.config.len(), 4);
-        assert_eq!(parsed.config[0].key, "bootstrap.servers");
-        assert_eq!(parsed.config[0].value, "host1:9092,host2:9092");
-        assert_eq!(parsed.config[3].key, "enable.auto.commit");
-        assert_eq!(parsed.config[3].value, "true");
+        assert_eq!(parsed.config.global.len(), 4);
+        assert_eq!(parsed.config.global[0].key, "bootstrap.servers");
+        assert_eq!(parsed.config.global[0].value, "host1:9092,host2:9092");
+        assert_eq!(parsed.config.global[3].key, "enable.auto.commit");
+        assert_eq!(parsed.config.global[3].value, "true");
     }
 
     #[test]
@@ -461,7 +550,7 @@ mod tests {
             parsed.mount.as_ref().map(|mount| mount.version),
             Some(RequestedResourceVersion::Number(4))
         );
-        assert_eq!(parsed.config[0].value, "{{dev_tls}}/ca.pem");
+        assert_eq!(parsed.config.global[0].value, "{{dev_tls}}/ca.pem");
     }
 
     #[test]
@@ -485,7 +574,7 @@ mod tests {
             parsed.mount.as_ref().map(|mount| mount.version),
             Some(RequestedResourceVersion::Latest)
         );
-        assert_eq!(parsed.config.len(), 3);
+        assert_eq!(parsed.config.global.len(), 3);
     }
 
     #[test]
@@ -506,11 +595,11 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "gcs_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "service_path");
-        assert_eq!(parsed.config[0].value, "http://127.0.0.1:4443");
-        assert_eq!(parsed.config[1].key, "no_auth");
-        assert_eq!(parsed.config[1].value, "true");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "service_path");
+        assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:4443");
+        assert_eq!(parsed.config.global[1].key, "no_auth");
+        assert_eq!(parsed.config.global[1].value, "true");
     }
 
     #[test]
@@ -531,11 +620,11 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "azure_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "account_name");
-        assert_eq!(parsed.config[0].value, "devstoreaccount1");
-        assert_eq!(parsed.config[1].key, "account_key");
-        assert_eq!(parsed.config[1].value, "local-key");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "account_name");
+        assert_eq!(parsed.config.global[0].value, "devstoreaccount1");
+        assert_eq!(parsed.config.global[1].key, "account_key");
+        assert_eq!(parsed.config.global[1].value, "local-key");
     }
 
     #[test]
@@ -556,11 +645,14 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "iceberg_catalog");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "uri");
-        assert_eq!(parsed.config[0].value, "http://127.0.0.1:8181");
-        assert_eq!(parsed.config[1].key, "warehouse");
-        assert_eq!(parsed.config[1].value, "s3://nervix-iceberg/warehouse");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "uri");
+        assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:8181");
+        assert_eq!(parsed.config.global[1].key, "warehouse");
+        assert_eq!(
+            parsed.config.global[1].value,
+            "s3://nervix-iceberg/warehouse"
+        );
     }
 
     #[test]
@@ -581,10 +673,10 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "pulsar_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[0].value, "pulsar://127.0.0.1:6650");
-        assert_eq!(parsed.config[1].key, "namespace");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[0].value, "pulsar://127.0.0.1:6650");
+        assert_eq!(parsed.config.global[1].key, "namespace");
     }
 
     #[test]
@@ -647,13 +739,13 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "rabbit_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
         assert_eq!(
-            parsed.config[0].value,
+            parsed.config.global[0].value,
             "amqp://guest:guest@localhost:5672/%2f"
         );
-        assert_eq!(parsed.config[1].key, "connection_name");
+        assert_eq!(parsed.config.global[1].key, "connection_name");
     }
 
     #[test]
@@ -674,10 +766,13 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "http_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "endpoint");
-        assert_eq!(parsed.config[0].value, "https://api.example.com/events");
-        assert_eq!(parsed.config[1].key, "timeout_ms");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "endpoint");
+        assert_eq!(
+            parsed.config.global[0].value,
+            "https://api.example.com/events"
+        );
+        assert_eq!(parsed.config.global[1].key, "timeout_ms");
     }
 
     #[test]
@@ -698,13 +793,13 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "sentry_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "dsn");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "dsn");
         assert_eq!(
-            parsed.config[0].value,
+            parsed.config.global[0].value,
             "https://public@sentry.example.com/42"
         );
-        assert_eq!(parsed.config[1].key, "timeout_ms");
+        assert_eq!(parsed.config.global[1].key, "timeout_ms");
     }
 
     #[test]
@@ -728,11 +823,11 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "s3_main");
-        assert_eq!(parsed.config.len(), 5);
-        assert_eq!(parsed.config[0].key, "endpoint");
-        assert_eq!(parsed.config[0].value, "http://127.0.0.1:9900");
-        assert_eq!(parsed.config[4].key, "path_style_access");
-        assert_eq!(parsed.config[4].value, "true");
+        assert_eq!(parsed.config.global.len(), 5);
+        assert_eq!(parsed.config.global[0].key, "endpoint");
+        assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:9900");
+        assert_eq!(parsed.config.global[4].key, "path_style_access");
+        assert_eq!(parsed.config.global[4].value, "true");
     }
 
     #[test]
@@ -754,11 +849,11 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "clickhouse_main");
-        assert_eq!(parsed.config.len(), 3);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[0].value, "http://127.0.0.1:8123");
-        assert_eq!(parsed.config[2].key, "timeout_ms");
-        assert_eq!(parsed.config[2].value, "5000");
+        assert_eq!(parsed.config.global.len(), 3);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:8123");
+        assert_eq!(parsed.config.global[2].key, "timeout_ms");
+        assert_eq!(parsed.config.global[2].value, "5000");
     }
 
     #[test]
@@ -782,13 +877,13 @@ mod tests {
         assert_eq!(parsed.name.as_str(), "postgres_main");
         assert_eq!(parsed.pool.minimum(), 2);
         assert_eq!(parsed.pool.maximum().get(), 8);
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
         assert_eq!(
-            parsed.config[0].value,
+            parsed.config.global[0].value,
             "postgresql://postgres:nervix@127.0.0.1:5432/postgres?sslmode=disable"
         );
-        assert_eq!(parsed.config[1].key, "application_name");
+        assert_eq!(parsed.config.global[1].key, "application_name");
     }
 
     #[test]
@@ -812,13 +907,13 @@ mod tests {
         assert_eq!(parsed.name.as_str(), "mysql_main");
         assert_eq!(parsed.pool.minimum(), 0);
         assert_eq!(parsed.pool.maximum().get(), 8);
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
         assert_eq!(
-            parsed.config[0].value,
+            parsed.config.global[0].value,
             "mysql://nervix:nervix@127.0.0.1:3306/nervix"
         );
-        assert_eq!(parsed.config[1].key, "application_name");
+        assert_eq!(parsed.config.global[1].key, "application_name");
     }
 
     #[test]
@@ -842,13 +937,13 @@ mod tests {
         assert_eq!(parsed.name.as_str(), "mongodb_main");
         assert_eq!(parsed.pool.minimum(), 3);
         assert_eq!(parsed.pool.maximum().get(), 3);
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
         assert_eq!(
-            parsed.config[0].value,
+            parsed.config.global[0].value,
             "mongodb://root:nervix@127.0.0.1:27017/nervix?authSource=admin"
         );
-        assert_eq!(parsed.config[1].key, "database");
+        assert_eq!(parsed.config.global[1].key, "database");
     }
 
     #[test]
@@ -872,10 +967,10 @@ mod tests {
         assert_eq!(parsed.name.as_str(), "redis_main");
         assert_eq!(parsed.pool.minimum(), 1);
         assert_eq!(parsed.pool.maximum().get(), 4);
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[0].value, "redis://127.0.0.1:6379/");
-        assert_eq!(parsed.config[1].key, "read_timeout_ms");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[0].value, "redis://127.0.0.1:6379/");
+        assert_eq!(parsed.config.global[1].key, "read_timeout_ms");
     }
 
     /// The rendered diagnostics of a statement the composed grammar rejects.
@@ -1073,10 +1168,10 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "mqtt_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[0].value, "mqtt://127.0.0.1:1883");
-        assert_eq!(parsed.config[1].key, "client_id");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[0].value, "mqtt://127.0.0.1:1883");
+        assert_eq!(parsed.config.global[1].key, "client_id");
     }
 
     #[test]
@@ -1097,10 +1192,10 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "prom_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[0].value, "http://127.0.0.1:9090");
-        assert_eq!(parsed.config[1].key, "timeout_ms");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[0].value, "http://127.0.0.1:9090");
+        assert_eq!(parsed.config.global[1].key, "timeout_ms");
     }
 
     #[test]
@@ -1121,9 +1216,9 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "zmq_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "addr");
-        assert_eq!(parsed.config[1].value, "true");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "addr");
+        assert_eq!(parsed.config.global[1].value, "true");
     }
 
     #[test]
@@ -1144,9 +1239,9 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "sqs_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "endpoint");
-        assert_eq!(parsed.config[1].value, "us-east-1");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "endpoint");
+        assert_eq!(parsed.config.global[1].value, "us-east-1");
     }
 
     #[test]
@@ -1167,10 +1262,10 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "ws_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].key, "endpoint");
-        assert_eq!(parsed.config[0].value, "wss://api.example.com/ws");
-        assert_eq!(parsed.config[1].key, "subprotocol");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].key, "endpoint");
+        assert_eq!(parsed.config.global[0].value, "wss://api.example.com/ws");
+        assert_eq!(parsed.config.global[1].key, "subprotocol");
         assert_eq!(parsed.signaling_protocol, None);
     }
 
@@ -1234,7 +1329,7 @@ mod tests {
             .expect("parse should succeed");
 
         assert_eq!(parsed.name.as_str(), "nats_main");
-        assert_eq!(parsed.config.len(), 2);
-        assert_eq!(parsed.config[0].value, "nats://127.0.0.1:4222");
+        assert_eq!(parsed.config.global.len(), 2);
+        assert_eq!(parsed.config.global[0].value, "nats://127.0.0.1:4222");
     }
 }

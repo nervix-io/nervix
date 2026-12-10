@@ -330,14 +330,18 @@ fn both_entities_declare_ordered_headers_and_their_complete_metadata() {
 fn subject_ingestion_declares_the_drivers_read_ahead_and_unkeyed_waits() {
     let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Subject).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
-        BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("65,536 messages"),
-            overflow: BufferOverflow::DropUncounted,
-        }
+        buffers,
+        vec![
+            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        ]
     );
+    assert!(ingest.bounds.buffers[0].holds.contains("max_payload"));
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     assert_eq!(
         waits,
@@ -852,13 +856,20 @@ fn stream_ingestion_requires_its_consumer_and_names_no_instance_count() {
 fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     let ingest = IngestorEntityKind::Nats(NatsIngestorEntity::Stream).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    let buffers: Vec<BufferBound> = ingest.bounds.buffers.iter().map(|b| b.bound).collect();
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
-        BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
-            overflow: BufferOverflow::Backpressure,
-        }
+        buffers,
+        vec![
+            BufferBound::Unbounded,
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                overflow: BufferOverflow::Backpressure,
+            },
+            BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("65,536 messages"),
+                overflow: BufferOverflow::DropUncounted,
+            },
+        ]
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
     let release_bound = WaitBound::Key {

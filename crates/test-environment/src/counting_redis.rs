@@ -3,7 +3,8 @@
 //! Outside the layer order: a test harness.
 //!
 //! - **Owns.** One loopback listener, how many connections it accepted and how many of them are
-//!   still open, and the answers it gives the commands a pooled command connection sends.
+//!   still open, the answers it gives the commands a pooled command connection sends, and whether
+//!   it holds the answers to publishes until a check releases them.
 //! - **Depends on.** Redis's asynchronous RESP parser, and the primitives boundary's sockets, watch
 //!   channel, tasks and timers.
 //! - **Must not know.** The command pool, the host, subscriptions, or a real Redis server.
@@ -43,6 +44,13 @@ struct Answers {
     publish_delay: Duration,
 }
 
+/// Whether the stand-in answers publishes as they come or holds them until a check releases them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Publishes {
+    Answered,
+    Held,
+}
+
 /// A `PING` refused for a missing login.
 pub const NO_LOGIN: &[u8] = b"-NOAUTH Authentication required.\r\n";
 
@@ -58,6 +66,8 @@ pub struct CountingRedis {
     address: SocketAddr,
     counts: watch::Receiver<ConnectionCounts>,
     published: watch::Receiver<usize>,
+    /// Whether publishes are answered; a stand-in that holds them starts with `false`.
+    released: watch::Sender<bool>,
     _listener: AbortOnDropHandle<()>,
 }
 
@@ -67,48 +77,81 @@ impl CountingRedis {
     }
 
     pub async fn start_with_publish_response(response: &'static [u8]) -> Self {
-        Self::start_with(Answers {
-            ping: PONG,
-            publish: response,
-            publish_sequence: &[],
-            publish_delay: Duration::ZERO,
-        })
+        Self::start_with(
+            Answers {
+                ping: PONG,
+                publish: response,
+                publish_sequence: &[],
+                publish_delay: Duration::ZERO,
+            },
+            Publishes::Answered,
+        )
         .await
     }
 
     /// Answer each connection's first publishes in order, then accept any further publishes.
     pub async fn start_with_publish_sequence(responses: &'static [&'static [u8]]) -> Self {
-        Self::start_with(Answers {
-            ping: PONG,
-            publish: NO_RECEIVERS,
-            publish_sequence: responses,
-            publish_delay: Duration::ZERO,
-        })
+        Self::start_with(
+            Answers {
+                ping: PONG,
+                publish: NO_RECEIVERS,
+                publish_sequence: responses,
+                publish_delay: Duration::ZERO,
+            },
+            Publishes::Answered,
+        )
         .await
     }
 
     pub async fn start_with_ping_response(response: &'static [u8]) -> Self {
-        Self::start_with(Answers {
-            ping: response,
-            publish: NO_RECEIVERS,
-            publish_sequence: &[],
-            publish_delay: Duration::ZERO,
-        })
+        Self::start_with(
+            Answers {
+                ping: response,
+                publish: NO_RECEIVERS,
+                publish_sequence: &[],
+                publish_delay: Duration::ZERO,
+            },
+            Publishes::Answered,
+        )
         .await
+    }
+
+    /// Holds the answer to every publish until [`Self::release_publishes`], while setup and health
+    /// checks answer at once: the publisher keeps its connection, and anything else waiting for the
+    /// connection keeps waiting, for as long as the check needs.
+    pub async fn start_holding_publishes() -> Self {
+        Self::start_with(
+            Answers {
+                ping: PONG,
+                publish: b":1\r\n",
+                publish_sequence: &[],
+                publish_delay: Duration::ZERO,
+            },
+            Publishes::Held,
+        )
+        .await
+    }
+
+    /// Answers every publish held so far, and every later one at once.
+    pub fn release_publishes(&self) {
+        self.released.send_replace(true);
     }
 
     /// Gives every publish the same delay while setup and health checks answer immediately.
     pub async fn start_with_publish_delay(delay: Duration) -> Self {
-        Self::start_with(Answers {
-            ping: PONG,
-            publish: b":1\r\n",
-            publish_sequence: &[],
-            publish_delay: delay,
-        })
+        Self::start_with(
+            Answers {
+                ping: PONG,
+                publish: b":1\r\n",
+                publish_sequence: &[],
+                publish_delay: delay,
+            },
+            Publishes::Answered,
+        )
         .await
     }
 
-    async fn start_with(answers: Answers) -> Self {
+    async fn start_with(answers: Answers, publishes: Publishes) -> Self {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .assured("a loopback port is available to tests");
@@ -117,6 +160,7 @@ impl CountingRedis {
             .assured("a bound listener has an address");
         let (counter, counts) = watch::channel(ConnectionCounts::default());
         let (publish_counter, published) = watch::channel(0_usize);
+        let (released, holding) = watch::channel(publishes == Publishes::Answered);
         let accepting = spawn(async move {
             loop {
                 consume_budget().await;
@@ -135,8 +179,9 @@ impl CountingRedis {
                 });
                 let closed = counter.clone();
                 let publish_counter = publish_counter.clone();
+                let holding = holding.clone();
                 spawn(async move {
-                    Self::answer(connection, answers, publish_counter).await;
+                    Self::answer(connection, answers, publish_counter, holding).await;
                     closed.send_modify(|counts| {
                         counts.open = counts
                             .open
@@ -150,6 +195,7 @@ impl CountingRedis {
             address,
             counts,
             published,
+            released,
             _listener: AbortOnDropHandle::new(accepting),
         }
     }
@@ -197,6 +243,7 @@ impl CountingRedis {
         connection: TcpStream,
         mut answers: Answers,
         publish_counter: watch::Sender<usize>,
+        mut holding: watch::Receiver<bool>,
     ) {
         let (mut input, mut output) = tokio::io::split(connection);
         let mut decoder: Decoder<AnySendSyncPartialState, PointerOffset<[u8]>> = Decoder::new();
@@ -206,6 +253,11 @@ impl CountingRedis {
                 return;
             };
             let (answer, publish) = Self::answer_to(&request, &mut answers);
+            // A held publish is answered once the check releases it; a stand-in dropped meanwhile
+            // ends the connection unanswered.
+            if publish && holding.wait_for(|released| *released).await.is_err() {
+                return;
+            }
             if publish && !answers.publish_delay.is_zero() {
                 nervix_primitives::time::sleep(answers.publish_delay).await;
             }

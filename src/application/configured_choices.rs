@@ -1437,13 +1437,13 @@ mod tests {
                 max_requests: None,
                 name: ClientName::parse("http_input").assured("valid client"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             Model::ClientKafka(CreateClientKafka {
                 labels: Default::default(),
                 name: ClientName::parse("kafka_input").assured("valid client"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             Model::Endpoint(CreateEndpoint {
                 labels: Default::default(),

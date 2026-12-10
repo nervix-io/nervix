@@ -48,18 +48,54 @@ configured_client!(Kafka: unpooled, config CLIENT_CONFIG, CreateClientKafka => K
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
     use crate::{
-        ClientConfigKey as K, ClientConfigNamespace, ClientConfigSchema, ClientConfigValue as V,
+        ClientConfigBlock::{Emitter, Ingestor},
+        ClientConfigEntity, ClientConfigKey as K, ClientConfigNamespace, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, EmitterEntityKind, IngestorEntityKind,
     };
+    const CONSUMER: ClientConfigReaders =
+        ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(IngestorEntityKind::Kafka(
+            KafkaIngestorEntity::Topic,
+        ))]);
+    const PRODUCER: ClientConfigReaders =
+        ClientConfigReaders::Only(&[ClientConfigEntity::Emitter(EmitterEntityKind::Kafka(
+            KafkaEmitterEntity::Topic,
+        ))]);
     ClientConfigSchema::new(
         &[
             K::required("bootstrap.servers", V::String).driver(),
             K::optional("client.id", V::String).driver(),
-            K::optional("delivery.timeout.ms", V::UnsignedInteger).driver(),
-            K::optional("fetch.wait.max.ms", V::UnsignedInteger).driver(),
-            K::optional("heartbeat.interval.ms", V::PositiveInteger).driver(),
-            K::optional("linger.ms", V::UnsignedInteger).driver(),
+            K::optional("delivery.timeout.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::optional("fetch.max.bytes", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("fetch.wait.max.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("heartbeat.interval.ms", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("linger.ms", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::defaulted("max.partition.fetch.bytes", V::PositiveInteger, "1048576")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
             K::optional("message.max.bytes", V::PositiveInteger).driver(),
-            K::optional("queue.buffering.max.messages", V::UnsignedInteger).driver(),
+            K::defaulted("queue.buffering.max.kbytes", V::PositiveInteger, "1048576")
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::optional("queue.buffering.max.messages", V::UnsignedInteger)
+                .driver()
+                .in_block(Emitter, PRODUCER),
+            K::defaulted("queued.max.messages.kbytes", V::PositiveInteger, "65536")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::defaulted("queued.min.messages", V::PositiveInteger, "100000")
+                .driver()
+                .in_block(Ingestor, CONSUMER),
+            K::optional("receive.message.max.bytes", V::PositiveInteger).driver(),
             K::optional("sasl.mechanism", V::String).driver(),
             K::optional("sasl.oauthbearer.config", V::String)
                 .secret()
@@ -67,7 +103,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::optional("sasl.password", V::String).secret().driver(),
             K::optional("sasl.username", V::String).secret().driver(),
             K::optional("security.protocol", V::String).driver(),
-            K::optional("session.timeout.ms", V::PositiveInteger).driver(),
+            K::optional("session.timeout.ms", V::PositiveInteger)
+                .driver()
+                .in_block(Ingestor, CONSUMER),
             K::optional("socket.timeout.ms", V::Milliseconds).driver(),
             K::optional(
                 "ssl.ca.location",
@@ -290,11 +328,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "messages librdkafka prefetches",
+            holds: "messages librdkafka prefetches for one consumer across its partitions: \
+                    queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and \
+                    queued.min.messages per partition (default 100000); a fetch sent below the \
+                    bound can overshoot it by one fetch response per broker, each at most \
+                    fetch.max.bytes, which librdkafka derives as the queue bound capped at \
+                    52428800 and raised to message.max.bytes unless set",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536",
-                ),
+                capacity: BufferCapacity::Setting("queued.max.messages.kbytes"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -369,7 +410,9 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         "A consumer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s \
          LeaveGroup timeout.",
-        "receive.message.max.bytes 100000000",
+        "A fetch response is at most receive.message.max.bytes, which librdkafka derives as \
+         fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the \
+         broker connection, which librdkafka reconnects.",
     ],
 };
 
@@ -377,27 +420,26 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "native topic metadata response for verification or PARTITION FROM BRANCH",
+            holds: "native topic metadata response for verification or PARTITION FROM BRANCH, at \
+                    most receive.message.max.bytes (default 100000000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("receive.message.max.bytes 100000000"),
+                capacity: BufferCapacity::Setting("receive.message.max.bytes"),
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under ACK",
+            holds: "records the producer queues under ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576",
-                ),
+                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under NO ACK",
+            holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576",
-                ),
+                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::FailPublish,
             },
         },
@@ -411,9 +453,13 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     waits: &[
         DeclaredWait {
-            wait: "topic verification or PARTITION FROM BRANCH metadata, including connector \
-                   executor admission",
-            bound: WaitBound::Driver("socket.timeout.ms, 60 s; maximum 300 s"),
+            wait: "commands memory and a connector worker before topic verification or PARTITION \
+                   FROM BRANCH metadata (node backpressure)",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
+            wait: "the Kafka metadata call for topic verification or PARTITION FROM BRANCH",
+            bound: WaitBound::Driver("socket.timeout.ms (60 s by default, maximum 300 s)"),
         },
         DeclaredWait {
             wait: "a produce request",
@@ -442,12 +488,14 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
          checks the topic with the producer's allow.auto.create.topics setting before publishing; \
          librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.",
         KAFKA_DRIVER_RECONNECT,
-        "librdkafka sends a failed produce request again by itself, up to \
-         message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK \
-         the emitter's RETRY POLICY retries what is unresolved after that; under NO ACK a record \
-         librdkafka gives up is lost. Unless the client's CONFIG sets enable.idempotence=true or \
-         max.in.flight.requests.per.connection=1, a resend can put one key's records out of order \
-         under NO ACK and ACK PARALLEL.",
+        "librdkafka can resend a failed produce request up to retries times, until the record's \
+         delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY can then retry \
+         unresolved records. Under NO ACK a record librdkafka gives up is lost. With idempotence \
+         off, a resend after a lost answer can store the same record twice. With more than one \
+         request in flight, a resend can also put one key's records out of order under NO ACK and \
+         ACK PARALLEL. enable.idempotence=true lets the broker discard resent copies from the \
+         same producer and preserves their order. max.in.flight.requests.per.connection=1 \
+         preserves order alone.",
         "librdkafka ends an idempotent producer for good once it can no longer keep its promise, \
          such as when the broker lost records it had confirmed or does not let the client write \
          idempotently. The emitter opens another producer at its next attempt. Idempotence holds \
@@ -526,7 +574,13 @@ impl IngestorDeclaration for KafkaTopicIngestor {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::IngestorInstancingCapability::PerTransportPartition,
         // A Kafka record carries its headers as a list, in the order written, repeats included.
-        headers: Some(HeaderModel::exact(HeaderLayout::OrderedRepeats)),
+        headers: Some(
+            HeaderModel::exact(HeaderLayout::OrderedRepeats).with_value_reading(
+                "Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A \
+                 null value reads as an empty string. Both keep the header in its original \
+                 position.",
+            ),
+        ),
         metadata: KAFKA_TOPIC_METADATA,
         payload: crate::IngestorPayloadDeclaration::BYTES,
         host: IngestorHostPolicy {

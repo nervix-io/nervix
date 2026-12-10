@@ -168,7 +168,7 @@ fn a_present_timestamp_no_datetime_holds_is_handed_over_unrepresentable_with_its
                     Value::Absent,
                     Value::Unrepresentable {
                         ty: IngestorMetadataType::Datetime,
-                        value: format!("the Kafka timestamp {written} the Unix epoch"),
+                        value: format!("the KAFKA timestamp {written} the Unix epoch"),
                     },
                     Value::String(kind.metadata.to_string()),
                     Value::Bool(false),
@@ -263,12 +263,12 @@ impl GeneratedMillis {
             )),
             Self::Later(_) => Value::Unrepresentable {
                 ty: IngestorMetadataType::Datetime,
-                value: format!("the Kafka timestamp {millis} milliseconds after the Unix epoch"),
+                value: format!("the KAFKA timestamp {millis} milliseconds after the Unix epoch"),
             },
             Self::Earlier(_) => Value::Unrepresentable {
                 ty: IngestorMetadataType::Datetime,
                 value: format!(
-                    "the Kafka timestamp {} milliseconds before the Unix epoch",
+                    "the KAFKA timestamp {} milliseconds before the Unix epoch",
                     millis.unsigned_abs()
                 ),
             },

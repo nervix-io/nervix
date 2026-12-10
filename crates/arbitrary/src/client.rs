@@ -4,8 +4,8 @@ use std::num::NonZeroU32;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClientConfigEntry, ClientName, ClientPoolBounds, ClientResourceMount, CreateClientWebsockets,
-    RequestedResourceVersion,
+    ClientConfig, ClientConfigEntry, ClientName, ClientPoolBounds, ClientResourceMount,
+    CreateClientWebsockets, RequestedResourceVersion,
 };
 
 use crate::Arbitrary;
@@ -18,7 +18,7 @@ const CONFIG_ENTRIES: usize = 4;
 pub struct ClientParts {
     pub name: ClientName,
     pub mount: Option<ClientResourceMount<RequestedResourceVersion>>,
-    pub config: Vec<ClientConfigEntry>,
+    pub config: ClientConfig,
 }
 
 impl Arbitrary<'_> {
@@ -33,7 +33,15 @@ impl Arbitrary<'_> {
         } else {
             None
         };
-        let config = self.config_entries();
+        let global = self.config_entries();
+        let ingestor = self.entropy.flag().then(|| self.config_entries());
+        let emitter = self.entropy.flag().then(|| self.config_entries());
+        let config = ClientConfig {
+            global,
+            ingestor,
+            emitter,
+            query: None,
+        };
         ClientParts {
             name,
             mount,

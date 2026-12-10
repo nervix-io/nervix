@@ -31,8 +31,9 @@ Write `ON LOST IN FLIGHT RESEND`, `ASSUME DELIVERED` or `FAIL` after the retry p
 ClickHouse table emitter. The action handles the rows of one insert whose upload starts and whose
 answer is then lost. Read [ClickHouse emitters](../../../docs/src/emitters.md#clickhouse) for what
 each action does, which answers reject rows, and client connection settings.
-`DESCRIBE CLIENT <name>` shows effective defaults and configured values;
-`SHOW CREATE CLIENT <name>` preserves authored configuration. Both redact secrets.
+`DESCRIBE CLIENT <name>` shows configured values and defaults by block.
+`SHOW CREATE CLIENT <name>` preserves authored blocks. Both redact secrets. Put shared settings
+in `CONFIG` and use-specific settings in the sibling block the connector declares.
 For changes to individual client settings, follow
 [Altering client settings](../../../docs/src/plexus-overview.md#altering-client-settings).
 
@@ -258,8 +259,10 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
-  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
-  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
+  Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
+  progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
+  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `PER TRANSPORT PARTITION`,
   which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
   MQTT and Redis have no transport partitions, so they take a count; read
   [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
@@ -637,9 +640,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
 - Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
-  a value its store does not hold exactly refuses its row (for example a `DATETIME` finer than a
-  MongoDB millisecond), so write the conversion, such as `date_trunc('millisecond', input.at)`, and
-  route the store's `validation` errors with the emitter's error arms.
+  a value its store does not hold exactly refuses its row (for example a top-level `DATETIME`
+  finer than a MySQL microsecond or a `DATETIME` finer than a MongoDB millisecond), so write the
+  conversion, such as
+  `date_trunc('microsecond', input.at)` for MySQL, and route the store's `validation` errors with
+  the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
@@ -817,8 +822,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
   when the user would rather handle the rows than wait. Never write it on an ingestor's retry
   policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
-  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
-  configured maximum from the first failure. Read [Giving
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries from
+  `BACKOFF`, growing the delay up to the configured `MAX`. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
 - Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
   the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
@@ -899,6 +904,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   query included, so declare one client for each polled resource; a client an `HTTP REQUEST`
   emitter also uses must name an origin, and
   [`HTTP CLIENT`](../../../docs/src/ingestors.md#http-client) lists the keys both directions share.
+- A driver's byte bound is a client key that defaults to the driver's own value, which Nervix
+  writes explicitly: `http2_stream_window_bytes` (2 MiB) and `http2_connection_window_bytes`
+  (5 MiB) on `HTTP`, `PROMETHEUS`, `SENTRY` and `OTEL` clients, and on a `KAFKA` client the
+  consumer's `max.partition.fetch.bytes`, `queued.max.messages.kbytes` and `queued.min.messages`
+  and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
+  entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
   '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
   followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
@@ -971,7 +982,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`.
+  omitted one `(default)`. In a `REDIS` client's `EMITTER` block, `timeout_ms` bounds Redis's answer
+  to each `PING` and `PUBLISH` of the command pool, with a default of 500 ms. See `Emitters` →
+  `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the
@@ -1040,7 +1053,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
@@ -1151,7 +1164,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   client transport, and use only the documented `SYSLOG LISTENER INGESTOR ... MODE NO ACK` ingestor
   and `SYSLOG COLLECTOR EMITTER ... MODE NO ACK` forms. Read its `Client`, `Quiesce` and `Emitter`
   sections before choosing direction-specific keys, promising retention across a suspension, or
-  sizing a frame; a successful collector write confirms local socket acceptance and flush.
+  sizing a frame; a successful collector write confirms local socket acceptance and flush. A
+  `tcp` or `tls` client a listener reads must write `max_connections`, the most connections the
+  listener holds on each node; it has no default, and a collector refuses the key.
 - For a Sentry emitter, reference a `SENTRY CLIENT` containing the project DSN and a positive
   `timeout_ms`, and use a codec that emits one Sentry event JSON object per record. Do not add header
   writes to the Sentry route.

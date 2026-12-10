@@ -140,7 +140,7 @@ reports another version. The image's `builder` stage runs the same installer,
 ## Build Container Images
 
 ```bash
-just docker-build-debian
+just docker-build-al2023
 just docker-build-cuda
 ```
 
@@ -152,41 +152,74 @@ everything; with only some of them, the build is refused. The recipes build and 
 by default; the existing tag, platform, push, and BuildKit cache arguments are available for
 publishing builds.
 
-The `builder` stage installs its build tools at the exact versions that `ARG`s in
-`Dockerfile.debian` pin, and every image build runs that step. kache and trunk come from their
-projects' release archives for the build architecture, fetched from the release download URL with
-no GitHub API call, and each archive is checked against its pinned SHA-256 before anything is taken
-out of it. Both projects build their releases with fat LTO in one codegen unit, which would take
-minutes to compile. cargo-auditable and cargo-sonic compile with `cargo install --locked` against
-the lockfile each crate published, so a later compatible release of one of their dependencies can
-neither change them nor stop them compiling. Moving a tool to another version changes its version
-pin and, for an archive, the checksum of each build architecture; an archive that does not match
-its checksum fails the build. Kache's archive holds its client and the engine the client runs only
-with, and the builder installs both and checks that each reports the pinned version. The kache pin
-is the `KACHE_VERSION` that CI's kache-backed jobs install, which the recipes pass to the build.
+Every image builds on and runs Amazon Linux 2023, the operating system the FIPS certificate of the
+AWS-LC module names. The `builder` stage starts from Amazon Linux 2023's standard image and installs
+its packages with dnf. GCC 14 (`gcc14`) takes the `cc`, `gcc`, `c++` and `g++` names, and clang uses
+its installation for libstdc++ and the C runtime objects. Python 3.13 takes the `python3` name the
+build's scripts use. Amazon Linux 2023 packages no LLVM newer than 18, so clang, lld, llvm-ar and
+libclang of `LLVM_VERSION` come from LLVM's release archive for the build platform, at the release
+`LLVM_RELEASE` pins. The archive must match its pinned SHA-256 and carry a valid signature by the
+release key `LLVM_SIGNING_KEY` names, read from the vendored `scripts/vendor/llvm/release-keys.asc`.
+Only those tools are unpacked, under `/usr/lib/llvm-23`, and the build calls them as `clang-23`,
+`clang++-23` and `llvm-ar-23`. sysbench, which the runner diagnostics run and Amazon Linux 2023 does
+not package, is built from its pinned release.
 
-`Dockerfile.debian` has two complete image targets: `cpu` (the default) and `cuda`. The recipes
+The arm64 binaries are cross-compiled on the build platform against a sysroot of Amazon Linux 2023's
+own aarch64 packages: glibc with its static archives, kernel headers, GCC 14's runtime objects and
+libgcc, and libstdc++, each checked against the Amazon Linux key. Clang's built-in list of aarch64
+GCC triples lacks Amazon Linux's, so the build passes `--sysroot`, `--gcc-toolchain` and
+`--gcc-triple=aarch64-amazon-linux` to every C, C++ and link step for that target, and to bindgen's
+clang, which would otherwise read the build platform's headers.
+
+The `builder` stage installs its build tools at the exact versions that `ARG`s in
+`Dockerfile.al2023` pin, and every image build runs that step. kache and trunk come from their
+projects' static musl release archives for the build architecture, fetched from the release download
+URL with no GitHub API call, and each archive is checked against its pinned SHA-256 before anything
+is taken out of it. Both projects build their releases with fat LTO in one codegen unit, which would
+take minutes to compile. cargo-auditable and cargo-sonic compile with `cargo install --locked`
+against the lockfile each crate published, so a later compatible release of one of their
+dependencies can neither change them nor stop them compiling. Moving a tool to another version
+changes its version pin and, for an archive, the checksum of each build architecture; an archive
+that does not match its checksum fails the build. Kache's archive holds its client and the engine
+the client runs only with, and the builder installs both and checks that each reports the pinned
+version. The kache pin is the `KACHE_VERSION` that CI's kache-backed jobs install, which the recipes
+pass to the build.
+
+`Dockerfile.al2023` has two complete image targets: `cpu` (the default) and `cuda`. The recipes
 select them with `--target cpu` and `--target cuda`, respectively. Both targets copy the same
 binaries and Sonic bundle from the shared `builder` stage using `COPY --link`, so those artifact
 layers are shared across the images. Each target has its own runtime base and ONNX Runtime
 installation stage. The CPU stage reads the vendored archive for its target architecture.
 
-Both images pin their builder, ONNX Runtime installer, and runtime base to `debian:trixie-20260918-slim`,
-with its multi-platform digest fixed in `Dockerfile.debian`. The Debian image contains the CPU
-runtime and supports AMD64 and ARM64. The CUDA image is AMD64 only. It installs pinned CUDA
-13.2.2 and cuDNN 9.25.1 packages from NVIDIA's Debian 13 repository in one filesystem layer
-directly above the Debian base. The next layer runs `apt-get update` and `apt-get upgrade` before
-installing Nervix's dependencies. CUDA packages are held at their pinned versions during that
-upgrade. Nervix's user, ONNX Runtime libraries, and binaries follow, so application changes reuse
-the large CUDA layer. Both images use the same pinned installer.
+The local chaos recipes compile in the same `builder` stage, never on the host, whose C library an
+Amazon Linux 2023 image does not have: Ubuntu 24.04 and Debian 13 hosts produce binaries that need
+glibc 2.39, and Amazon Linux 2023 has 2.34. Its `NERVIX_LOCAL_BUILD` argument selects what they
+need, with the workspace's cargo profiles instead of the release image's fat LTO, in their own
+target directory and kache manifest. `just build-chaos-local-image` and
+`just build-chaos-diagnostic-image` export the binaries through the `local-artifacts` target, for
+the host's architecture, and lay them over an available image; `just build-chaos-client-image`
+builds the `chaos-client` target with a debug wheel. An empty `NERVIX_LOCAL_BUILD` builds the image
+artifacts.
 
-The CPU layer order is Debian → Debian updates → Nervix; the GPU layer order is
-Debian → CUDA/cuDNN → Debian updates → Nervix. The CUDA layer is built by Nervix and reused
-across its image builds.
+Both images and the ONNX Runtime installer start from Amazon Linux 2023's minimal image,
+`public.ecr.aws/amazonlinux/amazonlinux:2023.12.20261204.0-minimal`, and the builder from the
+standard image of the same release, each with its multi-platform digest fixed in
+`Dockerfile.al2023`. The CPU image supports AMD64 and ARM64. The CUDA image is AMD64 only. It
+installs pinned CUDA 13.2.2 and cuDNN 9.25.1 packages from NVIDIA's Amazon Linux 2023 repository in
+one filesystem layer directly above the base, then disables that repository. The next layer runs
+`microdnf upgrade` against the latest Amazon Linux 2023 release before installing Nervix's
+dependencies, and the disabled repository keeps the CUDA packages at their pinned versions during
+that upgrade. That layer also puts `/usr/local/lib` on the dynamic linker's path, where ONNX
+Runtime's libraries go. Nervix's user, ONNX Runtime libraries, and binaries follow, so application
+changes reuse the large CUDA layer. Both images use the same pinned installer.
+
+The CPU layer order is Amazon Linux 2023 → Amazon Linux updates → Nervix; the GPU layer order is
+Amazon Linux 2023 → CUDA/cuDNN → Amazon Linux updates → Nervix. The CUDA layer is built by Nervix
+and reused across its image builds.
 
 `just test-onnxruntime` checks package selection and recipe targets. `just test-onnxruntime-docker`
 builds both final targets with fixture binaries replacing the compiler stage. It verifies shared
-binary layers, Debian upgrades immediately after the selected base, preserved CUDA pins, and
+binary layers, Amazon Linux updates immediately after the selected base, preserved CUDA pins, and
 runtime shared-library dependencies without requiring remote compiler-cache credentials. The
 host NVIDIA driver is provided at container startup by the NVIDIA Container Toolkit.
 
@@ -1132,11 +1165,11 @@ delivery behavior its scenarios verify. The `chaos` label stays off by default, 
 
 CI runs each selected suite against the release image. The temporary policy disables diagnostic
 image builds and diagnostic Chaos execution, including reusable and manual calls. Locally,
-`just build-chaos-diagnostic-image` overlays a
-release-mode diagnostic server of this checkout on an available image:
+`just build-chaos-diagnostic-image` overlays a release-mode diagnostic server of this checkout,
+built in the Amazon Linux 2023 builder, on an available image:
 
 ```bash
-just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:debian-latest deloxide-order
+just build-chaos-diagnostic-image nervix:diagnostic-local ghcr.io/nervix-io/nervix:al2023-latest deloxide-order
 just chaos suite smoke --image nervix:diagnostic-local --binding-image nervix:chaos-client --image-kind deloxide-order
 ```
 
@@ -1264,7 +1297,7 @@ request without the label still checks the book's structure and its tooling.
 
 ### Credential Storage Release Note
 
-This revision requires the `raft_ff4bdcb4b5eb78d8_*` consensus namespace
+This revision requires the `raft_22f8f465ecc0c2a0_*` consensus namespace
 and `ClusterState` encoding 81. A stored state with a different namespace or encoding fails with
 `invalid consensus record storage; recreate the node's stored state` before user records or log
 entries are decoded. Recreate the node's stored state; no credential conversion is performed.

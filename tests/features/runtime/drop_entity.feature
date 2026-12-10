@@ -326,8 +326,10 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
+  # A window confirms each row as it takes it in, so its rows are state rather than held work:
+  # dropping the window removes them and releases nothing.
   @drop_entity_window_rows
-  Scenario Outline: DROP WINDOW PROCESSOR discards the rows resting in its window at once on <cluster_size> nodes
+  Scenario Outline: DROP WINDOW PROCESSOR removes the rows its window confirmed when it took them in on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -366,8 +368,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       [{"tenant":"acme","value":1},{"tenant":"globex","value":2},{"tenant":"acme","value":3},{"tenant":"globex","value":4}]
       """
     Then within "30s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 4
-    # Each window needs three rows, so both windows retain their two rows and their acknowledgements.
-    And within "2s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "below 1"
+    # Each window needs three rows, so both windows keep their two, each confirmed as it was taken in.
+    And within "30s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "at least 1"
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node
     When client "operator" selects domain "{{domain}}"
@@ -377,13 +379,8 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     Then the last command output contains
       """
-      window_processor 'counted' discarded
+      window_processor 'counted' discarded nothing, state removed
       """
-    And the last command output contains
-      """
-      rows resting in a window (4)
-      """
-    And within "15s" Kafka consumer group "drop_window_group_{{test_id}}" next offset for topic "drop_window_{{test_id}}" partition 0 is "at least 1"
     And the relay subscription does not receive a payload within "3s"
 
     Examples:
