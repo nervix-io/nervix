@@ -686,6 +686,69 @@ async fn a_connect_whose_peer_announces_a_handshake_above_max_message_size_fails
     );
 }
 
+/// A peer that answers the handshake with a command the emitter cannot parse, an empty command
+/// frame where its `READY` belongs, fails the connect with the driver's refusal beneath the step,
+/// and the emitter closes that connection.
+#[nervix_primitives::test]
+async fn a_connect_whose_peer_answers_with_an_empty_command_fails_with_the_refusal() {
+    let (listener, address) = scripted_listener().await;
+    let hostile = spawn(async move {
+        let mut peer = ScriptedPeer::accept(&listener).await;
+        peer.greet().await;
+        peer.send_command_frame(&[]).await;
+        peer.closed_within(READ_BOUND).await
+    });
+
+    let failure = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
+        .await
+        .err()
+        .assured("an empty command where the READY belongs fails the connect");
+
+    assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.clone(),
+        },
+    );
+    assert!(
+        hostile.await.assured("the scripted peer's task completes"),
+        "the emitter closes the connection whose handshake it could not parse"
+    );
+}
+
+/// A peer that answers the handshake with a message of thousands of empty frames in one write,
+/// where its `READY` belongs, fails the connect with the driver's refusal beneath the step. The
+/// emitter decodes the frames one after another, so the thousands of frames one read holds never
+/// deepen the stack of the task that connects.
+#[nervix_primitives::test]
+async fn a_connect_whose_peer_answers_with_thousands_of_empty_frames_fails_with_the_refusal() {
+    let (listener, address) = scripted_listener().await;
+    let hostile = spawn(async move {
+        let mut peer = ScriptedPeer::accept(&listener).await;
+        peer.greet().await;
+        // 16,385 frames count 524,320 bytes, within the client's limit of 1 MiB.
+        peer.send_empty_frames(16_384).await;
+        peer.send_message_frame(false, &[]).await;
+        peer.closed_within(READ_BOUND).await
+    });
+
+    let failure = connected(&[("addr", &address), ("max_message_size", MESSAGE_SIZE)])
+        .await
+        .err()
+        .assured("a message where the READY belongs fails the connect");
+
+    assert_driver_cause_beneath(
+        &failure,
+        &ZeroMqPushEmitterError::Connect {
+            addr: address.clone(),
+        },
+    );
+    assert!(
+        hostile.await.assured("the scripted peer's task completes"),
+        "the emitter closes the connection whose handshake it refused"
+    );
+}
+
 /// A bound socket drops a peer whose handshake announces a `READY` larger than the client's
 /// `max_message_size`, and keeps its socket for its other peers.
 #[nervix_primitives::test]

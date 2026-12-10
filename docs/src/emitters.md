@@ -3079,6 +3079,14 @@ maximum message size of <limit> bytes` until a peer with an ordinary handshake l
 `READY` command is normally well under a kilobyte, so any `max_message_size` an ingestor of the
 same client needs also admits every ordinary peer.
 
+A peer whose handshake carries something other than a well-formed `READY` command loses its
+connection the same way. Examples are a command the socket cannot parse, such as an empty one or one
+whose property claims more bytes than its frame holds, or a message, however many frames it has.
+In connect mode the connect fails with the driver's refusal, such as `Codec Error: Missing command
+length` or `Failed to confirm ready state`. `DESCRIBE EMITTER` shows it as the transient error
+`failed to connect the ZEROMQ PUSH socket to '<addr>': <refusal>` until a peer with an ordinary
+handshake listens there.
+
 A client that connects rather than binds connects when the emitter starts. The driver retries a
 refused connection on its own, about 1.4 s after the first refusal and then at most about 5.4 s
 apart, as its driver limits declare, and waits for the peer's ZMTP handshake, so the client's

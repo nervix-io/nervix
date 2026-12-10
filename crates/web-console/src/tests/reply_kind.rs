@@ -175,6 +175,15 @@ fn reply_of(kind: ReplyBodyKind, answering: &ClientRequest) -> ReplyBody {
                 format: WasmStateInspectionFormat::Jsonl,
             }))
         }
+        ReplyBodyKind::DescribeRecord => {
+            let name = ModelName::parse("held").assured("the reorderer name is valid");
+            ReplyBody::DescribeRecord(Box::new(nervix_client_wire::DescribeRecord::Started {
+                entity: DomainNodeRef::node_in(tenant, ModelKind::Reorderer, name),
+                statement: 0,
+                unit_count: 1,
+                lines: vec!["reorderer: held".to_string()],
+            }))
+        }
         ReplyBodyKind::Attach => attached(),
         ReplyBodyKind::Suggest => ReplyBody::Suggest(SuggestOutcome {
             status: SuggestionStatus::Ready,
@@ -366,6 +375,19 @@ fn answer_sample(sample: Sample, reply: ReplyBodyKind) -> ClientRequestKind {
                 &lines[lines_before..],
                 &[record.json_line()],
                 "the console writes the state record as soon as it arrives"
+            );
+            return kind;
+        }
+        if kind == ClientRequestKind::Command
+            && let ReplyBody::DescribeRecord(record) = reply_message.body
+        {
+            assert!(matches!(step, SessionStep::Continue));
+            assert!(requests.in_flight[&message.request_id].awaited.is_some());
+            let lines = terminal_text(signals);
+            assert_eq!(
+                &lines[lines_before..],
+                record.lines(),
+                "the console writes a DESCRIBE part as soon as it arrives"
             );
             return kind;
         }
