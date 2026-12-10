@@ -13,10 +13,12 @@ use nervix_models::{
     RejectedErrorClass,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
-use otel_tonic::Code as GrpcCode;
+use otel_tonic::{
+    Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus, codec::CompressionEncoding,
+};
 use reqwest::StatusCode;
 
-use super::*;
+use super::{grpc_response::CollectorStatus, refusal::OtlpStatus, *};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -1193,14 +1195,11 @@ fn a_grpc_export_without_an_answer_is_retried_whatever_code_tonic_reports() {
     assert_eq!(lost_connection.code(), GrpcCode::Unknown);
     let timed_out = GrpcStatus::from_error(Box::new(otel_tonic::TimeoutExpired(())));
     assert_eq!(timed_out.code(), GrpcCode::Cancelled);
-    let unreadable_answer = ExportResponseDecoder {
-        service: OtelExportService::Logs,
-    }
-    .service
-    .decode_response(&b"\xff"[..])
-    .map(|_| ())
-    .map_err(|error| GrpcStatus::from_error(Box::new(error)))
-    .expect_err("one 0xff byte is not a protobuf message");
+    let unreadable_answer = OtelExportService::Logs
+        .decode_response(&b"\xff"[..])
+        .map(|_| ())
+        .map_err(|error| GrpcStatus::from_error(Box::new(error)))
+        .expect_err("one 0xff byte is not a protobuf message");
     for status in [lost_connection, timed_out, unreadable_answer] {
         let OtelTransportOutcome::Failed(error) = OtelTransport::grpc_failure(status) else {
             panic!("an export without an answer is a failure the host retries");

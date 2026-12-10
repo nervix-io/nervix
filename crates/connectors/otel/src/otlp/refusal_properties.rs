@@ -22,7 +22,7 @@ use nervix_models::{ConnectorOutcome, ExternalResponseCode, OTEL_EXPORT_STATUS_C
 use otel_tonic::Code as GrpcCode;
 use reqwest::StatusCode;
 
-use super::*;
+use super::{refusal::OtlpStatus, *};
 
 /// The bytes one draw reads its values from, a byte at a time and from the start again once it
 /// runs out, so that every input draws a complete value.
