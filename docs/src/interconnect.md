@@ -1218,7 +1218,11 @@ A delivery proceeds as follows:
    a sender that is slow to send the body keeps its grant. The sender transmits the exact Arrow IPC
    body over the relay pool and names the grant and both process epochs.
 6. The receiver reads exactly the granted length under the reservation, records body receipt, and
-   places the work in its bounded application queue. The HTTP/2 body response confirms receipt by
+   places the work in its bounded application queue. A body that finds that queue full waits for a
+   place in it, as a one-way control frame does, and its stream holds the sender back meanwhile; the
+   application drains the queue without waiting on the transport. The sender's cancellation or
+   reset ends the wait, and the body is then not admitted. Only a queue the application has closed,
+   or a node that stops admitting, refuses the body. The HTTP/2 body response confirms receipt by
    the receiving process only.
 7. The application lane validates the body's Arrow IPC stream, which must hold a schema message
    of the field types Nervix carries, one uncompressed record batch that declares the field nodes
@@ -1269,7 +1273,7 @@ acknowledgement for as long as the receiver run that admitted it lives, as
 [Record Acknowledgements Follow The Receiver Run](#record-acknowledgements-follow-the-receiver-run)
 describes. Progress keeps the records' ingestors informed; it does not change the delivery outcome.
 For an attached acknowledgement, progress also carries a monotonic sequence and whether all of its
-remaining handoff shares are parked, on `REQUIRED WAIT` or in a window that retains their rows. Each upstream node parks or reactivates its
+remaining handoff shares are parked on `REQUIRED WAIT`. Each upstream node parks or reactivates its
 own attached share in sequence order, so a domain drain excludes a parked chain across relay hops.
 The eventual terminal acknowledgement still resolves every share; parking does not acknowledge the
 ingestor or persist an acknowledgement. A terminal acknowledgement can reach the upstream node while
@@ -2430,6 +2434,10 @@ key after eviction therefore cannot attach a prior lifetime's retained rows, eve
 checkpoint remains on a replica.
 Window checkpoints carry a sealed container with separate bounded Arrow sections for retained
 input and aggregate arguments, plus bounded typed sections for delayed histogram removals. Its
+header also records the copy kind, final or running with the domain time it was published at, so a
+branch that a promoted replica or a moved partition reopens from a running copy reports the rows
+it lost ([Window Acknowledgements And
+Recovery](./processors.md#window-acknowledgements-and-recovery)). Its
 revision, row count, and branch incarnation are checked across the sections before restoration;
 the ownership handoff and replica installation fences still govern whether the checkpoint can be
 installed. A section that exceeds its bulk limit or disagrees with the container fails to open.
@@ -3319,10 +3327,14 @@ admitted memory until they are presented. A typed refusal carries no body. Chunk
 and obey the ordinary Bulk chunk bound. No operator payload crosses the interconnect as Row frames
 or row maps; the coordinator uses the shared Arrow-to-Row writer at the session reporting boundary.
 
-The coordinator opens the page's stream under the read's own deadline, `--inspection-read-timeout`
-(ten seconds by default) from when it asks for the page, which the exchange carries as its caller's
-deadline: it bounds stream admission, setup and the owner's answer, and an opening that does not
-complete within it, or that liveness ends, is refused as `owner_unavailable`. Other typed requests
+A `SHOW ... STATE` read opens each page's stream under the read's own deadline, its
+`--inspection-read-timeout` (ten seconds by default) counted from when the read began, which the
+exchange carries as its caller's deadline: it bounds stream admission, setup and the owner's answer,
+and an opening that does not complete within it, or that liveness ends, is refused as
+`owner_unavailable`. A processor or materialized page request also carries the time that remains
+of that deadline, and the owner ends its page when that time has passed; it never bounds a page by
+its own `--inspection-read-timeout`. A `DESCRIBE` summary's count request carries no remaining time
+and opens with no deadline: it waits for its owner for as long as liveness holds. Other typed requests
 carry no deadline of their own, as [Liveness And Deadlines](#liveness-and-deadlines) states.
 The complete frontend inspection also has that elapsed-time bound. Failed or cancelled reads retain
 no historical cursor or page cache. The existing materialized dependency/generator snapshot request
@@ -3380,7 +3392,9 @@ A processor page request carries its hard encoded byte limit and the encoded-bod
 fits the reader's free bulk memory beside the decoding charge. Each value uses 32 bits. The owner
 uses the reader's room when selecting optional rows of its captured page. It still offers the first
 row when the reader needs time for memory to free. The reader admits the bodies from their exact
-encoded lengths in the descriptor.
+encoded lengths in the descriptor. The request carries the time that remains of its read's
+deadline, which bounds the owner's page; a `DESCRIBE` count carries none, and its owner answers for
+as long as it takes.
 
 A deduplicator, window or inferencer inspection during repartitioning additionally requests the complete
 selected branch-fingerprint catalog and a set of copies to exclude. Count-only census requests

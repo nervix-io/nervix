@@ -12,24 +12,22 @@ from support import Cluster, completed, deadline, execute, wait_until
 
 
 @contextmanager
-def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> Iterator[str]:
-    """Two rows resting in a window that needs a hundred, published through a client ingestor whose
-    producer stays open with their submission pending. Yields the window's name."""
+def rows_held_by_a_reorderer(session: nx.Session, domain: str, unique: str) -> Iterator[str]:
+    """Two rows a reorderer holds back until its route's hourly flush, published through a client
+    ingestor whose producer stays open with their submission pending. Yields the reorderer's name."""
 
-    window = f"resting_{unique}"
+    reorderer = f"held_{unique}"
     for statement in (
         f"CREATE SCHEMA reading_{unique} ( id U32 );",
-        f"CREATE SCHEMA summary_{unique} ( samples I64 );",
         f"CREATE RELAY readings_{unique} SCHEMA reading_{unique} UNPARAMETRIZED;",
-        f"CREATE RELAY summaries_{unique} SCHEMA summary_{unique} UNPARAMETRIZED;",
+        f"CREATE RELAY ordered_{unique} SCHEMA reading_{unique} UNPARAMETRIZED;",
         f"""CREATE CLIENT PRODUCER INGESTOR readings_in_{unique}
             FROM SCHEMA reading_{unique}
               MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
             ON QUIESCE SUSPEND
             TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""",
-        f"""CREATE WINDOW PROCESSOR {window} FROM readings_{unique}
-            WIDTH 100 MESSAGES STEP 100 MESSAGES UNPARAMETRIZED
-            TO summaries_{unique} SET samples = COUNT(input.id);""",
+        f"""CREATE REORDERER {reorderer} FROM readings_{unique} BY input.id MAX TIME 1h
+            UNPARAMETRIZED TO ordered_{unique} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;""",
     ):
         completed(session, statement)
     fields = nx.Fields()
@@ -41,9 +39,9 @@ def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> I
         builder.fixed(0, 0, struct.pack("=2I", 1, 2))
         producer.submit(builder.finish(), cancel=deadline())
 
-        def retained() -> bool:
+        def held() -> bool:
             outcome = execute(
-                session, f"SHOW WINDOW PROCESSOR {window} STATE FOR UNPARAMETRIZED FORMAT JSON;"
+                session, f"SHOW REORDERER {reorderer} STATE FOR UNPARAMETRIZED FORMAT JSON;"
             )
             inspection = outcome.state_inspection
             return (
@@ -52,29 +50,30 @@ def rows_resting_in_a_window(session: nx.Session, domain: str, unique: str) -> I
                 and inspection.counts.rows == 2
             )
 
-        wait_until(retained, "the window retaining both rows")
-        yield window
+        wait_until(held, "the reorderer holding both rows")
+        yield reorderer
 
 
 def test_a_drop_report_says_what_the_dropped_entity_discarded(
     cluster: Cluster, session: nx.Session, unique: str
 ) -> None:
-    with rows_resting_in_a_window(session, cluster.domain, unique) as window:
+    with rows_held_by_a_reorderer(session, cluster.domain, unique) as reorderer:
         # ANCHOR: drop_report
-        outcome = execute(session, f"DROP WINDOW PROCESSOR {window};")
+        outcome = execute(session, f"DROP REORDERER {reorderer};")
         report = outcome.drop_report
         del outcome
         assert isinstance(report, nx.DropReport)
         (entity,) = report.entities
         assert isinstance(entity, nx.DroppedEntity)
-        assert (entity.kind, entity.name) == ("WINDOW PROCESSOR", window)
-        assert entity.discarded == {nx.DiscardedWorkKind.WINDOW_ROWS: 2}
+        assert (entity.kind, entity.name) == ("REORDERER", reorderer)
+        assert entity.discarded == {nx.DiscardedWorkKind.HELD_ROWS: 2}
         assert report.unreported == []
         # ANCHOR_END: drop_report
-    configuration = execute(session, f"DROP RELAY summaries_{unique};")
+    configuration = execute(session, f"DROP RELAY ordered_{unique};")
     assert configuration.drop_report is not None
     assert configuration.drop_report.entities[0].discarded == {}
-    assert execute(session, f"DROP SCHEMA summary_{unique};").drop_report is None
+    completed(session, f"CREATE SCHEMA unused_{unique} ( id U32 );")
+    assert execute(session, f"DROP SCHEMA unused_{unique};").drop_report is None
     assert execute(session, "SHOW NODES;").stop_report is None
 
 
@@ -85,7 +84,7 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
     completed(session, f"CREATE UNPACED DOMAIN {domain};")
     with cluster.connect(domain=domain) as owner:
         completed(owner, "START;")
-        with rows_resting_in_a_window(owner, domain, unique) as window:
+        with rows_held_by_a_reorderer(owner, domain, unique) as reorderer:
             # ANCHOR: stop_report
             outcome = execute(owner, "STOP;")
             report = outcome.stop_report
@@ -101,8 +100,8 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
                 cuts.extend(node.cuts)
             (cut,) = cuts
             assert isinstance(cut, nx.StopCut)
-            assert (cut.entity_kind, cut.entity) == ("WINDOW PROCESSOR", window)
-            assert cut.kind == nx.StopCutKind.WINDOW_ACKNOWLEDGEMENTS
+            assert (cut.entity_kind, cut.entity) == ("REORDERER", reorderer)
+            assert cut.kind == nx.StopCutKind.REORDERER_ROWS
             assert cut.reason == nx.StopCutReason.NOT_SAVED_YET
             assert cut.items == 2
             # ANCHOR_END: stop_report

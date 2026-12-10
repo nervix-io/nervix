@@ -500,6 +500,7 @@ All paths are relative to the repository root.
 | `src/runtime/window_processor.rs`, `window_accumulator/`, `window_state.rs` | Branch-local windows, their aggregate structures, and their snapshots |
 | `benches/window_sketches.rs` | The cost of admitting retained rows into pane sketches, from a new pane for every row to a thousand rows per pane |
 | `benches/window_collection.rs` | Complete collection-route emission at 64 and 4,096 retained rows, including Arrow gathering and IPC qualification |
+| `benches/window_row_admission.rs` | Admitting one batch of 64 or 4,096 rows, each with its own acknowledgement root, into an empty `SUM` window and stepping past them; the window confirms each row as it takes it in |
 | `src/runtime/window_archive.rs` | A captured window as bounded archive Arrow groups, and the window snapshot rebuilt from them |
 | `src/runtime/subscription_predicate.rs` | Session subscription filters |
 
@@ -963,8 +964,8 @@ These are three different claims, and the implementation makes them separately:
 - **Compiler vectorization.** A buffer loop is written so that LLVM *can* widen it to the vector
   instructions of the CPU the binary targets, and its result is the same whether or not it does.
   The effective compiler flags determine the baseline: local `target-cpu=native` builds use the
-  compiling host's features, while untuned builds use the compiler target's baseline. The Debian
-  image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
+  compiling host's features, while untuned builds use the compiler target's baseline. The Amazon
+  Linux 2023 image builds its x86-64 payloads for `x86-64-v3` through cargo-sonic. A
   compiler-vectorized loop needs inspection of the generated instructions for the particular build
   before claiming a specific instruction set.
 - **Explicit SIMD.** The VM hands typed buffers to `nervix-simd-kernels` for failure packing and
@@ -1308,7 +1309,9 @@ For each batch, the task works through these steps:
    row holds its sequence, its timestamp, and a row view of the Arc'd input and argument batches.
    The normalized mean is clamped to its operand range before rescaling; a constant finite run
    keeps its exact mean and zero M2 and cross moment even when its sum overflows.
-5. It emits while the width is met, and then steps the window. Stepped rows are acknowledged.
+5. It emits while the width is met, and then steps the window. The window completed each row's
+   acknowledgement as it admitted the row, so stepping answers nothing, and each result row starts
+   an acknowledgement root of its own on the domain's root tracker.
 
 Tumbling and sliding windows use this same path, with different `WIDTH` and `STEP`.
 
@@ -1387,10 +1390,12 @@ uses a fixed-size Arrow list.
 | Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both defaults take a sixth of the resolved relay memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
-A typed gather, admission or output-size failure uses the window emission failure path. It fails
-every retained acknowledgement and clears the window. Routes that already emitted keep their
-output. A session subscription independently checks its negotiated row and frame limits, and
-reports `RowsSkippedCause::EncodingFailed` if a qualifying relay record cannot fit them.
+A typed gather, admission or output-size failure uses the window emission failure path: the
+failed result is offered to its route's error arms, no input row's acknowledgement is affected,
+since the window confirmed each row as it admitted it, and the window keeps its rows. Routes that
+already emitted keep their output. A session subscription independently checks its negotiated row
+and frame limits, and reports `RowsSkippedCause::EncodingFailed` if a qualifying relay record
+cannot fit them.
 
 Collection derives its output from the same retained input and evaluated argument columns the
 window already publishes. Those columns, their watermarks and admission order are sufficient to
@@ -1511,21 +1516,28 @@ How each ending treats the window:
 | --- | --- |
 | Handoff or detach | Flushes a window whose width is met, then publishes what remains. |
 | Eviction | Resets the window first, so its final publication is empty and a later branch with the same key starts fresh. |
-| Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows' acknowledgement shares stay parked, so they do not hold the cut open; the cut captures them as window state. |
+| Stop | Publishes a final copy, even when nothing changed since the window's last publication. |
+| Quiesced backup cut | Publishes any change since the window's last publication when the cut's lifecycle checkpoint asks. The retained rows hold no acknowledgement, so they do not hold the cut open; the archive records the cut's window as a final copy. |
 | A task an enforced stop or a forced exit ends | Loses the changes made after its last publication. |
 
 Snapshot transfer between nodes follows the bulk transfer rules of the [Cluster
 Interconnect](./interconnect.md#membership-consensus-and-bulk-transfer). The save and its forced
 flush at shutdown follow [Shutdown And Recovery](./shutdown.md#saving-what-the-node-holds).
 
-A result that does not fit its type fails the window when it emits:
+A result that does not fit its type fails that result when the window emits:
 
 - a `SUM` outside its argument type
 - a statistic that overflows `F64`
 - a sketch estimate outside `I64`
 
-That failure fails every retained row's acknowledgement and clears the window. The routes the
-window emitted before the failing one keep their output.
+The failure is an `evaluation` error of operation `window`, offered to the route's error arms. No
+input row's acknowledgement is affected, since the window confirmed each row as it admitted it, and
+the window keeps its rows and steps as after any result. The routes the window emitted before the
+failing one keep their output. A failure after admission never empties the window: a window that
+cannot compute its results reports the failure through the processor's general error policy and
+keeps its rows, and a publication of the live window that fails keeps every row, is reported as an
+`INTERNAL` error the same way and is tried again at the next publication. Only the eviction or
+expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
 
 ## Adding An Internal Type
 

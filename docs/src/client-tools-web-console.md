@@ -44,8 +44,10 @@ references.
 The browser page stays at the URL you opened, while its session and upload requests follow the
 leader's advertised console URL. Later reconnects keep using that destination until another
 redirect changes it. If the redirect has no leader console URL, the console prints a topology
-notice and retries its current destination. Configure each node's advertised console address so
-the browser can reach it after a leadership change.
+notice and retries its current destination. It reports the same reason once while it retries and
+prints another notice if the reason changes. Once the console reports a successful connection, a
+later interruption can show the same notice again. Configure each node's advertised console address
+so the browser can reach it after a leadership change.
 
 ### How The Console Paces Itself
 

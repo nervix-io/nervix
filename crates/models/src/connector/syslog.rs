@@ -54,7 +54,8 @@ configured_client!(Syslog: unpooled, config CLIENT_CONFIG, CreateClientSyslog =>
 /// The current keys this connector reads, shared by validation, completion and inspection.
 ///
 /// A listener binds `addr` and a collector sends to it. Only a listener bounds what it admits with
-/// `max_message_size` and its idle connections with `idle_timeout_ms`, and verifies client
+/// `max_message_size`, the TCP and TLS connections it holds with the `max_connections` its stream
+/// protocols require, and its idle connections with `idle_timeout_ms`, and verifies client
 /// certificates against `tls_client_ca_file`; only a collector bounds its writes with `timeout_ms`
 /// and trusts a server through `tls_ca_file`. Both sides hold a stream to the `framing` it names and
 /// present the TLS identity in `tls_cert_file` and `tls_key_file`. A key the protocol has no use for
@@ -71,6 +72,9 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
                 .only_for_choice("protocol", STREAM_PROTOCOLS),
             K::IDLE_TIMEOUT
                 .only_for_choice("protocol", STREAM_PROTOCOLS)
+                .read_by_ingestors(),
+            K::required("max_connections", V::PositiveInteger)
+                .exactly_for_choice("protocol", STREAM_PROTOCOLS)
                 .read_by_ingestors(),
             K::defaulted("max_message_size", V::PositiveInteger, "131072").read_by_ingestors(),
             K::required("protocol", V::Choice(SYSLOG_PROTOCOLS)),
@@ -230,14 +234,29 @@ const SYSLOG_LISTENER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "TCP and TLS frame assembly across unlimited connections (max_message_size + \
-                    11 bytes per connection; an oversized frame closes only that connection)",
-            bound: BufferBound::Unbounded,
+            holds: "TCP and TLS connections the listener holds; one beyond the ceiling is \
+                    accepted and closed at once",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_connections"),
+                overflow: BufferOverflow::RefuseRequest,
+            },
+        },
+        DeclaredBuffer {
+            holds: "TCP and TLS frame assembly (max_message_size + 11 bytes per connection, \
+                    across at most max_connections connections)",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_message_size"),
+                overflow: BufferOverflow::CloseSession,
+            },
         },
         DeclaredBuffer {
             holds: "completed TCP and TLS frames waiting for the intake queue (one frame per \
-                    connection, at most max_message_size bytes; unlimited connections)",
-            bound: BufferBound::Unbounded,
+                    connection, at most max_message_size bytes, across at most max_connections \
+                    connections)",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("max_message_size"),
+                overflow: BufferOverflow::Backpressure,
+            },
         },
         DeclaredBuffer {
             holds: "frames read from TCP and TLS connections",
@@ -570,6 +589,7 @@ mod tests {
                 ("connect_timeout_ms", ClientConfigReaders::Every),
                 ("framing", ClientConfigReaders::Every),
                 ("idle_timeout_ms", ClientConfigReaders::Ingestors),
+                ("max_connections", ClientConfigReaders::Ingestors),
                 ("max_message_size", ClientConfigReaders::Ingestors),
                 ("protocol", ClientConfigReaders::Every),
                 ("timeout_ms", ClientConfigReaders::Emitters),
@@ -635,35 +655,41 @@ mod tests {
     #[test]
     fn listener_declares_datagram_admission_and_all_stream_buffers_in_transport_order() {
         let buffers = SyslogListenerIngestor::CAPABILITIES.bounds.buffers;
-        assert_eq!(buffers.len(), 4);
+        let bounds: Vec<BufferBound> = buffers.iter().map(|buffer| buffer.bound).collect();
         assert_eq!(
-            buffers[0].bound,
-            BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("max_message_size"),
-                overflow: BufferOverflow::DropAndCount,
-            }
+            bounds,
+            vec![
+                BufferBound::Bounded {
+                    capacity: BufferCapacity::Setting("max_message_size"),
+                    overflow: BufferOverflow::DropAndCount,
+                },
+                BufferBound::Bounded {
+                    capacity: BufferCapacity::Setting("max_connections"),
+                    overflow: BufferOverflow::RefuseRequest,
+                },
+                BufferBound::Bounded {
+                    capacity: BufferCapacity::Setting("max_message_size"),
+                    overflow: BufferOverflow::CloseSession,
+                },
+                BufferBound::Bounded {
+                    capacity: BufferCapacity::Setting("max_message_size"),
+                    overflow: BufferOverflow::Backpressure,
+                },
+                BufferBound::Bounded {
+                    capacity: BufferCapacity::NodeSetting("syslog-intake-queue-capacity"),
+                    overflow: BufferOverflow::Backpressure,
+                },
+            ]
         );
-        assert_eq!(buffers[1].bound, BufferBound::Unbounded);
         assert!(
-            buffers[1]
+            buffers[2]
                 .holds
                 .contains("max_message_size + 11 bytes per connection")
         );
-        assert!(
-            buffers[1]
-                .holds
-                .contains("oversized frame closes only that connection")
-        );
-        assert_eq!(buffers[2].bound, BufferBound::Unbounded);
-        assert!(buffers[2].holds.contains("one frame per connection"));
-        assert!(buffers[2].holds.contains("max_message_size"));
-        assert_eq!(
-            buffers[3].bound,
-            BufferBound::Bounded {
-                capacity: BufferCapacity::NodeSetting("syslog-intake-queue-capacity"),
-                overflow: BufferOverflow::Backpressure,
-            }
-        );
+        assert!(buffers[3].holds.contains("one frame per connection"));
+        for stream in &buffers[2..4] {
+            assert!(stream.holds.contains("at most max_connections connections"));
+        }
     }
 }
 

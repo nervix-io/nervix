@@ -73,7 +73,7 @@ does not make an AVX2 binary runnable on a CPU below that binary's baseline.
 
 | Build | What the payload guarantees | What runtime selection adds |
 | --- | --- | --- |
-| Debian x86-64 release image | `Dockerfile.debian` defaults cargo-sonic payloads to `x86-64-v3`, including AVX2 | The same payload can select the Ice Lake class AVX-512 arm on a supporting host |
+| Amazon Linux 2023 x86-64 release image | `Dockerfile.al2023` defaults cargo-sonic payloads to `x86-64-v3`, including AVX2 | The same payload can select the Ice Lake class AVX-512 arm on a supporting host |
 | AArch64 release image | The AArch64 target and its NEON capability | NEON execution; x86 levels do not exist in this build |
 | Local `target-cpu=native` build | Features of the machine used to compile it | Selection cannot lower that ambient baseline; a native AVX-512 build can dispatch lower x86 tokens through its AVX-512 backend |
 | Untuned local build | The compiler target's baseline | Host-supported higher levels through multiversion dispatch |

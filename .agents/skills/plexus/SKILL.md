@@ -149,6 +149,8 @@ For VM admission/cache limits, WASM engine resources and connector-host cadences
 Keep external-system timing and pool choices in the connector's declared client configuration.
 For secure CLI connections and console leader redirects, follow those chapters' connection
 sections and [Native session TLS](../../../docs/src/installation-cargo.md#native-session-tls).
+For topology notices while the browser reconnects, see
+[Opening The Console](../../../docs/src/client-tools-web-console.md#opening-the-console).
 For scripted CLI use, read [Modes](../../../docs/src/client-tools-cli.md#modes) and
 [Exit Status](../../../docs/src/client-tools-cli.md#exit-status) for completion JSON, transaction
 inspection JSON, event output and partial drain outcomes. For browser access and transaction
@@ -257,8 +259,10 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
-  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
-  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
+  Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
+  progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
+  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `PER TRANSPORT PARTITION`,
   which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
   MQTT and Redis have no transport partitions, so they take a count; read
   [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
@@ -636,9 +640,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
 - Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
-  a value its store does not hold exactly refuses its row (for example a `DATETIME` finer than a
-  MongoDB millisecond), so write the conversion, such as `date_trunc('millisecond', input.at)`, and
-  route the store's `validation` errors with the emitter's error arms.
+  a value its store does not hold exactly refuses its row (for example a top-level `DATETIME`
+  finer than a MySQL microsecond or a `DATETIME` finer than a MongoDB millisecond), so write the
+  conversion, such as
+  `date_trunc('microsecond', input.at)` for MySQL, and route the store's `validation` errors with
+  the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
@@ -816,18 +822,21 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
   when the user would rather handle the rows than wait. Never write it on an ingestor's retry
   policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
-  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
-  configured maximum from the first failure. Read [Giving
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries from
+  `BACKOFF`, growing the delay up to the configured `MAX`. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
-- Where a transfer can break after part of it was written, the mode must end with `ON LOST IN
-  FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after the retry policy and its `GIVE UP AFTER`: today a
-  `SYSLOG COLLECTOR` emitter over a `tcp` or `tls` client, and never over `udp` or on any other
-  emitter, which refuse it. Ask the user which outcome hurts less: `RESEND` writes the frames that
-  may already have arrived again (duplicates), `ASSUME DELIVERED` counts them as delivered (they may
-  be missing), and `FAIL` hands each to the error arms as `unavailable` / `publish` with its outcome
-  unknown. Moving a collector between `udp` and `tcp` or `tls` writes the clause change in the
-  same `ALTER`, such as `SET CLIENT stream, SET ON LOST IN FLIGHT RESEND`. Read [Lost in
-  flight](../../../docs/src/emitters.md#lost-in-flight).
+- Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
+  the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
+  several messages can break after part of it was written, in the statement's mode and over its
+  client's transport, the mode must end with `ON LOST IN FLIGHT RESEND|ASSUME DELIVERED|FAIL`, after
+  the retry policy and its `GIVE UP AFTER`; every other emitter refuses the clause, such as a
+  `SYSLOG COLLECTOR` over `udp` while one over `tcp` or `tls` requires it. Ask the user which
+  outcome hurts less: `RESEND` writes what may already have arrived again (duplicates), `ASSUME
+  DELIVERED` counts it as delivered (it may be missing), and `FAIL` hands each message to the error
+  arms as `unavailable` / `publish` with its outcome unknown. A change that makes the clause
+  required or refused, such as moving a collector between `udp` and `tcp` or a RabbitMQ emitter to
+  `MODE NO ACK`, writes the clause change in the same `ALTER`, such as `SET CLIENT stream, SET ON
+  LOST IN FLIGHT RESEND`.
 - When an application receives constructed graph output, use `CREATE CLIENT CONSUMER EMITTER <name> FROM <relays> TO SCHEMA <output_schema>
   MODE ACK SEQUENTIAL|ACK PARALLEL MAX <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d>`.
   Follow route construction with required `BATCH MAX MESSAGES <1..65536> MAX SIZE <bytes>` and an
@@ -895,6 +904,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   query included, so declare one client for each polled resource; a client an `HTTP REQUEST`
   emitter also uses must name an origin, and
   [`HTTP CLIENT`](../../../docs/src/ingestors.md#http-client) lists the keys both directions share.
+- A driver's byte bound is a client key that defaults to the driver's own value, which Nervix
+  writes explicitly: `http2_stream_window_bytes` (2 MiB) and `http2_connection_window_bytes`
+  (5 MiB) on `HTTP`, `PROMETHEUS`, `SENTRY` and `OTEL` clients, and on a `KAFKA` client the
+  consumer's `max.partition.fetch.bytes`, `queued.max.messages.kbytes` and `queued.min.messages`
+  and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
+  entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
   '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
   followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
@@ -967,7 +982,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`.
+  omitted one `(default)`. A `REDIS` client's `timeout_ms`, read only by its emitters, bounds
+  Redis's answer to each `PING` and `PUBLISH` of the command pool, 500 ms when omitted; raise it for
+  a server that can be slow to answer, and see `Emitters` → `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the
@@ -975,12 +992,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `verify-full`. A `POSTGRES TABLE` names `'Orders'` or `'sales.Orders'`, each part sent with its
   case kept; `ON CONFLICT (...) DO UPDATE` needs a target and a mapped column outside it, and
   `MAX SIZE` is at most `1073741822B`. Keep its optional statement `timeout_ms` separate from
-  `pool_acquire_timeout_ms`; read their bounds and retry semantics in
-  [Emitters → Postgres](../../../docs/src/emitters.md#postgres). Write every connection part in
+  `pool_acquire_timeout_ms`. Read their bounds, native array column requirements and SQLSTATE
+  diagnostics in [Emitters → Postgres](../../../docs/src/emitters.md#postgres). Write every connection part in
   `addr`: the driver fills a missing port, user, password or database from the node's `PG*`
   environment and password file, and ignores a query option it does not know. `verify-full` trusts
-  the driver's bundled Mozilla roots as well as `tls_ca_file`. Map an `ARRAY` or `VEC` value to a
-  `json`, `jsonb` or `text` column, never a native array column. Only SQLSTATE classes 21, 22 and
+  the driver's bundled Mozilla roots as well as `tls_ca_file`. Only SQLSTATE classes 21, 22 and
   23 reject a row; a missing table or column, an unmatched conflict target or a missing privilege
   retries on `RETRY POLICY` until it is fixed.
 - Give a `RABBITMQ` client an `amqp://` or `amqps://` `addr` that names a host and no port 0; Nervix
@@ -1037,7 +1053,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
@@ -1148,7 +1164,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   client transport, and use only the documented `SYSLOG LISTENER INGESTOR ... MODE NO ACK` ingestor
   and `SYSLOG COLLECTOR EMITTER ... MODE NO ACK` forms. Read its `Client`, `Quiesce` and `Emitter`
   sections before choosing direction-specific keys, promising retention across a suspension, or
-  sizing a frame; a successful collector write confirms local socket acceptance and flush.
+  sizing a frame; a successful collector write confirms local socket acceptance and flush. A
+  `tcp` or `tls` client a listener reads must write `max_connections`, the most connections the
+  listener holds on each node; it has no default, and a collector refuses the key.
 - For a Sentry emitter, reference a `SENTRY CLIENT` containing the project DSN and a positive
   `timeout_ms`, and use a codec that emits one Sentry event JSON object per record. Do not add header
   writes to the Sentry route.
@@ -1182,6 +1200,8 @@ unsatisfied.
 
 Before returning the configuration, trace every reference to its declaration and check schema,
 branch, construction, flush, error, sensitivity, transaction, and external-provisioning contracts.
+Check that every streaming or batching emitter whose entity can break a transfer partway, in its
+mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no other emitter does.
 If the public docs do not establish a requested capability, say it is not documented as supported
 instead of inventing syntax.
 

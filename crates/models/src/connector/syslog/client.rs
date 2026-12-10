@@ -14,7 +14,11 @@
 )]
 
 use std::{
-    collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, path::PathBuf, str::FromStr as _,
+    collections::BTreeMap,
+    net::SocketAddr,
+    num::{NonZeroU32, NonZeroUsize},
+    path::PathBuf,
+    str::FromStr as _,
 };
 
 use error_stack::{Report, ResultExt as _};
@@ -27,6 +31,7 @@ use crate::{ClientConfigEntry, ClientConfigSchemaError, ClientConfigSide, HostPo
 pub(super) const ADDRESS_KEY: &str = "addr";
 pub(super) const CONNECT_TIMEOUT_KEY: &str = "connect_timeout_ms";
 pub(super) const FRAMING_KEY: &str = "framing";
+pub(super) const MAX_CONNECTIONS_KEY: &str = "max_connections";
 pub(super) const MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
 pub(super) const PROTOCOL_KEY: &str = "protocol";
 pub(super) const TLS_CERT_KEY: &str = "tls_cert_file";
@@ -112,9 +117,13 @@ pub enum SyslogListenerTransport {
     /// byte states its own framing.
     Tcp {
         framing: Option<SyslogFraming>,
+        max_connections: NonZeroU32,
     },
     /// RFC 5425 fixes octet counting.
-    Tls(SyslogListenerTls),
+    Tls {
+        files: SyslogListenerTls,
+        max_connections: NonZeroU32,
+    },
 }
 
 impl SyslogListenerTransport {
@@ -123,8 +132,22 @@ impl SyslogListenerTransport {
     pub const fn stream_framing(&self) -> Option<SyslogFraming> {
         match self {
             Self::Udp => None,
-            Self::Tcp { framing } => *framing,
-            Self::Tls(_) => Some(SyslogFraming::OctetCounting),
+            Self::Tcp { framing, .. } => *framing,
+            Self::Tls { .. } => Some(SyslogFraming::OctetCounting),
+        }
+    }
+
+    /// The most connections a stream listener holds at once: its client's `max_connections`. A
+    /// datagram listener holds no connection.
+    pub const fn max_connections(&self) -> Option<NonZeroU32> {
+        match self {
+            Self::Udp => None,
+            Self::Tcp {
+                max_connections, ..
+            }
+            | Self::Tls {
+                max_connections, ..
+            } => Some(*max_connections),
         }
     }
 }
@@ -267,6 +290,22 @@ impl<'a> SyslogEntries<'a> {
         Some(PathBuf::from(value))
     }
 
+    /// The most connections a stream listener holds at once, which `validate_side` requires of a
+    /// stream listener's client.
+    fn max_connections(&self) -> Result<NonZeroU32, Report<ClientConfigSchemaError>> {
+        let connections = self
+            .values
+            .get(MAX_CONNECTIONS_KEY)
+            .copied()
+            .verified("validate_side requires max_connections of a stream listener's client");
+        connections.parse::<NonZeroU32>().change_context_lazy(|| {
+            ClientConfigSchemaError::InvalidValue {
+                key: MAX_CONNECTIONS_KEY.to_string(),
+                expected: "positive integer of at most 4294967295",
+            }
+        })
+    }
+
     /// The largest message a listener admits: the key, or the default its declaration states.
     fn max_message_size(&self) -> Result<NonZeroUsize, Report<ClientConfigSchemaError>> {
         let size = self.required(MAX_MESSAGE_SIZE_KEY);
@@ -286,6 +325,7 @@ impl SyslogListenerClient {
         let effective = CLIENT_CONFIG.effective_entries(config);
         let entries = SyslogEntries::of(&effective);
         entries.validate_listener()?;
+        CLIENT_CONFIG.require_side_keys(config, ClientConfigSide::Ingestor)?;
         let protocol = entries
             .protocol()
             .verified("validate_rendered held the required protocol to its declared choices");
@@ -293,16 +333,20 @@ impl SyslogListenerClient {
             SyslogProtocol::Udp => SyslogListenerTransport::Udp,
             SyslogProtocol::Tcp => SyslogListenerTransport::Tcp {
                 framing: entries.framing(),
+                max_connections: entries.max_connections()?,
             },
-            SyslogProtocol::Tls => SyslogListenerTransport::Tls(SyslogListenerTls {
-                cert_file: entries
-                    .file(TLS_CERT_KEY)
-                    .verified("validate_listener requires a TLS listener's certificate"),
-                key_file: entries
-                    .file(TLS_KEY_KEY)
-                    .verified("validate_listener requires a TLS listener's key"),
-                client_ca_file: entries.file(TLS_CLIENT_CA_KEY),
-            }),
+            SyslogProtocol::Tls => SyslogListenerTransport::Tls {
+                files: SyslogListenerTls {
+                    cert_file: entries
+                        .file(TLS_CERT_KEY)
+                        .verified("validate_listener requires a TLS listener's certificate"),
+                    key_file: entries
+                        .file(TLS_KEY_KEY)
+                        .verified("validate_listener requires a TLS listener's key"),
+                    client_ca_file: entries.file(TLS_CLIENT_CA_KEY),
+                },
+                max_connections: entries.max_connections()?,
+            },
         };
         Ok(Self {
             bind: SyslogEntries::literal_address(entries.required(ADDRESS_KEY))?,

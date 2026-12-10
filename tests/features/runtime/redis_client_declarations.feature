@@ -56,6 +56,30 @@ Feature: Redis client declarations
       | 1            | 'pool_max_lifetime' = '1000'    | unknown client config key 'pool_max_lifetime'                                                       |
       | 3            | 'pool_max_lifetime' = '1000'    | unknown client config key 'pool_max_lifetime'                                                       |
 
+  Scenario Outline: Redis client declarations refuse an invalid answer deadline at CREATE
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands fail
+      """
+      CREATE REDIS CLIENT refused_client POOL SIZE MIN 0 MAX 1 CONFIG {
+        'addr' = 'redis://127.0.0.1:1', 'timeout_ms' = '<value>'
+      };
+      """
+    Then the last command error contains
+      """
+      invalid client config key 'timeout_ms': expected positive, schedulable whole milliseconds
+      """
+
+    Examples:
+      | cluster_size | value |
+      | 1            | 0     |
+      | 3            | 0     |
+      | 1            | 1.5s  |
+      | 3            | 1.5s  |
+
   Scenario Outline: Redis client inspection reports its default command pool lifetimes
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

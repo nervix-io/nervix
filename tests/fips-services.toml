@@ -1,0 +1,327 @@
+# The dispositions a claimed image must prove. They do not describe which modes an
+# ordinary image currently accepts. Keep the separate ordinary-release checks.
+
+[[operation]]
+id = "node-and-cluster-randomness"
+outcome = "approved"
+owner = "Nervix cryptography and node identity"
+parameters = ["module", "entropy_source", "boot_and_identity_paths"]
+reason = "These values protect credentials, keys and fresh identities."
+scope = "Every dispatched server payload at boot, cluster identity creation and rotation, password salt generation and interconnect entropy."
+service = "Random number generation with DRBG"
+sources = [
+  "crates/crypto/src/random.rs",
+  "crates/interconnect/src/entropy.rs",
+  "crates/consensus/src/cluster_identity.rs",
+]
+
+[[operation]]
+id = "password-login"
+outcome = "approved"
+owner = "Nervix password authentication"
+parameters = [
+  "prf",
+  "password_bounds",
+  "salt_bits",
+  "iterations",
+  "equal_work_parameters",
+]
+reason = "A login must verify a password without revealing whether an account exists."
+scope = "Credential creation, successful and failed login, and the equal-work path for an account that cannot authenticate."
+service = "Key derivation with PBKDF"
+sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+
+[[operation]]
+id = "password-unsupported-profile"
+outcome = "refused"
+owner = "Nervix password authentication"
+reason = "The selected module must accept the parameters of both the real and equal-work paths."
+scope = "Credential input outside the approved password profile, including a previously stored credential checked at login."
+sources = ["src/application/authentication.rs", "crates/crypto/src/password.rs"]
+
+[[operation]]
+id = "peer-authentication"
+indicator_unavailable = "The TLS stack does not return one service indicator for an entire handshake; retain negotiated parameters and the applicable module-level operation evidence."
+outcome = "approved"
+owner = "Nervix cluster interconnect"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+]
+reason = "The cluster must authenticate peers and protect inter-node traffic."
+scope = "Before joining, joining, reconnecting, and rotating trust on established cluster members."
+service = "TLS authentication, key establishment and record protection"
+sources = ["crates/interconnect/src", "crates/crypto/src/tls.rs"]
+
+[[operation]]
+id = "operator-and-client-tls"
+indicator_unavailable = "Use the executed handshakes and available service indicators for their constituent operations."
+outcome = "approved"
+owner = "Nervix client and server TLS"
+parameters = [
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+  "endpoint_coverage",
+]
+reason = "Both peers must protect credentials and traffic on a new connection."
+scope = "The native CLI and sessions, HTTPS web console and HTTPS virtual hosts, including reconnects."
+service = "TLS authentication, key establishment and record protection"
+sources = [
+  "crates/nervix-cli",
+  "crates/client-core/src/connection.rs",
+  "src/application/tls.rs",
+  "crates/tls/src",
+]
+
+[[operation]]
+id = "configured-driver-tls"
+indicator_unavailable = "Use real driver handshakes and linkage to the selected AWS-LC module; a Rust-only provider test cannot cover a native caller."
+outcome = "approved"
+owner = "Nervix connector TLS"
+parameters = [
+  "driver_matrix",
+  "protocol",
+  "signature_scheme",
+  "negotiated_group",
+  "cipher_suite",
+]
+reason = "A library creating its own connection can otherwise escape the committed policy."
+scope = "Each enabled shared-provider and driver-owned TLS connector, credential-provider TLS, and licensing client TLS on initial connection and reconnect."
+service = "TLS authentication, key establishment and record protection"
+sources = ["crates/connector/src/tls.rs", "crates/connectors", "crates/tls/src"]
+
+[[operation]]
+id = "unsupported-tls-mode"
+outcome = "refused"
+owner = "Nervix TLS policy"
+reason = "Reject the policy before it takes effect or reject a connection before it sends protected traffic."
+scope = "Unqualified TLS policy at startup or commit, and attempts to connect or reconnect with an unqualified TLS mode through a shared or driver-owned path."
+sources = [
+  "crates/crypto/src/tls",
+  "crates/tls/src",
+  "src/application/tls.rs",
+  "crates/connectors",
+]
+
+[[operation]]
+id = "security-digests"
+outcome = "approved"
+owner = "Nervix digest and its security callers"
+parameters = [
+  "algorithms",
+  "one_shot_path",
+  "incremental_path",
+  "security_payloads",
+]
+reason = "Both forms must use the same approved module, including the incremental native context."
+scope = "One-shot and incremental security digests, including interconnect trust, document fingerprints, body integrity and the documented SHA-256 language function."
+service = "Message Digest with SHA"
+sources = [
+  "crates/crypto/src/digest.rs",
+  "crates/interconnect/src/identity.rs",
+  "crates/licensing-protocol/src",
+  "crates/nervix-vm/src/bytes.rs",
+]
+
+[[operation]]
+id = "cluster-signatures"
+outcome = "approved"
+owner = "Nervix cluster identity"
+parameters = ["signature_scheme", "key_parameters", "sign_and_verify_paths"]
+reason = "Cluster authorization depends on the origin and integrity of these documents."
+scope = "Generate, sign and verify cluster identities and rotation material, including reload of committed identity."
+service = "Digital signature"
+sources = [
+  "crates/consensus/src/cluster_identity.rs",
+  "crates/consensus/src/cluster_identity",
+  "crates/crypto/src",
+]
+
+[[operation]]
+id = "offline-licensing-signatures"
+outcome = "approved"
+owner = "Nervix licensing protocol"
+parameters = [
+  "signature_scheme",
+  "key_parameters",
+  "document_types",
+  "restore_and_rotation_paths",
+]
+reason = "A local license decision must authenticate the signed document with the configured trust chain."
+scope = "Requests, decisions, trust and revocation documents, including offline verification and re-verification after restart or restore."
+service = "Digital signature"
+sources = [
+  "crates/licensing-protocol/src",
+  "crates/crypto/src/jws.rs",
+  "src/application/licensing",
+]
+
+[[operation]]
+id = "database-password-mechanisms"
+outcome = "refused"
+owner = "Nervix database connectors"
+reason = "A database client has to decline an unsupported mechanism before it sends a credential or proof."
+scope = "Driver-owned PostgreSQL, MySQL, MariaDB and MongoDB authentication mechanisms that do not use an approved service."
+sources = [
+  "crates/connectors/postgres",
+  "crates/connectors/mysql",
+  "crates/connectors/mongodb",
+]
+
+[[operation]]
+id = "kafka-native-credentials"
+outcome = "refused"
+owner = "Nervix Kafka connector"
+reason = "The native driver owns SCRAM nonce generation and some token-fetch behavior; the Rust TLS configuration alone cannot qualify either."
+scope = "Native Kafka authentication with any unqualified nonce, hash, signature, token-fetch or credential-provider mode."
+sources = [
+  "crates/connectors/kafka",
+  "crates/models/src/connector/kafka.rs",
+  "Cargo.lock",
+]
+
+[[operation]]
+id = "nats-unqualified-signing"
+outcome = "refused"
+owner = "Nervix NATS connector"
+reason = "Using a signing function from the AWS-LC boundary does not by itself establish an approved service."
+scope = "NATS credentials-file and nkey signing through an unapproved module service."
+sources = [
+  "crates/connectors/nats/src/client/authentication.rs",
+  "crates/crypto/src/ed25519.rs",
+]
+
+[[operation]]
+id = "rabbitmq-pkcs12"
+outcome = "refused"
+owner = "Nervix RabbitMQ connector"
+reason = "Reject an unsupported bundle before parsing or decrypting its private key."
+scope = "Driver-owned PKCS#12 client identity parsing through unqualified password derivation and decryption."
+sources = ["crates/connectors/rabbitmq", "Cargo.lock"]
+
+[[operation]]
+id = "cloud-request-signing"
+outcome = "refused"
+owner = "Nervix cloud connectors"
+reason = "These SDK operations can run behind an approved TLS connection and still be unapproved."
+scope = "Unqualified AWS, Azure and Google credential-provider, request signing, and encrypted private-key modes."
+sources = ["crates/connectors/sqs", "crates/connectors/iceberg", "Cargo.lock"]
+
+[[operation]]
+id = "iceberg-parquet-encryption"
+outcome = "refused"
+owner = "Nervix Iceberg connector"
+reason = "Checking data transport does not qualify the engine that encrypts an object."
+scope = "Driver-owned Parquet encryption and decryption using unqualified Rust or native backends."
+sources = ["crates/connectors/iceberg", "Cargo.lock"]
+
+[[operation]]
+id = "storage-key-wrap"
+outcome = "approved"
+owner = "Nervix local storage key provider"
+parameters = ["key_bits", "wrap_mode", "wrapped_bytes", "restart_paths"]
+reason = "Stored key material has to remain confidential and authenticated."
+scope = "Key generation, unwrap and replacement, including restart and a replaced wrapping-key file."
+service = "Key wrapping with AES"
+sources = [
+  "crates/storage-keys/src/keyset.rs",
+  "crates/crypto/src/key_wrap.rs",
+  "src/application/storage_keys.rs",
+]
+
+[[operation]]
+id = "storage-private-derivation-and-tags"
+outcome = "approved"
+owner = "Nervix local storage key provider"
+parameters = ["prf", "derivation_mode", "fixed_input_encoding", "tag_bits"]
+reason = "Different identities must keep distinct key inputs, and authentication tags must protect the lookup."
+scope = "The local provider's key identities, persisted lookup tags, per-object key derivation and verification."
+service = "KBKDF and message authentication with HMAC"
+sources = [
+  "crates/storage-keys/src/derivation.rs",
+  "crates/storage-keys/src/metadata.rs",
+  "crates/crypto/src/kdf.rs",
+  "crates/crypto/src/mac.rs",
+]
+
+[[operation]]
+id = "storage-page-and-header-encryption"
+outcome = "unreachable"
+owner = "Nervix persisted-state encryption"
+reason = "The primitives and provider alone do not activate page or header encryption. Before enabling it, review IV construction and uniqueness per key across restart, nodes and restored copies against the exact module policy."
+scope = "Product callers of the AES-GCM sealer, including page and header writes, ciphertext copies, restart, backup and restore."
+sources = [
+  "crates/crypto/src/aead.rs",
+  "crates/storage-keys/src/metadata.rs",
+  "src/runtime",
+  "src/application/backup",
+  "src/application/restore",
+]
+
+[[operation]]
+id = "storage-external-kms"
+outcome = "unreachable"
+owner = "Nervix storage key provider"
+reason = "The local key provider does not call an external KMS. An external provider requires its own service, credential and recovery evidence when it ships."
+scope = "External key stores, signing and key wrapping outside the local provider."
+sources = [
+  "crates/storage-keys/src/provider.rs",
+  "src/application/storage_keys.rs",
+]
+
+[[operation]]
+id = "content-checks-and-cache-identities"
+outcome = "non-security"
+owner = "Nervix checksum classification register"
+reason = "A mismatch detects damaged data or names an object; matching bytes alone never establish who sent it or whether to trust it."
+scope = "The documented content checksums, cache keys, sketches, fingerprints and digest functions without an authentication or authorization purpose."
+sources = [
+  "docs/src/cryptography.md",
+  "crates/nervix-vm/src/bytes.rs",
+  "crates/backup",
+  "crates/nervix-wasm",
+]
+
+[[operation]]
+id = "connector-non-security-hashes"
+outcome = "non-security"
+owner = "Nervix connector checksum classification register"
+reason = "The checksum names local state or checks accidental damage; authentication or authorization uses a separate service."
+scope = "WebSocket handshake accept keys, SQL migration checksums and advisory-lock names, SSO cache file names and transport content checks."
+sources = ["docs/src/cryptography.md", "crates/connectors", "Cargo.lock"]
+
+[[operation]]
+id = "unused-native-curl-cryptography"
+outcome = "unreachable"
+owner = "Nervix Kafka token transport"
+reason = "These facilities are present in the native library but are outside the fixed token client mode. The actual options and runtime library loads have to show that they stay unreachable."
+scope = "Native libcurl HTTP Digest authentication and SigV4 support in the Kafka OAUTHBEARER token fetch."
+sources = ["crates/connectors/kafka", "Cargo.lock"]
+
+[[operation]]
+id = "unqualified-model-library"
+outcome = "refused"
+owner = "Nervix inferencer native library selection"
+reason = "The startup probe and later model sessions share the same native library owner. An unqualified replacement must be refused before it can run."
+scope = "A replacement ONNX Runtime path offered to a FIPS image at startup, in model metadata inspection and when creating an inference session."
+sources = [
+  "src/runtime/inferencer.rs",
+  "src/application/model_validation.rs",
+  "docs/src/node-settings.md",
+]
+
+[[operation]]
+id = "optional-native-engine-cryptography"
+outcome = "unreachable"
+owner = "Nervix inferencer and image runtime"
+reason = "Inspect the shipped engine and each provider library, including CUDA, and classify any reachable security operation before using it in the image claim."
+scope = "Security operations in ONNX Runtime, its selected CPU or CUDA provider and every native library loaded through that engine."
+sources = [
+  "src/runtime/inferencer.rs",
+  "scripts/download_onnxruntime.sh",
+  "tests/fips-module.toml",
+]

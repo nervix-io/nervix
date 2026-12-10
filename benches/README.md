@@ -333,6 +333,20 @@ and doubling ranges of the latency buckets. Use
 The measurements and generated-instruction inspection are in
 [SIMD kernels 03](https://app.clickup.com/t/86bc85v94).
 
+### Processor branch tasks per batch
+
+`just bench-processor-branches` measures what a processor branch task spends on each batch it
+handles, through its production owner: a planned branch of a junction, of a reorderer that holds
+what it takes for a millisecond and releases it in order, and of a correlator whose right batches
+match every row its left batches left waiting, at 1, 16 and 256 rows per batch. Each sample hands
+the branch task its batches through its input channel, as a unit does, and ends once the branch has
+finished all of them; a drain acknowledges what the output relay delivers. The suite covers the
+branch task's event loop, the ready copy a reorderer route and a correlator side keep for
+inspections, and the dispatch of their output, but no relay hand-over between nodes. To compare two
+revisions, build both before timing and alternate their executables on one host, saving the first
+as a Criterion baseline and comparing the second against it. `bench-smoke` runs each body once and
+checks that the processor passed rows on.
+
 ### Carried inference state on one and three nodes
 
 Run `just bench-inferencer-state-cluster` on an otherwise idle host. It uses the scenario runner's

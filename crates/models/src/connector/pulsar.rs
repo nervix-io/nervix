@@ -426,13 +426,34 @@ impl PulsarIngestMode {
 
 /// What the connector of a PULSAR TOPIC ingestor holds and how long it waits.
 const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages each partition consumer receives ahead of the host",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
-            overflow: BufferOverflow::Backpressure,
+    // The pulsar driver at the pinned revision: its codec holds a frame whole once it read the
+    // frame's length, the flow-permit window (`batch_size`) lets the broker send that many
+    // messages into unbounded channels ahead of the receiver queue, and the receiver queue
+    // (`receiver_queue_size`) holds what the host has not read.
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the frame the broker is sending, held whole once its length is read; only the \
+                    broker's maxMessageSize bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages the broker sends each partition consumer under its flow-permit \
+                    window, in the driver's channels before the receiver queue; the driver asks \
+                    for more once fewer than half its permits remain, and one batch entry can \
+                    exceed the window",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("a flow-permit window of 1000 messages"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "messages each partition consumer receives ahead of the host",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("a receiver queue of 1000 messages"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "name resolution",
@@ -496,9 +517,13 @@ const PULSAR_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "messages the driver queues for its connection",
+            holds: "messages the driver queues for its broker connection, shared by the producers \
+                    on that connection",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("100 messages"),
+                capacity: BufferCapacity::Items {
+                    count: PULSAR_OUTBOUND_CAPACITY,
+                    unit: "messages per broker connection",
+                },
                 overflow: BufferOverflow::FailPublish,
             },
         },

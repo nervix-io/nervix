@@ -167,42 +167,41 @@ obligations = [
   "Use none of ptrace, gdb, strace, ftrace, systemtap or userspace live patching in the operational environment: the security policy (section 6.2) says their use means the module runs in a non-validated operational environment.",
 ]
 
-# The images a claim is for, as the repository builds them today. No build enables the FIPS module
-# yet (FIPS Release 04), and the images move to Amazon Linux 2023 with FIPS Release 17, which
-# updates these targets in the same change.
+# The images a claim is for, as the repository builds them today: on Amazon Linux 2023. No build
+# enables the FIPS module yet (FIPS Release 04).
 [[target]]
 accelerator = "none"
 description = "Nervix CPU image for linux/amd64"
-dockerfile = "Dockerfile.debian"
+dockerfile = "Dockerfile.al2023"
 fips_build = false
 id = "cpu-linux-amd64"
-os = "Debian 13"
-os_id = "debian"
-os_version_id = "13"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
 platform = "linux/amd64"
 stage = "cpu"
 
 [[target]]
 accelerator = "none"
 description = "Nervix CPU image for linux/arm64"
-dockerfile = "Dockerfile.debian"
+dockerfile = "Dockerfile.al2023"
 fips_build = false
 id = "cpu-linux-arm64"
-os = "Debian 13"
-os_id = "debian"
-os_version_id = "13"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
 platform = "linux/arm64"
 stage = "cpu"
 
 [[target]]
 accelerator = "cuda"
 description = "Nervix CUDA image for linux/amd64, on the host's NVIDIA driver"
-dockerfile = "Dockerfile.debian"
+dockerfile = "Dockerfile.al2023"
 fips_build = false
 id = "cuda-linux-amd64"
-os = "Debian 13"
-os_id = "debian"
-os_version_id = "13"
+os = "Amazon Linux 2023"
+os_id = "amzn"
+os_version_id = "2023"
 platform = "linux/amd64"
 stage = "cuda"
 

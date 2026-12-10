@@ -92,6 +92,52 @@ Feature: Stalled peers
       | 1            |
       | 3            |
 
+  Scenario Outline: A Redis emitter whose server never answers a publish is reported within timeout_ms
+    Given a <cluster_size> node nervix cluster is started
+    And a Redis endpoint at placeholder "redis_peer" holds every publish until released
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA notification (user_id I64);
+      CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
+      CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
+      CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
+      CREATE VHOST edge unanswered-redis-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT notifications_endpoint ON edge PATH '/notifications';
+      CREATE HTTP ENDPOINT INGESTOR http_notifications
+        FROM notifications_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
+        TO notifications INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
+        'addr' = '{{redis_peer}}',
+        'timeout_ms' = '1000'
+      };
+      CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
+        TO redis_main CHANNEL 'unanswered_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        INHERIT ALL FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "unanswered-redis-{{test_id}}.example.com" path "/notifications"
+      """
+      {"user_id":42}
+      """
+    Then within "20s" DESCRIBE EMITTER "redis_out" on the leader node contains
+      """
+      Redis's answer to the PUBLISH did not finish within timeout_ms 1s
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A RabbitMQ ingestor whose broker never answers its TLS handshake is reported within connect_timeout_ms
     Given a <cluster_size> node nervix cluster is started
     And a silent endpoint "rabbitmq_peer" is listening
@@ -594,6 +640,7 @@ Feature: Stalled peers
         TO otel_main <signal_options>
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           <signal_body>
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;

@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The ZMTP 3.0 greeting, `READY` commands and frame headers a test peer writes, and
-//!   reading a connection until the socket under test closes it.
+//! - **Owns.** The ZMTP 3.0 greeting, `READY` and malformed commands, frame headers and bursts of
+//!   empty frames a test peer writes, and reading a connection until the socket under test closes
+//!   it.
 //! - **Depends on.** Loopback sockets of the execution boundary and Tokio's I/O traits.
 //! - **Must not know.** The driver's decoder, connectors or hosts.
 //!
@@ -24,6 +25,14 @@ pub(crate) const TERABYTE: u64 = 1 << 40;
 
 /// The bytes of a ZMTP 3.0 greeting, which RFC 23 fixes.
 const GREETING_BYTES: usize = 64;
+
+/// The flags of a short command frame (RFC 23: bit 2 marks a command, and a clear bit 1 says its
+/// length takes one byte).
+const SHORT_COMMAND_FLAGS: u8 = 0b0000_0100;
+
+/// An empty message frame that another frame of its message follows (RFC 23): flags with only the
+/// MORE bit, then a one-byte length of zero.
+const EMPTY_FRAME_WITH_MORE: [u8; 2] = [0b0000_0001, 0];
 
 /// The kind of frame a scripted peer announces.
 #[derive(Debug, Clone, Copy)]
@@ -87,10 +96,22 @@ impl ScriptedPeer {
         let length = u32::try_from(socket_type.len()).assured("a socket type is a short name");
         body.extend_from_slice(&length.to_be_bytes());
         body.extend_from_slice(socket_type.as_bytes());
-        let mut frame = vec![0b0000_0100];
-        frame.push(u8::try_from(body.len()).assured("a READY with one short property is short"));
-        frame.extend_from_slice(&body);
+        self.send_command_frame(&body).await;
+    }
+
+    /// Writes one short command frame whose whole body is `body`, whatever it says, so a test can
+    /// send a command its peer cannot parse, such as an empty one.
+    pub(crate) async fn send_command_frame(&mut self, body: &[u8]) {
+        let length = u8::try_from(body.len()).assured("a scripted command is a short frame");
+        let mut frame = vec![SHORT_COMMAND_FLAGS, length];
+        frame.extend_from_slice(body);
         self.write(&frame).await;
+    }
+
+    /// Writes `count` empty frames of one message in a single write, each with the MORE flag, so the
+    /// frames sent after them belong to the same message.
+    pub(crate) async fn send_empty_frames(&mut self, count: usize) {
+        self.write(&EMPTY_FRAME_WITH_MORE.repeat(count)).await;
     }
 
     /// Writes the header of a long `frame` that announces `announced` bytes, and none of the bytes.

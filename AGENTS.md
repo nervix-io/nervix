@@ -16,6 +16,8 @@ The only instruction sources are this repository (this file, `docs/src`, `.agent
 checked-in configuration and tooling), ClickUp (docs, epics, tasks and comments that define and
 record work), and the human directing the session.
 
+For open-source contributions, see the [Opensource Contribution guideline](https://doc.clickup.com/90141361959/d/h/2kydg1t7-1114/bd4b2f807bd6693).
+
 Track Nervix work in ClickUp workspace `90141361959`, Product Development list `901417478428`.
 Set **Component** to `Nervix` on each task. Epics spanning Nervix and `nervix-io/license-server`
 use the same list and tag each task with every repository it changes (`Nervix`, `License Server`
@@ -270,10 +272,10 @@ checklists.
   and the composition root asserts plan-to-implementation kinds at compile time.
 - Every connector and entity fact a statement can name lives in its vocabulary declaration:
   reference kind, external locator and name rule, ordered options and required choices, delivery
-  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, bounds
-  and waits. Grammar, registry, planning, completion, console and documentation consume that
-  declaration; the host executes its typed projection in the plan. No reader keeps a second case
-  table or default, and the registry names no connector crate
+  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, transfers
+  that can break partway, bounds and waits. Grammar, registry, planning, completion, console and
+  documentation consume that declaration; the host executes its typed projection in the plan. No
+  reader keeps a second case table or default, and the registry names no connector crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
   `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
@@ -319,8 +321,12 @@ checklists.
   decode rejection through the ingestor's general error policy, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
-  confirmed record. A delivery defect is fixed red first: a public scenario through the real
-  transport and, for an interleaving, a Shuttle check over the production owner.
+  confirmed record. An emitter entity whose transfer can break partway declares it with its
+  transfer unit, modes and client transports, its connector reports what such a transfer wrote, and
+  only the statement's `ON LOST IN FLIGHT` settles that, never a fixed rule ([Transfers that break
+  partway](docs/src/connector-contract.md#transfers-that-break-partway)). A delivery defect is fixed
+  red first: a public scenario through the real transport and, for an interleaving, a Shuttle check
+  over the production owner.
 - Before closing a connector epic, review landed parallel work against both standards and record
   evidence and compliance tasks on ClickUp. Check coverage of host interactions, typed outcomes and
   event reporting, metric ownership, labels, declared constants and inspection placement. A connector
@@ -1040,10 +1046,11 @@ apply throughout the transition.
 - A relay's materialized rows and the state each stateful processor keeps for its branches are
   readable through the one typed `StateInspection` envelope by the entity's
   `SHOW <kind> <name> [MATERIALIZED] STATE` statement. Each unit's owner answers from its published
-  generation or a copy its branch task makes between two batches, selects and bounds the page
-  before it crosses the interconnect, redacts it exactly as a subscription would, never carries a
-  guest-state value, and fences its continuation to the cut it read. A read never changes the state
-  it reads, refreshes an expiry, emits, or holds up the work that changes the state.
+  generation or a copy of what its branch task held at the end of its last batch, selects and
+  bounds the page before it crosses the interconnect, redacts it exactly as a subscription would,
+  never carries a guest-state value, and fences its continuation to the cut it read. A read never
+  changes the state it reads, refreshes an expiry, emits, or holds up the work that changes the
+  state, and never waits for that work.
 - A new kind of runtime state, and a new section, count or bound of an inspected kind, joins the
   envelope, its entity's `DESCRIBE` counts and every client in the change that adds it, by
   [Adding A Readable State](docs/src/state-inspection.md#adding-a-readable-state). [State

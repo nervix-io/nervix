@@ -211,8 +211,13 @@ If installation or forget changes the selected branch catalogs during a read, th
 as `not_ready`; retry it with a fresh inspection. Continuations keep their usual generation and
 control-revision fences.
 
-While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` names that count and
-how far moving them has come, in all and for each unit of every entity that moves keys:
+While keys may still lie in partitions of the previous count, `DESCRIBE PARAMETRIZER` shows the
+parametrizer's description first and then the progress of each node's units as the node answers.
+A large answer can arrive in consecutive updates. The totals appear once every node has answered.
+The command waits without a time limit. Ctrl-C stops the read, leaves the lines already shown in
+place, and frees the session for another command.
+
+The complete reply puts totals before the unit lines and lists units in entity and partition order:
 
 ```text
 parametrizer: by_tenant
@@ -233,8 +238,8 @@ relay profiles partition 2: owner=node-1 held=0 claiming=0 waiting=0 claimed=5
 labels: {}
 ```
 
-The last line holds the parametrizer's [labels](entity-labels.md). The unit lines above are cut
-short: every unit of every entity that moves keys has one, in entity and partition order. A unit kept
+The last line of the complete reply holds the parametrizer's [labels](entity-labels.md). Every unit
+of every entity that moves keys has a line, including units omitted from the example. A unit kept
 for the keys the previous count placed there holds its share under the previous count, which
 `previous partition shares` shows; see [The Branch Maximum](#the-branch-maximum).
 
