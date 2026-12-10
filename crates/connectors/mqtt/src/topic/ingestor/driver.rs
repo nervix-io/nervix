@@ -60,7 +60,7 @@ use std::{
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::IngestorReadAheadOverflow;
+use nervix_connector::{HeldBytes, HeldLine, IngestorReadAheadOverflow};
 use nervix_primitives::{
     sync::{
         OwnedSemaphorePermit, Semaphore, StdArc, TryAcquireError,
@@ -153,6 +153,64 @@ impl IngestorPacket {
         }
         Self::Message(publish)
     }
+
+    /// Heap storage the queued packet exclusively owns after classification.
+    pub(super) fn allocated_bytes(&self) -> u64 {
+        let Self::Message(publish) = self else {
+            return 0;
+        };
+        let mut bytes = sum_allocations([publish.payload.len(), publish.topic.len()]);
+        if let Some(properties) = publish.properties.as_ref() {
+            let user_slots = properties
+                .user_properties
+                .capacity()
+                .checked_mul(std::mem::size_of::<(String, String)>())
+                .assured("the user property vector's allocation fits usize");
+            let identifiers = properties
+                .subscription_identifiers
+                .capacity()
+                .checked_mul(std::mem::size_of::<usize>())
+                .assured("the subscription identifier vector's allocation fits usize");
+            let response_topic = match properties.response_topic.as_ref() {
+                Some(value) => value.capacity(),
+                None => 0,
+            };
+            let content_type = match properties.content_type.as_ref() {
+                Some(value) => value.capacity(),
+                None => 0,
+            };
+            let correlation = match properties.correlation_data.as_ref() {
+                Some(value) => value.len(),
+                None => 0,
+            };
+            bytes = sum_allocations([
+                bytes,
+                user_slots,
+                identifiers,
+                response_topic,
+                content_type,
+                correlation,
+            ]);
+            for (name, value) in &properties.user_properties {
+                bytes = sum_allocations([bytes, name.capacity(), value.capacity()]);
+            }
+        }
+        bytes.arch_into()
+    }
+}
+
+fn sum_allocations<const N: usize>(bytes: [usize; N]) -> usize {
+    bytes
+        .into_iter()
+        .try_fold(0_usize, usize::checked_add)
+        .assured("a packet's distinct live allocations fit the process address space")
+}
+
+/// Observations the host resolves once for the ingestor's unit and lends to its drivers.
+#[derive(Clone)]
+pub(super) struct ReadAheadReports {
+    pub(super) overflow: IngestorReadAheadOverflow,
+    pub(super) memory: Option<HeldLine>,
 }
 
 /// A queued QoS 0 outcome retains its capacity until the ingestor takes it, including a compact
@@ -160,6 +218,7 @@ impl IngestorPacket {
 struct ReadAheadPacket {
     packet: IngestorPacket,
     _qos_zero_capacity: Option<OwnedSemaphorePermit>,
+    _held: Option<HeldBytes>,
 }
 
 /// The running acknowledgement policy, with capacity for traffic the broker cannot hold back.
@@ -347,9 +406,7 @@ struct ConnectionDriver<E> {
     events: E,
     read_ahead: mpsc::Sender<ReadAheadPacket>,
     acknowledgement: DriverAcknowledgement,
-    /// The host resolved this report once for the ingestor's unit; recording an overflow reaches
-    /// no metrics registry, allocates nothing and never waits.
-    read_ahead_overflow: IngestorReadAheadOverflow,
+    reports: ReadAheadReports,
     /// The largest complete publish the client's configuration admits.
     admission: NonZeroU32,
     /// How many publishes the driver has handed to the read-ahead.
@@ -372,17 +429,24 @@ impl<E: ConnectionEvents> ConnectionDriver<E> {
                     let qos_zero_capacity = match self.acknowledgement.admit(&publish) {
                         ReadAheadAdmission::Accept(capacity) => capacity,
                         ReadAheadAdmission::Overflow => {
-                            self.read_ahead_overflow.record_dropped_payload();
+                            self.reports.overflow.record_dropped_payload();
                             continue;
                         }
                     };
+                    let packet = IngestorPacket::classify(
+                        publish,
+                        self.acknowledgement.ack_mode(),
+                        self.admission,
+                    );
+                    let held = self
+                        .reports
+                        .memory
+                        .as_ref()
+                        .map(|line| line.hold(packet.allocated_bytes()));
                     let packet = ReadAheadPacket {
-                        packet: IngestorPacket::classify(
-                            publish,
-                            self.acknowledgement.ack_mode(),
-                            self.admission,
-                        ),
+                        packet,
                         _qos_zero_capacity: qos_zero_capacity,
+                        _held: held,
                     };
                     if let Err(ended) = self.hand_over(packet).await {
                         return ended;
@@ -491,7 +555,7 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
         acknowledgement: IngestorAcknowledgement,
         keep_alive: Option<Duration>,
         admission: NonZeroU32,
-        read_ahead_overflow: IngestorReadAheadOverflow,
+        reports: ReadAheadReports,
         grant: SubscriptionGrant,
     ) -> Self {
         let read_ahead_capacity = acknowledgement.read_ahead();
@@ -505,7 +569,7 @@ impl<R: AcknowledgementRequests> MqttConnection<R> {
             events,
             read_ahead,
             acknowledgement: acknowledgement.into(),
-            read_ahead_overflow,
+            reports,
             admission,
             handed: 0,
             grant,

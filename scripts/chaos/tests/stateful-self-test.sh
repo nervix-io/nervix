@@ -952,7 +952,8 @@ jq -n '{outcome: "page", continuation: null, units: [range(0;4) | . as $unit | {
     >"${tmp_dir}/checkpoints-confirmed.json"
 cp "${tmp_dir}/checkpoints-confirmed.json" "${tmp_dir}/checkpoints-current.json"
 domain_cli_command() {
-    [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' ]] || return 1
+    [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
+        && "${2:-}" == "${tmp_dir}/checkpoint-evidence.stderr" ]] || return 1
     jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/checkpoints-current.json"
 }
 stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json" \
