@@ -63,7 +63,7 @@ one payload.
 | `OTEL LOGS` | Optional | One uncompressed protobuf Export request |
 | `OTEL TRACES` | Optional | One uncompressed protobuf Export request |
 | `OTEL METRICS` | Optional | One uncompressed protobuf Export request |
-| `CLICKHOUSE TABLE` | Required | One insert's uncompressed `JSONEachRow` body |
+| `CLICKHOUSE TABLE` | Required | One insert's uncompressed binary body, including its column names and types |
 | `POSTGRES TABLE` | Required | One insert's statement text and encoded bound arrays |
 | `MYSQL TABLE` | Required | One insert's statement text and encoded bound values |
 | `MONGODB COLLECTION` | Required | The inserted documents or upsert filter/update documents of one write |

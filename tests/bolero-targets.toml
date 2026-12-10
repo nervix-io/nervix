@@ -4482,6 +4482,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/clickhouse/src/table/binary/__fuzz__/table__binary__tests__bolero_binary_request_size_includes_the_header_and_exact_selected_rows/corpus"
+domain_version = 1
+features = []
+id = "clickhouse-binary-request-size"
+invariant = "Every measured ClickHouse request length equals the binary body actually prepared, including the names-and-types header, and decoding that body recovers exactly the selected rows and their original octets."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-connector-clickhouse"
+random_iterations = 256
+source = "crates/connectors/clickhouse/src/table/binary/tests.rs"
+test = "table::binary::tests::bolero_binary_request_size_includes_the_header_and_exact_selected_rows"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/clickhouse/src/table/__fuzz__/table__tests__bolero_every_declared_answer_reaches_its_outcome_through_a_failed_insert/corpus"
 domain_version = 1
 features = []
