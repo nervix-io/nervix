@@ -236,6 +236,7 @@ mod database_batches;
 mod deadlock_diagnostics;
 mod deadlock_reports;
 mod delivery_lower_bounds;
+mod describe_summary;
 mod domain_clock_attachment;
 mod domain_resume;
 mod emitter_destinations;
@@ -815,6 +816,8 @@ struct ScenarioWorld {
     playwright: Option<Playwright>,
     dependencies: TestDependencies,
     background_plexus: Option<AbortOnDropHandle<Result<String, String>>>,
+    /// A DESCRIBE a client runs in the background, with the parts it streamed so far.
+    background_describe: Option<describe_summary::BackgroundDescribe>,
     /// Background Plexus executions a scenario names, so that several statements can wait at
     /// once, such as a STOP and a change that both wait for one node.
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,

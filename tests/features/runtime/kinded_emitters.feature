@@ -119,7 +119,7 @@ Feature: Emitters name their connector and entity in the Plexus statement head
       CREATE OTEL CLIENT collector CONFIG { 'endpoint' = 'http://127.0.0.1:4317', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       CREATE OTEL <entity> EMITTER outgoing FROM events TO collector <options>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { <values> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       SHOW CREATE EMITTER outgoing;
       """
     Then the last command output contains

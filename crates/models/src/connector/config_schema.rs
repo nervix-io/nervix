@@ -160,14 +160,24 @@ impl DriverUrl {
     /// Holds a parsed `key` value to a declared scheme and each owned option to one of its
     /// choices.
     fn validate(self, key: &str, address: &Url) -> Result<(), Report<ClientConfigSchemaError>> {
+        self.validate_scheme(key, address)?;
+        for option in self.owned {
+            option.value_in(key, address)?;
+        }
+        Ok(())
+    }
+
+    /// Checks the declared scheme when a connector reads its owned options as typed values.
+    pub fn validate_scheme(
+        self,
+        key: &str,
+        address: &Url,
+    ) -> error_stack::Result<(), ClientConfigSchemaError> {
         if !self.schemes.contains(&address.scheme()) {
             return Err(Report::new(ClientConfigSchemaError::Scheme {
                 key: key.to_string(),
                 schemes: self.schemes,
             }));
-        }
-        for option in self.owned {
-            option.value_in(key, address)?;
         }
         Ok(())
     }
