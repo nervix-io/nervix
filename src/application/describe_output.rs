@@ -26,15 +26,15 @@ use nervix_interconnect::{
     IngestorDescribeEnvelope, LookupDescribeEnvelope, TransportPositionEnvelope,
 };
 use nervix_models::{
-    CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
-    CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
-    CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
-    HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource, IngestorEntity,
-    IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
-    NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName, PlacementPolicy,
-    ProcessorInputs, ProcessorOutputs, RequestedResourceVersion, ResourceDescription,
-    ResourceEntryContent, ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, Unit,
-    UnitKind, WasmUnitStateInspection, expression_to_plexus,
+    CanonicalPlexusError, ClusterNodeName, ConnectorKind, CreateCorrelator, CreateDeduplicator,
+    CreateEmitter, CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor,
+    CreateReorderer, CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms,
+    FieldPath, HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource,
+    IngestorEntity, IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName,
+    PlacementPolicy, ProcessorInputs, ProcessorOutputs, RequestedResourceVersion,
+    ResourceDescription, ResourceEntryContent, ResourceManifestEntry, ResourceUsage,
+    ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection, expression_to_plexus,
 };
 use nervix_vm::window::{WindowAggregateDemand, WindowAggregateProgram, WindowArguments};
 use sorted_vec::SortedSet;
@@ -537,9 +537,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
         ..
     }))) = ingestor.input.transport_entity()
     {
+        let connector = ConnectorKind::Kafka;
         if let Some(kafka) = summary.kafka_domain_offsets.as_ref() {
             lines.push(format!(
-                "kafka observed partitions: {}",
+                "{connector} observed partitions: {}",
                 kafka
                     .observed_partitions
                     .iter()
@@ -547,7 +548,10 @@ pub(in crate::application) fn format_ingestor_describe_output(
                     .collect::<Vec<_>>()
                     .join(",")
             ));
-            lines.push(format!("kafka rebalance epoch: {}", kafka.rebalance_epoch));
+            lines.push(format!(
+                "{connector} rebalance epoch: {}",
+                kafka.rebalance_epoch
+            ));
             for (instance_idx, partitions) in kafka.instance_assignments.iter().enumerate() {
                 let rendered = if partitions.is_empty() {
                     "-".to_string()
@@ -559,14 +563,14 @@ pub(in crate::application) fn format_ingestor_describe_output(
                         .join(",")
                 };
                 lines.push(format!(
-                    "kafka instance {instance_idx} partitions: {rendered}"
+                    "{connector} instance {instance_idx} partitions: {rendered}"
                 ));
             }
         } else if let KafkaOffsetMode::Domain = offset_mode {
-            lines.push("kafka observed partitions: -".to_string());
-            lines.push("kafka rebalance epoch: 0".to_string());
+            lines.push(format!("{connector} observed partitions: -"));
+            lines.push(format!("{connector} rebalance epoch: 0"));
             for instance_idx in 0..ingestor_node.placement.units.len() {
-                lines.push(format!("kafka instance {instance_idx} partitions: -"));
+                lines.push(format!("{connector} instance {instance_idx} partitions: -"));
             }
         }
     }

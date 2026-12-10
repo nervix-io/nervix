@@ -161,6 +161,8 @@ def header_meaning(model):
     meaning = f"{model['layout_meaning']}; {model['names_meaning']}"
     if model["values"]:
         meaning += "; a value's exact type decides the type it travels as"
+    if model["value_reading"]:
+        meaning += f". {model['value_reading']}"
     return meaning
 
 
@@ -434,7 +436,8 @@ def header_models_table(surface):
             model = row["headers"]
             if not model:
                 continue
-            key = (model["layout"], model["names"], model["values"] or "")
+            key = (model["layout"], model["names"], model["values"] or "",
+                   model["value_reading"] or "")
             group = groups.setdefault(key, {"ingest": [], "emit": [], "meaning": model})
             group[side].append(f"`{row['entity']}`")
     rows = []

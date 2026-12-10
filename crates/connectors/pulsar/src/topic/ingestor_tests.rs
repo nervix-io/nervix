@@ -18,8 +18,8 @@ use nervix_connector::{
 };
 use nervix_connector_fake::FakeIngestorHost;
 use nervix_models::{
-    ClientConfigEntry, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
-    PulsarSubscriptionType, PulsarTopicName,
+    ClientConfigEntry, ConnectorKind, PulsarSubscription, PulsarSubscriptionName,
+    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicName,
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
@@ -105,6 +105,8 @@ struct SubscriptionAnswers {
     /// of the same name exists.
     non_durable: CommandAnswer,
     unsubscribe: CommandAnswer,
+    /// How it answers a consumer's close.
+    close: CommandAnswer,
     /// The refusal it answers the first durable subscribes with, and how many of them it refuses.
     /// A later durable subscribe is accepted.
     durable_refusal: Option<(PulsarServerError, &'static str, u32)>,
@@ -115,6 +117,7 @@ impl SubscriptionAnswers {
     const ABSENT: Self = Self {
         non_durable: CommandAnswer::Accept,
         unsubscribe: CommandAnswer::Accept,
+        close: CommandAnswer::Accept,
         durable_refusal: None,
     };
     /// Answers for a subscription an operator provisioned, as the broker refuses a non-durable
@@ -125,6 +128,7 @@ impl SubscriptionAnswers {
             "Durable subscription with the same name already exists.",
         ),
         unsubscribe: CommandAnswer::Accept,
+        close: CommandAnswer::Accept,
         durable_refusal: None,
     };
 
@@ -132,6 +136,14 @@ impl SubscriptionAnswers {
     const fn refusing(error: PulsarServerError, reason: &'static str, refusals: u32) -> Self {
         Self {
             durable_refusal: Some((error, reason, refusals)),
+            ..Self::ABSENT
+        }
+    }
+
+    /// Answers for a subscription whose consumers the broker refuses to close.
+    const fn refusing_close(error: PulsarServerError, reason: &'static str) -> Self {
+        Self {
+            close: CommandAnswer::Refuse(error, reason),
             ..Self::ABSENT
         }
     }
@@ -538,10 +550,13 @@ impl LoopbackBroker {
                 {
                     return;
                 }
-                served
-                    .left((observed.connection, request.consumer_id))
-                    .await;
-                replies.push(Self::success(request.request_id));
+                // A consumer whose close the broker refuses stays connected to the subscription.
+                if let CommandAnswer::Accept = subscriptions.close {
+                    served
+                        .left((observed.connection, request.consumer_id))
+                        .await;
+                }
+                replies.push(Self::answer(request.request_id, subscriptions.close));
             } else if command.ping.is_some() {
                 replies.push(Self::pong());
             }
@@ -1031,6 +1046,12 @@ fn pulsar_failure(error: &error_stack::Report<IngestorError>) -> &PulsarTopicIng
         .expect("a Pulsar ingestor failure carries its Pulsar cause")
 }
 
+/// The name every failure of a Pulsar ingestor gives its connector: the vocabulary's, as Plexus
+/// spells it.
+fn pulsar_keyword() -> &'static str {
+    ConnectorKind::Pulsar.keyword()
+}
+
 #[nervix_primitives::test]
 async fn acknowledging_returns_once_the_broker_confirmed_the_acknowledgement() {
     let mut broker = LoopbackBroker::start(1, AckAnswer::Confirm).await;
@@ -1103,12 +1124,12 @@ async fn an_acknowledgement_the_broker_refuses_reports_its_server_error_and_reas
             reason: Some("the subscription is being deleted".to_string()),
         }
     );
-    assert!(matches!(
+    assert_eq!(
         error.current_context(),
-        IngestorError::Acknowledge {
-            connector: "pulsar"
+        &IngestorError::Acknowledge {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 #[nervix_primitives::test]
@@ -1180,12 +1201,12 @@ async fn a_redelivery_request_the_consumer_cannot_send_is_reported_after_its_con
         ),
         "the reconnection holds the redelivery request past the operation timeout, got {error:?}"
     );
-    assert!(matches!(
+    assert_eq!(
         error.current_context(),
-        IngestorError::Reject {
-            connector: "pulsar"
+        &IngestorError::Reject {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 #[nervix_primitives::test]
@@ -1227,6 +1248,138 @@ async fn rejecting_sends_a_redelivery_request_for_the_rejected_message() {
             message_ids: vec![message_id(0)],
         }
     );
+}
+
+/// A suspended ingestor holds no consumer until it resumes, so it neither acknowledges nor rejects
+/// the positions it read before: both fail at once and name the consumer that is gone.
+#[nervix_primitives::test]
+async fn a_suspended_ingestor_settles_no_position_until_it_resumes() {
+    let broker = LoopbackBroker::start(1, AckAnswer::Confirm).await;
+    let host = host();
+    let mut ingestor = open(&broker, &host).await;
+    let positions = read(&mut ingestor, &host, 1).await;
+    ingestor
+        .suspend()
+        .await
+        .expect("the broker closes the consumer");
+
+    let acknowledged = ingestor
+        .acknowledge(&positions)
+        .await
+        .expect_err("a suspended ingestor has no consumer to acknowledge through");
+    assert_eq!(
+        acknowledged.current_context(),
+        &IngestorError::Acknowledge {
+            connector: pulsar_keyword()
+        }
+    );
+    assert!(
+        matches!(
+            pulsar_failure(&acknowledged),
+            PulsarTopicIngestorError::ConsumerClosed
+        ),
+        "{acknowledged:?}"
+    );
+    assert_eq!(
+        format!("{acknowledged:#}"),
+        "failed to acknowledge PULSAR ingestor positions: PULSAR consumer closed"
+    );
+
+    let rejected = ingestor
+        .reject(&positions)
+        .await
+        .expect_err("a suspended ingestor has no consumer to send a redelivery request through");
+    assert_eq!(
+        rejected.current_context(),
+        &IngestorError::Reject {
+            connector: pulsar_keyword()
+        }
+    );
+    assert!(
+        matches!(
+            pulsar_failure(&rejected),
+            PulsarTopicIngestorError::ConsumerClosed
+        ),
+        "{rejected:?}"
+    );
+    assert_eq!(
+        format!("{rejected:#}"),
+        "failed to reject PULSAR ingestor positions: PULSAR consumer closed"
+    );
+}
+
+/// The reason the loopback broker gives when it refuses to close a consumer.
+const CLOSE_REFUSAL: &str = "Consumer not found";
+
+/// Suspending and closing an ingestor both close its consumer. A close the broker refuses keeps the
+/// client's error, with the broker's server error and reason, beneath the ingestor's failure, so a
+/// caller reads the typed cause and the rendered chain names it after each context.
+#[nervix_primitives::test]
+async fn a_close_the_broker_refuses_keeps_the_client_error_beneath_the_suspend_and_the_close() {
+    let broker = LoopbackBroker::start_with(
+        0,
+        AckAnswer::Confirm,
+        SubscriptionAnswers::refusing_close(PulsarServerError::MetadataError, CLOSE_REFUSAL),
+    )
+    .await;
+    let host = host();
+    let mut ingestor = open(&broker, &host).await;
+
+    let suspended = ingestor
+        .suspend()
+        .await
+        .expect_err("the broker refuses to close the consumer");
+    assert_refused_close(
+        &suspended,
+        &IngestorError::Suspend {
+            connector: pulsar_keyword(),
+        },
+        "failed to suspend PULSAR ingestor: failed to close the PULSAR consumer: Connection \
+         error: Server error (Some(MetadataError)): Consumer not found",
+    );
+
+    assert!(
+        ingestor.needs_resume(),
+        "a suspension that failed still let its consumer go"
+    );
+    ingestor
+        .resume(&host)
+        .await
+        .expect("the ingestor joins its subscription again");
+    let closed = ingestor
+        .close()
+        .await
+        .expect_err("the broker refuses to close the consumer");
+    assert_refused_close(
+        &closed,
+        &IngestorError::Close {
+            connector: pulsar_keyword(),
+        },
+        "failed to close PULSAR ingestor: failed to close the PULSAR consumer: Connection error: \
+         Server error (Some(MetadataError)): Consumer not found",
+    );
+}
+
+/// Asserts that `failure` is the ingestor `operation` whose consumer close the loopback broker
+/// refused: the client's typed error beneath the ingestor's close, and the whole chain `rendered`.
+fn assert_refused_close(
+    failure: &error_stack::Report<IngestorError>,
+    operation: &IngestorError,
+    rendered: &str,
+) {
+    assert_eq!(failure.current_context(), operation);
+    assert!(
+        matches!(pulsar_failure(failure), PulsarTopicIngestorError::Close),
+        "the consumer's close is the failure beneath the operation, got {failure:?}"
+    );
+    let Some(PulsarError::Connection(PulsarConnectionError::PulsarError(code, reason))) =
+        failure.downcast_ref::<PulsarError>()
+    else {
+        panic!("the client's error stays beneath the close, got {failure:?}");
+    };
+    assert_eq!(*code, Some(PulsarServerError::MetadataError));
+    assert_eq!(reason.as_deref(), Some(CLOSE_REFUSAL));
+    assert_eq!(format!("{failure:#}"), rendered);
 }
 
 #[test]
@@ -1320,7 +1473,7 @@ fn a_refusal_names_the_server_error_and_the_reason_the_broker_gave() {
             unresolved: PulsarUnresolvedRequest::OperationTimeout
         }
         .to_string(),
-        "the Pulsar broker did not confirm an acknowledgement: the client's operation timeout \
+        "the PULSAR broker did not confirm an acknowledgement: the client's operation timeout \
          passed first"
     );
 }
@@ -1459,13 +1612,11 @@ async fn a_subscription_another_consumer_holds_is_left_to_resume_and_reported_un
             reason: Some(HELD.to_string()),
         }
     );
-    assert!(
-        matches!(
-            refused.current_context(),
-            IngestorError::Resume {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        refused.current_context(),
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
+        },
         "a subscription another consumer holds is held only for now, got {refused:?}"
     );
     assert!(ingestor.needs_resume(), "the refused join is tried again");
@@ -1510,13 +1661,11 @@ async fn an_unauthorized_join_is_reported_on_resume_and_can_be_retried() {
     };
     assert_eq!(refusal.error, Some(PulsarServerError::AuthorizationError));
     assert_eq!(refusal.reason.as_deref(), Some(DENIED));
-    assert!(
-        matches!(
-            failure.current_context(),
-            IngestorError::Misconfigured {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        failure.current_context(),
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
+        },
         "a role the broker refuses is the ingestor's setup, got {failure:?}"
     );
     assert!(matches!(
@@ -1567,13 +1716,11 @@ async fn a_join_the_broker_answers_with_a_missing_entity_names_it_as_the_setups(
             .expect_err("the broker does not have what the join names");
 
         assert_eq!(pulsar_failure(&failure).to_string(), missing);
-        assert!(
-            matches!(
-                failure.current_context(),
-                IngestorError::Misconfigured {
-                    connector: "pulsar"
-                }
-            ),
+        assert_eq!(
+            failure.current_context(),
+            &IngestorError::Misconfigured {
+                connector: pulsar_keyword()
+            },
             "{answer:?} is the ingestor's setup, got {failure:?}"
         );
         assert_eq!(
@@ -1615,8 +1762,7 @@ async fn a_probe_refused_for_the_setup_is_the_ingestors_misconfiguration() {
     ] {
         let answers = SubscriptionAnswers {
             non_durable: CommandAnswer::Refuse(answer, reason),
-            unsubscribe: CommandAnswer::Accept,
-            durable_refusal: None,
+            ..SubscriptionAnswers::ABSENT
         };
         let broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
         let plan = plan(
@@ -1635,13 +1781,11 @@ async fn a_probe_refused_for_the_setup_is_the_ingestors_misconfiguration() {
             .expect_err("the broker refused the probe for the ingestor's setup");
 
         assert_eq!(pulsar_failure(&failure).to_string(), described);
-        assert!(
-            matches!(
-                failure.current_context(),
-                IngestorError::Misconfigured {
-                    connector: "pulsar"
-                }
-            ),
+        assert_eq!(
+            failure.current_context(),
+            &IngestorError::Misconfigured {
+                connector: pulsar_keyword()
+            },
             "{answer:?} is the ingestor's setup, got {failure:?}"
         );
         assert!(ingestor.needs_resume(), "the ingestor joined nothing");
@@ -1675,12 +1819,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         Some(PulsarServerError::TopicNotFound),
         "the broker's answer stays with the failure"
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(missing).current_context(),
-        IngestorError::Misconfigured {
-            connector: "pulsar"
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let refused = lookup(
         PulsarServerError::AuthorizationError,
@@ -1693,12 +1837,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
              Client is not authorized to Lookup"
         )
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(refused).current_context(),
-        IngestorError::Misconfigured {
-            connector: "pulsar"
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let unready = lookup(
         PulsarServerError::ServiceNotReady,
@@ -1708,12 +1852,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         unready.current_context(),
         PulsarTopicIngestorError::LookupRefused { .. }
     ));
-    assert!(matches!(
+    assert_eq!(
         resume_failure(unready).current_context(),
-        IngestorError::Resume {
-            connector: "pulsar"
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 
     let unanswered = PulsarIngestorConnection::lookup_failure(
         PulsarError::Connection(PulsarConnectionError::Disconnected),
@@ -1727,12 +1871,12 @@ fn a_partition_lookup_the_broker_refuses_is_classified_by_its_answer() {
         unanswered.contains::<PulsarError>(),
         "the client's error stays beneath the failure"
     );
-    assert!(matches!(
+    assert_eq!(
         resume_failure(unanswered).current_context(),
-        IngestorError::Resume {
-            connector: "pulsar"
+        &IngestorError::Resume {
+            connector: pulsar_keyword()
         }
-    ));
+    );
 }
 
 /// A resume whose client did not connect follows what the broker answered the connection with: a
@@ -1759,23 +1903,19 @@ fn a_resume_whose_client_did_not_connect_follows_the_declared_outcomes() {
             error_stack::Report::new(failure).change_context(PulsarTopicIngestorError::Connect),
         );
         if misconfigured {
-            assert!(
-                matches!(
-                    resumed.current_context(),
-                    IngestorError::Misconfigured {
-                        connector: "pulsar"
-                    }
-                ),
+            assert_eq!(
+                resumed.current_context(),
+                &IngestorError::Misconfigured {
+                    connector: pulsar_keyword()
+                },
                 "{described} is the ingestor's setup"
             );
         } else {
-            assert!(
-                matches!(
-                    resumed.current_context(),
-                    IngestorError::Resume {
-                        connector: "pulsar"
-                    }
-                ),
+            assert_eq!(
+                resumed.current_context(),
+                &IngestorError::Resume {
+                    connector: pulsar_keyword()
+                },
                 "{described} is transient"
             );
         }
@@ -1940,13 +2080,11 @@ async fn a_missing_provisioned_subscription_is_reported_and_never_created() {
     };
     assert_eq!(subscription.as_str(), "orders-ingestor");
     assert_eq!(topic, TOPIC);
-    assert!(
-        matches!(
-            error.current_context(),
-            IngestorError::Misconfigured {
-                connector: "pulsar"
-            }
-        ),
+    assert_eq!(
+        error.current_context(),
+        &IngestorError::Misconfigured {
+            connector: pulsar_keyword()
+        },
         "a provisioned subscription that does not exist is the ingestor's setup, got {error:?}"
     );
     assert_eq!(
@@ -1980,8 +2118,7 @@ async fn a_probe_refused_for_another_reason_does_not_say_the_subscription_exists
             "Exceed the maximum number of subscriptions of the topic: \
              persistent://public/default/orders",
         ),
-        unsubscribe: CommandAnswer::Accept,
-        durable_refusal: None,
+        ..SubscriptionAnswers::ABSENT
     };
     let mut broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
     let plan = plan(
@@ -2085,12 +2222,11 @@ async fn removing_an_owned_subscription_joins_it_and_unsubscribes() {
 #[nervix_primitives::test]
 async fn an_unsubscribe_the_broker_refuses_is_reported_and_closes_the_joined_consumer() {
     let answers = SubscriptionAnswers {
-        non_durable: CommandAnswer::Accept,
         unsubscribe: CommandAnswer::Refuse(
             PulsarServerError::MetadataError,
             "Unconnected or shared consumer attempting to unsubscribe",
         ),
-        durable_refusal: None,
+        ..SubscriptionAnswers::ABSENT
     };
     let mut broker = LoopbackBroker::start_with(0, AckAnswer::Confirm, answers).await;
     let config = broker.config();

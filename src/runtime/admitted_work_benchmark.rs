@@ -15,11 +15,14 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroU64;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateCodec, DomainClockAuthority,
-    DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, EmitterName, FieldName, ModelKind, ParseAsType, ResolvedCodecWireFormat,
+    BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
+    CreateCodec, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef, DomainPace,
+    DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy, EmitterName, FieldName,
+    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat,
     SchemaDefinition, SchemaName, Timestamp,
 };
 
@@ -184,11 +187,12 @@ pub struct TransformedEncodingBenchmark {
 impl TransformedEncodingBenchmark {
     /// A batch of `rows` rows of one tenant, encoded with an identity transformation.
     pub fn new(rows: usize) -> Self {
-        Self::with_runtime(rows, benchmark_runtime)
+        Self::with_runtime(rows, CodecJaqFormat::Json, benchmark_runtime)
     }
 
     fn with_runtime(
         rows: usize,
+        format: CodecJaqFormat,
         build_runtime: impl FnOnce() -> nervix_primitives::runtime::Runtime,
     ) -> Self {
         let schema = benchmark_schema();
@@ -202,7 +206,7 @@ impl TransformedEncodingBenchmark {
                 labels: Default::default(),
                 name: identifier("admitted_work_codec"),
                 wire_format: CodecWireFormat::JaqNative {
-                    format: CodecJaqFormat::Json,
+                    format,
                     transformations: transformations.clone(),
                 },
                 schema: identifier("admitted_work_benchmark"),
@@ -210,7 +214,7 @@ impl TransformedEncodingBenchmark {
             },
             nervix_primitives::sync::Arc::clone(&schema),
             ResolvedCodecWireFormat::JaqNative {
-                format: CodecJaqFormat::Json,
+                format,
                 transformations: &transformations,
             },
         )
@@ -321,9 +325,10 @@ pub struct EmitterFlushBenchmark {
 }
 
 impl EmitterFlushBenchmark {
-    /// A batch of `rows` rows using the existing identity-transformation encoding fixture.
-    pub fn new(rows: usize) -> Self {
-        let work = TransformedEncodingBenchmark::with_runtime(rows, || {
+    /// A flush of `rows` rows, published as individual JSON records or with a batch codec.
+    pub fn new(rows: usize, batch_codec: Option<CodecJaqFormat>) -> Self {
+        let format = batch_codec.unwrap_or(CodecJaqFormat::Json);
+        let work = TransformedEncodingBenchmark::with_runtime(rows, format, || {
             nervix_primitives::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_time()
@@ -335,11 +340,25 @@ impl EmitterFlushBenchmark {
                 nervix_connector_fake::PublishAnswer::ConfirmAll,
             ),
         );
+        let batch = if batch_codec.is_some() {
+            let max_messages = BatchMessageLimit::try_from(
+                u32::try_from(rows).assured("the benchmark row count fits a batch limit"),
+            )
+            .assured("the benchmark has at least one row");
+            let max_size = PayloadSizeLimit::new(NonZeroU64::MIN, ByteSizeUnit::MiB)
+                .assured("one mebibyte fits a payload limit");
+            Some(EmitterBatchPolicy {
+                max_messages,
+                max_size,
+            })
+        } else {
+            None
+        };
         let connector = super::emitter_publishing::EmitterConnectorState::opened(Box::new(
             super::emitter_encoding::EncodedRecordEmitter {
                 connector: Box::new(driver),
                 codec: nervix_primitives::sync::Arc::clone(&work.codec),
-                batch: None,
+                batch,
             },
         ));
         let buffer = super::emitter_buffer::EmitterBatchBuffer::new(

@@ -113,11 +113,11 @@ Feature: Bounded complete restore generations
       """
     Then within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     And within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA instance 0 partitions: 0
       """
     And within "120s" DESCRIBE INGESTOR "metric_ingestor" on the leader node contains
       """

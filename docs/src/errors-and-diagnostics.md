@@ -1272,12 +1272,19 @@ refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseco
 them from the client's effective entries and checks them again: an invalid value fails opening the
 pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
-not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection. The
+client's `timeout_ms`, which only its emitters read, is refused at `CREATE CLIENT` on the same
+terms; the pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
+with `RedisCommandPoolError::InvalidTimeout` above the `ClientConfigError::InvalidDeadline` that
+names the key.
 
 When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
 `EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
-such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
-labels use the declared connector name `REDIS`.
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. A `PUBLISH` that Redis did not
+answer within the client's `timeout_ms` keeps the driver's timeout beneath the shared
+`DeadlineElapsed`, which names `timeout_ms` and its bound, beneath `EmitterWriteError::Publish`, and
+`DESCRIBE EMITTER` displays `Redis's answer to the PUBLISH did not finish within timeout_ms` with
+the bound. Ingestor and emitter diagnostic labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1677,8 +1684,12 @@ redelivery request the consumer could not send is `RedeliveryRequestUnsent`; bot
 `PulsarUnresolvedRequest` naming whether the client's operation timeout passed, the connection
 closed or the consumer stopped first, because the broker may or may not have applied the request. A
 client failure the ingestor does not classify keeps the driver's error as the typed cause beneath
-`Acknowledge` or `NegativelyAcknowledge`. The innermost context is the reason `DESCRIBE INGESTOR`
-shows.
+`Acknowledge` or `NegativelyAcknowledge`, and an ingestor that holds no consumer, as between a
+suspension and the next resume, reports `ConsumerClosed`. The innermost context is the reason
+`DESCRIBE INGESTOR` shows. Suspending or closing the ingestor closes its consumer: a close the client
+could not complete is `Close` above the driver's `pulsar::Error`, which keeps a refused close's
+server error and reason, beneath `IngestorError::Suspend` or `IngestorError::Close`, and the host
+reports that whole chain in a runtime error event.
 
 Both Pulsar directions connect through one builder, whose `PulsarClientError` says why a client did
 not connect. `Configuration` keeps the client configuration or TLS cause beneath it. `Refused`

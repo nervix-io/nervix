@@ -1,12 +1,12 @@
 Feature: Emitter batch containers
   An emitter that declares BATCH MAX MESSAGES and MAX SIZE publishes the eligible records of one
-  buffered batch as batch payloads instead of one payload per record. Each payload is one value in
-  the codec's own format: an array for JSON, CBOR, YAML and Avro, a single batch key for TOML, a
-  single batch root element for XML, the codec's BATCH MESSAGE for protobuf and one RFC 5424 frame
-  for syslog. An ON EMITTING BATCH transformation may replace that container with any single value
-  of the format. A candidate whose encoding reaches MAX SIZE is halved and re-encoded, a record that
-  alone still exceeds it is rejected, and a batch transformation that fails rejects every member of
-  its batch with one shared error reference.
+  buffered batch as batch payloads instead of one payload per record. JAQ JSON writes one value per
+  line and JAQ CBOR concatenates the values. WIRE JSON, WIRE CBOR, YAML and Avro use arrays. TOML uses
+  one batch key, XML uses one batch root element, protobuf uses its BATCH MESSAGE and syslog uses
+  one RFC 5424 frame. An ON EMITTING BATCH transformation can write exactly one value of its format.
+  A candidate whose encoding exceeds MAX SIZE is halved and re-encoded. A record that alone still
+  exceeds the limit is rejected, and a failed batch transformation rejects every member of its
+  batch with one shared error reference.
 
   @emitter_batch_containers
   Scenario Outline: Every format publishes one batch container for a compatible run
@@ -111,7 +111,14 @@ Feature: Emitter batch containers
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING json_codec
         INHERIT ALL
-        BATCH MAX MESSAGES 10 MAX SIZE 1KiB
+        BATCH MAX MESSAGES 10 MAX SIZE 71B
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER batch_json_split FROM events
+        TO kafka_main TOPIC 'containers_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
+          ENCODE USING json_codec
+        INHERIT ALL
+        BATCH MAX MESSAGES 10 MAX SIZE 70B
         FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER batch_yaml FROM events
         TO kafka_main TOPIC 'containers_{{test_id}}'
@@ -161,6 +168,8 @@ Feature: Emitter batch containers
       """
       [{"seq":1,"note":"a"},{"seq":2,"note":"b"},{"seq":3,"note":"c"}]
       """
+    # The JSON members are 23 bytes each. Including two newlines, the three-member payload
+    # fits at 71 bytes. At 70 bytes it splits into a pair and the last member.
     Then within "30s" the observed broker receives exactly these encoded payloads
       """
       text:{"seq": 1, "note": "a"}
@@ -169,13 +178,23 @@ Feature: Emitter batch containers
       text:[{"seq":1,"note":"a"},{"seq":2,"note":"b"},{"seq":3,"note":"c"}]
       hex:83bf6373657101646e6f74656161ffbf6373657102646e6f74656162ffbf6373657103646e6f74656163ff
       hex:0602026104026206026300
-      text:[{"seq": 1, "note": "a"}, {"seq": 2, "note": "b"}, {"seq": 3, "note": "c"}]
+      hex:7b22736571223a20312c20226e6f7465223a202261227d0a7b22736571223a20322c20226e6f7465223a202262227d0a7b22736571223a20332c20226e6f7465223a202263227d
+      hex:7b22736571223a20312c20226e6f7465223a202261227d0a7b22736571223a20322c20226e6f7465223a202262227d
+      text:{"seq": 3, "note": "c"}
       text:[{"seq": 1, "note": "a"}, {"seq": 2, "note": "b"}, {"seq": 3, "note": "c"}]
       hex:5b5b62617463685d5d0a736571203d20310a6e6f7465203d202261220a0a5b5b62617463685d5d0a736571203d20320a6e6f7465203d202262220a0a5b5b62617463685d5d0a736571203d20330a6e6f7465203d202263220a
-      hex:83a26373657101646e6f74656161a26373657102646e6f74656162a26373657103646e6f74656163
+      hex:a26373657101646e6f74656161a26373657102646e6f74656162a26373657103646e6f74656163
       hex:3c62617463683e3c6576656e74207365713d223122206e6f74653d2261222f3e3c6576656e74207365713d223222206e6f74653d2262222f3e3c6576656e74207365713d223322206e6f74653d2263222f3e3c2f62617463683e
       hex:0a0508011201610a0508021201620a050803120163
       hex:0803120508011201611205080212016212050803120163
+      """
+    And DESCRIBE EMITTER "batch_json" from every node contains
+      """
+      batch container: JSON value sequence
+      """
+    And DESCRIBE EMITTER "batch_cbor" from every node contains
+      """
+      batch container: CBOR value sequence
       """
 
     Examples:
@@ -290,6 +309,7 @@ Feature: Emitter batch containers
       CREATE UNPACED DOMAIN {{domain}};
       """
     And Kafka topic "json_batches_{{test_id}}" exists with 1 partitions
+    And Kafka topic "cbor_batches_{{test_id}}" exists with 1 partitions
     And Kafka topic "proto_batches_{{test_id}}" exists with 1 partitions
     When these Plexus commands are executed on the leader node
       """
@@ -300,8 +320,12 @@ Feature: Emitter batch containers
       """
       CREATE SCHEMA event ( seq I64, note STRING );
       CREATE SCHEMA echoed_event ( seq I64, note STRING, path STRING );
+      CREATE JAQ JSON CODEC http_input_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE JAQ JSON CODEC json_batch_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
+      CREATE JAQ CBOR CODEC cbor_batch_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '.';
       CREATE PROTOBUF CODEC proto_batch_codec
         USING RESOURCE proto_bundle VERSION 1
         CONFIG {'file' = 'event.proto', 'include' = '.'}
@@ -321,7 +345,7 @@ Feature: Emitter batch containers
       CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
-        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING json_batch_codec
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING http_input_codec
         TO events
         INHERIT ALL
         UNPARAMETRIZED
@@ -333,6 +357,13 @@ Feature: Emitter batch containers
         TO kafka_main TOPIC 'json_batches_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING json_batch_codec
+        INHERIT ALL
+        BATCH MAX MESSAGES 10 MAX SIZE 1KiB
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER cbor_batches FROM events
+        TO kafka_main TOPIC 'cbor_batches_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
+          ENCODE USING cbor_batch_codec
         INHERIT ALL
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
         FLUSH IMMEDIATE;
@@ -351,6 +382,16 @@ Feature: Emitter batch containers
         TO echoed
         INHERIT ALL
         SET path = 'json'
+        UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC INGESTOR cbor_batch_ingestor
+        FROM kafka_main TOPIC 'cbor_batches_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_cbor_batches_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING cbor_batch_codec
+        TO echoed
+        INHERIT ALL
+        SET path = 'cbor'
         UNPARAMETRIZED
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC INGESTOR proto_batch_ingestor
@@ -375,6 +416,9 @@ Feature: Emitter batch containers
       "seq":1 | "note":"a" | "path":"json"
       "seq":2 | "note":"b \"quoted\"" | "path":"json"
       "seq":3 | "note":"ü" | "path":"json"
+      "seq":1 | "note":"a" | "path":"cbor"
+      "seq":2 | "note":"b \"quoted\"" | "path":"cbor"
+      "seq":3 | "note":"ü" | "path":"cbor"
       "seq":1 | "note":"a" | "path":"protobuf"
       "seq":2 | "note":"b \"quoted\"" | "path":"protobuf"
       "seq":3 | "note":"ü" | "path":"protobuf"

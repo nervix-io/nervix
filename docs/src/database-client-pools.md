@@ -189,7 +189,7 @@ connection: a checkout that runs out of it reports `checking out a Redis command
 finish within connect_timeout_ms` with the bound, or the login, database selection or `PING` Redis
 refused, as [Redis answers and outcomes](emitters.md#redis-answers-and-outcomes) describes. Every Redis
 checkout tests the connection it hands over with a `PING`, which Redis must answer within the
-driver's 500 ms, as it must answer the `PUBLISH` that follows. A connection that fails the test is
+client's `timeout_ms`, 500 ms by default, as it must answer the `PUBLISH` that follows. A connection that fails the test is
 closed, and the checkout takes another idle connection or opens a new one within the same deadline.
 A new connection is open once Redis has answered its login, its database selection and a first
 `PING`. The pool tries again by itself to open a connection that failed, one Redis refused included,

@@ -194,6 +194,8 @@ pub struct HeaderModel {
     pub names: HeaderNames,
     /// The exact types a value has.
     pub values: HeaderValues,
+    /// How an ingestor reads a transport value when it needs an explicit text conversion.
+    pub value_reading: Option<&'static str>,
 }
 
 impl HeaderModel {
@@ -203,6 +205,7 @@ impl HeaderModel {
             layout,
             names: HeaderNames::Exact,
             values: HeaderValues::Text,
+            value_reading: None,
         }
     }
 
@@ -212,6 +215,7 @@ impl HeaderModel {
             layout,
             names: HeaderNames::Lowercase,
             values: HeaderValues::Text,
+            value_reading: None,
         }
     }
 
@@ -219,6 +223,14 @@ impl HeaderModel {
     pub const fn with_typed_values(self, types: &'static [HeaderValueType]) -> Self {
         Self {
             values: HeaderValues::Typed(types),
+            ..self
+        }
+    }
+
+    /// This model, with the ingestor's rule for reading values recorded for the manuals.
+    pub const fn with_value_reading(self, value_reading: &'static str) -> Self {
+        Self {
+            value_reading: Some(value_reading),
             ..self
         }
     }
