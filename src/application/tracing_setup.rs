@@ -67,7 +67,8 @@ use tracing_subscriber::{
 
 use super::AppError;
 
-const DEFAULT_TRACE_FILTER: &str = "info,nervix=info,registry=info,openraft::core::heartbeat::worker=error,\
+const DEFAULT_TRACE_FILTER: &str =
+    "info,nervix=info,registry=info,openraft::core::heartbeat::worker=error,\
      openraft::replication=error,openraft::engine::handler::replication_handler=error";
 
 /// What the node's log records: what its trace filter selects, except a dependency event that
@@ -549,7 +550,8 @@ impl io::Write for SharedFileWriter {
 /// reports the revision prepared: one `trace` directive made each compile of the scenario guest
 /// about six times as long, and the installations after a restart, a restore or a peer's
 /// validation outlasted the budget a revision has to become prepared and ready.
-const TEST_TRACE_FILTER: &str = "nervix_interconnect=debug,nervix_consensus=debug,nervix_consensus::replication=debug,\
+const TEST_TRACE_FILTER: &str =
+    "nervix_interconnect=debug,nervix_consensus=debug,nervix_consensus::replication=debug,\
      nervix_client_core::restoration=debug,nervix_client_core::upload=debug,\
      nervix_server::application=debug,nervix_client_core::consumer=debug,\
      nervix_client_core::producer=debug,nervix_server::application::session::consumers=debug,\

@@ -117,7 +117,8 @@ fn generation(value: u64) -> WasmStateGeneration {
 }
 
 /// The diagnostic of the fixture's failed render.
-pub(crate) const WASM_RENDER_DIAGNOSTIC: &str = "wasm processor 'counting_guest' state description failed (branch \
+pub(crate) const WASM_RENDER_DIAGNOSTIC: &str =
+    "wasm processor 'counting_guest' state description failed (branch \
      0202020202020202020202020202020202020202020202020202020202020202, resource \
      'wasm_reset_guest' version 1 file 'processors/filter_even.wasm', export \
      'nervix_describe_state', saved state revision 3): wasm guest state description failed: wasm \

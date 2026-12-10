@@ -640,7 +640,8 @@ mod tests {
 
     /// Every exact aggregate family, a histogram percentile with a delay, and nullable string and
     /// boolean arguments, over small integers whose sums and means are exact in `F64`.
-    const AGGREGATES: &str = "SET samples = COUNT(input.latency), total = SUM(input.latency), first_label = \
+    const AGGREGATES: &str =
+        "SET samples = COUNT(input.latency), total = SUM(input.latency), first_label = \
          FIRST(input.label), last_label = LAST(input.label), smallest = MIN(input.latency), \
          largest = MAX(input.latency), mean_latency = AVG(input.latency), healthy = \
          BOOL_AND(input.healthy), p50 = PERCENTILE_LINEAR_HISTOGRAM(input.latency, 50, 10, 0, \

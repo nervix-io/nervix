@@ -757,9 +757,7 @@ pub(crate) fn write_ipc_stream(
 /// behind.
 #[cfg_attr(
     nervix_lint,
-    nervix::dispatch(
-        reason = "the caller supplies the projection of the rows the section encodes"
-    )
+    nervix::dispatch(reason = "the caller supplies the projection of the rows the section encodes")
 )]
 fn project_and_write<E: error_stack::Context>(
     project: &mut impl FnMut() -> error_stack::Result<RuntimeRecordBatch, E>,
