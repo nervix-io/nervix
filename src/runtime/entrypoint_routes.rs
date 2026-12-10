@@ -728,7 +728,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("zmq"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             }),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),

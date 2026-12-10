@@ -10,19 +10,23 @@
     nervix::layer(control_plane, reason = "owns pre-commit client inspection")
 )]
 
+use ahash::HashSet;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_connector::OfflineClientConfigError;
 use nervix_execution::MemoryClass;
 use nervix_models::{
-    ClientConfigEntry, ClientConfigOwner, ClientConfigSchemaError, ClientConfigValue,
-    ConfiguredClientRef, ConnectorKind, DomainName, MqttClientConfig, MqttClientConfigError,
-    PrometheusApiRoot, PrometheusClientConfigError, WebsocketsClientConfig,
+    ClientConfigBlock, ClientConfigEntry, ClientConfigOwner, ClientConfigSchemaError,
+    ClientConfigValue, ClientName, ConfiguredClientRef, ConnectorKind, DomainName, IngestorEntity,
+    IngestorEntityKind, IngestorInput, IngestorName, Model, ModelKind, MqttClientConfig,
+    MqttClientConfigError, NodeRef, PrometheusApiRoot, PrometheusClientConfigError, SyslogIngestor,
+    SyslogIngestorEntity, SyslogListenerClient, WebsocketsClientConfig,
     WebsocketsClientConfigError, validate_clickhouse_client_config, validate_syslog_client_config,
 };
 
 use super::{ModelBindingValidationError, SessionServiceImpl};
+use crate::registry::{PlannedMutations, RegistryError};
 
 #[derive(Debug, thiserror::Error)]
 enum ClientValidationError {
@@ -43,21 +47,71 @@ enum ClientValidationError {
 }
 
 impl SessionServiceImpl {
+    /// A written template can select a stream protocol. Check that binding after rendering,
+    /// including when a changed client is already bound to a listener.
+    pub(super) async fn validate_rendered_syslog_bindings(
+        &self,
+        domain: &DomainName,
+        planned: &PlannedMutations,
+        changed: &[&Model],
+    ) -> error_stack::Result<(), ModelBindingValidationError> {
+        let changed_clients: HashSet<_> = changed
+            .iter()
+            .filter_map(|model| templated_syslog_client(model))
+            .map(|client| client.name)
+            .collect();
+        let changed_listeners: HashSet<_> = changed
+            .iter()
+            .filter_map(|model| syslog_listener_binding(model))
+            .map(|(listener, _)| listener)
+            .collect();
+        if changed_clients.is_empty() && changed_listeners.is_empty() {
+            return Ok(());
+        }
+        let candidates = if changed_clients.is_empty() {
+            changed.to_vec()
+        } else {
+            planned.candidate_models_of_kind(ModelKind::Ingestor)
+        };
+        let mut inspected = HashSet::default();
+        for model in candidates {
+            let Some((listener, client)) = syslog_listener_binding(model) else {
+                continue;
+            };
+            if !changed_listeners.contains(listener) && !changed_clients.contains(client) {
+                continue;
+            }
+            if !inspected.insert(client) {
+                continue;
+            }
+            let node = NodeRef::new(ModelKind::Client, client.clone());
+            if let Some(client) = planned
+                .candidate_model(&node)
+                .and_then(templated_syslog_client)
+            {
+                self.validate_client_configuration(domain, client, Some(listener))
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn validate_client_configuration(
         &self,
         domain: &DomainName,
         client: ConfiguredClientRef<'_, u64>,
+        listener: Option<&IngestorName>,
     ) -> error_stack::Result<(), ModelBindingValidationError> {
         let context = || ModelBindingValidationError::Client {
             domain: domain.clone(),
             node: client.name.clone(),
         };
-        // The command already bounds its entries. Admit the worker's raw and rendered copies
-        // before cloning; native parsers own their internal allocations.
+        // The command bounds its entries. Admit its authored copy and the rendered projection.
+        // A configuration with a written use also makes one joint slice for that use.
         let overflow = || Report::new(ClientValidationError::SizeOverflow);
         let entry_bytes: u64 = std::mem::size_of::<ClientConfigEntry>().arch_into();
         let mut bytes = 0_u64;
-        for entry in client.config {
+        for entry in client.config.blocks().flat_map(|(_, entries)| entries) {
             let key_bytes: u64 = entry.key.len().arch_into();
             let value_bytes: u64 = entry.value.len().arch_into();
             bytes = bytes
@@ -73,8 +127,17 @@ impl SessionServiceImpl {
                 .ok_or_else(overflow)
                 .change_context_lazy(context)?;
         }
+        let copies = if client
+            .config
+            .blocks()
+            .any(|(block, entries)| block != ClientConfigBlock::Global && !entries.is_empty())
+        {
+            3
+        } else {
+            2
+        };
         let bytes = bytes
-            .checked_mul(2)
+            .checked_mul(copies)
             .ok_or_else(overflow)
             .change_context_lazy(context)?;
         let runtime = self.inner.runtime.clone();
@@ -86,8 +149,10 @@ impl SessionServiceImpl {
             .change_context_lazy(context)?;
         let connector = client.connector;
         let worker_domain = domain.clone();
+        let client_name = client.name.clone();
+        let listener = listener.cloned();
         let mount = client.mount.cloned();
-        let config = client.config.to_vec();
+        let config = client.config.clone();
         let execution_runtime = runtime.clone();
         let inspection =
             runtime
@@ -99,48 +164,68 @@ impl SessionServiceImpl {
                     // A client whose templates name the instance that connects, MQTT's identity
                     // template, is validated as its first instance, which an emitter also connects
                     // as, using the same renderer; each ingestor instance renders its own on its host.
-                    let resolved = execution_runtime
-                        .resolve_connector_client_config(
-                            &worker_domain,
-                            connector,
-                            mount.as_ref(),
-                            &config,
-                            0,
-                        )
-                        .change_context(ClientValidationError::Resolve)?;
                     let declaration = connector
                         .client()
                         .assured("a configured client has a client declaration");
-                    let validation = if connector == ConnectorKind::ClickHouse {
-                        validate_clickhouse_client_config(&resolved.entries)
-                    } else {
-                        declaration.config.validate_rendered(&resolved.entries)
-                    };
-                    validation.change_context(ClientValidationError::Schema)?;
-                    Self::validate_rendered_client_values(connector, &resolved.entries)?;
-                    for entry in &resolved.entries {
+                    for block in ClientConfigBlock::ALL {
+                        let inspect = if listener.is_some() {
+                            block == ClientConfigBlock::Ingestor
+                        } else {
+                            block == ClientConfigBlock::Global
+                                || config
+                                    .block(block)
+                                    .is_some_and(|entries| !entries.is_empty())
+                        };
+                        if !inspect {
+                            continue;
+                        }
                         cancellation
                             .check()
                             .change_context(ClientValidationError::Cancelled)?;
-                        if let Some(key) = declaration.config.key(&entry.key)
-                            && key.owner == ClientConfigOwner::Nervix
-                            && matches!(key.value, ClientConfigValue::File(_))
-                        {
-                            let context = || ClientValidationError::File { key: key.name };
-                            let metadata =
-                                std::fs::metadata(&entry.value).change_context_lazy(context)?;
-                            if !metadata.is_file() {
-                                return Err(Report::new(context()));
-                            }
-                            let file =
-                                std::fs::File::open(&entry.value).change_context_lazy(context)?;
-                            if !file.metadata().change_context_lazy(context)?.is_file() {
-                                return Err(Report::new(context()));
+                        let entries = config.entries_for(block);
+                        let resolved = execution_runtime
+                            .resolve_connector_client_config(
+                                &worker_domain,
+                                connector,
+                                mount.as_ref(),
+                                &entries,
+                                0,
+                            )
+                            .change_context(ClientValidationError::Resolve)?;
+                        let validation = if connector == ConnectorKind::ClickHouse {
+                            validate_clickhouse_client_config(&resolved.entries)
+                        } else {
+                            declaration.config.validate_rendered(&resolved.entries)
+                        };
+                        validation.change_context(ClientValidationError::Schema)?;
+                        Self::validate_rendered_client_values(connector, &resolved.entries)?;
+                        if let Some(listener) = &listener {
+                            SyslogListenerClient::read(&resolved.entries)
+                                .change_context_lazy(|| RegistryError::IngestorClientConfig {
+                                    domain: worker_domain.clone(),
+                                    ingestor: listener.clone().into(),
+                                    kind: IngestorEntityKind::Syslog(
+                                        SyslogIngestorEntity::Listener,
+                                    ),
+                                    client: client_name.clone(),
+                                })
+                                .change_context(ClientValidationError::Schema)?;
+                        }
+                        for entry in &resolved.entries {
+                            cancellation
+                                .check()
+                                .change_context(ClientValidationError::Cancelled)?;
+                            if let Some(key) = declaration.config.key(&entry.key)
+                                && key.owner == ClientConfigOwner::Nervix
+                                && matches!(key.value, ClientConfigValue::File(_))
+                            {
+                                Self::readable_client_file(key.name, &entry.value)?;
                             }
                         }
+                        validate_driver(connector, &resolved.entries)
+                            .change_context(ClientValidationError::Driver)?;
                     }
-                    validate_driver(connector, &resolved.entries)
-                        .change_context(ClientValidationError::Driver)
+                    Ok::<(), Report<ClientValidationError>>(())
                 });
         #[cfg(feature = "testing")]
         let inspection = runtime.observe_client_inspection_admission(domain, inspection);
@@ -149,6 +234,22 @@ impl SessionServiceImpl {
             .change_context(ClientValidationError::Admission)
             .change_context_lazy(context)?;
         result.change_context_lazy(context)
+    }
+
+    fn readable_client_file(
+        key: &'static str,
+        path: &str,
+    ) -> error_stack::Result<(), ClientValidationError> {
+        let context = || ClientValidationError::File { key };
+        let metadata = std::fs::metadata(path).change_context_lazy(context)?;
+        if !metadata.is_file() {
+            return Err(Report::new(context()));
+        }
+        let file = std::fs::File::open(path).change_context_lazy(context)?;
+        if !file.metadata().change_context_lazy(context)?.is_file() {
+            return Err(Report::new(context()));
+        }
+        Ok(())
     }
 
     fn validate_rendered_client_values(
@@ -170,6 +271,36 @@ impl SessionServiceImpl {
             }
             _ => Ok(()),
         }
+    }
+}
+
+fn syslog_listener_binding(model: &Model) -> Option<(&IngestorName, &ClientName)> {
+    let Model::Ingestor(ingestor) = model else {
+        return None;
+    };
+    let IngestorInput::Transport(input) = &ingestor.input else {
+        return None;
+    };
+    let IngestorEntity::Syslog(SyslogIngestor::Listener(listener)) = &input.source else {
+        return None;
+    };
+    Some((&ingestor.name, &listener.client))
+}
+
+fn templated_syslog_client(model: &Model) -> Option<ConfiguredClientRef<'_, u64>> {
+    let Model::ClientSyslog(client) = model else {
+        return None;
+    };
+    let templated = client.config.blocks().any(|(block, entries)| {
+        matches!(
+            block,
+            ClientConfigBlock::Global | ClientConfigBlock::Ingestor
+        ) && entries.iter().any(|entry| entry.value.contains("{{"))
+    });
+    if templated {
+        model.configured_client()
+    } else {
+        None
     }
 }
 

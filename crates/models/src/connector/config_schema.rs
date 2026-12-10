@@ -14,6 +14,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
+    fmt,
     time::Duration,
 };
 
@@ -22,7 +23,10 @@ use meticulous::OptionExt as _;
 use thiserror::Error;
 use url::Url;
 
-use crate::{ClientConfigEntry, ClientDeadline};
+use crate::{
+    ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientDeadline, ConnectorKind,
+    EmitterEntityKind, IngestorEntityKind,
+};
 
 /// The value public client inspection uses for a confidential configuration entry.
 pub const CLIENT_CONFIG_REDACTION: &str = "********";
@@ -76,19 +80,13 @@ pub enum ClientConfigPresence {
         option: &'static str,
         value: &'static str,
     },
-    /// The key may be written only while the named choice key selects one of these values.
-    OptionalForChoice {
-        selector: &'static str,
-        choices: &'static [&'static str],
-    },
-    /// The key is written exactly while the named choice key selects one of these values:
-    /// required with it and refused without it. A key only one side reads is required when the
-    /// client is bound to that side, because the client alone cannot know its side: see
-    /// [`ClientConfigSchema::require_side_keys`].
-    ExactlyForChoice {
-        selector: &'static str,
-        choices: &'static [&'static str],
-    },
+}
+
+/// A setting is available only while another key selects one of these values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClientConfigChoice {
+    pub selector: &'static str,
+    pub choices: &'static [&'static str],
 }
 
 /// A query option of a driver URL whose value Nervix owns rather than the driver.
@@ -192,39 +190,45 @@ impl DriverUrl {
     }
 }
 
-/// The entities of a client's connector that read a declared key.
-///
-/// A connector whose ingestors and emitters read different keys from one client declares which
-/// side reads each; a key every entity reads means the same thing wherever the client is used.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-#[strum(serialize_all = "lowercase")]
+/// The connector entities that read a setting in its declared clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientConfigReaders {
-    /// Every ingestor and emitter that references the client.
-    Every,
-    /// Only the ingestors that read through the client.
-    Ingestors,
-    /// Only the emitters that write through the client.
-    Emitters,
+    All,
+    Only(&'static [ClientConfigEntity]),
 }
 
 impl ClientConfigReaders {
-    /// Whether an entity on `side` reads the key.
-    pub const fn read_on(self, side: ClientConfigSide) -> bool {
-        match (self, side) {
-            (Self::Every, _)
-            | (Self::Ingestors, ClientConfigSide::Ingestor)
-            | (Self::Emitters, ClientConfigSide::Emitter) => true,
-            (Self::Ingestors, ClientConfigSide::Emitter)
-            | (Self::Emitters, ClientConfigSide::Ingestor) => false,
+    pub fn reads(self, entity: ClientConfigEntity) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(entities) => entities.contains(&entity),
         }
     }
 }
 
-/// The side of a connector an entity that binds a client sits on.
+/// The actual connector entity that binds to a client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientConfigSide {
-    Ingestor,
-    Emitter,
+pub enum ClientConfigEntity {
+    Ingestor(IngestorEntityKind),
+    Emitter(EmitterEntityKind),
+}
+
+impl ClientConfigEntity {
+    pub const fn block(self) -> ClientConfigBlock {
+        match self {
+            Self::Ingestor(_) => ClientConfigBlock::Ingestor,
+            Self::Emitter(_) => ClientConfigBlock::Emitter,
+        }
+    }
+}
+
+impl fmt::Display for ClientConfigEntity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ingestor(kind) => write!(formatter, "{kind} ingestor"),
+            Self::Emitter(kind) => write!(formatter, "{kind} emitter"),
+        }
+    }
 }
 
 /// A file's role, including the two halves of a TLS client identity.
@@ -489,7 +493,9 @@ pub struct ClientConfigKey {
     pub value: ClientConfigValue,
     pub owner: ClientConfigOwner,
     pub confidential: bool,
+    pub block: ClientConfigBlock,
     pub readers: ClientConfigReaders,
+    pub choice: Option<ClientConfigChoice>,
 }
 
 impl ClientConfigKey {
@@ -533,7 +539,9 @@ impl ClientConfigKey {
             value,
             owner: ClientConfigOwner::Nervix,
             confidential: false,
-            readers: ClientConfigReaders::Every,
+            block: ClientConfigBlock::Global,
+            readers: ClientConfigReaders::All,
+            choice: None,
         }
     }
 
@@ -616,20 +624,7 @@ impl ClientConfigKey {
         choices: &'static [&'static str],
     ) -> Self {
         Self {
-            presence: ClientConfigPresence::OptionalForChoice { selector, choices },
-            ..self
-        }
-    }
-
-    /// Require this key while the choice key `selector` selects one of `choices`, and refuse it
-    /// otherwise.
-    pub const fn exactly_for_choice(
-        self,
-        selector: &'static str,
-        choices: &'static [&'static str],
-    ) -> Self {
-        Self {
-            presence: ClientConfigPresence::ExactlyForChoice { selector, choices },
+            choice: Some(ClientConfigChoice { selector, choices }),
             ..self
         }
     }
@@ -641,19 +636,40 @@ impl ClientConfigKey {
         }
     }
 
-    /// Declare that only the client's ingestors read this key.
-    pub const fn read_by_ingestors(self) -> Self {
+    /// Declare where this setting is written and which connector entities can read it.
+    pub const fn in_block(self, block: ClientConfigBlock, readers: ClientConfigReaders) -> Self {
         Self {
-            readers: ClientConfigReaders::Ingestors,
+            block,
+            readers,
             ..self
         }
     }
 
-    /// Declare that only the client's emitters read this key.
-    pub const fn read_by_emitters(self) -> Self {
-        Self {
-            readers: ClientConfigReaders::Emitters,
-            ..self
+    fn visible_to(self, entity: ClientConfigEntity) -> bool {
+        (self.block == ClientConfigBlock::Global || self.block == entity.block())
+            && self.readers.reads(entity)
+    }
+
+    fn required_without_entity(self) -> bool {
+        self.block == ClientConfigBlock::Global && self.readers == ClientConfigReaders::All
+    }
+
+    fn required_by<'a>(self, written: impl Fn(&str) -> Option<&'a str>) -> bool {
+        if let Some(choice) = self.choice
+            && !written(choice.selector).is_some_and(|value| choice.choices.contains(&value))
+        {
+            return false;
+        }
+        match self.presence {
+            ClientConfigPresence::Required => true,
+            ClientConfigPresence::RequiredForScheme { address, scheme }
+            | ClientConfigPresence::ExactlyForScheme { address, scheme } => {
+                let Some(value) = written(address) else {
+                    return false;
+                };
+                Url::parse(value).is_ok_and(|url| url.scheme() == scheme)
+            }
+            _ => false,
         }
     }
 }
@@ -803,18 +819,37 @@ pub enum ClientConfigSchemaError {
         choices: &'static [&'static str],
     },
     #[error(
-        "missing client config key '{key}', which '{selector}' {} requires",
+        "client config key '{key}' in {block} requires '{selector}' to be {}",
         .choices.join(" or ")
     )]
-    MissingForChoice {
+    EntityChoice {
         key: &'static str,
+        block: ClientConfigBlock,
         selector: &'static str,
         choices: &'static [&'static str],
     },
-    #[error("client config key '{key}' is read only by {readers}")]
-    ReadByOtherSide {
+    #[error("client config key '{key}' belongs in {expected}, found in {found}")]
+    WrongBlock {
+        key: String,
+        expected: ClientConfigBlock,
+        found: ClientConfigBlock,
+    },
+    #[error("{connector} CLIENT does not declare {block} settings")]
+    UnsupportedBlock {
+        connector: ConnectorKind,
+        block: ClientConfigBlock,
+    },
+    #[error("{entity} does not read client config key '{key}' in {block}")]
+    KeyNotRead {
         key: &'static str,
-        readers: ClientConfigReaders,
+        block: ClientConfigBlock,
+        entity: ClientConfigEntity,
+    },
+    #[error("missing client config key '{key}' in {block}, required by {entity}")]
+    MissingEntityKey {
+        key: &'static str,
+        block: ClientConfigBlock,
+        entity: ClientConfigEntity,
     },
     #[error("client config key '{key}' is reserved for Nervix")]
     Reserved { key: String },
@@ -853,9 +888,7 @@ impl ClientConfigSchema {
             {
                 assert!(Self::owns_choice(keys, address, option, value));
             }
-            if let ClientConfigPresence::OptionalForChoice { selector, choices }
-            | ClientConfigPresence::ExactlyForChoice { selector, choices } = keys[index].presence
-            {
+            if let Some(ClientConfigChoice { selector, choices }) = keys[index].choice {
                 assert!(Self::selects_choices(keys, selector, choices));
             }
             index += 1;
@@ -1303,53 +1336,88 @@ impl ClientConfigSchema {
         self.validate_at(entries, ConfigValueStage::Rendered)
     }
 
-    /// Refuses a key only the other side reads. The client alone cannot know its side, so the
-    /// statement that binds it to an entity asks. A key this schema does not declare is the
-    /// business of [`Self::validate`].
-    pub fn validate_side(
+    /// Whether this connector declares settings the operator can put in the block.
+    pub fn supports_block(self, block: ClientConfigBlock) -> bool {
+        block == ClientConfigBlock::Global
+            || self.keys.iter().any(|key| key.block == block)
+            || (block != ClientConfigBlock::Query && !self.namespaces.is_empty())
+    }
+
+    /// Checks the authored placement and each combination a client can pass to a connector.
+    pub fn validate_blocks(
+        self,
+        connector: ConnectorKind,
+        config: &ClientConfig,
+    ) -> Result<(), Report<ClientConfigSchemaError>> {
+        for (block, written) in config.blocks() {
+            if block == ClientConfigBlock::Query && !self.supports_block(block) {
+                return Err(Report::new(ClientConfigSchemaError::UnsupportedBlock {
+                    connector,
+                    block,
+                }));
+            }
+            for entry in written {
+                let expected = match self.key(&entry.key) {
+                    Some(key) => key.block,
+                    None if self.names_secret_key(&entry.key) => ClientConfigBlock::Global,
+                    None => continue,
+                };
+                if expected != block {
+                    return Err(Report::new(ClientConfigSchemaError::WrongBlock {
+                        key: entry.key.clone(),
+                        expected,
+                        found: block,
+                    }));
+                }
+            }
+        }
+        for (block, written) in config.blocks() {
+            if block == ClientConfigBlock::Global || !written.is_empty() {
+                self.validate(&config.entries_for(block))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the written shared and use-specific keys visible to a binding.
+    pub fn validate_entity_readers(
         self,
         entries: &[ClientConfigEntry],
-        side: ClientConfigSide,
+        entity: ClientConfigEntity,
     ) -> Result<(), Report<ClientConfigSchemaError>> {
         for entry in entries {
             let Some(key) = self.key(&entry.key) else {
                 continue;
             };
-            if !key.readers.read_on(side) {
-                return Err(Report::new(ClientConfigSchemaError::ReadByOtherSide {
+            if !key.visible_to(entity) {
+                return Err(Report::new(ClientConfigSchemaError::KeyNotRead {
                     key: key.name,
-                    readers: key.readers,
+                    block: key.block,
+                    entity,
                 }));
             }
         }
         Ok(())
     }
 
-    /// Requires what the side binding the client reads exactly while a choice selects it, such as
-    /// a listener's connection ceiling over a stream protocol. A statement asks it after every
-    /// other check of the client, so a more specific refusal is reported first.
-    pub fn require_side_keys(
+    /// Requires the keys the entity reads under the chosen client settings.
+    pub fn validate_entity_requirements(
         self,
         entries: &[ClientConfigEntry],
-        side: ClientConfigSide,
+        entity: ClientConfigEntity,
     ) -> Result<(), Report<ClientConfigSchemaError>> {
+        let written = |name: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.key == name)
+                .map(|entry| entry.value.as_str())
+        };
         for key in self.keys {
-            let ClientConfigPresence::ExactlyForChoice { selector, choices } = key.presence else {
-                continue;
-            };
-            if key.readers == ClientConfigReaders::Every || !key.readers.read_on(side) {
-                continue;
-            }
-            let written = |name: &str| entries.iter().find(|entry| entry.key == name);
-            if written(key.name).is_some() {
-                continue;
-            }
-            let selected = written(selector).map(|entry| entry.value.as_str());
-            if selected.is_some_and(|selected| choices.contains(&selected)) {
-                return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
+            if key.visible_to(entity) && written(key.name).is_none() && key.required_by(written) {
+                return Err(Report::new(ClientConfigSchemaError::MissingEntityKey {
                     key: key.name,
-                    selector,
-                    choices,
+                    block: key.block,
+                    entity,
                 }));
             }
         }
@@ -1400,7 +1468,11 @@ impl ClientConfigSchema {
             }
         }
         for key in self.keys {
-            if key.presence == ClientConfigPresence::Required && !values.contains_key(key.name) {
+            if key.presence == ClientConfigPresence::Required
+                && key.required_without_entity()
+                && !values.contains_key(key.name)
+                && key.required_by(|name| values.get(name).copied())
+            {
                 return Err(Report::new(ClientConfigSchemaError::MissingRequired {
                     key: key.name,
                 }));
@@ -1420,29 +1492,10 @@ impl ClientConfigSchema {
         stage: ConfigValueStage,
     ) -> Result<(), Report<ClientConfigSchemaError>> {
         for key in self.keys {
-            let (selector, choices, exact) = match key.presence {
-                ClientConfigPresence::OptionalForChoice { selector, choices } => {
-                    (selector, choices, false)
-                }
-                ClientConfigPresence::ExactlyForChoice { selector, choices } => {
-                    (selector, choices, true)
-                }
-                _ => continue,
+            let Some(ClientConfigChoice { selector, choices }) = key.choice else {
+                continue;
             };
             if !values.contains_key(key.name) {
-                // A templated selector is decided when the client is rendered, which validates
-                // again.
-                let required = values.get(selector).is_some_and(|selected| {
-                    choices.contains(selected)
-                        && !(matches!(stage, ConfigValueStage::Declared) && selected.contains("{{"))
-                });
-                if exact && required && key.readers == ClientConfigReaders::Every {
-                    return Err(Report::new(ClientConfigSchemaError::MissingForChoice {
-                        key: key.name,
-                        selector,
-                        choices,
-                    }));
-                }
                 continue;
             }
             let refused = || {
@@ -1576,7 +1629,9 @@ impl ClientConfigSchema {
                 }
             })?;
             match key.presence {
-                ClientConfigPresence::RequiredForScheme { .. } if parsed.scheme() == scheme => {
+                ClientConfigPresence::RequiredForScheme { .. }
+                    if parsed.scheme() == scheme && key.required_without_entity() =>
+                {
                     return Err(Report::new(ClientConfigSchemaError::RequiresKey {
                         key: address,
                         required: key.name,
@@ -1599,7 +1654,7 @@ impl ClientConfigSchema {
                     }));
                 }
                 ClientConfigPresence::ExactlyForScheme { .. }
-                    if !present && parsed.scheme() == scheme =>
+                    if !present && parsed.scheme() == scheme && key.required_without_entity() =>
                 {
                     return Err(Report::new(ClientConfigSchemaError::RequiresKey {
                         key: address,
@@ -1643,9 +1698,25 @@ impl ClientConfigSchema {
     /// The effective configuration retains authored values and fills only omitted defaults.
     /// This projection never changes the stored entries or their complete serialization.
     pub fn effective_entries(self, entries: &[ClientConfigEntry]) -> Vec<ClientConfigEntry> {
+        Self::apply_defaults(entries, self.keys.iter())
+    }
+
+    /// Defaults belong to the same block as an explicitly written setting.
+    pub fn effective_block_entries(
+        self,
+        block: ClientConfigBlock,
+        entries: &[ClientConfigEntry],
+    ) -> Vec<ClientConfigEntry> {
+        Self::apply_defaults(entries, self.keys.iter().filter(|key| key.block == block))
+    }
+
+    fn apply_defaults(
+        entries: &[ClientConfigEntry],
+        keys: impl Iterator<Item = &'static ClientConfigKey>,
+    ) -> Vec<ClientConfigEntry> {
         let authored: BTreeSet<_> = entries.iter().map(|entry| entry.key.as_str()).collect();
         let mut effective = entries.to_vec();
-        for key in self.keys {
+        for key in keys {
             if let ClientConfigPresence::Defaulted(value) = key.presence
                 && !authored.contains(key.name)
             {
