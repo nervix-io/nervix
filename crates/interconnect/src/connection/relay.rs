@@ -525,68 +525,15 @@ impl TransportState {
         progress.record_body_start(grant.receiver_epoch);
         debug!(target: "nervix_relay_admission", grant_id, "relay body request started");
         #[cfg(feature = "testing")]
-        if nervix_primitives::expect_lint!(
-            nervix::sync_acquisition,
-            "one test run arms at most one relay body cancellation for this transport",
-            self.relay_body_cancel_domain.lock(),
+        self.inject_relay_body_failure_for_test(
+            &relay,
+            node_id,
+            &payload,
+            &path,
+            &sender_epoch,
+            &receiver_epoch,
         )
-        .take_if(|armed| armed == &payload.domain)
-        .is_some()
-        {
-            let status = self
-                .cancel_relay(node_id, payload.delivery, payload.ack_timing)
-                .await?;
-            if status != RelayAdmissionStatus::Cancelled {
-                return Err(Report::new(TransportError::RelayIndeterminate));
-            }
-            self.relay_body_cancellations
-                .fetch_add(1, Ordering::Release);
-            return Err(Report::new(TransportError::RelayCancelled));
-        }
-        #[cfg(feature = "testing")]
-        if !payload.batch_ipc.is_empty()
-            && nervix_primitives::expect_lint!(
-                nervix::sync_acquisition,
-                "one test run arms at most one relay body reset for this transport",
-                self.relay_body_interrupt_domain.lock(),
-            )
-            .take_if(|armed| armed == &payload.domain)
-            .is_some()
-        {
-            let mut sender = relay
-                .connection
-                .sender
-                .clone()
-                .ready()
-                .await
-                .map_err(TransportError::from)?;
-            let request = Request::builder()
-                .method(Method::POST)
-                .version(Version::HTTP_2)
-                .uri(format!("https://{}{}", relay.connection.request_host, path))
-                .header(http::header::CONTENT_LENGTH, payload.batch_ipc.len())
-                .header("x-nervix-sender-epoch", sender_epoch.as_str())
-                .header("x-nervix-receiver-epoch", receiver_epoch.as_str())
-                .body(())
-                .map_err(|error| {
-                    TransportError::with_cause(Report::new(error), TransportError::Http)
-                })?;
-            let (_response, mut body) = sender
-                .send_request(request, false)
-                .map_err(TransportError::from)?;
-            body.send_data(
-                Bytes::copy_from_slice(&payload.batch_ipc.as_ref()[..1]),
-                false,
-            )
-            .map_err(TransportError::from)?;
-            body.send_reset(Reason::CANCEL);
-            self.relay_body_interruptions
-                .fetch_add(1, Ordering::Release);
-            return Err(Report::new(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::ConnectionReset,
-                "test reset the relay body stream",
-            ))));
-        }
+        .await?;
         let body_response = relay
             .request_raw(
                 self,
@@ -609,6 +556,82 @@ impl TransportState {
             "relay body request finished"
         );
         body_response?;
+        Ok(())
+    }
+
+    #[cfg(feature = "testing")]
+    async fn inject_relay_body_failure_for_test(
+        &self,
+        relay: &StreamLease,
+        node_id: &ClusterNodeName,
+        payload: &RelayPayload,
+        path: &str,
+        sender_epoch: &str,
+        receiver_epoch: &str,
+    ) -> Result<(), Report<TransportError>> {
+        if nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one test run arms at most one relay body cancellation for this transport",
+            self._relay_body_faults.cancel_domain.lock(),
+        )
+        .take_if(|armed| armed == &payload.domain)
+        .is_some()
+        {
+            let status = self
+                .cancel_relay(node_id, payload.delivery, payload.ack_timing)
+                .await?;
+            if status != RelayAdmissionStatus::Cancelled {
+                return Err(Report::new(TransportError::RelayIndeterminate));
+            }
+            self._relay_body_faults
+                .cancellations
+                .fetch_add(1, Ordering::Release);
+            return Err(Report::new(TransportError::RelayCancelled));
+        }
+        if !payload.batch_ipc.is_empty()
+            && nervix_primitives::expect_lint!(
+                nervix::sync_acquisition,
+                "one test run arms at most one relay body reset for this transport",
+                self._relay_body_faults.interrupt_domain.lock(),
+            )
+            .take_if(|armed| armed == &payload.domain)
+            .is_some()
+        {
+            let mut sender = relay
+                .connection
+                .sender
+                .clone()
+                .ready()
+                .await
+                .map_err(TransportError::from)?;
+            let request = Request::builder()
+                .method(Method::POST)
+                .version(Version::HTTP_2)
+                .uri(format!("https://{}{}", relay.connection.request_host, path))
+                .header(http::header::CONTENT_LENGTH, payload.batch_ipc.len())
+                .header("x-nervix-sender-epoch", sender_epoch)
+                .header("x-nervix-receiver-epoch", receiver_epoch)
+                .body(())
+                .map_err(|error| {
+                    TransportError::with_cause(Report::new(error), TransportError::Http)
+                })?;
+            let (_response, mut body) = sender
+                .send_request(request, false)
+                .map_err(TransportError::from)?;
+            body.send_data(
+                Bytes::copy_from_slice(&payload.batch_ipc.as_ref()[..1]),
+                false,
+            )
+            .map_err(TransportError::from)?;
+            body.send_reset(Reason::CANCEL);
+            self._relay_body_faults
+                .interruptions
+                .fetch_add(1, Ordering::Release);
+            return Err(Report::new(TransportError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "test reset the relay body stream",
+            ))));
+        }
         Ok(())
     }
 

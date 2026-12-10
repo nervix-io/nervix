@@ -1025,6 +1025,32 @@ pub(crate) struct TransportState {
     inner: Arc<TransportStateInner>,
 }
 
+#[cfg(feature = "testing")]
+pub(crate) struct RelayBodyFaults {
+    pub(crate) interrupt_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) interruptions: AtomicUsize,
+    pub(crate) cancel_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) cancellations: AtomicUsize,
+}
+
+#[cfg(feature = "testing")]
+impl Default for RelayBodyFaults {
+    fn default() -> Self {
+        Self {
+            interrupt_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            interruptions: AtomicUsize::new(0),
+            cancel_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            cancellations: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[cfg(not(feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayBodyFaults {}
+
 pub(crate) struct TransportStateInner {
     peer_receive: crate::PeerReceiveSettings,
     executor: Executor,
@@ -1065,16 +1091,7 @@ pub(crate) struct TransportStateInner {
     /// lock, and the wait for one to end.
     peer_runs: PeerRuns,
     relay_progress_changed: Notify,
-    #[cfg(feature = "testing")]
-    pub(crate) relay_body_interrupt_domain:
-        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
-    #[cfg(feature = "testing")]
-    pub(crate) relay_body_interruptions: AtomicUsize,
-    #[cfg(feature = "testing")]
-    pub(crate) relay_body_cancel_domain:
-        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
-    #[cfg(feature = "testing")]
-    pub(crate) relay_body_cancellations: AtomicUsize,
+    pub(crate) _relay_body_faults: RelayBodyFaults,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
     /// tenth of it.
@@ -1174,14 +1191,7 @@ impl TransportState {
                 relay_owners: ArcSwap::from_pointee(RelayOwnersPublication::default()),
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
-                #[cfg(feature = "testing")]
-                relay_body_interrupt_domain: nervix_primitives::sync::blocking::Mutex::new(None),
-                #[cfg(feature = "testing")]
-                relay_body_interruptions: AtomicUsize::new(0),
-                #[cfg(feature = "testing")]
-                relay_body_cancel_domain: nervix_primitives::sync::blocking::Mutex::new(None),
-                #[cfg(feature = "testing")]
-                relay_body_cancellations: AtomicUsize::new(0),
+                _relay_body_faults: RelayBodyFaults::default(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),

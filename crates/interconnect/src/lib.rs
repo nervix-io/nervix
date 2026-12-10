@@ -1176,15 +1176,16 @@ impl Transport {
         )
     )]
     pub fn interrupt_next_relay_body_for_test(&self, domain: DomainName) {
-        *self.inner.relay_body_interrupt_domain.lock() = Some(domain);
+        *self.inner._relay_body_faults.interrupt_domain.lock() = Some(domain);
     }
 
     /// Number of relay body streams this test transport reset after a grant.
     #[cfg(feature = "testing")]
     pub fn interrupted_relay_bodies_for_test(&self) -> usize {
         self.inner
-            .relay_body_interruptions
-            .load(std::sync::atomic::Ordering::Acquire)
+            ._relay_body_faults
+            .interruptions
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
     }
 
     /// Arm one test transport to cancel its next relay grant before sending the body.
@@ -1199,15 +1200,16 @@ impl Transport {
         )
     )]
     pub fn cancel_next_relay_body_for_test(&self, domain: DomainName) {
-        *self.inner.relay_body_cancel_domain.lock() = Some(domain);
+        *self.inner._relay_body_faults.cancel_domain.lock() = Some(domain);
     }
 
     /// Number of relay grants this test transport cancelled before sending their body.
     #[cfg(feature = "testing")]
     pub fn cancelled_relay_bodies_for_test(&self) -> usize {
         self.inner
-            .relay_body_cancellations
-            .load(std::sync::atomic::Ordering::Acquire)
+            ._relay_body_faults
+            .cancellations
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
     }
 
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
