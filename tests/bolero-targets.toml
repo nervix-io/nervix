@@ -1333,7 +1333,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/stop_cuts__bolero_stop_cuts_round_trip_through_every_representation/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "models-stop-cuts"
 invariant = "What a teardown cut keeps every entity, kind and full-width count through its list, JSON and the archive, and lists each entity and kind once in order, with none of nothing."
@@ -1348,7 +1348,7 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/stop_cuts__bolero_listed_stop_cuts_read_as_one_count_for_each_entity_and_kind/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "models-stop-cut-lists"
 invariant = "Cuts listed in any order, repeated or of nothing, read directly and from JSON as one count for each entity and kind, the sum of its entries."
@@ -1588,7 +1588,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/domain_stop/__fuzz__/domain_stop__wire_properties__bolero_domain_stop_messages_round_trip/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "domain-stop-wire"
 invariant = "A domain stop's drain requests of every action, node views with entries of every wait kind for an entity or the whole domain, report requests and every report answer with cuts of every kind, including every refusal, retain complete values through their declared class's production wire codec, with zero/full-width counts, obligations, motion and start versions."
@@ -1603,7 +1603,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/entity_drop/__fuzz__/entity_drop__wire_properties__bolero_entity_drop_report_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "entity-drop-report-wire"
 invariant = "A drop report's requests with zero, full-width and generated start and end revisions and every report answer, pending, unknown, empty and with scalar discard counts and relay message spans, including every refusal, retain complete values through the declared class's production wire codec."
@@ -2083,7 +2083,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_window_archive_counts_round_trip/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "runtime-window-archived-counts"
 invariant = "A current typed histogram delayed-removal section keeps the complete timestamp and native bucket index through its archive, including count boundaries above u32::MAX."
@@ -2833,7 +2833,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/backup/src/__fuzz__/branch_state__tests__bolero_branch_state_descriptors_preserve_every_field/corpus"
-domain_version = 31
+domain_version = 32
 features = []
 id = "backup-branch-state-descriptors"
 invariant = "Current deduplicator and window descriptors preserve every identity, schema and model digest, typed branch value, revision, incarnation, sequence, watermark, group count and delayed histogram removal."
@@ -2878,7 +2878,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_archive__tests__bolero_window_archive_groups_rebuild_the_published_window/corpus"
-domain_version = 6
+domain_version = 7
 features = ["testing"]
 id = "backup-window-groups"
 invariant = "Resident and bounded readers of the same current native window produce byte-identical complete input and argument groups with identical revision, incarnation, sequences, watermarks, boundaries and delayed removals; restoring the bounded reader's archive preserves every live row, bit-exact branch key and argument and answers every aggregate as before."
@@ -3313,10 +3313,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_window_snapshots_restore_every_retained_row_and_typed_state/corpus"
-domain_version = 11
+domain_version = 12
 features = []
 id = "runtime-window-snapshots"
-invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime and typed aggregate state; another branch lifetime restores nothing."
+invariant = "A window of up to 192 rows with bounded string columns and 96 delayed removals splits columns, identities and typed sections under generated limits and restores every row's sequence, ingestion time, branch bits, schemas and argument values, its next sequence, branch lifetime, typed aggregate state and copy kind with its publication instant; another branch lifetime restores nothing."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -3327,7 +3327,7 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "src/runtime/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
+corpus = "src/runtime/window_processor/__fuzz__/runtime__window_processor__tests__bolero_window_results_match_a_sliding_pair_with_failed_calculations/corpus"
 domain_version = 1
 features = []
 id = "runtime-window-result-failures"
@@ -3336,14 +3336,14 @@ manifest = "Cargo.toml"
 max_input_bytes = 32
 package = "nervix-server"
 random_iterations = 128
-source = "src/runtime/window_processor.rs"
+source = "src/runtime/window_processor/tests.rs"
 test = "runtime::window_processor::tests::bolero_window_results_match_a_sliding_pair_with_failed_calculations"
 test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/window_accumulator/__fuzz__/runtime__window_accumulator__collection_properties__bolero_collected_windows_match_admit_step_restore_sequences/corpus"
-domain_version = 2
+domain_version = 3
 features = ["testing"]
 id = "runtime-window-collection"
 invariant = "Required vector collections and full fixed-array windows of widths 1 through 8, with their FIRST/LAST endpoints, equal an independent watermark/admission-ordered deque after up to 32 admissions, prefix steps and snapshot restores over at most 264 rows, preserving schema, nullability and every I64 value across argument batches; partial fixed windows retain their rows without emission."
@@ -3373,7 +3373,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__window_state__tests__bolero_malformed_window_snapshots_fail_typed/corpus"
-domain_version = 31
+domain_version = 32
 features = []
 id = "runtime-window-snapshots-malformed"
 invariant = "A sealed window damaged once, and arbitrary bytes behind the snapshot magic, free every decoding allocation and fail to open with the snapshot's typed failure, open nothing for the branch lifetime, or open a window that seals to a payload which opens and seals back to the same bytes."
@@ -6694,7 +6694,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/command_reports/__fuzz__/command_reports__tests__bolero_command_reports_keep_every_entity_kind_count_node_and_request/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "client-wire-command-reports"
 invariant = "A typed command outcome preserves every dropped entity with every discarded kind and full-width count, every unreported node, and a stop's domain, ending, enforcing request and every node's reported or unreported cuts, beside each other or alone."
@@ -6709,7 +6709,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-host/src/tests/__fuzz__/tests__command_reports__bolero_command_report_views_preserve_complete_reports/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "client-host-command-reports"
 invariant = "The drop report and the stop report rebuilt from the host views alone equal the complete originals, in their declared order, after the outcome they came from is gone."
@@ -6724,7 +6724,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-python/src/__fuzz__/tests__command_reports__bolero_command_reports_reach_python_complete/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "client-python-command-reports"
 invariant = "Every entity, kind, full-width count, node, ending, request, cut and reason of both reports reads back from the Python classes as its exact name and value."
@@ -6739,7 +6739,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 30
 corpus = "crates/client-jvm/src/tests/__fuzz__/tests__command_reports__bolero_command_reports_reach_java_complete/corpus"
-domain_version = 5
+domain_version = 6
 features = ["jvm-tests"]
 id = "client-jvm-command-reports"
 invariant = "Every entity, kind, full-width count, node, ending, request, cut and reason of both reports, present or absent, reads back from the Java records the JNI arrays decode into, after their outcome closes."

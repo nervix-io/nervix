@@ -405,17 +405,53 @@ const MQTT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
+/// The Maximum Packet Size every emitter `CONNECT` advertises and its driver reads within. An
+/// emitter receives only CONNACK, the acknowledgements of its publishes, PINGRESP and DISCONNECT,
+/// and MQTT 5 has the broker leave out of them the reason string and user properties that would
+/// exceed this size, so it bounds only properties the emitter never reads.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "MQTT 5 sections 3.1.2.11.4 and 3.4.2.2 make a broker omit the optional \
+                  properties of an acknowledgement that would exceed the client's Maximum Packet \
+                  Size; an emitter reads none of them, and 10,240 bytes is rumqttc 0.34's own \
+                  default, now written explicitly"
+    )
+)]
+pub const MQTT_EMITTER_INCOMING_PACKET_BYTES: u64 = 10_240;
+
 /// What the connector of a MQTT TOPIC emitter holds and how long it waits.
 const MQTT_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "publishes queued for the driver",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
-            ),
-            overflow: BufferOverflow::FailPublish,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "publishes queued for the driver",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(
+                    "1 under NO ACK and ACK SEQUENTIAL, ACK PARALLEL MAX under ACK PARALLEL",
+                ),
+                overflow: BufferOverflow::FailPublish,
+            },
         },
-    }],
+        DeclaredBuffer {
+            holds: "QOS 1 and 2 publishes the driver keeps, whole, until the broker answers them, \
+                    also after ACK TIMEOUT ended the emitter's wait",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver(
+                    "the broker's Receive Maximum, at most 65,535 publishes",
+                ),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        DeclaredBuffer {
+            holds: "each packet the broker sends the emitter, decoded whole: an acknowledgement, \
+                    ping or disconnect, within the Maximum Packet Size its CONNECT advertises",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Bytes(MQTT_EMITTER_INCOMING_PACKET_BYTES),
+                overflow: BufferOverflow::PeerDiscards,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "connection: name resolution, TCP, TLS and CONNECT",

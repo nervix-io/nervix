@@ -242,12 +242,6 @@ Feature: A domain STOP lets the work already inside the domain finish
       """
       stopped domain '{{domain}}': every message in motion finished
       """
-    # The rows rest in the window's saved state; only their acknowledgements, which nothing saves
-    # yet, are cut.
-    And the last command output contains
-      """
-      window_processor 'collection_window': acknowledgements pending for rows resting in a window (4)
-      """
     When these Plexus commands are executed on the leader node
       """
       START;

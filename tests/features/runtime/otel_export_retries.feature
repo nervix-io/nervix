@@ -253,6 +253,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { <values> }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'refusal-test' VERSION '1.0'
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
@@ -437,7 +438,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET seq = input.seq, error_code = error.class
         ON GENERAL ERROR LOG;
@@ -590,7 +591,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = 'large' }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
@@ -652,6 +653,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'signal-retry' VERSION '1.0'
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -724,7 +726,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
-          SCOPE 'timeout-test' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+          SCOPE 'timeout-test' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;
       """

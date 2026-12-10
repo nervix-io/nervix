@@ -21,10 +21,9 @@ use crate::{
     backup::capture_properties::{assert_round_trip, property_runtime},
 };
 
-const DISCARDED_KINDS: [DiscardedWorkKind; 7] = [
+const DISCARDED_KINDS: [DiscardedWorkKind; 6] = [
     DiscardedWorkKind::UndeliveredRecords,
     DiscardedWorkKind::HeldRows,
-    DiscardedWorkKind::WindowRows,
     DiscardedWorkKind::WaitingRecords,
     DiscardedWorkKind::WaitingMessages,
     DiscardedWorkKind::RetainedPayloads,

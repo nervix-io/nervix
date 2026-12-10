@@ -70,7 +70,7 @@ use nervix_connector::{
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalPartition,
     ExternalPartitionAssignment, ExternalPartitionSet, IngestStartPosition, IngestorMetadataType,
-    KAFKA_COMMIT_ANSWER_DEADLINE, KafkaTopicName, Timestamp,
+    KAFKA_COMMIT_ANSWER_DEADLINE, KAFKA_CONSUMER_DEFAULTED_KEYS, KafkaTopicName, Timestamp,
 };
 use nervix_primitives::time::{Instant, sleep_until, timeout};
 use nervix_recovery::{Discarded as _, Reported as _};
@@ -1872,6 +1872,7 @@ fn consumer_config(
     for entry in entries {
         config.set(&entry.key, &entry.value);
     }
+    super::set_defaulted_bounds(&mut config, entries, KAFKA_CONSUMER_DEFAULTED_KEYS);
     let auto_commit = if enable_auto_commit { "true" } else { "false" };
     config.set("group.id", group_id);
     config.set("enable.partition.eof", "false");
@@ -2362,6 +2363,43 @@ mod tests {
         assert_eq!(manual.get("allow.auto.create.topics"), Some("true"));
         let default = consumer_config(&entries[..1], "nervix_domain_orders_events", true);
         assert_eq!(default.get("allow.auto.create.topics"), None);
+    }
+
+    /// A consumer is created with the bounds of what it prefetches set explicitly: the client's
+    /// own value where it writes one, and librdkafka 2.12.1's declared default otherwise. A
+    /// producer's queue bound is not a consumer property and is left out.
+    #[test]
+    fn a_consumer_sets_every_prefetch_bound_explicitly_and_keeps_the_clients_own() {
+        let entry = |key: &str, value: &str| ClientConfigEntry {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+        let defaults = consumer_config(
+            &[entry("bootstrap.servers", "127.0.0.1:9092")],
+            "nervix_domain_orders_events",
+            false,
+        );
+        assert_eq!(defaults.get("queued.max.messages.kbytes"), Some("65536"));
+        assert_eq!(defaults.get("queued.min.messages"), Some("100000"));
+        assert_eq!(defaults.get("max.partition.fetch.bytes"), Some("1048576"));
+        assert_eq!(defaults.get("queue.buffering.max.kbytes"), None);
+        // fetch.max.bytes and receive.message.max.bytes stay librdkafka's derivation from the
+        // queue bound unless the client writes them.
+        assert_eq!(defaults.get("fetch.max.bytes"), None);
+        assert_eq!(defaults.get("receive.message.max.bytes"), None);
+
+        let configured = consumer_config(
+            &[
+                entry("bootstrap.servers", "127.0.0.1:9092"),
+                entry("queued.max.messages.kbytes", "16384"),
+            ],
+            "nervix_domain_orders_events",
+            false,
+        );
+        assert_eq!(configured.get("queued.max.messages.kbytes"), Some("16384"));
+        configured
+            .create_native_config()
+            .expect("librdkafka accepts the consumer's bounds");
     }
 
     #[test]

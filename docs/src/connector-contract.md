@@ -1251,16 +1251,32 @@ redirects and uses a proxy only as [HTTP client transport](#http-client-transpor
 HTTP response carries its status and scheduled poll instant into the same metadata group as its
 response headers, including when quiescence buffers the poll.
 
-A per-connection bound does not bound the total when the listener accepts an unlimited number of
-connections. The Syslog listener declares frame assembly and completed frames waiting for its
-intake queue as separate unbounded totals, with their per-connection limits in each description.
-Its assembly buffer holds at most `max_message_size + 11` bytes per connection, and each connection
-may also hold one completed frame of at most `max_message_size` bytes while its queue send waits.
-An oversized stream frame closes only its connection; it neither fails the listener's ingestor read
-nor makes the host reconnect. UDP admission separately drops and counts a datagram above
-`max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The shared stream
-intake queue holds at most the node's `syslog-intake-queue-capacity` frames and applies backpressure;
-that queue does not limit the connection count or total connection-local retention.
+A per-connection bound only bounds a listener's total when the listener also limits how many
+connections it holds. A TCP or TLS Syslog listener's client therefore requires `max_connections`,
+with no default, and a collector's client refuses the key, so one client cannot serve both. The
+listener accepts a connection beyond the ceiling and closes it at once, keeping every connection it
+already holds reading; the declaration shows this as `RefuseRequest`. Each held connection's
+assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
+frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
+`max_connections` times both. An oversized stream frame closes only its connection; it neither fails
+the listener's ingestor read nor makes the host reconnect. UDP admission separately drops and counts
+a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
+shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
+applies backpressure.
+
+A byte bound a connector's driver offers is a declared client key whose default is the driver's own
+value, which Nervix writes into the driver's configuration so that no such option is left implicit;
+an operator who wants another bound sets the key. The Kafka consumer's `max.partition.fetch.bytes`,
+`queued.max.messages.kbytes` and `queued.min.messages`, the Kafka producer's
+`queue.buffering.max.kbytes`, and the `http2_stream_window_bytes` and
+`http2_connection_window_bytes` receive windows of every HTTP-based client (`HTTP`, `PROMETHEUS`,
+`SENTRY` and `OTEL`) work this way, and an entity's declaration names the key that bounds each
+buffer. A driver bound that drops or fails data at the limit, in place of holding the transport
+back, is not offered as a default. A byte bound Nervix fixes because the protocol requires the
+client to choose one is a declared constant instead, such as the largest packet an MQTT emitter's
+broker may send it, which the client advertises in its CONNECT packet and the broker honours by
+discarding what is larger. An OTEL emitter requires `BATCH`, so each Export request is divided at
+its `MAX SIZE` and no request is unbounded.
 
 A connector that refuses a request it cannot hold declares which refusal it gives. A full queue or
 pool refuses the request for its sender to retry. A request above its size limit is refused as too

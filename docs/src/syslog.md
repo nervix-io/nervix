@@ -158,6 +158,7 @@ Every key means one thing, and belongs to the side that reads it:
 | `tls_cert_file` | Both | TLS listener | TLS only: a listener's server certificate, or a collector's optional client certificate |
 | `tls_key_file` | Both | TLS listener | TLS only: the private key paired with `tls_cert_file` |
 | `max_message_size` | Listener | No | The most bytes one message may hold; defaults to `131072` |
+| `max_connections` | Listener | TCP or TLS listener | TCP or TLS only: the most connections the listener holds at once on each node. A connection beyond it is accepted and closed at once, and its sender retries by its own rules. It has no default: an operator writes it. A collector refuses it, so a TCP or TLS client a listener reads cannot also serve a collector |
 | `idle_timeout_ms` | Listener | No | TCP or TLS only: positive whole milliseconds an accepted connection may send nothing while the listener reads it before the listener closes it; unbounded when omitted |
 | `tls_client_ca_file` | Listener | No | TLS only: the authority client certificates must chain to, which turns on client-certificate verification |
 | `timeout_ms` | Collector | No | Positive whole milliseconds writing and flushing one frame may take; unbounded when omitted |
@@ -180,6 +181,7 @@ CREATE SYSLOG CLIENT syslog_tls
   MOUNT syslog_identity VERSION 1
   CONFIG {
     'protocol' = 'tls',
+    'max_connections' = '64',
     'addr' = '0.0.0.0:6514',
     'tls_cert_file' = '{{ syslog_identity }}/server.crt',
     'tls_key_file' = '{{ syslog_identity }}/server.key',
@@ -286,9 +288,12 @@ queued, and hands every frame it completes to the listener's shared intake queue
 completed frame and reads nothing more until the queue has room, so TCP flow control holds its sender back and no
 frame is dropped.
 
-These are per-connection limits. The listener has no connection-count limit, so the total of its
-frame-assembly buffers and completed frames waiting for the queue is unbounded. The shared
-intake queue does not bound that total; the generated [capability declaration](connector-capabilities.md#syslog-listener-ingest)
+These are per-connection limits. A TCP or TLS listener holds at most its client's
+`max_connections` connections on each node, so its frame-assembly buffers and completed frames
+waiting for the queue hold at most `max_connections` times two `max_message_size` bytes, plus an
+octet count and the read chunk for each connection, and TLS record buffers for a TLS listener. A
+connection beyond the ceiling is accepted and closed at once; the connections the listener holds
+keep reading. The generated [capability declaration](connector-capabilities.md#syslog-listener-ingest)
 reports these buffers separately.
 
 A frame may arrive split across any number of reads, including inside its octet count or between
@@ -488,7 +493,7 @@ payload values.
 | UDP payload emission | 65,507 bytes |
 | Octet-counted emission | At most 9,999,999,999 payload bytes; the prefix adds at most 10 decimal digits and one space |
 | Non-transparent TCP emission | A payload contains no LF; framing appends one LF |
-| Concurrent TCP/TLS connections | Unbounded count; each holds at most `max_message_size` bytes, plus one octet count and its space, of what it has read but not yet queued |
+| Concurrent TCP/TLS connections | `max_connections` on each node, which a TCP or TLS listener's client must write; one more is closed at once. Each holds at most `max_message_size` bytes, plus one octet count and its space, of what it has read but not yet queued |
 | TCP/TLS intake queue | The node's `syslog-intake-queue-capacity` frames, shared by a listener's connections; a full queue holds the connections back |
 | TLS handshake of an accepted connection | `connect_timeout_ms`, default 30 seconds |
 | Accepted connection sending nothing | `idle_timeout_ms`; unbounded when omitted |
