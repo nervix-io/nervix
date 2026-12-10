@@ -43,31 +43,31 @@ fn every_client_states_the_largest_message_its_sockets_admit() {
                 "addr",
                 ClientConfigPresence::Required,
                 ClientConfigValue::String,
-                ClientConfigReaders::Every,
+                ClientConfigReaders::All,
             ),
             (
                 "bind",
                 ClientConfigPresence::Optional,
                 ClientConfigValue::Boolean,
-                ClientConfigReaders::Every,
+                ClientConfigReaders::All,
             ),
             (
                 "connect_timeout_ms",
                 ClientConfigPresence::Optional,
                 ClientConfigValue::Milliseconds,
-                ClientConfigReaders::Every,
+                ClientConfigReaders::All,
             ),
             (
                 "max_message_size",
                 ClientConfigPresence::Required,
                 ClientConfigValue::PositiveInteger,
-                ClientConfigReaders::Every,
+                ClientConfigReaders::All,
             ),
             (
                 "timeout_ms",
                 ClientConfigPresence::Optional,
                 ClientConfigValue::Milliseconds,
-                ClientConfigReaders::Every,
+                ClientConfigReaders::All,
             ),
         ]
     );

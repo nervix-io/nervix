@@ -14,17 +14,17 @@
 )]
 
 use nervix_models::{
-    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigFile,
-    ClientConfigKey, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigValue, ClientDeclaration, ClientPooling, ConnectorKind, DeclaredBounds,
-    DeclaredPolls, EmitterBatchLegality, EmitterBodyForm, EmitterEntityCapabilities,
-    EmitterEntityKind, EmitterInstancingCapability, EmitterReferenceKind, ExternalAnswers,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, HeaderModel, IngestorDrive,
-    IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy, IngestorReferenceKind,
-    LocatorDeclaration, LocatorName, LostInFlightAction, LostInFlightDeclaration,
-    LostInFlightTransports, OmittedDeadline, OptionDeclaration, OptionForm, OptionPresence,
-    OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch, RateLimitDeclaration,
-    SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
+    BufferBound, BufferCapacity, BufferOverflow, ChoiceRequirement, ClientConfigEntity,
+    ClientConfigFile, ClientConfigKey, ClientConfigNamespace, ClientConfigOwner,
+    ClientConfigPresence, ClientConfigReaders, ClientConfigValue, ClientDeclaration, ClientPooling,
+    ConnectorKind, DeclaredBounds, DeclaredPolls, EmitterBatchLegality, EmitterBodyForm,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterInstancingCapability,
+    EmitterReferenceKind, ExternalAnswers, ExternalCodeDeclaration, ExternalOutcomeDeclaration,
+    HeaderModel, IngestorDrive, IngestorEntityCapabilities, IngestorEntityKind, IngestorHostPolicy,
+    IngestorReferenceKind, LocatorDeclaration, LocatorName, LostInFlightAction,
+    LostInFlightDeclaration, LostInFlightTransports, OmittedDeadline, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, OtelEmitterEntity, OtelValueField, PollIntakeBatch,
+    RateLimitDeclaration, SYSLOG_FRAME_LIMITS, SyslogEmitterEntity, WaitBound,
 };
 use serde_json::{Value, json};
 use strum::IntoEnumIterator as _;
@@ -779,7 +779,9 @@ fn client_key(key: &ClientConfigKey) -> Value {
         value: declared_value,
         owner,
         confidential,
+        block,
         readers,
+        choice,
     } = *key;
     let presence = match presence {
         ClientConfigPresence::Required => "required".to_owned(),
@@ -799,18 +801,15 @@ fn client_key(key: &ClientConfigKey) -> Value {
             option,
             value,
         } => format!("optional; requires `{address}` to set `{option}={value}`"),
-        ClientConfigPresence::OptionalForChoice { selector, choices } => {
-            format!(
-                "optional; requires `{selector}` to be {}",
-                choices.join(" or ")
-            )
-        }
-        ClientConfigPresence::ExactlyForChoice { selector, choices } => {
-            format!(
-                "required by its readers when `{selector}` is {}; refused otherwise",
-                choices.join(" or ")
-            )
-        }
+    };
+    let presence = if let Some(choice) = choice {
+        format!(
+            "{presence} when `{}` is {}",
+            choice.selector,
+            choice.choices.join(" or ")
+        )
+    } else {
+        presence
     };
     let owner = match owner {
         ClientConfigOwner::Nervix => "Nervix; strict",
@@ -840,7 +839,22 @@ fn client_key(key: &ClientConfigKey) -> Value {
         ClientConfigValue::Choice(choices) => choices.join(" or "),
         value => value.label().to_owned(),
     };
-    let readers = readers.to_string();
+    let readers = match readers {
+        ClientConfigReaders::All => None,
+        ClientConfigReaders::Only(entities) => Some(
+            entities
+                .iter()
+                .map(|entity| match entity {
+                    ClientConfigEntity::Ingestor(kind) => {
+                        json!({"side": "ingest", "entity": kind.to_string()})
+                    }
+                    ClientConfigEntity::Emitter(kind) => {
+                        json!({"side": "emit", "entity": kind.to_string()})
+                    }
+                })
+                .collect::<Vec<_>>(),
+        ),
+    };
     let file = match declared_value {
         ClientConfigValue::File(ClientConfigFile::CertificateAuthority) => {
             "TLS trust; follows the connector's documented root policy"
@@ -855,5 +869,5 @@ fn client_key(key: &ClientConfigKey) -> Value {
         _ => "none",
     };
     json!({ "name": name, "presence": presence, "type": value, "owner": owner,
-        "confidential": confidential, "file": file, "readers": readers })
+        "confidential": confidential, "file": file, "block": block.keyword(), "readers": readers })
 }
