@@ -442,18 +442,10 @@ not change the applicability of the lifecycle Deloxide lanes.
 
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
-also declare their mapped-value types there: destination columns accept the current Plexus scalar,
-array and vector types, and each row store declares its `StoreEncodings` (`EmitterDeclaration::
-STORE_ENCODINGS`): for every scalar type, at the top level and as a list element, either the
-representation it writes with the domain of values that representation holds exactly, or a
-refusal. A type the store refuses, such as `DURATION` in every store or `U64` in Iceberg, is
-refused when the statement is created or altered; a value outside its representation's domain,
-such as a NaN where JSON carries the value or a `DATETIME` finer than a BSON Date, refuses its row in
-the host's row projection before the write, as a `validation` error naming the field, so no driver
-ever converts a value into another one. OTEL protocol fields require their declared exact types and
-refuse a `DURATION` as well. The OTEL
-connector verifies its prepared input schema against that same type table as an internal plan
-guarantee. An impossible mapped type is not a retryable connector initialization failure.
+also declare their mapped-value types there, including [row-store encodings](#row-store-encodings).
+OTEL protocol fields require their declared exact types and refuse `DURATION`. The OTEL connector
+verifies its prepared input schema against that same type table as an internal plan guarantee.
+The registry refuses an impossible mapped type before the connector starts.
 
 The registry checks these declarations against the candidate graph before accepting `CREATE` or
 `ALTER`. It rejects duplicate `VALUES` keys, unsupported or wrongly typed mappings, and invalid
@@ -475,6 +467,22 @@ An invalid alteration leaves the accepted graph intact, including when earlier o
 same ordered `ALTER` change its client or locator before a later delivery or envelope check fails.
 Driver configuration checks and external availability retain their own boundaries; these
 declaration checks perform no transport I/O.
+
+### Row-store encodings
+
+A row emitter writes each value exactly in the store's native representation or rejects its row.
+The rule applies to each nested element as well as to the top-level value. The vocabulary declares
+which mapped scalar, array and vector types the destination accepts. For each Plexus scalar type
+at the top level and as a list element, `EmitterDeclaration::STORE_ENCODINGS` names the exact
+representation and the values that fit, or declares a refusal.
+The generated per-entity tables show the declaration.
+
+The registry refuses a mapping whose type the store cannot hold at `CREATE` or `ALTER`, such as
+`DURATION` in a row store or `U64` in Iceberg. The host checks the actual values in its row
+projection before a write. A value that falls outside its representation, such as a NaN in a JSON
+array or a `DATETIME` finer than a BSON Date, rejects that row with a `validation` error naming the
+field. Other rows keep their own outcomes. Operators can request an explicit conversion in
+`VALUES`. The store then holds the converted value exactly.
 
 ### Connector hygiene standard
 
@@ -639,6 +647,13 @@ A change that adds or alters an ingestor or emitter entity, or a host path that 
 - every request a driver sends again by itself after writing any of it is turned off, or declared
   in the entity's driver limits with its bound, what it can duplicate or reorder, and the option
   that changes it;
+- the entity [declares its failed answers](#failure-and-observation), reports local refusals
+  through the [typed helpers](#typed-local-rejections) and sends any [back-off hints](#back-off-hints)
+  through the shared path.
+- the entity uses the [shared retry cadence](#retry-cadence) and follows the
+  [provisioning and verification rules](#verification-of-provisioned-entities).
+- any [row-store encodings](#row-store-encodings) and [header models](#header-models) describe
+  the production implementation and appear in the generated manual tables.
 - the [bounds review checklist](#review-checklist) holds;
 - a new host protocol on these paths has a Shuttle check over its production owner.
 
@@ -2006,7 +2021,7 @@ the `write_header` calls of one record become on the published message.
 <!-- connector-matrix:headers:end -->
 
 `read_header` and `read_headers` are validated against the ingest side's declaration, and
-`write_header` against the emit side's: an emitter whose emitter declares no model refuses
+`write_header` against the emit side's. An emitter without a header model refuses
 `write_header`. Where the emitter keeps one value per name, under `last_wins` or `sorted_by_name`, a
 second `write_header` whose name is a string literal equal, as the model compares names, to an
 earlier literal one is refused when the statement is validated, because on every record the later
@@ -4204,7 +4219,7 @@ field it was stated in, `BackoffHintSource`.
 
 | Source | Field | Read by |
 | --- | --- | --- |
-| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on a retryable or authentication status, the OTLP/HTTP emitter on `429` and `5xx`, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
+| `Retry-After` | An HTTP response's `Retry-After` | The HTTP REQUEST emitter on transient statuses, the OTLP/HTTP emitter on transient `429` and `5xx` responses, the Sentry emitter on every transient status, and the HTTP REQUEST and PROMETHEUS QUERY ingestors on `429` and `503` |
 | `gRPC RetryInfo` | The `google.rpc.RetryInfo` detail of a gRPC status | The OTLP/gRPC emitter on `RESOURCE_EXHAUSTED` and the codes OTLP lists as retryable |
 | `X-Sentry-Rate-Limits` | Sentry's rate-limit field, the longest wait its quotas name | The Sentry emitter, beside `Retry-After`; the longer of the two is the hint |
 
@@ -4219,13 +4234,11 @@ A wait of zero states no hint either. `BackoffHint::slow_down` reads the hint of
 asking its client to slow down, a `429 Too Many Requests` or a `503 Service Unavailable`, and of no
 other status. No connector parses `Retry-After` itself.
 
-A connector attaches the hint to the report of a transient failure, and to nothing else: a refused
-record is final, so a rejection never carries one. The host honours a hint only on a transient
-answer:
+A connector attaches the hint to a transient failure report. The host applies it within the
+entity's own schedule.
 
-- An emitter waits for the longer of its declared backoff and the hint, but never longer than its
-  `RETRY POLICY` `MAX`. A misconfigured destination's hint is not honoured: an operator's repair
-  ends that wait, not the time the destination named.
+- An emitter waits for the longer of its declared backoff and the hint, up to its `RETRY POLICY`
+  `MAX`. A misconfigured destination follows the configured retry cadence without a hint.
 - A paced ingestor defers its next poll to the instant the hint names, by at most one `EVERY`
   interval: a poll whose instant passed before its beat runs at its beat; one whose instant falls
   before the beat after it runs at that instant and keeps its own beat as its scheduled instant;
@@ -5340,18 +5353,21 @@ scheduled, so a capped hint reads shorter there.
 
 ## Failure and observation
 
-A connector keeps the typed cause of an external answer and classifies what it means for the
-affected work.
+A connector keeps the typed cause of a failed external answer and classifies it once into one of
+three outcomes. For example, an HTTP service's `403 Forbidden` refusal means the operator needs
+to fix access. It belongs to misconfiguration and leaves the emitter's unresolved work pending.
 
 - A record rejection identifies the record that cannot be accepted. The host resolves that
   record through its error arms and keeps the outcomes of the other records independent.
 - A transient failure leaves the affected work pending and uses the ordinary retry schedule.
+  It can carry a [back-off hint](#back-off-hints).
 - A misconfiguration means the external setup prevents the operation, for example because the
   service refused the credentials or a required external entity is missing. The host retains
-  the affected work, shows the cause in `DESCRIBE` and an event, and waits from the configured
-  `BACKOFF`, growing to `MAX` on further failures. It still honors an emitter's `GIVE UP AFTER`
-  limit. A paced ingestor and a broker ingestor without a declared retry policy use the node's
-  `runtime-reconnect-initial` and `runtime-reconnect-max`.
+  the affected work, shows the cause on the `misconfigured:` line of `DESCRIBE`, and records the
+  outcome in connector metrics and events. Retries start at the configured `BACKOFF` and grow to
+  `MAX` on further failures. They can succeed after the operator repairs the setup. An emitter's
+  `GIVE UP AFTER` still applies. Ingestors with no declared retry policy use the node's
+  [reconnect settings](#retry-cadence).
 
 An entity declares the outcomes of its outside system's answers as `ExternalOutcomeDeclaration`
 rows: an emitter in its external-code declaration, beside the code space `error.external_code`
@@ -5386,6 +5402,24 @@ every answer they do not name is transient. The capability matrix states it in t
 outcomes` row, after the declared outcomes. `ICEBERG TABLE` declares it: the catalog answers a table
 check or a commit, and the object store a file operation of a commit, so each answer applies to
 every row the operation covers. Every other entity keeps the default, `ExternalAnswers::Classified`.
+
+### Typed local rejections
+
+A connector can tell that a record cannot be published while it prepares or measures the record.
+It returns the affected record through the contract's `RejectedEmitterMember` helpers.
+
+| Fault found while preparing the record | Helper | Class | Operation |
+| --- | --- | --- | --- |
+| The record exceeds the emitter's `MAX SIZE`. | `oversize` | `limit` | `encode` |
+| The record exceeds the destination's size or part-count limit. | `over_destination_limit` | `destination_limit` | `publish` |
+| The connector cannot represent a value in the outgoing record. | `unrepresentable` | `validation` | `publish` |
+| A mapped value fails validation. | `invalid` | `validation` | `values` |
+
+A refusal discovered before sending carries no `error.external_code`. The connector keeps its typed
+cause until it becomes the structured message error. The reporting boundary renders its reason once.
+The emitter's error arms receive that record's rejection, and the host keeps the outcomes of other
+records independent. The public classes and operations are defined in
+[Errors And Diagnostics](./errors-and-diagnostics.md#the-message-error-record).
 
 ### NATS server refusals
 
@@ -5435,10 +5469,11 @@ When the external system confirms that an entity is missing, the typed cause nam
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
 typed cause names the entity the same way and says that access to it was refused. A check that
 finds the entity but cannot use its setup reports the incompatibility and keeps its cause. The
-host reports these cases as misconfiguration in `DESCRIBE` and waits on the retry policy's growing
-delay from `BACKOFF` to `MAX`. An outage during lookup leaves the entity's existence unknown and uses the transient retry
-schedule. `DESCRIBE` shows a refused, incompatible or undecided lookup with the cause beneath it. A
-lookup that keeps no typed cause beneath it, such as an SQS request whose TLS handshake failed,
+host reports these cases as misconfiguration in `DESCRIBE` and uses the
+[retry policy for that outcome](#failure-and-observation). An outage during lookup leaves the
+entity's existence unknown and uses the transient retry schedule. `DESCRIBE` shows a refused,
+incompatible or undecided lookup with the cause beneath it. A lookup that keeps no typed cause
+beneath it, such as an SQS request whose TLS handshake failed,
 shows the description its connector attached to it instead, every cause of the driver's connection
 error. The same instance retries until the lookup can succeed. An emitter's `GIVE UP AFTER` still
 applies to the work it holds.
@@ -5450,11 +5485,11 @@ ingestor looks its stream and consumer up there, and the host shows a missing on
 server refuses and a consumer the ingestor cannot read as a misconfiguration, as for any other
 check. A `NATS STREAM` emitter looks its stream up in a `verify_entity` of its own.
 
-If a write reports that an entity disappeared, the connector retains a typed
-`MissingExternalEntity` cause in the failure report. The next attempt runs through readiness
-verification before sending more work. A successful check is used until the connector
-next needs to resume. Runtime reports retain the transport cause and the host keeps unanswered
-work through recovery.
+If a write reports that an entity disappeared, the connector retains the typed cause, such as
+`MissingExternalEntity`, in the failure report. Where the connector verifies that entity, the
+next attempt runs through readiness verification before sending more work. A successful check is
+used until the connector next needs to resume or learns that the entity is missing. The host keeps
+unanswered work through recovery.
 
 The table describes the lookup each shipped entity currently performs and the permission for that
 lookup. The permissions for sending, receiving and committing work are additional.

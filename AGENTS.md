@@ -293,6 +293,24 @@ checklists.
 - Errors keep typed causes (`thiserror`, `error-stack`) until the reporting boundary, never driver
   `Display` text or free-text reasons, and no `nervix::error_boundary` claims a record rejection the
   path does not perform.
+- Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
+  record rejection, transient failure or misconfiguration. Classify at the transport boundary
+  from the entity's declared table. Preserve typed codes and declare any required text match.
+  Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
+  before sending a record the connector cannot publish.
+- Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
+  and host policy. Only a transient failure can use one, within the emitter's retry maximum or
+  the paced ingestor's poll interval. A visible misconfiguration follows the same configured
+  backoff growth, without a hint.
+- Use the [shared retry cadence](docs/src/connector-contract.md#retry-cadence) for ingestor resume,
+  read and acknowledgement failures. Derive driver retries from the declared policy or turn
+  them off where the driver permits it. Declare any driver retries that remain and their bounds.
+- Declare [row-store encodings](docs/src/connector-contract.md#row-store-encodings) for scalars
+  and nested values. Write each value exactly in the store's native representation or reject
+  its row before writing it, naming the field.
+- Declare each side's [header model](docs/src/connector-contract.md#header-models) in the
+  vocabulary. The declaration owns order, repeated names, name matching and value types.
+  The registry refuses repeat literal writes where the model keeps one value per name.
 - The host records every external interaction it owns through the connector-interaction metric
   families, once at its typed outcome boundary. Connector crates report transport-specific facts
   through a declared event or a typed host-handle `record_*` method and name no metrics types. A new
