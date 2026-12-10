@@ -65,7 +65,9 @@ Feature: Redis client declarations
     When these Plexus commands fail
       """
       CREATE REDIS CLIENT refused_client POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = 'redis://127.0.0.1:1', 'timeout_ms' = '<value>'
+        'addr' = 'redis://127.0.0.1:1'
+      } EMITTER {
+        'timeout_ms' = '<value>'
       };
       """
     Then the last command error contains
