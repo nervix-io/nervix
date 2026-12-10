@@ -1339,20 +1339,73 @@ impl TransportState {
             parent: &body_trace,
             "relay body entering the application queue"
         );
-        if self.incoming_tx.try_send(received).is_err() {
+        // A full queue holds the body back on its stream, as it holds a control frame or a
+        // progress report back: the application drains the queue without waiting on the
+        // transport, so a place frees. The sender's cancellation or reset ends the wait without
+        // delivering the body. Only a queue the application closed, or a node that stops
+        // admitting, refuses it.
+        let entering = async {
+            let entry = nervix_primitives::select! {
+                biased;
+                _ = grant.admission.cancellation.cancelled() => RelayBodyQueueEntry::Cancelled,
+                _ = self.admission_closed.cancelled() => RelayBodyQueueEntry::Closed,
+                sent = self.incoming_tx.send(received) => RelayBodyQueueEntry::sent(sent.is_ok()),
+            };
+            Ok::<_, Report<TransportError>>(entry)
+        };
+        let Some(entry) = until_reset(&mut respond, entering).await? else {
+            // The sender reset the stream while the body waited: the body was not delivered, and
+            // its completion guard records that it was not admitted.
             debug!(
                 target: "nervix_relay_admission",
                 parent: &body_trace,
-                "relay body could not enter the application queue"
+                "relay body's sender reset its stream while it waited for the application queue"
             );
-            grant
-                .admission
-                .reject("the application ingress queue is full".to_string());
-            respond.send_reset(Reason::ENHANCE_YOUR_CALM);
-            return Err(Report::new(TransportError::IncomingQueueFull));
+            return Ok(());
+        };
+        match entry {
+            RelayBodyQueueEntry::Entered => {}
+            RelayBodyQueueEntry::Cancelled => {
+                debug!(
+                    target: "nervix_relay_admission",
+                    parent: &body_trace,
+                    "relay body cancelled while it waited for the application queue"
+                );
+                respond.send_reset(Reason::CANCEL);
+                return Ok(());
+            }
+            RelayBodyQueueEntry::Closed => {
+                debug!(
+                    target: "nervix_relay_admission",
+                    parent: &body_trace,
+                    "relay body refused: the application queue is closed"
+                );
+                grant
+                    .admission
+                    .reject("the application ingress queue is closed".to_string());
+                respond.send_reset(Reason::REFUSED_STREAM);
+                return Err(Report::new(TransportError::ShuttingDown));
+            }
         }
         body_completion.complete();
         send_response(respond, StatusCode::NO_CONTENT, None).await
+    }
+}
+
+/// How a received relay body's wait for a place in the application's incoming queue ended.
+enum RelayBodyQueueEntry {
+    /// The body took a place in the queue.
+    Entered,
+    /// Its sender cancelled the delivery while it waited.
+    Cancelled,
+    /// The application closed its queue, or the node stopped admitting.
+    Closed,
+}
+
+impl RelayBodyQueueEntry {
+    /// The entry a send into the queue reached: it took a place, or found the queue closed.
+    fn sent(entered: bool) -> Self {
+        if entered { Self::Entered } else { Self::Closed }
     }
 }
 

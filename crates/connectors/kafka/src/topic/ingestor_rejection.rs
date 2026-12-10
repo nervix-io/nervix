@@ -23,6 +23,7 @@
 use std::collections::BTreeMap;
 
 use nervix_connector::DomainOffsetPosition;
+use nervix_models::ConnectorKind;
 use nervix_primitives::sync::blocking::Mutex;
 use rdkafka::{
     ClientContext,
@@ -197,13 +198,14 @@ impl ConsumerContext for KafkaConsumerContext {
         err: RDKafkaRespErr,
         tpl: &mut TopicPartitionList,
     ) {
+        let connector = ConnectorKind::Kafka;
         let protocol = base_consumer.rebalance_protocol();
         match err {
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => {
                 if let Err(error) = self.stage_assignment(tpl, &protocol) {
                     warn!(
                         error = %error,
-                        "failed to start rejected Kafka partitions at their earliest rejected \
+                        "failed to start rejected {connector} partitions at their earliest rejected \
                          record; the group's committed offsets start them"
                     );
                 }
@@ -212,7 +214,7 @@ impl ConsumerContext for KafkaConsumerContext {
                     RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.assign(tpl),
                 };
                 if let Err(error) = assigned {
-                    warn!(error = %error, "failed to take up a Kafka consumer group assignment");
+                    warn!(error = %error, "failed to take up a {connector} consumer group assignment");
                 }
             }
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS => {
@@ -221,20 +223,20 @@ impl ConsumerContext for KafkaConsumerContext {
                     RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.unassign(),
                 };
                 if let Err(error) = revoked {
-                    warn!(error = %error, "failed to give up a revoked Kafka assignment");
+                    warn!(error = %error, "failed to give up a revoked {connector} assignment");
                 }
             }
             other => {
                 warn!(
                     error = %RDKafkaErrorCode::from(other),
-                    "Kafka consumer group rebalance failed; the consumer gives up its assignment"
+                    "{connector} consumer group rebalance failed; the consumer gives up its assignment"
                 );
                 let revoked = match protocol {
                     RebalanceProtocol::Cooperative => base_consumer.incremental_unassign(tpl),
                     RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.unassign(),
                 };
                 if let Err(error) = revoked {
-                    warn!(error = %error, "failed to give up a Kafka assignment after a failed rebalance");
+                    warn!(error = %error, "failed to give up a {connector} assignment after a failed rebalance");
                 }
             }
         }

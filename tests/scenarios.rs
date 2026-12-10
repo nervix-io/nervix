@@ -5042,6 +5042,24 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
 }
 
+#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
+async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
+    let replacement = std::env::var("ORT_DYLIB_PATH")
+        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
+    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
+    let options = [
+        ServerProcessOption::Environment {
+            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
+            value: "1".to_owned(),
+        },
+        ServerProcessOption::Environment {
+            variable: "ORT_DYLIB_PATH".to_owned(),
+            value: replacement,
+        },
+    ];
+    start_ready_server_process(world, &options).await;
+}
+
 /// Starts the scenario's server process without waiting for it to accept commands, for a
 /// scenario about a process that is expected to exit during startup.
 async fn start_server_process_without_waiting(
@@ -25518,6 +25536,30 @@ async fn then_last_command_output_contains(world: &mut ScenarioWorld, #[step] st
     );
 }
 
+#[then(expr = "the last command output reports a reconnect backoff from {string} through {string}")]
+fn then_last_command_output_reports_backoff_in_range(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    maximum: String,
+) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    let backoff = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("reconnect backoff: "))
+        .expect("DESCRIBE must report a reconnect backoff");
+    let backoff = parse_duration_text(backoff)
+        .expect("a misconfigured connector must report a numeric reconnect backoff");
+    let minimum = parse_duration_text(&minimum).expect("step minimum must be a valid duration");
+    let maximum = parse_duration_text(&maximum).expect("step maximum must be a valid duration");
+    assert!(
+        (minimum..=maximum).contains(&backoff),
+        "reconnect backoff {backoff:?} is outside the expected {minimum:?}..={maximum:?} range"
+    );
+}
+
 /// How often a wait for a node's `DESCRIBE DOMAIN` output asks again.
 const DESCRIBE_DOMAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -31854,27 +31896,32 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
     );
 }
 
-/// The user is the scenario's own, so no other scenario's access changes. Every command it sends
-/// runs, but the server answers each publish with a `NOPERM` error.
-#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
-async fn given_redis_with_delayed_publishes(
-    world: &mut ScenarioWorld,
-    name: String,
-    delay: String,
-) {
+/// A loopback Redis that answers setup and every `PING` at once and holds the answer to each
+/// `PUBLISH` until the scenario releases it: the first publisher keeps the client's connection, and
+/// every other publisher of the client waits for it, for exactly as long as the scenario needs.
+#[given(expr = "a Redis endpoint at placeholder {string} holds every publish until released")]
+async fn given_redis_holding_publishes(world: &mut ScenarioWorld, name: String) {
     assert!(world.counting_redis.is_none(), "the endpoint starts once");
-    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
-    let server = CountingRedis::start_with_publish_delay(delay).await;
+    let server = CountingRedis::start_holding_publishes().await;
     world.placeholders.insert(name, server.url());
     world.counting_redis = Some(server);
 }
 
-#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
-async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+#[when("the Redis endpoint releases its held publishes")]
+async fn when_redis_releases_held_publishes(world: &mut ScenarioWorld) {
+    world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the Redis endpoint that holds publishes")
+        .release_publishes();
+}
+
+#[then(expr = "the Redis endpoint eventually answers {int} publishes over one connection")]
+async fn then_redis_answers_publishes_over_one_connection(world: &mut ScenarioWorld, count: usize) {
     let server = world
         .counting_redis
         .as_ref()
-        .verified("the scenario started the delayed Redis endpoint");
+        .verified("the scenario started the Redis endpoint that holds publishes");
     let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
     assert_eq!(observed, count, "Redis answers every publish exactly once");
     assert_eq!(
@@ -32750,6 +32797,37 @@ fn mysql_table_definition(table: &str, primary_key: bool) -> String {
 #[given(expr = "MongoDB collection {string} exists")]
 async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: String) {
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+}
+
+#[given(expr = "MongoDB collection {string} is absent")]
+async fn given_mongodb_collection_is_absent(world: &mut ScenarioWorld, collection: String) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to ensure MongoDB collection is absent");
+    world.mongodb_collection = Some(prepared);
+}
+
+#[when("the MongoDB collection is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .expect("the scenario named the MongoDB collection");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to drop MongoDB collection");
 }
 
 #[given(expr = "MongoDB collection {string} with unique user id exists")]

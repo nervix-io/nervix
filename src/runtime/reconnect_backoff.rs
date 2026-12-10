@@ -11,15 +11,6 @@ use nervix_connector::ParsedRetryPolicy;
 
 use super::*;
 
-/// Selects the host's retry interval after it classifies a connector failure.
-pub(super) fn connector_retry_delay(
-    misconfigured: bool,
-    ordinary: Duration,
-    maximum: Duration,
-) -> Duration {
-    if misconfigured { maximum } else { ordinary }
-}
-
 #[cfg_attr(
     nervix_lint,
     nervix::context(

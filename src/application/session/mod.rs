@@ -509,6 +509,10 @@ impl SessionShared {
                     nervix_client_wire::WasmStateRecord::Branch { .. }
                 )
             }
+            ReplyBody::DescribeRecord(record) => matches!(
+                record.as_ref(),
+                nervix_client_wire::DescribeRecord::ParametrizerOwner { .. }
+            ),
             ReplyBody::Inspection(InspectionOutcome::Inspected(_)) => true,
             ReplyBody::Command(outcome) => {
                 outcome.inspection.is_some()

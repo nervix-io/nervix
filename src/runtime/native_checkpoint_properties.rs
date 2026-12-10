@@ -33,7 +33,7 @@ use super::{
     write_restored_branch_lifecycle, write_restored_kafka_offsets,
 };
 
-/// Runs `work` as one admitted bulk CPU job under a bounded preparation grant.
+/// Runs `work` as one admitted inline job under a bounded preparation grant.
 pub(super) fn in_admitted_job<T: Send + 'static>(
     work: impl FnOnce(&Cancellation) -> T + Send + 'static,
 ) -> T {

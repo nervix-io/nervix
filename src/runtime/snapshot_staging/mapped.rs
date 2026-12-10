@@ -101,7 +101,7 @@ impl MappedArtifact {
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the caller inspects an immutable mapping in an admitted \
-                                   cancellable bulk CPU job")
+                                   cancellable job behind the control semaphore")
     )]
     pub(in crate::runtime) async fn inspect<T: Send + 'static>(
         &self,

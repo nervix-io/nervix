@@ -258,8 +258,10 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   funnel too much traffic (see
   [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
-  Check `DESCRIBE PARAMETRIZER` before another recount. Decide an ingestor's `INSTANCES` too: a count of
-  competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only, `PER TRANSPORT PARTITION`,
+  Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
+  progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
+  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `PER TRANSPORT PARTITION`,
   which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
   MQTT and Redis have no transport partitions, so they take a count; read
   [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
@@ -637,9 +639,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare exact schema types and nullability. Use explicit conversions; never invent implicit
   casts between wire, internal, branch, processor, lookup, state, and emitter values.
 - Before mapping database or Iceberg `VALUES`, read `Emitters` → `Values a store does not hold`:
-  a value its store does not hold exactly refuses its row (for example a `DATETIME` finer than a
-  MongoDB millisecond), so write the conversion, such as `date_trunc('millisecond', input.at)`, and
-  route the store's `validation` errors with the emitter's error arms.
+  a value its store does not hold exactly refuses its row (for example a top-level `DATETIME`
+  finer than a MySQL microsecond or a `DATETIME` finer than a MongoDB millisecond), so write the
+  conversion, such as
+  `date_trunc('microsecond', input.at)` for MySQL, and route the store's `validation` errors with
+  the emitter's error arms.
 - Declare a length of time as a `DURATION`, never as a number whose unit only its name says. Read
   `Schemas And Codecs` → `Durations` for what one holds and calculates, the form it takes in each
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
@@ -817,8 +821,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `publish` through the emitter's error arms, and `GIVE UP AFTER 0s` never retries. Suggest it only
   when the user would rather handle the rows than wait. Never write it on an ingestor's retry
   policy, where it is a parse error. When an external setup prevents an operation, `DESCRIBE
-  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries at the
-  configured maximum from the first failure. Read [Giving
+  EMITTER` and `DESCRIBE INGESTOR` show the cause as `misconfigured:`. The host retries from
+  `BACKOFF`, growing the delay up to the configured `MAX`. Read [Giving
   up](../../../docs/src/emitters.md#giving-up).
 - Check every emitter against its entity's `ON LOST IN FLIGHT` row in Connector Capabilities and
   the table in [Lost in flight](../../../docs/src/emitters.md#lost-in-flight). Where a transfer of
@@ -971,7 +975,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ingestor's subscription connection. A `POSTGRES` client also takes `pool_acquire_timeout_ms`, 30
   seconds by default, and `pool_test_before_acquire`, `true` by default. Read `Connection lifetimes`
   in that same pools entry before choosing values; `DESCRIBE CLIENT <name>` shows them, marking an
-  omitted one `(default)`.
+  omitted one `(default)`. A `REDIS` client's `timeout_ms`, read only by its emitters, bounds
+  Redis's answer to each `PING` and `PUBLISH` of the command pool, 500 ms when omitted; raise it for
+  a server that can be slow to answer, and see `Emitters` → `Redis Pub/Sub`.
 - Give a `POSTGRES` client an absolute `postgres://` or `postgresql://` `addr` URL that sets
   `sslmode` once, to either `disable` or `verify-full`; no other mode is accepted and there is no
   opportunistic fallback. Mounted `tls_ca_file`, `tls_cert_file`, and `tls_key_file` are the

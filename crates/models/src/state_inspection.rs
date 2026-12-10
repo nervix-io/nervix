@@ -61,6 +61,33 @@ pub struct StateInspectionCounts {
     pub bytes: u64,
 }
 
+/// How far a unit has come with its part of a partition transition, by counts of keys.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub struct UnitPartitionCounts {
+    /// Keys held outside their destination partition, including releases that await a forget.
+    pub held: u64,
+    /// Keys this unit is claiming from another partition.
+    pub claiming: u64,
+    /// Keys whose input is waiting for the key to be found or claimed.
+    pub waiting: u64,
+    /// Keys this unit has claimed in this epoch.
+    pub claimed: u64,
+}
+
+impl UnitPartitionCounts {
+    /// Keys still to move from or into this unit.
+    pub fn pending(&self) -> Option<u64> {
+        self.held.checked_add(self.claiming)
+    }
+}
+
+/// The movement counts summed over every unit of a parametrizer in its current transition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PartitionTransitionTotals {
+    pub pending: u64,
+    pub claimed: u64,
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

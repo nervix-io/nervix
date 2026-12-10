@@ -158,6 +158,33 @@ async fn mysql_table_holds_rows(
     pool.disconnect().await.expect("failed to disconnect MySQL");
 }
 
+#[then(expr = "the MySQL table {string} eventually holds exact datetime and bytes rows")]
+async fn mysql_table_holds_native_rows(
+    world: &mut ScenarioWorld,
+    table: String,
+    #[step] step: &Step,
+) {
+    let table = expand_placeholders(world, &table);
+    let expected = expected_rows(world, step);
+    let query = format!(
+        "SELECT CONCAT_WS(' | ', tenant, id, DATE_FORMAT(happened_at, '%Y-%m-%d %H:%i:%s.%f'), \
+         HEX(payload_bytes)) FROM `{table}`"
+    );
+    let pool = mysql_pool(world.dependencies.endpoints(), false).expect("failed to build a pool");
+    eventually_rows("the MySQL table", expected, || {
+        let query = query.clone();
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.get_conn().await.expect("failed to connect to MySQL");
+            conn.query::<String, _>(query)
+                .await
+                .expect("failed to read the MySQL table")
+        }
+    })
+    .await;
+    pool.disconnect().await.expect("failed to disconnect MySQL");
+}
+
 #[given(expr = "ClickHouse table {string} exists with columns {string}")]
 async fn clickhouse_table_with_columns(world: &mut ScenarioWorld, table: String, columns: String) {
     let table = expand_placeholders(world, &table);

@@ -17,11 +17,12 @@
     )
 )]
 
-use std::path::PathBuf;
+use std::{ffi::OsStr, path::PathBuf};
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_crypto::provider::{ModuleMode, module_mode};
 use nervix_execution::{Cancellation, Executor, MemoryClass};
 use nervix_models::{
     CudaProviderRegistration, Detected, ExecutionProviders, InferencerTensorDimension,
@@ -163,34 +164,95 @@ pub(super) enum InferencerError {
     },
 }
 
-/// The process's ONNX Runtime environment, or ONNX Runtime's refusal to create it.
+const PACKAGED_ONNX_RUNTIME: &str = "/usr/local/lib/libonnxruntime.so";
+
+/// Why the shared environment cannot serve an inference session.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OnnxEnvironmentError {
+    #[error(
+        "the FIPS image refuses to load an unqualified ONNX Runtime library. Use the packaged \
+         library at {PACKAGED_ONNX_RUNTIME}"
+    )]
+    UnqualifiedLibrary,
+    #[error("could not load the ONNX Runtime library {library}", library = .library.display())]
+    LoadLibrary { library: PathBuf },
+    #[error("the ONNX Runtime environment was not created")]
+    BuildEnvironment,
+}
+
+/// The library every inference path is allowed to open. The ordinary build follows the ORT
+/// loader's path rules. The FIPS image selects the library covered by its image evidence.
+pub(crate) fn onnx_runtime_library_path() -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
+    let mode = module_mode();
+    // Real-process scenarios can exercise the stricter policy on an ordinary test build.
+    #[cfg(feature = "testing")]
+    let mode = match std::env::var("NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME").as_deref() {
+        Ok("1") => ModuleMode::Fips,
+        _ => mode,
+    };
+    let configured = std::env::var_os("ORT_DYLIB_PATH");
+    select_onnx_runtime_library(mode, configured.as_deref())
+}
+
+fn select_onnx_runtime_library(
+    mode: ModuleMode,
+    configured: Option<&OsStr>,
+) -> error_stack::Result<PathBuf, OnnxEnvironmentError> {
+    if mode == ModuleMode::Fips {
+        if let Some(path) = configured
+            && !path.is_empty()
+            && path != OsStr::new(PACKAGED_ONNX_RUNTIME)
+        {
+            return Err(Report::new(OnnxEnvironmentError::UnqualifiedLibrary));
+        }
+        return Ok(PathBuf::from(PACKAGED_ONNX_RUNTIME));
+    }
+    let path = match configured {
+        Some(path) if !path.is_empty() && path.to_str().is_some() => PathBuf::from(path),
+        _ => PathBuf::from(format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX,
+        )),
+    };
+    Ok(path)
+}
+
+/// The process's ONNX Runtime environment, or ONNX Runtime's refusal to build it.
 ///
 /// ONNX Runtime creates every session in an environment and allows a process one, refusing another
 /// even after the first is dropped. Every node the process runs and every model inspection share
-/// this one, created on first use and kept until the process exits, so its outcome is final. A
-/// panic while it is created, such as a native library that does not load, leaves no outcome, and
-/// the next use tries again.
+/// this one, created on first use and kept until the process exits. A library that fails to open
+/// leaves no environment, so its next use can retry the load.
 static ONNX_ENVIRONMENT: OnceLock<Result<Environment, ort::Error>> = OnceLock::new();
 
 /// The environment this process creates its ONNX sessions in.
-pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, &'static ort::Error> {
-    match ONNX_ENVIRONMENT.get_or_init(|| {
-        ort::init()
-            .with_logger(StdArc::new(report_native_diagnostic))
-            .build()
-    }) {
-        Ok(environment) => Ok(environment),
-        Err(refusal) => Err(Report::new(refusal)),
-    }
+pub(crate) fn onnx_environment() -> error_stack::Result<&'static Environment, OnnxEnvironmentError>
+{
+    let outcome = match ONNX_ENVIRONMENT.get() {
+        Some(outcome) => outcome,
+        None => {
+            let library = onnx_runtime_library_path()?;
+            let builder = ort::init_from(&library).map_err(|error| {
+                Report::new(error).change_context(OnnxEnvironmentError::LoadLibrary { library })
+            })?;
+            ONNX_ENVIRONMENT.get_or_init(|| {
+                builder
+                    .with_logger(StdArc::new(report_native_diagnostic))
+                    .build()
+            })
+        }
+    };
+    outcome.as_ref().map_err(|refusal| {
+        Report::new(refusal).change_context(OnnxEnvironmentError::BuildEnvironment)
+    })
 }
 
 /// What the ONNX Runtime library this process loads reports about itself, read once at startup as a
 /// plain blocking call, since the probe may never return: its version, the execution providers it
 /// reports, and whether the CUDA execution provider registers in a session builder that is dropped
 /// afterwards, which loads the provider library and the CUDA runtime the way a session would. The
-/// probe loads the library `ort` would load through `ort`'s fallible loader first, so a node
-/// without it reports that instead of panicking, then uses the process's one environment and
-/// creates no other.
+/// shared environment qualifies the path before opening it and reports a refusal on the host probe.
 pub(crate) async fn probe_onnx_runtime(
     executor: &Executor,
 ) -> error_stack::Result<OnnxRuntimeDetection, OnnxRuntimeProbeError> {
@@ -222,22 +284,10 @@ struct OnnxRuntimeProbe;
 
 impl OnnxRuntimeProbe {
     fn run(cancellation: &Cancellation) -> OnnxRuntimeDetection {
-        let library = Self::library_path(std::env::var("ORT_DYLIB_PATH"));
-        if let Err(refusal) = ort::init_from(&library) {
-            tracing::info!(
-                library = %library.display(),
-                error = %refusal,
-                "the ONNX Runtime library did not load"
-            );
-            return OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable);
-        }
         let environment = match onnx_environment() {
             Ok(environment) => environment,
             Err(refusal) => {
-                tracing::info!(
-                    error = %format_args!("{refusal:#}"),
-                    "the ONNX Runtime environment was not created"
-                );
+                Self::report_unavailable(&refusal);
                 return OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable);
             }
         };
@@ -254,17 +304,24 @@ impl OnnxRuntimeProbe {
         })
     }
 
-    /// The library `ort` loads when the process first uses it: the one `ORT_DYLIB_PATH` names, and
-    /// otherwise the platform's name for it, which the dynamic loader resolves. Loading it here
-    /// first leaves the same library loaded for the environment.
-    fn library_path(configured: Result<String, std::env::VarError>) -> PathBuf {
-        match configured {
-            Ok(path) if !path.is_empty() => PathBuf::from(path),
-            Ok(_) | Err(_) => PathBuf::from(format!(
-                "{}onnxruntime{}",
-                std::env::consts::DLL_PREFIX,
-                std::env::consts::DLL_SUFFIX
-            )),
+    fn report_unavailable(refusal: &Report<OnnxEnvironmentError>) {
+        match refusal.current_context() {
+            OnnxEnvironmentError::UnqualifiedLibrary => {
+                tracing::info!("{}", refusal.current_context());
+            }
+            OnnxEnvironmentError::LoadLibrary { library } => {
+                tracing::info!(
+                    library = %library.display(),
+                    error = %format_args!("{refusal:#}"),
+                    "the ONNX Runtime library did not load"
+                );
+            }
+            OnnxEnvironmentError::BuildEnvironment => {
+                tracing::info!(
+                    error = %format_args!("{refusal:#}"),
+                    "the ONNX Runtime environment was not created"
+                );
+            }
         }
     }
 
@@ -691,6 +748,9 @@ impl RuntimeTensorSchema for InferencerTensorSchema {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::{ffi::OsStr, path::PathBuf};
+
+    use nervix_crypto::provider::ModuleMode;
     use nervix_execution::Executor;
     use nervix_models::{
         InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
@@ -699,7 +759,10 @@ mod tests {
     use nonzero_ext::nonzero;
     use ordered_float::OrderedFloat;
 
-    use super::{OnnxRuntimeProbe, RuntimeTensorSchema};
+    use super::{
+        OnnxEnvironmentError, PACKAGED_ONNX_RUNTIME, RuntimeTensorSchema,
+        select_onnx_runtime_library,
+    };
     use crate::{
         runtime::{
             CompiledInferencerInputProgram,
@@ -709,30 +772,63 @@ mod tests {
     };
 
     #[test]
-    fn the_probe_loads_the_library_ort_would_load() {
-        use std::{env::VarError, ffi::OsString, path::PathBuf};
-
+    fn an_ordinary_build_loads_the_library_ort_would_load() {
         let platform_name = PathBuf::from(format!(
             "{}onnxruntime{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ));
-        assert_eq!(
-            OnnxRuntimeProbe::library_path(Ok("/opt/ort/lib/libonnxruntime.so".to_string())),
-            PathBuf::from("/opt/ort/lib/libonnxruntime.so")
-        );
-        assert_eq!(
-            OnnxRuntimeProbe::library_path(Ok(String::new())),
-            platform_name
-        );
-        assert_eq!(
-            OnnxRuntimeProbe::library_path(Err(VarError::NotPresent)),
-            platform_name
-        );
-        assert_eq!(
-            OnnxRuntimeProbe::library_path(Err(VarError::NotUnicode(OsString::from("x")))),
-            platform_name
-        );
+        let supplied = OsStr::new("/opt/ort/lib/libonnxruntime.so");
+        let selected = select_onnx_runtime_library(ModuleMode::Ordinary, Some(supplied))
+            .expect("an ordinary build accepts a replacement path");
+        assert_eq!(selected, PathBuf::from(supplied));
+        for configured in [None, Some(OsStr::new(""))] {
+            let selected = select_onnx_runtime_library(ModuleMode::Ordinary, configured)
+                .expect("an ordinary build accepts the platform library name");
+            assert_eq!(selected, platform_name);
+        }
+    }
+
+    #[test]
+    fn a_fips_build_selects_only_the_packaged_model_library() {
+        let packaged = OsStr::new(PACKAGED_ONNX_RUNTIME);
+        for configured in [None, Some(OsStr::new("")), Some(packaged)] {
+            let selected = select_onnx_runtime_library(ModuleMode::Fips, configured)
+                .expect("the packaged model library is in the image qualification");
+            assert_eq!(selected, PathBuf::from(packaged));
+        }
+        for replacement in [
+            "/opt/ort/lib/libonnxruntime.so",
+            "libonnxruntime.so",
+            "/usr/local/lib/../lib/libonnxruntime.so",
+        ] {
+            let refusal =
+                select_onnx_runtime_library(ModuleMode::Fips, Some(OsStr::new(replacement)))
+                    .expect_err("the FIPS build refuses a replacement library");
+            assert!(matches!(
+                refusal.current_context(),
+                OnnxEnvironmentError::UnqualifiedLibrary
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fips_build_refuses_a_non_text_override() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let replacement = OsStr::from_bytes(b"/opt/ort/\xff");
+        let refusal = select_onnx_runtime_library(ModuleMode::Fips, Some(replacement))
+            .expect_err("the FIPS build refuses a non-text override");
+        assert!(matches!(
+            refusal.current_context(),
+            OnnxEnvironmentError::UnqualifiedLibrary
+        ));
+        let ordinary = select_onnx_runtime_library(ModuleMode::Ordinary, Some(replacement))
+            .expect("the ordinary ORT loader uses the platform name when the override is not text");
+        let default = select_onnx_runtime_library(ModuleMode::Ordinary, None)
+            .expect("the ordinary ORT loader uses the platform name without an override");
+        assert_eq!(ordinary, default);
     }
 
     #[nervix_primitives::test]

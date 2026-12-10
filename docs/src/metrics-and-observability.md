@@ -662,8 +662,8 @@ due staged commit, including each retry. It never counts one attempt per record.
 - `transient`: an existing retryable publish failure, a stop deadline or shutdown while stalled,
   or cancellation of an attempt before it has a definitive answer
 - `misconfigured`: the destination refused the write as the emitter is configured, which the host
-  retries at the emitter's retry maximum while `DESCRIBE EMITTER` shows the refusal on its
-  `misconfigured:` line
+  retries from the emitter's `BACKOFF`, growing to `MAX`, while `DESCRIBE EMITTER` shows the
+  refusal on its `misconfigured:` line
 - `violation`: a terminal preparation or connector-contract failure, including an unknown or
   repeated record answer
 
