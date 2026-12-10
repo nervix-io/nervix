@@ -406,6 +406,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       persistent state: false
       replicated state: false
+      error arms: none
       outputs: 1
       output 0: into=ordered construction=present parametrized_by=NODE-WIDE flush=1h max-batch-size=1MiB
       output 0 error arms: none
@@ -422,6 +423,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       persistent state: false
       replicated state: false
+      error arms: none
       outputs: 1
       output 0: into=settled construction=present parametrized_by=NODE-WIDE flush=IMMEDIATE
       output 0 error arms: none
