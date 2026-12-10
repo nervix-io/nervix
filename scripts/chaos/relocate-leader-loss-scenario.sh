@@ -80,7 +80,8 @@ relocate_leader_loss_ledger_bound=300
 # with the leader and the source, while its answer waits for the destination to apply the switch, to
 # activate the copy and to release its hold: three answers of the destination, so the switch and the
 # answer lie about three seconds apart, wider than a kill's latency. The leader runs no unit, so no
-# record waits on the delay.
+# record waits on the delay. The delay is lifted as soon as the kill lands: held any longer, the
+# leader's probes would judge the destination lost and fail its units over.
 relocate_leader_loss_reply_delay_ms=1000
 relocate_leader_loss_reply_delay_effect='delay 1s'
 relocate_leader_loss_reply_delay_lifetime=600
@@ -549,6 +550,15 @@ relocate_leader_loss_before_kill() {
     relocate_leader_loss_decided_ms="$(epoch_ms)"
 }
 
+# node_fault_kill's DURING hook, which runs once the kill landed: lifts the delay of the destination's
+# traffic toward the leader, which only widened the window the kill had to land in, and requires the
+# destination's interface back to its default state.
+relocate_leader_loss_lift_delay() {
+    node_fault_netem_heal "${relocate_leader_loss_round_dir}" "${relocate_leader_loss_reply_delay}" \
+        "${relocate_leader_loss_destination_host}"
+    failure_category=product
+}
+
 # One round: settle, take every unit off the leader, then burst, move and kill the leader at the
 # round's point, and record what the move answered and where its units ended in
 # relocate-leader-loss/rounds.ndjson. A cluster that does not settle after the leader loss records a
@@ -597,15 +607,17 @@ relocate_leader_loss_round() {
     leader_address="$(container_address "$(owned_service_container "${leader_host}")")"
     [[ "${leader_address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || relocate_leader_loss_fail controller "the leader ${leader} has no address on the run network"
-    local reply_delay="${run_id}-move-delay-${round}"
-    node_fault_netem_start "${round_dir}" "${reply_delay}" "${destination_host}" node "${leader_address}" \
-        "${relocate_leader_loss_reply_delay_lifetime}" "${relocate_leader_loss_reply_delay_effect}" \
-        delay --time "${relocate_leader_loss_reply_delay_ms}"
+    relocate_leader_loss_reply_delay="${run_id}-move-delay-${round}"
+    relocate_leader_loss_destination_host="${destination_host}"
+    node_fault_netem_start "${round_dir}" "${relocate_leader_loss_reply_delay}" "${destination_host}" node \
+        "${leader_address}" "${relocate_leader_loss_reply_delay_lifetime}" \
+        "${relocate_leader_loss_reply_delay_effect}" delay --time "${relocate_leader_loss_reply_delay_ms}"
 
     phase "relocate leader loss: round ${round}: RELOCATE from ${source} onto ${destination} and SIGKILL of the leader ${leader_host} (${relocate_leader_loss_point})"
     relocate_leader_loss_requested_ms=""
     relocate_leader_loss_decided_ms=""
-    node_fault_kill "${round_dir}" "${leader_host}" "${outage_seconds}" relocate_leader_loss_before_kill ''
+    node_fault_kill "${round_dir}" "${leader_host}" "${outage_seconds}" relocate_leader_loss_before_kill \
+        relocate_leader_loss_lift_delay
     local killed_ns
     killed_ns="$(jq -rs '[.[] | select(.Action == "kill") | .timeNano] | first // empty' \
         "${round_dir}/kill-events-${leader_host}.ndjson" 2>/dev/null)" || killed_ns=""
@@ -624,8 +636,6 @@ relocate_leader_loss_round() {
     wait "${relocate_leader_loss_relocate_pid}" || true
     [[ -s "${round_dir}/relocate.exit" ]] \
         || relocate_leader_loss_fail controller "the RELOCATE of round ${round} recorded no outcome"
-    node_fault_netem_heal "${round_dir}" "${reply_delay}" "${destination_host}"
-    failure_category=product
     local settled=true
     local after_schedule="${round_dir}/after/schedule.json"
     if ! wait_for "settled cluster after round ${round}" "${relocate_leader_loss_settle_bound}" \

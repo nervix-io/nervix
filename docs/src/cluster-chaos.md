@@ -3201,21 +3201,24 @@ nodes.
       answers of the destination: that it applied the switch, that it activated the copy and that it
       released its hold. The switch and the answer therefore lie about three seconds apart, wider
       than the second a kill takes to land. The leader runs no unit, so no record waits on the delay.
+      The delay lasts only until the kill lands: held any longer, the leader's probes would judge the
+      destination lost and fail its units over.
    5. After a Pumba dry run that selects exactly the leader, and a read through the source that it
       still leads, one [burst](#burst-loads) of 1,000 records per source is produced, on two
       alternating branches and with sequences that follow the round before, the source without
       acknowledgements last. `RELOCATE DEDUPLICATOR chaos_move_dedup, WINDOW PROCESSOR
       chaos_move_window ONTO NODE <destination> FOLLOW PREFERENCES;` follows at once through the
       destination's CLI, in the background, and the output's end offset is read as it is requested.
-   6. Pumba kills the leader at the round's kill point, and `--outage-seconds` later, 8 by default,
-      the same container starts again. Once its listeners answer, every node's counters are read,
-      which begins the restarted node's next lifetime, and its error-event observer is restarted.
+   6. Pumba kills the leader at the round's kill point. The delay is lifted at once, with the
+      destination's interface verified back to its default state, and `--outage-seconds` later, 8
+      by default, the same container starts again. Once its listeners answer, every node's counters
+      are read, which begins the restarted node's next lifetime, and its error-event observer is
+      restarted.
    7. The `RELOCATE` gets one terminal answer within 300 seconds. The CLI sends the same execution
       reference to the next leader after its session to the killed one is lost; a CLI that still
       leaves the outcome unknown prints that reference, and the statement is sent again under it,
       which returns the outcome the cluster recorded, up to five attempts in all. The answer, its
-      exit status, its attempts and their timing are kept, and the delay is lifted, with the
-      destination's interface verified back to its default state.
+      exit status, its attempts and their timing are kept.
    8. Within 240 seconds the cluster settles again, the node lifecycle events since the kill must be
       the leader's own kill, exit and start, and the round records where the deduplicator and the
       window processor run. A cluster that does not settle is a finding, and the rounds end.
