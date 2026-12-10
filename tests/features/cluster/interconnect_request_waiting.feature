@@ -4,8 +4,10 @@ Feature: Interconnect requests wait for their peer's streams
   # consensus, membership, replication and reads send to its peers at once. A request never needs a
   # place of a node-wide count: it waits for a stream of its kind on the connection to its own peer,
   # so the cluster forms, replicates every branch, and serves each node's reads of the state another
-  # node holds, every row arriving once. A one-node cluster sends no request to another node, so its
-  # example checks that the single place changes nothing there.
+  # node holds, every row arriving once. A relay body that finds the single place taken waits for it
+  # rather than being refused, so no row of the MODE NO ACK ingestor is lost on its way to the
+  # relay's owner. A one-node cluster sends no request to another node, so its example checks that
+  # the single place changes nothing there.
   @interconnect_request_waiting
   Scenario Outline: A cluster whose nodes declare one incoming queue place keeps every request it sends
     Given node-1 starts with interconnect-incoming-queue-capacity = 1
