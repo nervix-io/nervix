@@ -2831,7 +2831,10 @@ prepares its own client during `open` and first contacts the broker during `resu
 The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
 if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
 whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
-The next resume rejoins using the connected client and its retained partition selection.
+The next resume rejoins using the connected client and its retained partition selection. A close
+that fails, on suspension or on the ingestor's own close, reports the driver's error beneath the
+ingestor's `Close` failure; the ingestor lets that consumer go either way, so the next resume joins
+again.
 
 Nervix can finish applying the graph while the ingestor waits for the broker. A failed connection
 or join appears in the ingestor's transient status, and the host retries the resume at its configured

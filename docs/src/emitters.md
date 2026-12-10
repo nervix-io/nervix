@@ -1236,7 +1236,7 @@ another broker checks against the new one's. A Pulsar topic can also set a small
 policy of its own. Only the broker applies it, measuring the metadata and payload with ten bytes of
 framing, so such a message is written and refused afterwards. In `MODE ACK` the refusal rejects
 every member the same way, as `destination_limit` with the broker's reason and its server error
-`NotAllowedError` as `error.external_code`, such as `the Pulsar broker does not allow the message:
+`NotAllowedError` as `error.external_code`, such as `the PULSAR broker does not allow the message:
 Exceed maximum message size`. The protocol gives that refusal no code of its own, so the connector
 tells it from the broker's other `NotAllowedError` refusals by the reason Pulsar's broker gives it.
 A delivery delay beyond what the namespace or topic allows rejects its record as `refused`. A
