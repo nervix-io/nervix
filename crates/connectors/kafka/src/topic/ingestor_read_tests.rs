@@ -13,7 +13,7 @@ use nervix_connector::{
     RetainedIngestMetadataValue as Value,
 };
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, IngestorMetadataType, Timestamp};
+use nervix_models::{ClientConfigEntry, ConnectorKind, IngestorMetadataType, Timestamp};
 use nervix_primitives::time::{Instant, sleep, timeout};
 use rdkafka::{
     config::ClientConfig,
@@ -60,7 +60,9 @@ async fn a_failed_first_fetch_keeps_the_kafka_receive_context_and_driver_error()
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<KafkaError>(),
@@ -124,7 +126,9 @@ async fn a_failed_fetch_after_one_record_returns_the_record_then_reports_the_dri
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<KafkaError>(),
@@ -172,7 +176,9 @@ async fn an_unrepresentable_batch_deadline_keeps_the_first_record_and_reports_a_
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert!(report.frames().any(|frame| {
         matches!(frame.kind(), FrameKind::Context(_))
@@ -324,7 +330,7 @@ async fn a_record_whose_timestamp_no_datetime_holds_is_read_between_its_neighbou
                 Value::I64(1),
                 Value::Unrepresentable {
                     ty: IngestorMetadataType::Datetime,
-                    value: "the Kafka timestamp 9223372036854775807 milliseconds after the Unix \
+                    value: "the KAFKA timestamp 9223372036854775807 milliseconds after the Unix \
                             epoch"
                         .to_string(),
                 },

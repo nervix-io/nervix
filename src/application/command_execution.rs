@@ -1137,7 +1137,7 @@ impl SessionServiceImpl {
                     return Box::pin(self.process_session_command_operations(
                         vec![SessionCommandOperation::Execute(command)],
                         subscriptions,
-                        &mut super::command_result::discard_wasm_state_record,
+                        &mut super::command_result::discard_command_record,
                     ))
                     .await;
                 }

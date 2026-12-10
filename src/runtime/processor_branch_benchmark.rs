@@ -1,0 +1,723 @@
+//! One processor branch task of a planned processor, driven through its production owner, for
+//! owner tests and for measuring what a branch task spends on each batch it handles.
+//!
+//! This module only exists in tests and with the `benchmarks` feature. Its public surface exposes
+//! benchmark operations instead of Nervix runtime carriers.
+//!
+//! Layer: harness.
+//! - **Owns.** A planned junction, reorderer, correlator or deduplicator, the task that runs one
+//!   of its branches, the relay owners of its outputs and the tasks that drain them.
+//! - **Depends on.** The production planner, branch template, branch task and relay owners.
+//! - **Must not know.** Schedules, interconnect or control-plane placement.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "drives one processor branch task through its production owner"
+    )
+)]
+
+use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
+
+use ahash::HashMap;
+use meticulous::{OptionExt as _, ResultExt as _};
+#[cfg(test)]
+use nervix_models::CreateDeduplicator;
+use nervix_models::{
+    AckMode, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
+    CreateCorrelator, CreateJunction, CreateReorderer, CreateSchema, DomainConfig, DomainName,
+    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, FlushPolicy, Model,
+    ModelKind, ModelName, NodeParametrization, NodeRef, ParseAsType, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayName, SchemaField, SchemaFingerprint, Unit,
+};
+use nervix_primitives::sync::{
+    Arc, StdArc,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
+use nervix_recovery::Discarded as _;
+
+use super::{
+    BranchPresence, DomainRoutingSnapshot, NodeQuiesceCounters, NodeQuiesceWorkGuard,
+    PreparedProcessorBranch, ProcessorBranchLifetime, ProcessorBranchTask, ProcessorRuntimeContext,
+    RelayBoundaryFanout, RelayBoundaryServices, RelayBranchPresences, RelayOwnerTask,
+    RelayRecordBatch, RelayRetention, RelayRuntimeFanIn, RetainedStateOpening, Runtime,
+    RuntimeEnvironment, RuntimeSettings, ScheduledStateAssignment, ScheduledStateIdentity,
+    TaskStopWait, planning,
+    processor_branch_task::{
+        ProcessorBranchInput, ProcessorBranchStopMode, stop_processor_branch_task,
+    },
+};
+use crate::{
+    registry::{PlannedModel, parametrized_node_specs_from_models},
+    runtime_ack::{AckRootTracker, AckSet},
+    runtime_schema::{CompiledSchema, RuntimeRecordBatch, compile_schema},
+};
+
+fn name<T: std::str::FromStr>(text: &str) -> T
+where
+    T::Err: std::fmt::Debug,
+{
+    text.parse()
+        .assured("fixture names are fixed valid identifiers")
+}
+
+fn expression(text: &str) -> nervix_models::Expression {
+    nervix_plexus::parse_expression(text).assured("fixture expressions are valid Plexus")
+}
+
+/// The one schema every relay of a fixture graph carries: an identity and a value.
+fn event_schema() -> Arc<CompiledSchema> {
+    Arc::new(compile_schema(&CreateSchema {
+        labels: Default::default(),
+        name: name("event"),
+        fields: [("id", ParseAsType::I64), ("value", ParseAsType::I64)]
+            .into_iter()
+            .map(|(field, ty)| SchemaField {
+                name: name(field),
+                ty,
+                optional: false,
+                sensitive: false,
+            })
+            .collect(),
+    }))
+}
+
+/// A route to `relay` that passes every row on unchanged and dispatches what it takes as `flush`
+/// says.
+fn inheriting_route(relay: &RelayName, flush: FixtureFlush) -> ProcessorOutput {
+    let policy = match flush {
+        FixtureFlush::Immediate => FlushPolicy::Immediate,
+        #[cfg(test)]
+        FixtureFlush::Hourly => FlushPolicy::Each {
+            interval: "1h".to_owned(),
+            max_batch_size: "1MiB".to_owned(),
+        },
+    };
+    let mut route = ProcessorOutput::with_flush_policy(relay.clone(), policy);
+    route.construction.inherit = Some(nervix_models::Inheritance::All);
+    route
+}
+
+/// When a fixture route dispatches what it takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum FixtureFlush {
+    /// At once, which also releases what a reorderer holds at once.
+    Immediate,
+    /// Once an hour, so a reorderer holds its rows for its `MAX TIME`.
+    #[cfg(test)]
+    Hourly,
+}
+
+/// The processor a fixture plans, reading relays `incoming` (and `right` for a correlator) and
+/// writing relay `outgoing`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum FixtureProcessor {
+    /// Passes every row on at once.
+    Junction,
+    /// Orders rows `BY input.value` and holds them for `MAX TIME`, or until its route flushes.
+    Reorderer {
+        max_time: &'static str,
+        flush: FixtureFlush,
+    },
+    /// Pairs `incoming` rows (left) with `right` rows of the same `id`, earliest first, holding
+    /// unmatched rows for an hour.
+    Correlator,
+    /// Passes on the first row of every `id` within an hour.
+    #[cfg(test)]
+    Deduplicator,
+}
+
+impl FixtureProcessor {
+    fn kind(self) -> ModelKind {
+        match self {
+            Self::Junction => ModelKind::Junction,
+            Self::Reorderer { .. } => ModelKind::Reorderer,
+            Self::Correlator => ModelKind::Correlator,
+            #[cfg(test)]
+            Self::Deduplicator => ModelKind::Deduplicator,
+        }
+    }
+
+    fn model(self, processor: &ModelName, inputs: &[RelayName], output: &RelayName) -> Model {
+        let routes = ProcessorOutputs::new(vec![inheriting_route(output, FixtureFlush::Immediate)]);
+        match self {
+            Self::Junction => Model::Junction(CreateJunction {
+                labels: Default::default(),
+                name: name(processor.as_str()),
+                from: ProcessorInputs::single(inputs[0].clone()),
+                output_routes: routes,
+                parametrized_by: NodeParametrization::unparametrized(),
+                mode: AckMode::Attached,
+                filter_where: None,
+                materialized_state: Vec::new(),
+            }),
+            Self::Reorderer { max_time, flush } => Model::Reorderer(CreateReorderer {
+                labels: Default::default(),
+                name: name(processor.as_str()),
+                from: ProcessorInputs::single(inputs[0].clone()),
+                output_routes: ProcessorOutputs::new(vec![inheriting_route(output, flush)]),
+                parametrized_by: NodeParametrization::unparametrized(),
+                order_by: vec![expression("input.value")],
+                max_time: max_time.to_owned(),
+                mode: AckMode::Attached,
+                filter_where: None,
+                materialized_state: Vec::new(),
+            }),
+            Self::Correlator => {
+                let mut route = inheriting_route(output, FixtureFlush::Immediate);
+                route.construction = nervix_plexus::parse_route_construction(
+                    "SET id = left.id, value = right.value",
+                )
+                .assured("the fixture correlator's construction is valid Plexus");
+                Model::Correlator(CreateCorrelator {
+                    labels: Default::default(),
+                    name: name(processor.as_str()),
+                    left: ProcessorInputs::single(inputs[0].clone()),
+                    right: ProcessorInputs::single(inputs[1].clone()),
+                    output_routes: ProcessorOutputs::new(vec![route]),
+                    parametrized_by: NodeParametrization::unparametrized(),
+                    correlate_where: expression("left.id = right.id"),
+                    match_policy: CorrelatorMatchPolicy::Earliest,
+                    max_time: "1h".to_owned(),
+                    timeout_policy: CorrelationTimeoutPolicy {
+                        left: CorrelationTimeoutAction::Drop,
+                        right: CorrelationTimeoutAction::Drop,
+                    },
+                    mode: AckMode::Attached,
+                    filter_where: None,
+                    materialized_state: Vec::new(),
+                })
+            }
+            #[cfg(test)]
+            Self::Deduplicator => Model::Deduplicator(CreateDeduplicator {
+                labels: Default::default(),
+                name: name(processor.as_str()),
+                from: ProcessorInputs::single(inputs[0].clone()),
+                output_routes: routes,
+                parametrized_by: NodeParametrization::unparametrized(),
+                deduplicate_on: vec![expression("input.id")],
+                max_time: "1h".to_owned(),
+                mode: AckMode::Attached,
+                filter_where: None,
+                materialized_state: Vec::new(),
+            }),
+        }
+    }
+}
+
+/// How a fixture's runtime runs the programs of the processor it plans. By default a program runs
+/// on a data worker only once it reads enough rows.
+#[derive(Clone, Default)]
+pub(in crate::runtime) struct FixtureExecution {
+    pub(in crate::runtime) executor: nervix_execution::Executor,
+    /// Whether every program runs on a data worker, however few rows it reads.
+    pub(in crate::runtime) on_workers: bool,
+}
+
+/// One branch of a planned processor run by its production branch task, with the relay owners of
+/// its output and a task that drains, and acknowledges, everything the output relay delivers.
+pub(in crate::runtime) struct ProcessorBranchFixture {
+    pub(in crate::runtime) runtime: Runtime,
+    pub(in crate::runtime) domain: DomainName,
+    pub(in crate::runtime) processor: ModelName,
+    pub(in crate::runtime) inputs: Vec<RelayName>,
+    pub(in crate::runtime) schema: Arc<CompiledSchema>,
+    pub(in crate::runtime) task: ProcessorBranchTask,
+    counters: Arc<NodeQuiesceCounters>,
+    /// The rows the output relay has delivered so far.
+    delivered: StdArc<AtomicU64>,
+    owner: RelayOwnerTask,
+    drain: nervix_primitives::task::JoinHandle<()>,
+}
+
+impl ProcessorBranchFixture {
+    /// Plans and binds `processor` as a published plan revision does, and starts the task of its
+    /// one unparametrized branch.
+    pub(in crate::runtime) async fn start(
+        processor_shape: FixtureProcessor,
+        execution: FixtureExecution,
+    ) -> Self {
+        let mut settings = RuntimeSettings::default();
+        if execution.on_workers {
+            settings.vm = nervix_vm::VmSettings::resolve(nervix_vm::VmSettingOverrides {
+                inline_row_limit: Some(0),
+                ..nervix_vm::VmSettingOverrides::default()
+            })
+            .assured("an inline row limit of zero is a valid VM setting");
+        }
+        let runtime =
+            Runtime::with_environment(RuntimeEnvironment::transient(execution.executor), settings)
+                .assured("a runtime without persistence has no fallible step");
+        let domain = name::<DomainName>("branches");
+        runtime.sync_domains(&BTreeMap::from([(
+            domain.clone(),
+            DomainState {
+                labels: nervix_models::EntityLabels::default(),
+                id: domain.clone(),
+                config: DomainConfig {
+                    pace: DomainPace::Unpaced,
+                },
+                status: DomainStatus::Running,
+                start_version: 0,
+                last_start: DomainStartPoint::Resume,
+                clock: None,
+                stop: None,
+            },
+        )]));
+        let processor = name::<ModelName>("branched");
+        let kind = processor_shape.kind();
+        let node = NodeRef::new(kind, processor.clone());
+        let schema = event_schema();
+        let inputs = match processor_shape {
+            FixtureProcessor::Correlator => vec![name::<RelayName>("incoming"), name("right")],
+            _ => vec![name::<RelayName>("incoming")],
+        };
+        let output = name::<RelayName>("outgoing");
+        let mut relay_schemas = HashMap::default();
+        for input in &inputs {
+            relay_schemas.insert(input.clone(), schema.clone());
+        }
+        relay_schemas.insert(output.clone(), schema.clone());
+        let fanout = RelayBoundaryFanout::direct(
+            NonZeroUsize::new(64).verified("a fixed nonzero capacity"),
+            runtime.executor().held_memory(),
+        );
+        let mut downstream =
+            RelayRuntimeFanIn::new(fanout.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let services = Arc::new(RelayBoundaryServices::new(
+            fanout,
+            1,
+            0,
+            Vec::new(),
+            None,
+            RelayBranchPresences::single(Arc::new(BranchPresence::new())),
+            Arc::new(AckRootTracker::default()),
+        ));
+        let owner = runtime
+            .spawn_relay_owner_task(
+                &domain,
+                &output,
+                Unit::SINGLE,
+                services.clone(),
+                RelayRetention::default(),
+            )
+            .assured("a whole relay schedules its single unit");
+        let mut relay_services = HashMap::default();
+        relay_services.insert(output.clone(), services);
+        runtime.inner.domain_routings.insert(
+            domain.clone(),
+            StdArc::new(nervix_primitives::publication::ArcSwap::from_pointee(
+                DomainRoutingSnapshot {
+                    relay_schemas: relay_schemas.clone(),
+                    relay_services: relay_services.clone(),
+                    ..DomainRoutingSnapshot::default()
+                },
+            )),
+        );
+        if kind == ModelKind::Deduplicator {
+            // Schedule application publishes the identity a stateful branch's replicated state is
+            // keyed by before any branch binds it; a fixture branch needs the same.
+            runtime.publish_state_assignment(
+                DomainNodeRef::node_in(domain.clone(), kind, processor.clone()),
+                ScheduledStateAssignment {
+                    identity: ScheduledStateIdentity {
+                        schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                        inferencer_model: None,
+                        wasm_state_generations: None,
+                    },
+                    checkpoint_owners: None,
+                },
+            );
+        }
+        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
+            kind,
+            identifier: processor.clone(),
+            model: processor_shape.model(&processor, &inputs, &output),
+        }));
+        let spec = specs
+            .processors
+            .first()
+            .verified("one processor plans one processor spec");
+        let template =
+            planning::bound_test_template(&runtime, spec, &relay_schemas, &relay_services)
+                .await
+                .assured("the fixture processor's branch template binds");
+        let task = PreparedProcessorBranch::prepare(
+            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+            &template,
+            None,
+            ProcessorBranchLifetime::Appeared,
+            1,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .assured("the fixture branch builds")
+        .start(std::collections::VecDeque::new());
+        let delivered = StdArc::new(AtomicU64::new(0));
+        let drain = nervix_primitives::task::spawn({
+            let delivered = delivered.clone();
+            async move {
+                while let Some(batch) = downstream.recv().await {
+                    nervix_primitives::task::consume_budget().await;
+                    delivered.fetch_add(batch.message_count(), Ordering::Relaxed);
+                    batch.ack_success();
+                }
+            }
+        });
+        let counters = runtime.node_quiesce_counters(&domain, node);
+        Self {
+            runtime,
+            domain,
+            processor,
+            inputs,
+            schema,
+            task,
+            counters,
+            delivered,
+            owner,
+            drain,
+        }
+    }
+
+    /// A batch of `rows` rows of input relay `input`: row `n` has `id` `first + n` and the value
+    /// `value(n)`, and every row carries the acknowledgement `acks` makes.
+    pub(in crate::runtime) fn batch(
+        &self,
+        first: i64,
+        rows: usize,
+        value: impl Fn(i64) -> i64,
+        mut acks: impl FnMut() -> AckSet,
+    ) -> RelayRecordBatch {
+        let arrow_schema = self.schema.arrow_schema();
+        let rows_i64 = (0..rows)
+            .map(|row| i64::try_from(row).assured("a fixture batch is small"))
+            .collect::<Vec<_>>();
+        let ids: arrow_array::ArrayRef = StdArc::new(arrow_array::Int64Array::from(
+            rows_i64.iter().map(|row| first + row).collect::<Vec<_>>(),
+        ));
+        let values: arrow_array::ArrayRef = StdArc::new(arrow_array::Int64Array::from(
+            rows_i64.iter().map(|row| value(*row)).collect::<Vec<_>>(),
+        ));
+        let record_batch =
+            arrow_array::RecordBatch::try_new(arrow_schema.clone(), vec![ids, values])
+                .assured("fixture columns follow the event schema");
+        let batch = RuntimeRecordBatch::from_record_batch(arrow_schema, record_batch)
+            .assured("fixture batches carry the exact event schema");
+        RelayRecordBatch::from_runtime_batch(
+            self.schema.clone(),
+            None,
+            batch,
+            super::RecordMetadataColumns::from_ingestion_nanos(vec![0; rows]),
+            (0..rows).map(|_| acks()).collect(),
+        )
+        .assured("fixture batches carry one acknowledgement per row")
+    }
+
+    /// Hands `batch` of input relay `input` to the branch task, as the unit does once it accepted
+    /// the batch, and returns once the branch's mailbox took it.
+    pub(in crate::runtime) async fn hand(&self, input: usize, batch: RelayRecordBatch) {
+        self.task
+            .input
+            .send(ProcessorBranchInput {
+                relay: self.inputs[input].clone(),
+                batch,
+                work: NodeQuiesceWorkGuard::begin(self.counters.clone()),
+            })
+            .await
+            .assured("the fixture branch takes input until it is stopped");
+    }
+
+    /// Whether the branch still holds accepted input it has not finished.
+    pub(in crate::runtime) fn holds_accepted_work(&self) -> bool {
+        self.counters.admitted_work() != 0
+    }
+
+    /// Waits until the branch has finished every batch it was handed.
+    pub(in crate::runtime) async fn settled(&self) {
+        while self.holds_accepted_work() {
+            nervix_primitives::task::yield_now().await;
+        }
+    }
+
+    /// The rows the output relay has delivered so far.
+    pub(in crate::runtime) fn delivered(&self) -> u64 {
+        self.delivered.load(Ordering::Relaxed)
+    }
+
+    /// Stops the branch with `mode`, waiting for it as `wait` says, then the output relay.
+    pub(in crate::runtime) async fn stop(self, mode: ProcessorBranchStopMode, wait: TaskStopWait) {
+        stop_processor_branch_task(
+            &self.domain,
+            self.processor.clone(),
+            &None,
+            &self.task,
+            mode,
+            wait,
+        )
+        .await;
+        self.end().await;
+    }
+
+    /// Ends the output relay and its drain once the branch has stopped.
+    pub(in crate::runtime) async fn end(self) {
+        let Self {
+            runtime,
+            owner,
+            drain,
+            task,
+            ..
+        } = self;
+        drop(task);
+        let wait = runtime.graceful_task_stop();
+        owner
+            .stop(wait)
+            .await
+            .assured("the fixture relay owner stops");
+        drain.abort();
+        drain
+            .await
+            .discarded("an aborted drain reports only its own cancellation");
+        // The relay owner ran on this runtime's services, so it ends after them.
+        drop(runtime);
+    }
+}
+
+/// The processor one measurement runs, and what its batches do there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessorBranchBenchmarkCase {
+    /// A junction passes every batch on: the branch task's own cost per batch.
+    Junction,
+    /// A reorderer holds every batch for a millisecond and then releases what it holds in order.
+    Reorderer,
+    /// A correlator holds a batch of left rows, and the next batch, of right rows, matches every
+    /// one of them.
+    Correlator,
+}
+
+/// A running branch of the measured processor and the batches the measurement hands it, in turn.
+pub struct ProcessorBranchBenchmark {
+    fixture: ProcessorBranchFixture,
+    batches: Vec<(usize, RelayRecordBatch)>,
+    next: usize,
+}
+
+impl ProcessorBranchBenchmark {
+    pub async fn new(case: ProcessorBranchBenchmarkCase, rows: NonZeroUsize) -> Self {
+        let processor = match case {
+            ProcessorBranchBenchmarkCase::Junction => FixtureProcessor::Junction,
+            ProcessorBranchBenchmarkCase::Reorderer => FixtureProcessor::Reorderer {
+                max_time: "1ms",
+                flush: FixtureFlush::Immediate,
+            },
+            ProcessorBranchBenchmarkCase::Correlator => FixtureProcessor::Correlator,
+        };
+        let fixture = ProcessorBranchFixture::start(processor, FixtureExecution::default()).await;
+        let rows = rows.get();
+        let width = i64::try_from(rows).assured("a benchmark batch is small");
+        // Values descend, so a reorderer reorders every row it releases.
+        let descending = |row: i64| width - row;
+        let mut batches = vec![(0, fixture.batch(0, rows, descending, AckSet::empty))];
+        if case == ProcessorBranchBenchmarkCase::Correlator {
+            batches.push((1, fixture.batch(0, rows, descending, AckSet::empty)));
+        }
+        Self {
+            fixture,
+            batches,
+            next: 0,
+        }
+    }
+
+    /// Hands the branch `count` batches and waits until it has finished all of them.
+    pub async fn run(&mut self, count: u64) {
+        for _ in 0..count {
+            nervix_primitives::task::consume_budget().await;
+            let (input, batch) = &self.batches[self.next];
+            self.next = (self.next + 1) % self.batches.len();
+            self.fixture.hand(*input, batch.clone()).await;
+        }
+        self.fixture.settled().await;
+    }
+
+    /// Whether the measured processor passes rows on: hands the branch every batch of the
+    /// measurement twice, so a correlator's right batch follows a left one, and waits at most
+    /// `within` for its output relay to deliver more rows than it had before.
+    pub async fn passes_rows_on(&mut self, within: Duration) -> bool {
+        let before = self.fixture.delivered();
+        let cycles = u64::try_from(self.batches.len() * 2).assured("two cycles of batches fit u64");
+        self.run(cycles).await;
+        nervix_primitives::time::timeout(within, async {
+            while self.fixture.delivered() <= before {
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    pub async fn stop(self) {
+        self.fixture
+            .stop(
+                ProcessorBranchStopMode::Evict,
+                TaskStopWait::Finish {
+                    report_after: Duration::from_secs(60),
+                },
+            )
+            .await;
+    }
+}
+
+/// The work a branch adds for inspections, measured alone: what a reorderer route adds for each
+/// batch it takes and releases, and what a correlator side adds for a batch of records that wait
+/// and the batch that pairs them, including the copy the branch task takes as each event begins.
+pub struct ReadyCopyBenchmark {
+    batch: RelayRecordBatch,
+    order: Arc<Vec<super::ReordererRowOrder>>,
+    route: super::HeldRowsJournal<super::HeldReordererBatch>,
+    side: super::HeldRowsJournal<super::HeldCorrelatorRecord>,
+    records: Vec<super::RuntimeRow>,
+    /// Where the side lists each waiting record, as each record keeps its own place.
+    waiting: Vec<super::HeldEntry>,
+}
+
+impl ReadyCopyBenchmark {
+    pub fn new(rows: NonZeroUsize) -> Self {
+        let schema = event_schema();
+        let arrow_schema = schema.arrow_schema();
+        let rows = rows.get();
+        let values = (0..rows)
+            .map(|row| i64::try_from(row).assured("a benchmark batch is small"))
+            .collect::<Vec<_>>();
+        let column = || -> arrow_array::ArrayRef {
+            StdArc::new(arrow_array::Int64Array::from(values.clone()))
+        };
+        let record_batch =
+            arrow_array::RecordBatch::try_new(arrow_schema.clone(), vec![column(), column()])
+                .assured("benchmark columns follow the event schema");
+        let batch = RuntimeRecordBatch::from_record_batch(arrow_schema, record_batch)
+            .assured("benchmark batches carry the exact event schema");
+        let batch = RelayRecordBatch::from_runtime_batch(
+            schema,
+            None,
+            batch,
+            super::RecordMetadataColumns::from_ingestion_nanos(vec![0; rows]),
+            (0..rows).map(|_| AckSet::empty()).collect(),
+        )
+        .assured("benchmark batches carry one acknowledgement per row");
+        let order = Arc::new(
+            values
+                .iter()
+                .map(|value| super::ReordererRowOrder {
+                    key: vec![super::ReorderKeyPart::Int64(*value)],
+                    arrival_sequence: u64::try_from(*value).assured("small values fit u64"),
+                })
+                .collect(),
+        );
+        let records = (0..rows)
+            .map(|row| {
+                batch
+                    .runtime_row(row)
+                    .assured("a benchmark batch holds each of its rows")
+            })
+            .collect();
+        Self {
+            batch,
+            order,
+            route: super::HeldRowsJournal::default(),
+            side: super::HeldRowsJournal::default(),
+            records,
+            waiting: Vec::with_capacity(rows),
+        }
+    }
+
+    /// One batch through a reorderer route that releases what it holds after each batch: the copy
+    /// taken as the batch's event begins, the batch held, the copy taken as the release begins, and
+    /// the journal emptied by the release. Each copy is listed, as the branch task lists a
+    /// reorderer's routes in the one small allocation it makes for each event.
+    pub fn reorderer_batch(&mut self) {
+        let before = std::hint::black_box(Arc::new(vec![self.route.snapshot()]));
+        self.route.hold(super::HeldReordererBatch::of(
+            &self.batch,
+            &self.order,
+            nervix_models::Timestamp::from_unix_nanos(0),
+        ));
+        let releasing = std::hint::black_box(Arc::new(vec![self.route.snapshot()]));
+        self.route.clear();
+        drop(before);
+        drop(releasing);
+    }
+
+    /// A batch of records waiting on one correlator side, and the next batch, from the other side,
+    /// pairing every one of them: the copy taken as each of the two events begins, each record held
+    /// while it waits and released once it pairs.
+    pub fn correlator_batches(&mut self) {
+        let arriving = std::hint::black_box(self.side.snapshot());
+        for record in &self.records {
+            self.waiting
+                .push(self.side.hold(super::HeldCorrelatorRecord {
+                    row: record.clone(),
+                    received_at: nervix_models::Timestamp::from_unix_nanos(0),
+                }));
+        }
+        let pairing = std::hint::black_box(self.side.snapshot());
+        for waiting in self.waiting.drain(..) {
+            self.side.release(waiting);
+        }
+        drop(arriving);
+        drop(pairing);
+    }
+}
+
+/// What a branch task's driver of commands beside an event adds to an event that needs no wait.
+pub struct CommandDriverBenchmark {
+    commands: mpsc::Receiver<super::ProcessorBranchCommand>,
+    _sender: mpsc::Sender<super::ProcessorBranchCommand>,
+    boundary: super::processor_branch_events::EventBoundary,
+    deferred: super::processor_branch_events::DeferredCommands,
+}
+
+impl Default for CommandDriverBenchmark {
+    fn default() -> Self {
+        let (sender, commands) = mpsc::channel(1);
+        Self {
+            commands,
+            _sender: sender,
+            boundary: super::processor_branch_events::EventBoundary {
+                incarnation: 1,
+                events: super::HandledEvents::default(),
+                held: super::HeldRowsView::Unsupported,
+                checkpoints: super::processor_branch_events::CheckpointsWithoutLiveState::of(
+                    ModelKind::Junction,
+                ),
+            },
+            deferred: super::processor_branch_events::DeferredCommands::new(),
+        }
+    }
+}
+
+impl CommandDriverBenchmark {
+    /// Drives one event that finishes in its first poll beside the branch's commands.
+    pub async fn beside_commands(&mut self, value: u64) -> u64 {
+        let event = std::pin::pin!(async move { value });
+        match super::processor_branch_events::run_beside_commands(
+            event,
+            &mut self.commands,
+            &self.boundary,
+            &mut self.deferred,
+        )
+        .await
+        {
+            super::processor_branch_events::EventEnd::Finished(value) => value,
+            super::processor_branch_events::EventEnd::Dropped(_) => {
+                panic!("nothing drops the benchmark's branch")
+            }
+        }
+    }
+
+    /// Awaits the same event directly, as the branch task did before it served commands beside
+    /// its events.
+    pub async fn directly(&mut self, value: u64) -> u64 {
+        async move { value }.await
+    }
+}

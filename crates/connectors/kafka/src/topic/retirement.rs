@@ -21,14 +21,15 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_models::ConnectorKind;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Reported as _;
 
 /// A librdkafka client whose destruction is native work that waits, so it is never destroyed on
 /// the thread that lets it go.
 pub(crate) trait NativeClient: Send + Sync + 'static {
-    /// What a report calls the job that destroys this client, should that job fail.
-    const DESTRUCTION: &'static str;
+    /// Whether a report identifies this client as a producer or a consumer.
+    const ROLE: &'static str;
 }
 
 /// The commands charge of the job that will destroy a `C`, taken before the client exists, so
@@ -154,7 +155,11 @@ impl<C: NativeClient> OwnedClient<C> {
                     move |_charge, _cancellation| drop(client),
                 )
                 .await;
-            destroyed.reported(C::DESTRUCTION);
+            if destroyed.is_err() {
+                let operation =
+                    format!("destroying a retired {} {}", ConnectorKind::Kafka, C::ROLE);
+                destroyed.reported(&operation);
+            }
         });
     }
 }

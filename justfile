@@ -3393,8 +3393,9 @@ coverage-release-evidence:
 # pinned AWS-LC commit. The check's own tests run first, so a rule that stopped refusing its
 # negative fixture fails here too.
 validate-fips-module:
-    python3 -m unittest --quiet scripts.tests.test_fips_module
+    python3 -m unittest --quiet scripts.tests.test_fips_module scripts.tests.test_fips_services
     python3 -m scripts.fips_module check
+    python3 -m scripts.fips_services check
 
 # Decide which FIPS image targets a release on a date may claim the validated AWS-LC module for,
 # with every reason one may not. Pass `--image FILE` for each image's evidence, `--target ID` to
@@ -3407,13 +3408,21 @@ fips-module-release as_of *args:
 fips-module-deployment as_of image host *args:
     python3 -m scripts.fips_module deployment --as-of {{ quote(as_of) }} --image {{ quote(image) }} --host {{ quote(host) }} {{ args }}
 
+# Require service review evidence for each selected immutable release image.
+fips-services-release as_of revision evidence *args:
+    python3 -m scripts.fips_services release --as-of {{ quote(as_of) }} --revision {{ quote(revision) }} --evidence {{ quote(evidence) }} {{ args }}
+
+# Print the fingerprints a review records after inspecting a candidate's evidence.
+fips-service-evidence-hashes candidate:
+    python3 -m scripts.fips_services hashes {{ quote(candidate) }}
+
 # Retain the FIPS module check's own measured line coverage beside the other Python tooling.
 coverage-fips-module:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{ cargo_target_dir }}/fips-module-coverage"
     coverage=(uvx --from coverage==7.11.0 coverage)
-    "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" --branch --source=scripts.fips_module,scripts.tests.test_fips_module -m unittest scripts.tests.test_fips_module
+    "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" --branch --source=scripts.fips_module,scripts.fips_services,scripts.fips_service_artifacts,scripts.tests.test_fips_module,scripts.tests.test_fips_services -m unittest scripts.tests.test_fips_module scripts.tests.test_fips_services
     "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" -o "{{ cargo_target_dir }}/fips-module-coverage/python.lcov"
 
 # Exercise line accounting, Git source changes and advisory comment publication.
@@ -4123,6 +4132,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench wasm_checkpoint --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --profile dev --package nervix-server --bench inferencer --features benchmarks -- --test
@@ -4210,6 +4220,12 @@ coverage-emitter-flush output="target/emitter-flush.lcov": build-web-console
 # one batch at 1, 64, and 1,024 rows. Extra arguments are forwarded to Criterion.
 bench-relay-interaction *args: build-web-console
     cargo bench --package nervix-server --bench relay_interaction --features benchmarks -- {{ args }}
+
+# Measure what a processor branch task spends on each batch it handles, through a junction, a
+# reorderer that releases what it holds every millisecond, and a correlator whose right batches
+# match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
+bench-processor-branches *args: build-web-console
+    cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
 
 # Measure the branch owner a relay owner task holds: batches for established branches, which
 # publish nothing, and branch churn, which creates, evicts and publishes once per batch.

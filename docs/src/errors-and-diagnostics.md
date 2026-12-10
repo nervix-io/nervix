@@ -986,6 +986,9 @@ declared backoff. One storage failure consumes one host attempt.
 The connector helper errors for OTEL, Syslog, WebSocket signaling, Postgres, MySQL and ClickHouse
 carry `error_stack::Report` from the failing operation. A caller adds context at a connector or
 host ownership transition; it does not recreate the top-level error from its formatted text.
+Postgres uses one options builder for offline validation and pool setup. A failed URL or driver
+option parse retains its typed cause beneath `EmitterOpenError::InvalidConfiguration`. The offline
+command displays the refused key, and the runtime displays a safe summary of the setup failure.
 Syslog TLS material reports keep the file, certificate or rustls cause, and stream frame reports
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
@@ -1269,12 +1272,19 @@ refused at `CREATE CLIENT` unless they are positive, schedulable whole milliseco
 them from the client's effective entries and checks them again: an invalid value fails opening the
 pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
-not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection.
+not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection. The
+client's `timeout_ms`, which only its emitters read, is refused at `CREATE CLIENT` on the same
+terms; the pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
+with `RedisCommandPoolError::InvalidTimeout` above the `ClientConfigError::InvalidDeadline` that
+names the key.
 
 When a `PUBLISH` reply leaves a record unresolved, the emitter keeps the typed `RedisError` beneath
 `EmitterWriteError::Publish` or `Misconfigured`. The report carries any code Redis gave the reply,
-such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. Ingestor and emitter diagnostic
-labels use the declared connector name `REDIS`.
+such as `NOPERM`, and the message that `DESCRIBE EMITTER` displays. A `PUBLISH` that Redis did not
+answer within the client's `timeout_ms` keeps the driver's timeout beneath the shared
+`DeadlineElapsed`, which names `timeout_ms` and its bound, beneath `EmitterWriteError::Publish`, and
+`DESCRIBE EMITTER` displays `Redis's answer to the PUBLISH did not finish within timeout_ms` with
+the bound. Ingestor and emitter diagnostic labels use the declared connector name `REDIS`.
 
 A Postgres client's pool keys are refused at `CREATE CLIENT` unless `pool_acquire_timeout_ms`,
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` are positive, schedulable whole milliseconds and
@@ -1674,8 +1684,12 @@ redelivery request the consumer could not send is `RedeliveryRequestUnsent`; bot
 `PulsarUnresolvedRequest` naming whether the client's operation timeout passed, the connection
 closed or the consumer stopped first, because the broker may or may not have applied the request. A
 client failure the ingestor does not classify keeps the driver's error as the typed cause beneath
-`Acknowledge` or `NegativelyAcknowledge`. The innermost context is the reason `DESCRIBE INGESTOR`
-shows.
+`Acknowledge` or `NegativelyAcknowledge`, and an ingestor that holds no consumer, as between a
+suspension and the next resume, reports `ConsumerClosed`. The innermost context is the reason
+`DESCRIBE INGESTOR` shows. Suspending or closing the ingestor closes its consumer: a close the client
+could not complete is `Close` above the driver's `pulsar::Error`, which keeps a refused close's
+server error and reason, beneath `IngestorError::Suspend` or `IngestorError::Close`, and the host
+reports that whole chain in a runtime error event.
 
 Both Pulsar directions connect through one builder, whose `PulsarClientError` says why a client did
 not connect. `Configuration` keeps the client configuration or TLS cause beneath it. `Refused`
@@ -2745,8 +2759,8 @@ non-transparent TCP frame as `validation`, before writing. A row emitter — Cli
 MySQL or MongoDB — and a batching OTEL emitter, which prepares its requests from mapped rows,
 measure each request they would send. If halving still leaves one row whose own request exceeds `MAX
 SIZE`, that row receives a `limit` message error of the `encode` operation naming the measured size
-and the limit, such as `Postgres insert of one row measures 1219 bytes, above MAX SIZE 600B`, and
-the other rows are sent in bounded requests. A record within `MAX SIZE` that is larger than its
+and the limit, such as `POSTGRES TABLE insert of one row measures 1219 bytes, above MAX SIZE 600B`.
+The other rows are sent in bounded requests. A record within `MAX SIZE` that is larger than its
 destination can take is a `destination_limit` rejection of the `publish` operation, named with the
 destination's limit, whether the connector found the limit before sending it, as for a MongoDB
 document above its 16 MiB document limit, or the destination answered so, with the code it gave, as

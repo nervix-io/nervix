@@ -120,6 +120,8 @@ Feature: Pulsar emission
       START;
       """
     Then Kafka consumer group "pulsar_boundary_group_{{test_id}}" eventually has 1 consumers
+    # The emitter's producer must exist before the endpoint pauses: without one, nothing accepts the record.
+    And within "30s" Pulsar topic "pulsar_boundary_out_{{test_id}}" has one producer, remembered as "the emitter's"
     When the stallable endpoint "pulsar" is paused
     And Kafka message is published to topic "pulsar_boundary_in_{{test_id}}"
       """
@@ -542,7 +544,7 @@ Feature: Pulsar emission
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "seq":1 | "error_code":"refused" | "operation":"publish" | "error_message":"the Pulsar broker does not allow the message | "external_code":"NotAllowedError"
+      "seq":1 | "error_code":"refused" | "operation":"publish" | "error_message":"the PULSAR broker does not allow the message | "external_code":"NotAllowedError"
       """
 
     Examples:

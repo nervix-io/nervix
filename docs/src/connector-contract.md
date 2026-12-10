@@ -581,6 +581,13 @@ including a path another feature adds or changes. Each rule names the section th
   every answer already given before a failure ends the publish. The RabbitMQ emitters read theirs from
   the window as a group, every answer already given included, and settle them together, because one
   confirm can carry another message's return; see [Emitter boundary](#emitter-boundary).
+- **A transfer that breaks partway follows its statement.** An emitter entity whose transfer
+  carries several messages without an answer for each declares whether that transfer can break
+  after part of it was written, with its transfer unit and the modes and client transports where it
+  can. Its connector reports exactly the records such a transfer at least partly wrote, and only the
+  statement's `ON LOST IN FLIGHT` settles them: no connector, host default or fixed rule resends,
+  confirms or fails them on its own. An entity refuses the clause only where none of its transfers
+  can break partway; see [Transfers that break partway](#transfers-that-break-partway).
 - **A driver sends nothing again that its entity does not declare.** A request a driver would send
   again by itself after writing any of it, beneath the host's `RETRY POLICY`, is turned off in every
   client Nervix builds whose settings the operator cannot reach, as in the shared [HTTP
@@ -603,7 +610,8 @@ including a path another feature adds or changes. Each rule names the section th
   interleaving.
 
 The generated tables of this chapter list each ingestor entity's position class and acknowledgement
-confirmation, the capability inventory names each entity's stalled-peer scenarios, and the Shuttle
+confirmation, the generated capability matrix shows where each emitter entity's transfers can break
+partway, the capability inventory names each entity's stalled-peer scenarios, and the Shuttle
 checks of broker ingestor reconnect, confirmation, refused payload confirmation and read
 interruption, and of the brokered emitter confirmation window, hold the host's protocols for these
 rules; see [Protocols and their checks](./data-plane-concurrency.md#protocols-and-their-checks).
@@ -625,6 +633,9 @@ A change that adds or alters an ingestor or emitter entity, or a host path that 
 - a payload its codec refuses becomes a decode rejection rather than failing its whole batch;
 - each emitter answers `finish` for what its client can still hold once a publish returns, and a
   brokered emitter in `MODE ACK` awaits its broker through the `ConfirmationWindow`;
+- an emitter entity whose transfer carries several messages without an answer for each declares
+  whether it can break partway, its transfer unit and the modes and client transports where that
+  holds, and its connector reports exactly the records such a transfer wrote;
 - every request a driver sends again by itself after writing any of it is turned off, or declared
   in the entity's driver limits with its bound, what it can duplicate or reorder, and the option
   that changes it;
@@ -848,11 +859,13 @@ it. `bb8` holds the connections within `POOL SIZE MAX`, and the host owns the no
 the pool and the lease each emitter borrows through, as the
 [pooled-client service](#the-pooled-client-service) describes. `bb8` tests every connection it hands
 to a checkout with the manager's `PING`, its `test_on_check_out` default, inside the checkout's
-`connect_timeout_ms`, and closes one that fails it. The manager sets up each connection with the
-driver's defaults, so every command on a command connection, that `PING` and each
-`PUBLISH`, keeps the driver's default 500 ms response timeout; a late `PUBLISH` answer fails the
-publish as transient, and its retry can deliver a message Redis already published a second time. A
-pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
+`connect_timeout_ms`, and closes one that fails it. The manager sets each connection's response
+timeout to the client's `timeout_ms`, read through `ConfiguredDeadline::timeout_or` with the
+vocabulary's `DEFAULT_REDIS_COMMAND_TIMEOUT` of 500 ms where the client leaves it out, so every
+command on a command connection, that `PING` and each `PUBLISH`, waits that long for its answer. A
+late `PUBLISH` answer fails the publish as transient with the deadline leading its report, the
+driver's timeout beneath it, and its retry can deliver a message Redis already published a second
+time. A pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
 `pool_idle_timeout_ms` and `pool_max_lifetime_ms` from the vocabulary's client schema, whose
 defaults are 10 and 30 minutes: it closes a connection idle that long, the ones it keeps for
 `POOL SIZE MIN` included, and a connection that old when a publish returns it or while it is idle,
@@ -1494,8 +1507,11 @@ owns: validation and the connector read the one TLS policy through the same decl
 a missing, repeated or undeclared choice is a value-free refusal before storage. The TLS files are
 conditioned on `sslmode=verify-full` in that schema. Before commit, sqlx's offline parser refuses a
 value it cannot read for an option it knows, such as `port`, and ignores an option it does not
-know, logging a warning that names it. The driver fills what the URL leaves out from the node's
-environment, its `PG*` variables and password file, and under `verify-full` trusts its bundled
+know, logging a warning that names it. Offline validation and pool setup use the same options
+builder. URL and driver parsing failures keep their original types beneath the configuration
+context. Public configuration messages use safe details without quoting the address or its
+credentials. The driver fills what the URL leaves out from the node's environment, its `PG*`
+variables and password file, and under `verify-full` trusts its bundled
 `webpki-roots` set together with the certificates in `tls_ca_file`; the connector applies the
 client's TLS files over the URL's own `sslrootcert`, `sslcert` and `sslkey`. Its `verify_entity`
 reads the table and the declared type of every mapped column, and the connector keeps those types
@@ -1956,7 +1972,8 @@ the `write_header` calls of one record become on the published message.
 | --- | --- | --- | --- |
 | `last_wins`, exact names | `SQS QUEUE` | `PULSAR TOPIC` | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included |
 | `last_wins`, exact names; STRING as String; U8, I8, U16, I16, U32, I32, U64, I64 as Number; BYTES as Binary | None | `SQS QUEUE` | one value per name, the last one written for it; the order of names is not declared; a name matches only a name spelled the same, letter case included; a value's exact type decides the type it travels as |
-| `ordered_repeats`, exact names | `KAFKA TOPIC`, `PULSAR TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | `KAFKA TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| `ordered_repeats`, exact names | `PULSAR TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | `KAFKA TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
+| `ordered_repeats`, exact names | `KAFKA TOPIC` | None | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included. Nervix reads values as UTF-8, replacing each invalid sequence with U+FFFD. A null value reads as an empty string. Both keep the header in its original position. |
 | `repeats_by_name`, lowercase names | `HTTP REQUEST`, `HTTP ENDPOINT`, `WEBSOCKETS CONNECTION`, `WEBSOCKETS ENDPOINT` | None | every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | `sorted_by_name`, exact names | `RABBITMQ QUEUE` | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
 <!-- connector-matrix:headers:end -->
@@ -2817,7 +2834,10 @@ prepares its own client during `open` and first contacts the broker during `resu
 The installed ingestor's first `resume` connects the client, looks up the broker's partition topics
 if the plan has an assignment, then joins the subscription with that instance's consumer. A unit
 whose assignment selects no topics stays idle. Suspending a connected ingestor closes its consumer.
-The next resume rejoins using the connected client and its retained partition selection.
+The next resume rejoins using the connected client and its retained partition selection. A close
+that fails, on suspension or on the ingestor's own close, reports the driver's error beneath the
+ingestor's `Close` failure; the ingestor lets that consumer go either way, so the next resume joins
+again.
 
 Nervix can finish applying the graph while the ingestor waits for the broker. A failed connection
 or join appears in the ingestor's transient status, and the host retries the resume at its configured
@@ -3380,12 +3400,42 @@ offers the clause after a mode's retry policy only where the entity declares a p
 that mode and refuses it by name elsewhere; the registry requires it where the mode and the
 client's literal transport can break a transfer partway and refuses it everywhere else, on the
 complete result of every change; the console, the generated capability matrix and the capability
-inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO ACK` over `tcp` or
-`tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
-one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
-NATS write handed to its client before the same connection finished flushing them.
-Both `RABBITMQ` emitters declare it in `MODE NO ACK` over either transport. Their unit is the
-messages of one write whose round-trip answer was lost or late.
+inventory read the same declaration. These entities declare a partial transfer:
+
+| Entity | Modes | Client transports | Transfer unit |
+| --- | --- | --- | --- |
+| `SYSLOG COLLECTOR` | `MODE NO ACK` | `tcp` and `tls`, the choices of the client's `protocol` key | The frames of the current batch written on one connection, a partly written frame included |
+| `NATS SUBJECT` | `MODE NO ACK` | Every client transport | The records one Core NATS write handed to its client before the same connection finished flushing them |
+| `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | `MODE NO ACK` | Every client transport | The messages of one write whose round-trip answer was lost or late, a partly written message included |
+| `CLICKHOUSE TABLE` | `MODE ACK` | Every client transport | The rows of one insert whose upload began before its connection broke or its `timeout_ms` expired without an answer |
+
+Every other entity declares that its emitters take no `ON LOST IN FLIGHT`, because none of its
+transfers can leave several messages with no outcome:
+
+- **Each message is settled on its own.** `KAFKA TOPIC`, `PULSAR TOPIC`, `MQTT TOPIC`,
+  `NATS STREAM` and the RabbitMQ emitters in `MODE ACK` get an answer for each message, or, where a
+  mode settles a message when its client accepts it, that client takes each message whole.
+- **One message per transfer.** `SENTRY EVENT`, `HTTP REQUEST` and `REDIS PUBSUB` send one message
+  per transfer; a `BATCH` payload is one message. `ZEROMQ PUSH` belongs here too: ZeroMQ has no
+  batch that streams, its peer receives each message whole or not at all and never learns where a
+  publish begins or ends, so each message is its own transfer.
+- **Applied whole or not at all.** `POSTGRES TABLE`, `MYSQL TABLE`, `ICEBERG TABLE` and the three
+  `OTEL` emitters apply a write, a commit or an export request as a whole or not at all.
+  `MONGODB COLLECTION` belongs here too: the server reads a whole write command before it applies
+  any of its documents and finishes a command that has arrived even after its client disconnected,
+  so a broken connection leaves each command applied whole or not at all.
+- **The receiver cannot act on part of a transfer.** SQS signs a `SendMessageBatch` request as a
+  whole, so `SQS QUEUE` refuses the clause, and a `CLIENT CONSUMER` application receives a whole
+  batch, whose partial progress belongs to the client protocol rather than to a statement.
+- **Its transport sends each frame whole.** A `SYSLOG COLLECTOR` over `udp` sends one datagram per
+  frame, which its client's transport choice declares.
+
+A transfer that can only succeed or fail as a whole, such as one message or one all-or-nothing
+write whose answer was lost, is no partial transfer: its entity's retry rule applies to it, and the
+clause is never offered for it. A new entity, a new mode, or a change to how an entity frames or
+answers its transfers states this fact in the same change. An entity whose transfer can break
+partway declares it, and its connector reports what such a transfer wrote; no connector, host
+default or fixed rule decides for it.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -5482,12 +5532,14 @@ boundaries and distinguishes preparation from delivery and driver attempts.
 
 The compiler failure-contract gate reads exact source-owned outcome classifications at the
 contract's payload preparation and Sentry's override of it, Kafka's `ACK TIMEOUT` conversion,
-Postgres's mapped-column refusal, and MongoDB's value and document refusals. A value BSON cannot
-hold is rejected with its record position and safe field path, and an oversized document with its
-record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and field names
-no MongoDB document can hold, fail the whole publish. Infrastructure and batch failures return
-contextual reports. [Errors And Diagnostics](errors-and-diagnostics.md) owns the compiler
-classification contract; these annotations do not change acknowledgement or retry policy.
+Postgres's per-record array-shape refusal, and MongoDB's value and document refusals. A value BSON
+cannot hold is rejected with its record position and safe field path, and an oversized document
+with its record position. A mapped column type that MySQL, Postgres or MongoDB cannot bind, and
+field names no MongoDB document can hold, fail the whole publish. Postgres detects an unsupported
+type before binding any rows and retains the typed column refusal beneath the publish failure.
+Infrastructure and batch failures return contextual reports.
+[Errors And Diagnostics](errors-and-diagnostics.md) owns the compiler classification contract.
+Acknowledgement and retry policy remain with their runtime owners.
 
 Each ingestor unit opens its connector before registration, so a failed unit start leaves no running
 intake for that unit; its sibling units retain their own lifecycles. An invalid emitter declaration
