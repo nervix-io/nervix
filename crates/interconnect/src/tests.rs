@@ -340,7 +340,7 @@ impl ConnectedTransports {
     }
 }
 
-async fn connected_transports() -> ConnectedTransports {
+pub(crate) async fn connected_transports() -> ConnectedTransports {
     connected_transports_with_options(TransportOptions::default()).await
 }
 

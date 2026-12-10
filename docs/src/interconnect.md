@@ -1520,6 +1520,21 @@ unless the continuation captured a longer budget than every delivery that channe
 covers such a continuation, which was never granted, so it is refused as `channel_unopened` and
 reopened the same way.
 
+If the receiver's body stream breaks before the complete body arrives, it records
+`BodyInterrupted` as a terminal pre-admission outcome. A later grant or cancellation of that exact
+position returns the typed outcome, so the sender can distinguish it from a runtime rejection and
+from a body whose admission remains uncertain. The sender retains the batch and its record
+acknowledgements under the channel gate, waits at its captured retry cadence, and offers it at the
+next sequence position within the original admission deadline. A cancelled producer or an expired
+deadline stops that retry. The receiver never admits the interrupted position, and a repeated grant
+for it returns the same outcome. This typed outcome is part of the one wire contract and requires
+the fingerprint in the authenticated handshake to change with it. A later receiver run's
+interruption verdict cannot decide a body an earlier run may have admitted. That earlier outcome
+remains indeterminate and the sender does not replay it.
+If the sender's cancellation reaches the receiver before it classifies a broken body, the
+`Cancelled` outcome also proves this position admitted nothing. A live sender retries that held
+batch at the next position; a cancelled producer or channel ends without a retry.
+
 Lost terminal replies remain reconcilable while their watermark is retained. Every attempt and
 outbound correlation keeps the retention of its own delivery: twice the
 `REMOTE_RELAY_TOTAL_TIMEOUT` that delivery captured, ten minutes at the default five. A channel

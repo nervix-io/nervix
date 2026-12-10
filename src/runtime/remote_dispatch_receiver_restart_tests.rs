@@ -316,6 +316,66 @@ async fn assert_admitted(
         .expect("the new run admits the batch");
 }
 
+/// A real HTTP/2 body reset after the grant resolves as an unadmitted position. The sender keeps
+/// the held batch and its original deadline, advances the channel, and the receiver gets it once.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_body_broken_after_grant_is_resent_once_at_the_next_position() {
+    let (fixture, mut receiver) = RestartingReceiver::start(8).await;
+    let sending = &fixture.sender.dispatcher.interconnect;
+    sending.interrupt_next_relay_body_for_test(named("default"));
+
+    let delivery = spawn(fixture.sender.clone().deliver());
+    let accepted = receiver.admit_next().await;
+    assert_eq!(
+        accepted.sequence, 1,
+        "the first position was never admitted"
+    );
+    assert_eq!(
+        sending.interrupted_relay_bodies_for_test(),
+        1,
+        "the first body was actually reset after its grant"
+    );
+    assert_eq!(
+        refused_batches(&receiver.transport.snapshot()),
+        1,
+        "the receiver decided the broken body before the replacement"
+    );
+    assert_admitted(delivery).await;
+    assert!(
+        receiver.received.try_recv().is_err(),
+        "the batch arrives once"
+    );
+    receiver.stop().await;
+}
+
+/// Cancellation can win the race against a broken body. Its terminal verdict likewise proves the
+/// receiver took nothing, so a live sender advances the held batch without losing its ACKs.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position() {
+    let (fixture, mut receiver) = RestartingReceiver::start(8).await;
+    let sending = &fixture.sender.dispatcher.interconnect;
+    sending.cancel_next_relay_body_for_test(named("default"));
+
+    let delivery = spawn(fixture.sender.clone().deliver());
+    let accepted = receiver.admit_next().await;
+    assert_eq!(accepted.sequence, 1, "the cancelled grant took no batch");
+    assert_eq!(sending.cancelled_relay_bodies_for_test(), 1);
+    assert_eq!(
+        receiver.transport.snapshot().counters.relay_outcomes
+            [RelayAdmissionOutcome::Cancelled.index()],
+        1,
+        "the receiver decided the cancelled grant before the replacement"
+    );
+    assert_admitted(delivery).await;
+    assert!(
+        receiver.received.try_recv().is_err(),
+        "the batch arrives once"
+    );
+    receiver.stop().await;
+}
+
 /// A node that stops ends its application before its transport. The transport then takes no batch:
 /// it refuses the grant for capacity, and the sender holds the batch back while the node is away.
 /// The run that replaces the stopping one never opened the sender's channel, so the sender opens one
@@ -466,6 +526,7 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
             }),
             &mut guard,
             timing,
+            false,
         ),
     )
     .await
