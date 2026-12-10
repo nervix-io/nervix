@@ -1900,13 +1900,13 @@ scenario = "A leader stopping with peers it has not seen terminate keeps its ing
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Tracked entity-gate state of a committed relocation whose destination restarted before activating: the source leaves its gate held for the lease, and its runtime teardown ends that lease and joins the lease tasks before the node's storage is released. The activation pause, transport waits and the Kafka client are untracked."
+coverage = "Tracked entity-gate state of a committed relocation whose destination restarted before activating: the destination activates the copy it kept, the source's hold ends with the move, and the source's runtime teardown runs before the node's storage is released. The activation pause, transport waits and the Kafka client are untracked."
 examples = 1
 feature = "tests/features/cluster/graceful_shutdown.feature"
 id = "scenario.shutdown-unactivated-handoff"
-invariant = "A node whose committed handoff never activated ends the gate lease it holds with its runtime, so it releases its node and consensus databases when it stops, and the moved ingestor keeps delivering after the restarts."
+invariant = "A committed move whose destination restarted before activating activates from the copy the destination kept, the former owner's hold ends with the move, so it releases its node and consensus databases when it stops, and the moved ingestor keeps delivering after the restarts."
 invocation = "scenarios"
-scenario = "A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops"
+scenario = "A relocated ingestor whose destination restarted before activating resumes there from its kept copy, and its former owner releases its storage when it stops"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3686,13 +3686,13 @@ scenario = "A leader stopping with peers it has not seen terminate keeps its ing
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: tracked entity-gate state of a committed relocation whose destination restarted before activating, with the source's runtime teardown ending the lease it left held. The activation pause, transport waits and the Kafka client remain untracked."
+coverage = "Under scheduling stress: tracked entity-gate state of a committed relocation whose destination restarted before activating, with the destination activating the copy it kept and the source's hold ending with the move before its runtime teardown. The activation pause, transport waits and the Kafka client remain untracked."
 examples = 1
 feature = "tests/features/cluster/graceful_shutdown.feature"
 id = "stress.shutdown-unactivated-handoff"
-invariant = "A node whose committed handoff never activated ends the gate lease it holds with its runtime, so it releases its node and consensus databases when it stops, and the moved ingestor keeps delivering after the restarts."
+invariant = "A committed move whose destination restarted before activating activates from the copy the destination kept, the former owner's hold ends with the move, so it releases its node and consensus databases when it stops, and the moved ingestor keeps delivering after the restarts."
 invocation = "stress-scenarios"
-scenario = "A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops"
+scenario = "A relocated ingestor whose destination restarted before activating resumes there from its kept copy, and its former owner releases its storage when it stops"
 selections = ["deloxide-stress"]
 
 [[workload]]

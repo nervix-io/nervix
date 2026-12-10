@@ -804,3 +804,56 @@ fn a_move_record_finds_a_nodes_units_by_key() {
     assert!(!partitioned.moves_node(&relay("zeta")));
     assert!(!record(&[]).moves_node(&relay("events")));
 }
+
+/// The write of a transaction's step is its planned writes and, beside them, the switch of the move
+/// that carries its units; nothing else the plan did not name passes for it.
+#[test]
+fn a_steps_write_adds_only_switches_to_its_plan() {
+    let relay = |name: &str| NodeRef::new(ModelKind::Relay, named::<crate::ModelName>(name));
+    let unit = NodeUnitRef::new(relay("events"), Unit::SINGLE);
+    let run = |node: &str| NodeRun {
+        node: named(node),
+        incarnation: ClusterNodeIncarnation::new(1),
+    };
+    let unit_move = UnitMove {
+        id: MoveId::from_u128(1),
+        kind: MoveKind::Planned,
+        source: run("node-a"),
+        destination: Some(run("node-b")),
+        planned_against: None,
+        origin: None,
+    };
+    let planned = DomainWrites {
+        models: crate::ModelsWrite::Keep,
+        units: std::collections::BTreeMap::from([(unit.clone(), crate::UnitWrite::Remove)]),
+        moves: std::collections::BTreeMap::new(),
+    };
+    assert!(planned.switch_moves_beside(&planned));
+
+    let with = |write: crate::MoveWrite| DomainWrites {
+        moves: std::collections::BTreeMap::from([(unit.clone(), write)]),
+        ..planned.clone()
+    };
+    assert!(
+        with(crate::MoveWrite::Switch(Box::new(unit_move.clone()))).switch_moves_beside(&planned)
+    );
+    assert!(
+        !with(crate::MoveWrite::Begin(Box::new(unit_move.clone()))).switch_moves_beside(&planned)
+    );
+    assert!(
+        !with(crate::MoveWrite::End {
+            id: unit_move.id,
+            from: MovePhase::Preparing,
+        })
+        .switch_moves_beside(&planned)
+    );
+
+    let other_units = DomainWrites {
+        units: std::collections::BTreeMap::new(),
+        ..with(crate::MoveWrite::Switch(Box::new(unit_move.clone())))
+    };
+    assert!(!other_units.switch_moves_beside(&planned));
+    let planned_switch = with(crate::MoveWrite::Switch(Box::new(unit_move)));
+    assert!(planned_switch.switch_moves_beside(&planned_switch));
+    assert!(!planned.switch_moves_beside(&planned_switch));
+}

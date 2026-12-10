@@ -402,6 +402,17 @@ impl MoveRecord {
             .next()
             .is_some_and(|(unit, _)| &unit.node == node)
     }
+
+    /// The nodes this move places its units on. A unit its switch takes away has none.
+    pub fn destination_nodes(&self) -> BTreeSet<ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        for unit_move in self.units.values() {
+            if let Some(destination) = &unit_move.destination {
+                nodes.insert(destination.node.clone());
+            }
+        }
+        nodes
+    }
 }
 
 impl RecordedMoves {

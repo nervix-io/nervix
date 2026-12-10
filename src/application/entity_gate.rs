@@ -348,9 +348,9 @@ impl ClusterEntityGate {
         self.nodes.remove(node);
     }
 
-    /// Records that the recorded move the gate holds for switched or ended at `revision`, so each
-    /// participant may end its hold once it applied that revision and runs the held units where
-    /// the committed schedule places them.
+    /// Records that the recorded move the gate holds for ended at `revision`, so each participant
+    /// may end its hold once it applied that revision and runs the held units where the committed
+    /// schedule places them.
     pub(in crate::application) fn settle_at(&mut self, revision: u64) {
         self.release = Some(HoldRelease::SettledAt(revision));
     }

@@ -759,7 +759,11 @@ goes with them and is observed again.
 A unit's record holds the planned move the unit takes part in from the move's begin until its end:
 the move's identity, kind and phase, the runs it moves the unit between, the generation the move was
 planned against and the command that asked for it. A change writes a unit's move apart from where the
-unit is, and both parts take the record's one next generation:
+unit is. The record's generation counts the writes of where the unit is, which is what plans read: a
+change that places the unit takes the next generation, once however many parts it writes, and a
+move's begin or end leaves it as it is. A plan read before its move began therefore still holds at
+the move's switch, and a later step of a transaction reads its units at the generations its plan
+gave them:
 
 - **Begin** records the move, preparing, on a unit that takes part in no move, and is refused on one
   that does.
@@ -774,7 +778,9 @@ unit is, and both parts take the record's one next generation:
 
 A change that writes a unit's move reads that unit, like a change that writes where it is. The
 requester writes a move's begin and its switch in its own commands, under its domain mutation or,
-for the partition watcher, in its topology update. `RecordMoveStep` is the executor's command: it
+for the partition watcher, in its topology update. A transaction's step that moves units switches
+their move in the step's own write: the state machine takes the step as the one its commit plan
+admitted when the step writes exactly the plan's writes and adds nothing but switches. `RecordMoveStep` is the executor's command: it
 ends moves, or records the explicit reset of a switched unit whose destination holds no copy of its
 state, which keeps the unit where its move placed it. It needs no domain mutation, and it applies only
 under the term of the leadership that runs the move.

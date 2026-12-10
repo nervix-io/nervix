@@ -381,18 +381,6 @@ impl DomainChange {
             ModelsWrite::Keep | ModelsWrite::Replace(_) => false,
         }
     }
-
-    /// This change, once `begun` began the recorded moves of units it reads: the begin wrote each
-    /// of those units, so the change reads it at the generation after the one it read. The change
-    /// is refused, as any change is, if anything else wrote one of them in between.
-    pub fn after_moves_begun(mut self, begun: &DomainWrites) -> Self {
-        for unit in begun.moves.keys() {
-            if let Some(generation) = self.reads.units.get_mut(unit) {
-                *generation = generation.next();
-            }
-        }
-        self
-    }
 }
 
 impl DomainReads {

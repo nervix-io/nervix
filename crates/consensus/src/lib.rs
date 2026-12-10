@@ -12512,6 +12512,143 @@ mod tests {
         assert_eq!(state, admitted);
     }
 
+    /// The relay of `scheduled`, placed on `destination` under the ownership transition of move
+    /// `id`, as the step of a transaction that moves it leaves it.
+    fn relay_switched_to(
+        scheduled: &ScheduledDomain,
+        id: nervix_models::MoveId,
+        destination: &str,
+    ) -> ScheduledDomain {
+        let (unit, _) = scheduled
+            .placement
+            .units()
+            .next()
+            .verified("the fixture places its relay");
+        let mut after = scheduled.clone();
+        let destination = nervix_models::ClusterNodeName::parse(destination)
+            .assured("the test node name is a valid literal");
+        let placed = after
+            .placement
+            .unit_mut(&unit)
+            .verified("the fixture places its relay");
+        let source = placed
+            .primary_node
+            .clone()
+            .verified("the fixture's relay runs on a node");
+        placed.primary_node = Some(destination.clone());
+        placed.assigned_nodes = vec![destination.clone()];
+        placed.ownership_transition = Some(nervix_models::OwnershipTransition {
+            id: id.transition_id(),
+            source,
+            destination,
+            state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+            resets: Vec::new(),
+        });
+        after
+    }
+
+    #[test]
+    fn a_transaction_step_switches_the_move_that_carries_its_units_and_adds_nothing_else() {
+        let before = relay_schedule("tenant", "node-1");
+        let id = nervix_models::MoveId::from_u128(9);
+        let after = relay_switched_to(&before, id, "node-2");
+        let writes = DomainWrites::between(Some(&before), Some(&after));
+        let mut state = StateMachineData::default();
+        let impact = admitted_model_step(&mut state, &before, &writes);
+        let (unit, _) = before
+            .placement
+            .units()
+            .next()
+            .verified("the fixture places its relay");
+        let run = |raw: &str| nervix_models::NodeRun {
+            node: nervix_models::ClusterNodeName::parse(raw)
+                .assured("the test node name is a valid literal"),
+            incarnation: ClusterNodeIncarnation::new(1),
+        };
+        let unit_move = nervix_models::UnitMove {
+            id,
+            kind: nervix_models::MoveKind::Planned,
+            source: run("node-1"),
+            destination: Some(run("node-2")),
+            planned_against: None,
+            origin: None,
+        };
+        // The step's change is planned before the move that carries the relay begins.
+        let planned = captured_inputs(&state, "tenant").model_change(Some(&after));
+        let begin = captured_inputs(&state, "tenant").move_step_change(DomainWrites {
+            models: nervix_models::ModelsWrite::Keep,
+            units: BTreeMap::new(),
+            moves: BTreeMap::from([(
+                unit.clone(),
+                nervix_models::MoveWrite::Begin(Box::new(unit_move.clone())),
+            )]),
+        });
+        // The step's handoff records the begin under the transaction's own domain mutation.
+        let mutation = state
+            .domain_mutations
+            .get(&domain("tenant"))
+            .verified("the committing transaction holds its domain's mutation")
+            .clone();
+        let begun = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(begin),
+                mutation: Some(Box::new(mutation)),
+            },
+        );
+        assert_eq!(begun.response, ConsensusResponse::Applied);
+        let admitted = state.clone();
+
+        // A step that also ends the move adds what its plan never admitted.
+        let mut ending = planned.clone();
+        ending.writes.moves.insert(
+            unit.clone(),
+            nervix_models::MoveWrite::End {
+                id,
+                from: nervix_models::MovePhase::Preparing,
+            },
+        );
+        let refused = advance_model_step(&mut state, impact.clone(), ending)
+            .result
+            .expect_err("a step writes no more than its plan and the switch of its move");
+        assert!(
+            matches!(
+                &refused,
+                TransactionMutationError::InvalidStepResult { id } if id == "tx-1"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(state, admitted);
+
+        let mut switching = planned;
+        switching.writes.moves.insert(
+            unit.clone(),
+            nervix_models::MoveWrite::Switch(Box::new(unit_move)),
+        );
+        advance_model_step(&mut state, impact, switching)
+            .result
+            .expect("the step switches the move its plan placed the relay for");
+        let record = state
+            .schedule
+            .unit(&domain("tenant"), &unit)
+            .verified("the moved relay stays scheduled");
+        assert_eq!(
+            record
+                .actual
+                .primary_node
+                .as_ref()
+                .map(|node| node.as_str()),
+            Some("node-2")
+        );
+        let recorded = record
+            .moving
+            .as_ref()
+            .verified("the switch keeps the move recorded until its end");
+        assert_eq!(recorded.unit_move.id, id);
+        assert_eq!(recorded.phase, nervix_models::MovePhase::Switched);
+    }
+
     #[test]
     fn a_transaction_step_whose_writes_fit_no_schedule_is_refused_whole() {
         let before = relay_schedule("tenant", "node-1");

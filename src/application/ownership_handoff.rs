@@ -126,8 +126,6 @@ impl HandoffFingerprints {
 pub(in crate::application) struct PlannedOwnershipHandoff {
     /// The recorded move, the leadership that runs it and the revision that recorded it.
     step: MoveStep,
-    /// The part each unit the move began on takes in it, as its begin recorded it.
-    begun: BTreeMap<NodeUnitRef, UnitMove>,
     /// The part each unit the move's switch places on a destination takes in it.
     switched: BTreeMap<NodeUnitRef, UnitMove>,
     node_incarnations: BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
@@ -166,21 +164,9 @@ impl PlannedOwnershipHandoff {
     }
 
     /// `change`, which places the moved units where the move takes them, as the write that switches
-    /// the move: it reads each unit the move began on at the generation the begin left it, and
-    /// switches every unit the move places on a destination.
-    pub(in crate::application) fn switching(&self, change: DomainChange) -> DomainChange {
-        let begun = DomainWrites {
-            models: ModelsWrite::Keep,
-            units: BTreeMap::new(),
-            moves: self
-                .begun
-                .iter()
-                .map(|(unit, unit_move)| {
-                    (unit.clone(), MoveWrite::Begin(Box::new(unit_move.clone())))
-                })
-                .collect(),
-        };
-        let mut change = change.after_moves_begun(&begun);
+    /// the move: it switches every unit the move places on a destination. The begin left every
+    /// unit's generation as it was, so the change reads the units as its plan did.
+    pub(in crate::application) fn switching(&self, mut change: DomainChange) -> DomainChange {
         for (unit, unit_move) in &self.switched {
             change
                 .writes
@@ -190,10 +176,18 @@ impl PlannedOwnershipHandoff {
         change
     }
 
-    /// Records that the move switched at `revision` or before it, so a participant ends its hold
-    /// only once it runs what is committed there.
-    fn mark_committed(&mut self, revision: u64) {
-        self.gate.settle_at(revision);
+    /// The nodes the move places its units on.
+    pub(in crate::application) fn destination_nodes(&self) -> BTreeSet<ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        for moved in &self.moves {
+            nodes.insert(moved.destination.clone());
+        }
+        nodes
+    }
+
+    /// Starts the bound of the wait for the switched move to activate. The move's holds stay
+    /// until its end is recorded, whatever the activation answers.
+    fn begin_activation_bound(&mut self) {
         if let ActivationBound::AfterCommit(phase) = self.activation_bound
             && let Some(deadline) = nervix_primitives::time::Instant::now().checked_add(phase)
         {
@@ -1481,6 +1475,12 @@ impl SessionServiceImpl {
     /// anything this node proposed: its source keeps every unit, and every copy goes as the nodes
     /// apply the end. A move a write may still switch is left to the executor, which finishes it if
     /// it switched and ends it if it did not.
+    ///
+    /// Only this run writes the move's switch, so once it gives the move up before any such write,
+    /// the move can only end. When its end cannot be recorded, as when a stopping leader has lost
+    /// its quorum, this node ends the hold it keeps for the move at once, so its own work, the save
+    /// of a stopping node included, does not wait for a record no leader can write meanwhile.
+    /// Every other node ends its hold once it applies the end the next leader records.
     async fn end_unswitched_move(
         &self,
         handoff: &mut PlannedOwnershipHandoff,
@@ -1511,8 +1511,21 @@ impl SessionServiceImpl {
                     domain = domain.as_str(),
                     move_id = %handoff.step.id,
                     error = %format_args!("{error:#}"),
-                    "the end of a move that did not switch is left to the executor"
+                    "the end of a move that did not switch is left to the executor; this node \
+                     ends its own hold"
                 );
+                let held_for = nervix_models::GateOperation::Move(handoff.step.clone());
+                if let Err(error) = self
+                    .release_local_entity_gate(&held_for, &domain, None)
+                    .await
+                {
+                    warn!(
+                        domain = domain.as_str(),
+                        move_id = %handoff.step.id,
+                        error = %format_args!("{error:#}"),
+                        "failed to end this node's hold of a move it gave up"
+                    );
+                }
             }
         }
     }
@@ -1767,7 +1780,6 @@ impl SessionServiceImpl {
         self.inner.runtime.pause_entity_gate_if_armed(domain).await;
         let mut handoff = PlannedOwnershipHandoff {
             step,
-            begun: parts.begun,
             switched: parts.switched,
             node_incarnations,
             participants,

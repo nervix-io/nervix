@@ -253,7 +253,7 @@ impl SessionServiceImpl {
         mut handoff: PlannedOwnershipHandoff,
         impact: Option<&TransactionStepImpactRecorder>,
     ) -> OwnershipHandoffResult<Vec<NodeUnitRef>> {
-        handoff.mark_committed(self.inner.consensus.current_runtime_revision().await);
+        handoff.begin_activation_bound();
         #[cfg(feature = "testing")]
         self.inner
             .runtime
@@ -264,40 +264,24 @@ impl SessionServiceImpl {
             .await
         {
             Ok(missing) => missing,
-            Err(error) => {
-                let hold_duration = handoff.started_at.elapsed();
-                let reason = format!("{error:#}");
-                for moved in &handoff.moves {
-                    warn!(
-                        domain = domain.as_str(),
-                        kind = moved.entity.kind.as_ref(),
-                        name = moved.entity.identifier.as_str(),
-                        former_owner = %moved.former_owner,
-                        destination = %moved.destination,
-                        hold_duration_millis = hold_duration.as_millis(),
-                        promoted_replica = moved.promoted_replica,
-                        error = reason.as_str(),
-                        "planned ownership handoff destination did not confirm activation"
-                    );
-                }
-                if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
-                    impact.fail(
-                        attempt,
-                        nervix_models::ImpactDiagnosticKind::Ownership,
-                        reason,
-                    );
-                    impact.uncertain(
-                        attempt,
-                        nervix_models::ImpactDiagnosticKind::Recovery,
-                        "the move stays switched and its executor activates and ends it",
-                    );
-                }
-                return Err(error);
-            }
+            Err(error) => return Err(Self::leave_move_switched(domain, &handoff, impact, error)),
         };
         if !missing.is_empty() {
             self.reset_units_without_copy(domain, &handoff, &missing)
                 .await?;
+        }
+        // After the resets, which a destination holding no copy waits for before it runs its unit.
+        let revision = self.inner.consensus.current_runtime_revision().await;
+        if let Err(error) = self
+            .wait_for_move_destinations(
+                handoff.step.id,
+                &handoff.destination_nodes(),
+                revision,
+                handoff.activation_deadline,
+            )
+            .await
+        {
+            return Err(Self::leave_move_switched(domain, &handoff, impact, error));
         }
         let hold_duration = handoff.started_at.elapsed();
         for attempt in handoff.attempts.values() {
@@ -324,28 +308,74 @@ impl SessionServiceImpl {
             .pause_ownership_handoff_release_if_armed(domain)
             .await;
         let PlannedOwnershipHandoff {
-            gate,
+            mut gate,
             tenure,
             step,
             run,
             ..
         } = handoff;
-        self.release_cluster_entity_gates_and_wait_recording(gate, impact)
-            .await
-            .map_err(|error| OwnershipHandoffError::transport(format!("{error:#}")))?;
-        if let Err(error) = self
+        // Every hold of the move ends with the move's end: once it is recorded, the release asks
+        // each participant to end its hold as soon as it applied the end, which the record alone
+        // would also do. A move whose end is left to the executor keeps its holds until then.
+        match self
             .end_recorded_move(&tenure, domain, step.id, MovePhase::Switched)
             .await
         {
-            debug!(
-                domain = domain.as_str(),
-                move_id = %step.id,
-                error = %format_args!("{error:#}"),
-                "the end of a finished move is left to the executor"
-            );
+            Ok(Some(revision)) => gate.settle_at(revision),
+            Ok(None) => {}
+            Err(error) => {
+                debug!(
+                    domain = domain.as_str(),
+                    move_id = %step.id,
+                    error = %format_args!("{error:#}"),
+                    "the end of a finished move is left to the executor"
+                );
+            }
         }
+        self.release_cluster_entity_gates_and_wait_recording(gate, impact)
+            .await
+            .map_err(|error| OwnershipHandoffError::transport(format!("{error:#}")))?;
         drop(run);
         Ok(missing)
+    }
+
+    /// Reports that `handoff`'s move switched but did not finish within its activation bound,
+    /// which `error` says why, and answers `error`. The move stays switched with its holds in
+    /// place, and the executor takes it over.
+    fn leave_move_switched(
+        domain: &DomainName,
+        handoff: &PlannedOwnershipHandoff,
+        impact: Option<&TransactionStepImpactRecorder>,
+        error: Report<OwnershipHandoffError>,
+    ) -> Report<OwnershipHandoffError> {
+        let hold_duration = handoff.started_at.elapsed();
+        let reason = format!("{error:#}");
+        for moved in &handoff.moves {
+            warn!(
+                domain = domain.as_str(),
+                kind = moved.entity.kind.as_ref(),
+                name = moved.entity.identifier.as_str(),
+                former_owner = %moved.former_owner,
+                destination = %moved.destination,
+                hold_duration_millis = hold_duration.as_millis(),
+                promoted_replica = moved.promoted_replica,
+                error = reason.as_str(),
+                "planned ownership handoff destination did not confirm activation"
+            );
+        }
+        if let (Some(impact), Some(attempt)) = (impact, handoff.gate.impact_attempt()) {
+            impact.fail(
+                attempt,
+                nervix_models::ImpactDiagnosticKind::Ownership,
+                reason,
+            );
+            impact.uncertain(
+                attempt,
+                nervix_models::ImpactDiagnosticKind::Recovery,
+                "the move stays switched and its executor activates and ends it",
+            );
+        }
+        error
     }
 
     /// Records an explicit reset of `missing`, units `handoff`'s move switched to destinations that

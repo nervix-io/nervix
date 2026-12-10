@@ -319,8 +319,7 @@ impl SessionServiceImpl {
             .await
             .change_context_lazy(context)?;
         let committed = async {
-            // The move's begin wrote every unit it moves, so the switch reads them at the generation
-            // the begin left them: the reads are checked as the switch writes them.
+            // The topology update is the write that switches the move its handoff recorded.
             let change = match &handoff {
                 Some(handoff) => handoff.switching(change),
                 None => change,

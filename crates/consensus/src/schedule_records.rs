@@ -457,8 +457,10 @@ impl ScheduleRecords {
     }
 
     /// Makes `write` of the move `unit` takes part in, to these records as the change's unit writes
-    /// left them. `preceding` holds the records before the change: the unit's record takes the
-    /// generation after the one it had there, once however many of its parts the change writes.
+    /// left them. `preceding` holds the records before the change. The unit's generation versions
+    /// where the unit is, which plans read, so a move's write leaves it as the change's unit writes
+    /// left it: a begin or an end keeps it, and a switch takes the next one with the placement the
+    /// same change writes.
     ///
     /// A move begins on a unit that takes part in none. It switches only from `Preparing`, on a unit
     /// the same change places on the move's destination under the move's transition: the unit held
@@ -535,9 +537,8 @@ impl ScheduleRecords {
                 }
             },
         };
-        let generation = preceding.unit(domain, unit).map(|record| record.generation);
         let record = UnitRecord {
-            generation: RecordGeneration::after(generation),
+            generation: record.generation,
             actual: record.actual.clone(),
             moving,
         };

@@ -561,4 +561,30 @@ impl DomainWrites {
     pub fn is_empty(&self) -> bool {
         matches!(self.models, ModelsWrite::Keep) && self.units.is_empty() && self.moves.is_empty()
     }
+
+    /// Whether these writes are `planned` with nothing added but switches of recorded moves. A
+    /// step of a transaction is planned before the move that carries its units begins, and the
+    /// step's write is also the move's switch.
+    pub fn switch_moves_beside(&self, planned: &Self) -> bool {
+        if self.models != planned.models || self.units != planned.units {
+            return false;
+        }
+        for (unit, write) in &self.moves {
+            match planned.moves.get(unit) {
+                Some(planned_write) if planned_write == write => {}
+                Some(_) => return false,
+                None => {
+                    if !matches!(write, MoveWrite::Switch(_)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        for unit in planned.moves.keys() {
+            if !self.moves.contains_key(unit) {
+                return false;
+            }
+        }
+        true
+    }
 }

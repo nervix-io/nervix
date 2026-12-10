@@ -1534,6 +1534,8 @@ fn a_recorded_move_begins_switches_and_ends_on_the_record_of_its_unit() {
     let before = generation(&state, &relay_unit("events"));
 
     let begun = begin_move(&state, "events", &unit_move);
+    // The switch is planned with the begin, before the move began, as a requester plans both.
+    let switched = switch_move(&state, "events", &unit_move);
     assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
     assert_eq!(
         recorded_phase(&state, "events"),
@@ -1543,17 +1545,19 @@ fn a_recorded_move_begins_switches_and_ends_on_the_record_of_its_unit() {
         .schedule
         .unit(&tenant(), &relay_unit("events"))
         .verified("the moved relay stays scheduled");
-    // The begin writes the record, and the unit stays where it runs.
-    assert_eq!(record.generation, before.next());
+    // The begin records the move beside the unit, which stays where it runs under the generation
+    // it had, so what was planned against that generation still applies.
+    assert_eq!(record.generation, before);
     assert_eq!(record.actual.primary_node, Some(node("node-1")));
     assert!(state.schedule.recorded_moves().contains(id));
 
-    let switched = switch_move(&state, "events", &unit_move);
     assert_eq!(commit(&mut state, &switched), ConsensusResponse::Applied);
     let record = state
         .schedule
         .unit(&tenant(), &relay_unit("events"))
         .verified("the moved relay stays scheduled");
+    // The switch places the unit, which takes the next generation.
+    assert_eq!(record.generation, before.next());
     assert_eq!(record.actual.primary_node, Some(node("node-3")));
     assert_eq!(
         recorded_phase(&state, "events"),
@@ -1571,6 +1575,8 @@ fn a_recorded_move_begins_switches_and_ends_on_the_record_of_its_unit() {
         .schedule
         .unit(&tenant(), &relay_unit("events"))
         .verified("the moved relay stays scheduled");
+    // The end leaves the unit where the switch placed it, under the generation it had.
+    assert_eq!(record.generation, before.next());
     assert_eq!(record.actual.primary_node, Some(node("node-3")));
 }
 

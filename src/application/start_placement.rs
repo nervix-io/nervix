@@ -293,16 +293,10 @@ impl SessionServiceImpl {
                 crate::fault_injection::StartPlacementBoundary::Moving,
             )
             .await;
-        // The move's begin wrote every unit it moves, so the switch reads them at the generation the
-        // begin left them: the reads are checked as the switch writes them.
-        let switching = match &handoff {
-            Some(handoff) => handoff.switching(change.clone()),
-            None => change.clone(),
-        };
-        let validated = match self.validate_domain_reads(&switching.reads) {
+        let validated = match self.validate_domain_reads(&change.reads) {
             Ok(()) => {
                 planning
-                    .validate_eligibility(self, switching.reads.counted_nodes())
+                    .validate_eligibility(self, change.reads.counted_nodes())
                     .await
             }
             Err(error) => Err(error),

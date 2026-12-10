@@ -1164,7 +1164,9 @@ steps in its own task, and that run carries the move. Once the run ends without 
 when the requester is cancelled or its write may still be recorded, or once the leadership changes,
 the executor takes the move over: it finishes a move that switched, activating each moved unit on
 its destination and then ending the move, and it ends a move that did not switch, so its source keeps
-its units. No command has to run for a move to continue.
+its units. No command has to run for a move to continue. A takeover that fails, as one whose
+destination cannot run its units yet does, is tried again at the cluster's
+`OWNERSHIP_HANDOFF_POLL_INTERVAL`.
 
 Every step a node is asked to take for a move (the gate and its drain, capture, preparation,
 confirmation and activation) names the move, the leadership that runs it and the revision that
@@ -1180,7 +1182,7 @@ a move left on it by the record alone:
   copy. A destination that restarted after the switch answers once its new run applies the switch.
 - A former owner keeps the state it froze until its hold ends.
 - A hold of a move ends once its node applied the move's end and runs the held units where the
-  committed schedule places them, or when the move's executor releases it after activation.
+  committed schedule places them.
 
 A destination that applies a switch while it holds no copy of a moved unit, and has not activated
 one, does not run the unit, and its answer to the activation step says that the copy is missing. The
@@ -1205,14 +1207,26 @@ reading that finds the participant drained freezes its state for capture and tak
 from then on no deadline ends it. A participant lets only the leadership it sees leading engage or
 take up such a hold, because only the executor of the leader runs recorded moves.
 
-A hold ends in one of two ways:
+A hold ends with its move's end:
 
-- **The move's executor releases it.** A move that switched releases its holds once its
-  destinations activated it, and the release names the revision the move switched at. A move that
-  ended without switching releases them naming the revision of its end.
 - **The move's record ends it.** Every node ends the hold of a move once it applied a revision
   whose record no longer holds the move, whichever leader wrote the end. This covers an executor that
   lost its leadership and one that stopped.
+- **The move's executor releases it.** Once the end it wrote is recorded, the run that ended the
+  move releases its holds, naming the revision of the end, which only asks each participant sooner
+  for what the record already decided.
+
+A move that switched ends only once its destinations activated it and every destination prepared
+the revision that runs the moved units. A participant whose hold ends sends what it held to where
+the record places the unit, so the node that runs the unit must route by the switch first. A
+destination that keeps failing to prepare that revision keeps the move switched and every hold in
+place until it prepares it, and no record reaches a node that does not run its unit.
+
+Only the run that records a move writes its switch. A run that gives its move up before any write
+that switches it, and cannot record the move's end, as a stopping leader that lost its majority
+cannot, ends its own node's hold at once: the move can no longer switch, so its source keeps its
+units whatever the next leader records. Every other node's hold ends with the end the next leader
+records.
 
 A participant ends a hold only once it has applied the revision its end names and runs every held
 unit where the committed schedule places it. Until then its source stays frozen and its producers

@@ -23,7 +23,10 @@
     )
 )]
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
@@ -33,9 +36,9 @@ use nervix_interconnect::{
     OwnershipHandoffFailure,
 };
 use nervix_models::{
-    DomainName, DomainWrites, ModelsWrite, MoveId, MovePhase, MoveRecord, MoveStep, MoveWrite,
-    NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    UnitWrite,
+    ClusterNodeName, DomainName, DomainWrites, ModelsWrite, MoveId, MovePhase, MoveRecord,
+    MoveStep, MoveWrite, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
+    OwnershipStateResetCause, UnitWrite,
 };
 use nervix_primitives::{collections::DashMap, sync::Notify, time::sleep};
 use tracing::{debug, info, warn};
@@ -331,12 +334,61 @@ impl SessionServiceImpl {
             self.reset_moved_units(tenure, &record, id, &missing, budget)
                 .await?;
         }
+        let revision = self.inner.consensus.current_runtime_revision().await;
+        let deadline = Self::move_step_deadline(budget)?;
+        self.wait_for_move_destinations(id, &record.destination_nodes(), revision, deadline)
+            .await?;
         self.end_recorded_move(tenure, &record.domain, id, MovePhase::Switched)
             .await
             .change_context(OwnershipHandoffError::Schedule(format!(
                 "failed to end move '{id}' once it switched"
             )))?;
         Ok(missing)
+    }
+
+    /// The instant `budget` from now, by which one step of a move answers.
+    fn move_step_deadline(
+        budget: Duration,
+    ) -> OwnershipHandoffResult<nervix_primitives::time::Instant> {
+        nervix_primitives::time::Instant::now()
+            .checked_add(budget)
+            .ok_or_else(|| {
+                OwnershipHandoffError::deadline(
+                    "the deadline of a move's step exceeds the runtime instant range",
+                )
+            })
+    }
+
+    /// Waits until every live node of `destinations`, where move `id` placed its units, prepared
+    /// runtime revision `revision` or a later one, by `deadline`. A switched move ends only after
+    /// this: its end releases every hold the move left, and a node whose hold ends sends what it
+    /// held to where the record places the unit, so the node that runs the unit must route by the
+    /// switch first. A destination that keeps failing to prepare the revision keeps the move
+    /// switched and its holds in place.
+    pub(in crate::application) async fn wait_for_move_destinations(
+        &self,
+        id: MoveId,
+        destinations: &BTreeSet<ClusterNodeName>,
+        revision: u64,
+        deadline: nervix_primitives::time::Instant,
+    ) -> OwnershipHandoffResult<()> {
+        let applied = super::completion::wait_for_application_revision(
+            self.barrier_node(),
+            revision,
+            super::completion::ApplicationRevisionPhase::RuntimePrepared,
+            super::completion::ApplicationRevisionParticipants::LiveAmong(destinations),
+            deadline,
+        )
+        .await;
+        match applied {
+            Ok(()) => Ok(()),
+            // The preparation's own report beneath this context names who did not apply it.
+            Err(incomplete) => Err(incomplete.preparation_error(revision).change_context(
+                OwnershipHandoffError::Participant(format!(
+                    "the destinations of move '{id}' did not prepare revision {revision}"
+                )),
+            )),
+        }
     }
 
     /// Records an explicit reset of `units`, which move `id` switched to destinations holding no
@@ -353,48 +405,18 @@ impl SessionServiceImpl {
         let revision = self
             .record_moved_unit_resets(tenure, &record.domain, id, units)
             .await?;
-        self.wait_for_moved_unit_destinations(record, units, revision, budget)
-            .await
-    }
-
-    /// Waits until the destination of every unit of `units` prepared runtime revision `revision`,
-    /// within `budget`.
-    async fn wait_for_moved_unit_destinations(
-        &self,
-        record: &MoveRecord,
-        units: &[NodeUnitRef],
-        revision: u64,
-        budget: Duration,
-    ) -> OwnershipHandoffResult<()> {
-        let destinations = units
-            .iter()
-            .filter_map(|unit| record.units.get(unit)?.destination.as_ref())
-            .map(|run| run.node.clone())
-            .collect();
-        let deadline = nervix_primitives::time::Instant::now()
-            .checked_add(budget)
-            .ok_or_else(|| {
-                OwnershipHandoffError::deadline(
-                    "the reset deadline of a moved unit exceeds the runtime instant range",
-                )
-            })?;
-        let applied = super::completion::wait_for_application_revision(
-            self.barrier_node(),
-            revision,
-            super::completion::ApplicationRevisionPhase::RuntimePrepared,
-            super::completion::ApplicationRevisionParticipants::LiveAmong(&destinations),
-            deadline,
-        )
-        .await;
-        match applied {
-            Ok(()) => Ok(()),
-            // The preparation's own report beneath this context names who did not apply it.
-            Err(incomplete) => Err(incomplete.preparation_error(revision).change_context(
-                OwnershipHandoffError::Participant(format!(
-                    "the destinations of the reset units did not apply revision {revision}"
-                )),
-            )),
+        let deadline = Self::move_step_deadline(budget)?;
+        let mut destinations = BTreeSet::new();
+        for unit in units {
+            let Some(unit_move) = record.units.get(unit) else {
+                continue;
+            };
+            if let Some(destination) = &unit_move.destination {
+                destinations.insert(destination.node.clone());
+            }
         }
+        self.wait_for_move_destinations(id, &destinations, revision, deadline)
+            .await
     }
 
     /// Takes over every move the cluster records that no run of this node carries, while this node
@@ -469,7 +491,10 @@ impl SessionServiceImpl {
         }
     }
 
-    /// Finishes or ends move `id`, which no run of this node carried, under `tenure`.
+    /// Finishes or ends move `id`, which no run of this node carried, under `tenure`. A takeover
+    /// that fails keeps its run until the next poll, so the executor tries it again then rather
+    /// than as soon as the run ends: a destination that keeps failing to prepare the move's
+    /// revision answers at once, and is asked again only at the poll's cadence.
     async fn take_over_move(
         &self,
         run: MoveRun,
@@ -478,38 +503,56 @@ impl SessionServiceImpl {
         id: MoveId,
         phase: MovePhase,
     ) {
-        match phase {
+        let taken_over = match phase {
             MovePhase::Preparing => match self
                 .end_recorded_move(&tenure, &domain, id, MovePhase::Preparing)
                 .await
             {
-                Ok(_) => info!(
-                    domain = domain.as_str(),
-                    move_id = %id,
-                    "ended a recorded move that no run carried before it switched"
-                ),
-                Err(error) => debug!(
-                    domain = domain.as_str(),
-                    move_id = %id,
-                    error = %format_args!("{error:#}"),
-                    "the takeover of a recorded move that prepared will be tried again"
-                ),
+                Ok(_) => {
+                    info!(
+                        domain = domain.as_str(),
+                        move_id = %id,
+                        "ended a recorded move that no run carried before it switched"
+                    );
+                    true
+                }
+                Err(error) => {
+                    debug!(
+                        domain = domain.as_str(),
+                        move_id = %id,
+                        error = %format_args!("{error:#}"),
+                        "the takeover of a recorded move that prepared will be tried again"
+                    );
+                    false
+                }
             },
             MovePhase::Switched => {
                 let budget = self.inner.runtime.entity_gate_deadline();
                 match self.finish_switched_move(&tenure, id, budget).await {
-                    Ok(_) => info!(
-                        domain = domain.as_str(),
-                        move_id = %id,
-                        "finished a recorded move that no run carried after it switched"
-                    ),
-                    Err(error) => debug!(
-                        domain = domain.as_str(),
-                        move_id = %id,
-                        error = %format_args!("{error:#}"),
-                        "the takeover of a recorded move that switched will be tried again"
-                    ),
+                    Ok(_) => {
+                        info!(
+                            domain = domain.as_str(),
+                            move_id = %id,
+                            "finished a recorded move that no run carried after it switched"
+                        );
+                        true
+                    }
+                    Err(error) => {
+                        debug!(
+                            domain = domain.as_str(),
+                            move_id = %id,
+                            error = %format_args!("{error:#}"),
+                            "the takeover of a recorded move that switched will be tried again"
+                        );
+                        false
+                    }
                 }
+            }
+        };
+        if !taken_over {
+            nervix_primitives::select! {
+                _ = self.inner.drain_support_shutdown.cancelled() => {}
+                _ = sleep(self.cluster_parameters().ownership_handoff_poll_interval()) => {}
             }
         }
         drop(run);
