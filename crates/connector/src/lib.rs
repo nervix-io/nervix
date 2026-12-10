@@ -115,7 +115,7 @@ pub use external_entity::{
     EntityVerification, EntityVerificationError, EntityVerificationResult, MissingExternalEntity,
 };
 pub use host_service::HostServiceError;
-pub use http_client::{DeclaredProxy, HttpClientConfig, HttpClientConfigError};
+pub use http_client::{DeclaredProxy, Http2Windows, HttpClientConfig, HttpClientConfigError};
 pub use ingest_metadata::{
     ArrivingIngestMetadata, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure,
     IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestTransportPosition,

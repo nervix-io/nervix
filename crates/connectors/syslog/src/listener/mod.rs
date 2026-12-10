@@ -51,7 +51,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::{mpsc, watch},
+    sync::{Semaphore, StdArc, mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -267,6 +267,9 @@ struct SyslogStreamListener {
     frame_tx: mpsc::Sender<ReceivedSyslogFrame>,
     frame_rx: mpsc::Receiver<ReceivedSyslogFrame>,
     connections: JoinSet<error_stack::Result<(), SyslogConnectionError>>,
+    /// One permit for each connection the listener holds, as many as its client's
+    /// `max_connections`. A connection beyond them is accepted and closed at once.
+    connection_permits: StdArc<Semaphore>,
     paused: watch::Sender<bool>,
     accept: ConfiguredStreamAccept,
 }
@@ -370,8 +373,8 @@ impl IngestorConnector for SyslogListenerIngestor {
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
             let tls_acceptor = match &plan.client.transport {
-                SyslogListenerTransport::Tls(tls) => {
-                    let config = tls_server_config(tls, &host.tls_policy())
+                SyslogListenerTransport::Tls { files, .. } => {
+                    let config = tls_server_config(files, &host.tls_policy())
                         .change_context(IngestorError::Open { connector: SYSLOG })?;
                     Some(TlsAcceptor::from(config))
                 }
@@ -527,7 +530,14 @@ impl SyslogListenerIngestor {
                     _datagram_held: held,
                 }))
             }
-            SyslogListenerTransport::Tcp { .. } | SyslogListenerTransport::Tls(_) => {
+            SyslogListenerTransport::Tcp { .. } | SyslogListenerTransport::Tls { .. } => {
+                let max_connections = self
+                    .client
+                    .transport
+                    .max_connections()
+                    .verified("a stream listener's client declares max_connections");
+                let max_connections = usize::try_from(max_connections.get())
+                    .assured("a u32 connection ceiling fits the native semaphore's permits");
                 let listener = TcpListener::bind(self.bind_addr).await.map_err(|source| {
                     Report::new(SyslogListenerError::Bind {
                         transport: "stream",
@@ -544,6 +554,7 @@ impl SyslogListenerIngestor {
                     frame_tx,
                     frame_rx,
                     connections: JoinSet::new(),
+                    connection_permits: StdArc::new(Semaphore::new(max_connections)),
                     paused,
                     accept: self.listener_faults.stream_accept(self.bind_addr),
                 }))
@@ -605,6 +616,15 @@ impl SyslogStreamListener {
             nervix_primitives::select! {
                 accepted = accept => {
                     let (stream, peer_addr) = accepted?;
+                    let Ok(permit) = StdArc::clone(&self.connection_permits).try_acquire_owned()
+                    else {
+                        debug!(
+                            peer_addr = %peer_addr,
+                            "closing a syslog connection beyond the client's max_connections"
+                        );
+                        drop(stream);
+                        continue;
+                    };
                     if let Err(error) = stream.set_nodelay(true) {
                         debug!(
                             peer_addr = %peer_addr,
@@ -622,6 +642,8 @@ impl SyslogStreamListener {
                         buffer_memory: self.buffer_memory.clone(),
                     };
                     self.connections.spawn(async move {
+                        // The connection holds its place until its task ends.
+                        let _permit = permit;
                         if let Some(acceptor) = connection_tls {
                             let stream =
                                 accept_tls(&acceptor, stream, deadlines.handshake).await?;

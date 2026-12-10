@@ -613,8 +613,8 @@ fn creation_heads_beginning_pa_offer_the_paced_domain_and_the_parametrizer() {
 
 #[test]
 fn alter_client_config_patch_parses_completes_and_round_trips() {
-    let statement =
-        "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader', 'linger.ms' = 15 };";
+    let statement = "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER { \
+                     'linger.ms' = 15 };";
     for (prefix, expected) in [
         ("ALTER CLIENT ", "ref:client"),
         ("ALTER CLIENT broker ", "SET CONFIG"),

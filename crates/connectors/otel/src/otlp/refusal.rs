@@ -187,17 +187,11 @@ impl OtlpEncoder {
     /// misconfigured: the emitter's requests are larger than the receiver takes in one request.
     fn too_large(&self, members: NonZeroUsize) -> String {
         let status = StatusCode::PAYLOAD_TOO_LARGE;
-        match self.batch_max_size {
-            Some(max_size) => format!(
-                "OTEL HTTP export of {members} records returned non-retryable status {status}: \
-                 the receiver takes less than BATCH MAX SIZE {max_size} in one request"
-            ),
-            None => format!(
-                "OTEL HTTP export of {members} records returned non-retryable status {status}: \
-                 the receiver takes less than the one request an emitter without BATCH sends; \
-                 declare BATCH with a MAX SIZE the receiver takes"
-            ),
-        }
+        let max_size = self.batch_max_size;
+        format!(
+            "OTEL HTTP export of {members} records returned non-retryable status {status}: the \
+             receiver takes less than BATCH MAX SIZE {max_size} in one request"
+        )
     }
 }
 

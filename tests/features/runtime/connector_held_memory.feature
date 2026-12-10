@@ -11,7 +11,8 @@ Feature: Connector buffers contribute to the node's held memory
       CREATE SYSLOG CODEC syslog_codec TO SCHEMA syslog_message;
       CREATE RELAY events SCHEMA syslog_message UNPARAMETRIZED;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}', 'max_message_size' = '512'
+        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
+        'max_message_size' = '512', 'max_connections' = '64'
       };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_listener MODE NO ACK ON QUIESCE SUSPEND DECODE USING syslog_codec

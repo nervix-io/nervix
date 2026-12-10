@@ -15,10 +15,10 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigEntry, ClientConfigKey, ClientConfigOwner, ClientConfigPresence,
-    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, ClientPooling,
-    CreateClientRedis, EmitterEntityKind, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    ClientConfig, ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigKey,
+    ClientConfigOwner, ClientConfigPresence, ClientConfigReaders, ClientConfigSchemaError,
+    ClientConfigValue, ClientPooling, CreateClientRedis, EmitterEntityKind, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityKind,
 };
 
 #[test]
@@ -171,9 +171,10 @@ fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits()
     let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
     let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    assert_eq!(ingest.bounds.buffers.len(), 2);
+    assert_eq!(ingest.bounds.buffers[0].bound, BufferBound::Unbounded);
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
+        ingest.bounds.buffers[1].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("subscription_buffer_messages"),
             overflow: BufferOverflow::Backpressure,
@@ -277,7 +278,9 @@ fn client_schema_declares_the_command_pool_lifetimes_with_defaults() {
             value: ClientConfigValue::Milliseconds,
             owner: ClientConfigOwner::Nervix,
             confidential: false,
-            readers: ClientConfigReaders::Every,
+            block: crate::ClientConfigBlock::Global,
+            readers: ClientConfigReaders::All,
+            choice: None,
         };
         assert_eq!(schema.key(name), Some(&declared));
     }
@@ -303,9 +306,14 @@ fn client_schema_declares_the_command_pool_lifetimes_with_defaults() {
 #[test]
 fn client_schema_lets_its_emitters_bound_how_long_redis_takes_to_answer() {
     let schema = CreateClientRedis::<u64>::DECLARATION.config;
+    const EMITTER: ClientConfigEntity =
+        ClientConfigEntity::Emitter(EmitterEntityKind::Redis(RedisEmitterEntity::PubSub));
     assert_eq!(
         schema.key("timeout_ms"),
-        Some(&ClientConfigKey::TIMEOUT.read_by_emitters())
+        Some(&ClientConfigKey::TIMEOUT.in_block(
+            ClientConfigBlock::Emitter,
+            ClientConfigReaders::Only(&[EMITTER]),
+        ))
     );
     let address = config_entry("addr", "redis://localhost:6379");
     // Left out, the key adds nothing: the emitter reads the declared default where it waits.
@@ -317,9 +325,36 @@ fn client_schema_lets_its_emitters_bound_how_long_redis_takes_to_answer() {
             config_entry("pool_max_lifetime_ms", "1800000"),
         ]
     );
+    let timeout = config_entry("timeout_ms", "60000");
+    let config = ClientConfig {
+        global: vec![address.clone()],
+        emitter: Some(vec![timeout.clone()]),
+        ..ClientConfig::default()
+    };
     schema
-        .validate(&[address, config_entry("timeout_ms", "60000")])
-        .assured("a positive, schedulable answer deadline is valid");
+        .validate_blocks(ConnectorKind::Redis, &config)
+        .assured("a positive, schedulable answer deadline is valid in EMITTER");
+    let emitted = config.entries_for(ClientConfigBlock::Emitter);
+    schema
+        .validate_entity_readers(&emitted, EMITTER)
+        .assured("the Pub/Sub emitter reads the shared address and the command deadline");
+    assert_eq!(emitted.as_ref(), [address.clone(), timeout.clone()]);
+    assert_eq!(
+        config.entries_for(ClientConfigBlock::Ingestor).as_ref(),
+        std::slice::from_ref(&address),
+    );
+    let misplaced = ClientConfig::from(vec![address, timeout]);
+    let refusal = schema
+        .validate_blocks(ConnectorKind::Redis, &misplaced)
+        .expect_err("the deadline for command replies belongs in EMITTER");
+    assert!(matches!(
+        refusal.current_context(),
+        ClientConfigSchemaError::WrongBlock {
+            key,
+            expected: ClientConfigBlock::Emitter,
+            found: ClientConfigBlock::Global,
+        } if key == "timeout_ms"
+    ));
 }
 
 #[rstest]
