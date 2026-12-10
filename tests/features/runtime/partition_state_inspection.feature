@@ -52,7 +52,7 @@ Feature: A moving processor key has one inspection partition
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=1 waiting=1 claimed=0
       """
@@ -63,7 +63,7 @@ Feature: A moving processor key has one inspection partition
     And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
       """
       keys pending: 1
-      keys claimed: 1
+      keys claimed: 2
       <model> remembered partition <holder>: held=1 claiming=0 waiting=0 claimed=0
       <model> remembered partition <claimant>: held=0 claiming=0 waiting=0 claimed=1
       """

@@ -121,11 +121,11 @@ fn held_branch() -> HeldBranch {
     }
 }
 
-/// A junction parametrized by tenant whose branches expire after a minute idle and number at most
-/// `max_branches`.
+/// A keyed junction fixture without a scheduled parametrizer. These isolated unit-step tests
+/// supply batches directly and exercise the local expiry and capacity steps.
 fn tenant_junction(max_branches: Option<NonZeroUsize>) -> Arc<BranchTemplate> {
     Arc::new(BranchTemplate {
-        parametrizer: Some(named("by_tenant")),
+        parametrizer: None,
         branch_ttl: Some(Duration::from_secs(60)),
         branch_max_branches: max_branches,
         ..junction_branch_template("route_orders", "orders")

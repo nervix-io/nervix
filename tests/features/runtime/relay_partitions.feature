@@ -595,21 +595,19 @@ Feature: Relay partitions
       """
       max branches: 1
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """
       {"tenant":"eta","seq":1}
       """
-    Then node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+    Then cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="node-1"
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/ingest"
       """

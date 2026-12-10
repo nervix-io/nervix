@@ -631,40 +631,33 @@ pub(super) async fn run_processor_node_runtime(
             && !steps.visits_whole_unit()
         {
             if let Some(parametrizer) = template.parametrizer.as_ref() {
-                #[cfg_attr(
-                    nervix_lint,
-                    expect(
-                        nervix::branch_inversion,
-                        reason = "one temporary list selects follower handles for the partition \
-                                  owner's published removals"
-                    )
-                )]
-                let stale = instances
-                    .branches()
-                    .filter_map(|(key, _)| {
-                        let branch_key = key.as_ref()?;
-                        let current = runtime_handle
-                            .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
-                            .ok()?;
-                        // The owner can drain the old partition before this processor claims
-                        // the branch's durable state. Retain the old handle until the old table
-                        // actually removes the key; the new owner may already have its lifetime.
-                        if current.is_none()
-                            && let Some(transition) = template.partition_transition.as_ref()
-                            && transition.misplaces(key)
-                            && runtime_handle.branch_partition_view_contains(
-                                &domain,
-                                parametrizer,
-                                template.owner.unit,
-                                transition.epoch,
-                                branch_key,
-                            ) != Some(false)
-                        {
-                            return None;
-                        }
-                        (current != instances.incarnation_of(key)).then(|| key.clone())
-                    })
-                    .collect::<Vec<_>>();
+                // The lifecycle snapshot keeps incarnation metadata beside each key. Consume it
+                // while stops mutate the live registry; no second branch-key list is needed.
+                let entries = instances.snapshot_entries();
+                let stale = entries.into_iter().filter_map(|entry| {
+                    let key = entry.key;
+                    let branch_key = key.as_ref()?;
+                    let current = runtime_handle
+                        .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
+                        .ok()?;
+                    // The owner can drain the old partition before this processor claims
+                    // the branch's durable state. Retain the old handle until the old table
+                    // actually removes the key; the new owner may already have its lifetime.
+                    if current.is_none()
+                        && let Some(transition) = template.partition_transition.as_ref()
+                        && transition.misplaces(&key)
+                        && runtime_handle.branch_partition_view_contains(
+                            &domain,
+                            parametrizer,
+                            template.owner.unit,
+                            transition.epoch,
+                            branch_key,
+                        ) != Some(false)
+                    {
+                        return None;
+                    }
+                    (current != Some(entry.incarnation)).then_some(key)
+                });
                 begin_owner_removals(
                     &restore_context,
                     &template,
@@ -1898,65 +1891,104 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     let owned_incarnation = if let (Some(parametrizer), Some(branch_key)) =
         (template.parametrizer.as_ref(), key.as_ref())
     {
-        let mut decision =
-            runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
-        if !matches!(decision, Ok(Some(_))) {
-            if let Err(error) = runtime_handle
+        let incarnation = loop {
+            if let Ok(Some(incarnation)) =
+                runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key)
+            {
+                break incarnation;
+            }
+            match runtime_handle
                 .refresh_branch_partition_view(domain, parametrizer, branch_key)
                 .await
             {
-                runtime_handle.events().report_error(format!(
+                Ok(()) => match runtime_handle.entrypoint_branch_incarnation(
+                    domain,
+                    parametrizer,
+                    branch_key,
+                ) {
+                    Ok(Some(incarnation)) => break incarnation,
+                    Ok(None) => {
+                        // A complete current-owner table says this branch was removed while
+                        // its input was in flight. The old lifetime cannot consume it.
+                        runtime_handle.handle_internal_processor_error_for_acks(
+                            domain,
+                            template.owner.node.kind,
+                            &template.owner.node.identifier,
+                            &template.general_error_policy,
+                            batch.acks.iter(),
+                            &Report::new(ProcessorBranchTaskError::OwnerDecision {
+                                branch: BranchScope::from(&key),
+                            }),
+                        );
+                        return DispatchedInput::Done;
+                    }
+                    Err(_) => {}
+                },
+                Err(error) => runtime_handle.events().report_error(format!(
                     "processor branch table refresh in domain '{}' will retry: {error:#}",
                     domain.as_str(),
-                ));
+                )),
             }
-            decision =
-                runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
-        }
-        match decision {
-            Ok(Some(incarnation)) => Some(incarnation),
-            Ok(None) | Err(_) => {
-                runtime_handle.handle_internal_processor_error_for_acks(
-                    domain,
-                    template.owner.node.kind,
-                    &template.owner.node.identifier,
-                    &template.general_error_policy,
-                    batch.acks.iter(),
-                    &Report::new(ProcessorBranchTaskError::OwnerDecision {
-                        branch: BranchScope::from(&key),
-                    }),
-                );
-                return DispatchedInput::Done;
-            }
-        }
+            nervix_primitives::time::sleep(runtime_handle.branch_follow_retry_interval()).await;
+        };
+        Some(incarnation)
     } else {
         None
     };
     if let Some(incarnation) = owned_incarnation {
         if let (Some(parametrizer), Some(branch_key)) =
             (template.parametrizer.as_ref(), key.as_ref())
-            && let Err(error) = runtime_handle
-                .report_branch_activity(
-                    domain,
-                    parametrizer,
-                    branch_key,
-                    incarnation,
-                    nervix_interconnect::BranchActivitySource::ProcessorInput,
-                    accepted_at,
-                )
-                .await
         {
-            runtime_handle.handle_internal_processor_error_for_acks(
-                domain,
-                template.owner.node.kind,
-                &template.owner.node.identifier,
-                &template.general_error_policy,
-                batch.acks.iter(),
-                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
-                    branch: BranchScope::from(&key),
-                }),
-            );
-            return DispatchedInput::Done;
+            loop {
+                match runtime_handle
+                    .report_branch_activity(
+                        domain,
+                        parametrizer,
+                        branch_key,
+                        incarnation,
+                        nervix_interconnect::BranchActivitySource::ProcessorInput,
+                        accepted_at,
+                    )
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) => {
+                        if runtime_handle
+                            .refresh_branch_partition_view(domain, parametrizer, branch_key)
+                            .await
+                            .is_ok()
+                            && let Ok(decision) = runtime_handle.entrypoint_branch_incarnation(
+                                domain,
+                                parametrizer,
+                                branch_key,
+                            )
+                            && decision != Some(incarnation)
+                        {
+                            runtime_handle.handle_internal_processor_error_for_acks(
+                                domain,
+                                template.owner.node.kind,
+                                &template.owner.node.identifier,
+                                &template.general_error_policy,
+                                batch.acks.iter(),
+                                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
+                                    branch: BranchScope::from(&key),
+                                }),
+                            );
+                            return DispatchedInput::Done;
+                        }
+                        tracing::debug!(
+                            domain = domain.as_str(),
+                            branch = %BranchScope::from(&key),
+                            error = %format_args!("{error:#}"),
+                            "processor branch activity will retry after owner handoff"
+                        );
+                        nervix_primitives::time::sleep(
+                            runtime_handle.branch_follow_retry_interval(),
+                        )
+                        .await;
+                    }
+                }
+            }
         }
         if instances
             .incarnation_of(&key)

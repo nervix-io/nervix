@@ -98,8 +98,6 @@ pub(super) enum BranchEntrypointError {
     PrepareRouteInput,
     #[error("failed to prepare an output branch batch")]
     PrepareBranchBatch,
-    #[error("failed to place a record's branch with its parametrizer partition")]
-    PlaceBranch,
 }
 
 #[cfg_attr(
@@ -1480,10 +1478,32 @@ impl IngestorRouteTask {
                                 }
                                 return false;
                             }
-                            self.accept_prepared(first, domain_clock).await;
-                            if let Some(remainder) = remainder {
-                                self.accept_prepared(remainder, domain_clock).await;
-                            }
+                            // The owner waited for only the first record. Once it answers, keep
+                            // the existing branch batch together so downstream processors and
+                            // emitters see the same batch shape they saw before this wait.
+                            let resumed = if let Some(remainder) = remainder {
+                                let acks = first
+                                    .acks
+                                    .iter()
+                                    .chain(remainder.acks.iter())
+                                    .cloned()
+                                    .collect::<Vec<_>>();
+                                match RelayRecordBatch::concat(vec![first, remainder]) {
+                                    Ok(batch) => batch,
+                                    Err(error) => {
+                                        self.handle_general_error(
+                                            &acks,
+                                            &error.change_context(
+                                                BranchEntrypointError::PrepareBranchBatch,
+                                            ),
+                                        );
+                                        continue 'batch;
+                                    }
+                                }
+                            } else {
+                                first
+                            };
+                            self.accept_prepared(resumed, domain_clock).await;
                             continue 'batch;
                         }
                     }
@@ -1903,31 +1923,22 @@ impl BranchExecutionRuntime {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "a temporary list selects follower handles to remove after consulting \
-                          the one partition owner; it owns no branch lifetime"
-            )
-        )]
-        let stale = instances
-            .branches()
-            .filter_map(|(key, _)| {
+        loop {
+            let stale = instances.branches().find_map(|(key, _)| {
                 let branch_key = key.as_ref()?;
                 let owner = runtime
                     .entrypoint_branch_incarnation(domain, parametrizer, branch_key)
                     .ok()?;
                 (owner != instances.incarnation_of(key)).then(|| key.clone())
-            })
-            .collect::<Vec<_>>();
-        for key in stale {
-            if let Some(state) = instances.remove(&key) {
-                lanes.reject_queued(&key, "the parametrizer partition removed this branch");
-                state.delivery_lifetime.cancel();
-                let mut branch = state.lock().await;
-                branch.evict().await;
-            }
+            });
+            let Some(key) = stale else { break };
+            let Some(state) = instances.remove(&key) else {
+                break;
+            };
+            lanes.reject_queued(&key, "the parametrizer partition removed this branch");
+            state.delivery_lifetime.cancel();
+            let mut branch = state.lock().await;
+            branch.evict().await;
         }
     }
 
@@ -1991,16 +2002,38 @@ impl BranchExecutionRuntime {
                     ) {
                         Ok(Some(incarnation)) => Some(incarnation),
                         Ok(None) | Err(_) => {
-                            Self::report_dispatch_error(
-                                runtime_handle,
-                                domain,
-                                ingestor,
-                                template,
-                                message.batch.acks.iter(),
-                                &Report::new(BranchEntrypointError::PlaceBranch),
-                            );
-                            lanes.release(message.admission);
-                            continue;
+                            // A schedule can replace the owner after the route accepted this
+                            // batch but before its branch lane dispatches it. The entry point
+                            // still holds the batch and its acknowledgements here. Ask the
+                            // current owner to place the key instead of rejecting the batch
+                            // solely because the previous owner's view was removed.
+                            let request = runtime_handle.next_branch_place_request();
+                            loop {
+                                match runtime_handle
+                                    .place_entrypoint_branch(
+                                        domain,
+                                        parametrizer,
+                                        branch_key,
+                                        accepted_at,
+                                        request,
+                                    )
+                                    .await
+                                {
+                                    Ok(incarnation) => break Some(incarnation),
+                                    Err(error) => {
+                                        runtime_handle.events().report_error(format!(
+                                            "branch place for '{}' in domain '{}' will retry: \
+                                             {error:#}",
+                                            ingestor.as_str(),
+                                            domain.as_str(),
+                                        ));
+                                        nervix_primitives::time::sleep(
+                                            runtime_handle.branch_follow_retry_interval(),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

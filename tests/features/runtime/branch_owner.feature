@@ -1,8 +1,9 @@
 Feature: One decision for the branches of a parametrizer partition
 
   # A single HTTP payload can already contain several source records. A cold A waits for its
-  # owner before B advances. The relay may deliver different branches in either order, so this
-  # public check covers complete delivery; the route collector test checks source run order.
+  # owner before the route advances its remaining input. The relay may deliver different branches
+  # in either order, so this public check covers complete delivery; the route test checks that
+  # only the first record enters the placement wait while later rows stay in their existing batch.
   @branch_owner
   Scenario Outline: A grouped input with new branches delivers every unfolded record
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

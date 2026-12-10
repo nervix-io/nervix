@@ -158,18 +158,16 @@ Feature: Branch lifecycle metrics
       """
       "user_id":42
       """
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
-      physical_node_id="node-1"
       reason="ttl"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
-      physical_node_id="node-1"
       """
 
     Examples:

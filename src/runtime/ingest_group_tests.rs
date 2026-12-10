@@ -300,7 +300,7 @@ fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
 }
 
 #[test]
-fn routed_source_runs_keep_a_b_a_instead_of_grouping_the_two_a_records() {
+fn routed_interleaved_keys_keep_the_two_a_records_in_one_branch_batch() {
     let mut collector = IngestRouteCollector::new(
         IngestMetadataProjection::none(),
         8,
@@ -325,12 +325,13 @@ fn routed_source_runs_keep_a_b_a_instead_of_grouping_the_two_a_records() {
         );
     }
     let runs = collector.drain_groups();
-    assert_eq!(runs.len(), 3);
-    for (run, expected) in runs.iter().zip(["A", "B", "A"]) {
-        assert_eq!(run.relay, relay);
-        assert_eq!(run.messages.len(), 1);
-        assert_eq!(run.messages[0].key, string_branch_key("tenant", expected));
-    }
+    assert_eq!(runs.len(), 2);
+    assert!(runs.iter().all(|run| run.relay == relay));
+    assert_eq!(runs[0].messages.len(), 2);
+    assert_eq!(runs[0].messages[0].key, string_branch_key("tenant", "A"));
+    assert_eq!(runs[0].messages[1].key, string_branch_key("tenant", "A"));
+    assert_eq!(runs[1].messages.len(), 1);
+    assert_eq!(runs[1].messages[0].key, string_branch_key("tenant", "B"));
 }
 
 #[test]
@@ -1407,7 +1408,7 @@ async fn parametrized_entrypoint_batch_groups_and_filters_each_branch() {
 }
 
 #[nervix_primitives::test]
-async fn a_new_key_wait_keeps_interleaved_source_records_behind_the_first() {
+async fn interleaved_source_records_keep_each_branch_batch_in_source_order() {
     let batch = EntrypointDispatchBatch::from_inputs(vec![
         parametrized_input("acme", 1),
         parametrized_input("beta", 2),
@@ -1415,24 +1416,29 @@ async fn a_new_key_wait_keeps_interleaved_source_records_behind_the_first() {
     ])
     .expect("compatible branch inputs must concatenate");
     let runs = batch
-        .branch_runs_in_source_order()
-        .expect("aligned input has ordered runs");
+        .branch_selections()
+        .expect("aligned input has branches");
     assert_eq!(
         runs.iter()
             .map(|run| run.rows.as_slice())
             .collect::<Vec<_>>(),
-        [&[0][..], &[1][..], &[2][..],]
+        [&[0, 2][..], &[1][..]]
     );
-    for (run, expected) in runs.into_iter().zip([1, 2, 3]) {
-        let one = batch
+    for (run, expected) in runs.into_iter().zip([&[1, 3][..], &[2][..]]) {
+        let branch = batch
             .filter_branch(run, BranchAckBoundary::Preserve)
-            .expect("one source-order run is valid");
-        assert_eq!(one.message_count(), 1);
+            .expect("one branch selection is valid");
         assert_eq!(
-            one.batch.value(0, "value").expect("readable value"),
-            Some(RuntimeValue::I64(expected)),
+            branch.message_count(),
+            u64::try_from(expected.len()).assured("two expected rows fit u64")
         );
-        assert_eq!(one.acks.len(), 1);
+        assert_eq!(branch.acks.len(), expected.len());
+        for (index, value) in expected.iter().enumerate() {
+            assert_eq!(
+                branch.batch.value(index, "value").expect("readable value"),
+                Some(RuntimeValue::I64(*value)),
+            );
+        }
     }
 }
 

@@ -470,7 +470,7 @@ pub(super) fn begin_eviction(
 pub(super) fn begin_owner_removals(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
-    keys: Vec<Option<BranchKey>>,
+    keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
 ) {
@@ -513,11 +513,11 @@ fn begin_branch_stops(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
     cause: LeaveCause,
-    keys: Vec<Option<BranchKey>>,
+    keys: impl IntoIterator<Item = Option<BranchKey>>,
     instances: &mut ProcessorBranches,
     steps: &mut UnitSteps,
 ) {
-    let mut stopping = Vec::with_capacity(keys.len());
+    let mut stopping = Vec::new();
     for key in keys {
         let Some(slot) = instances.get(&key) else {
             continue;

@@ -1225,14 +1225,19 @@ mod tests {
                     key_schema,
                     partitions,
                 );
-                let parametrizer = ScheduledNode::new(
+                let parametrizer = NodeSchedule::new(
                     Model::Parametrizer(parametrizer),
                     SchemaFingerprint::from_digest([7; 32]),
-                );
+                )
+                .placed_on(Some(owner.clone()), vec![owner.clone()]);
+                let parametrizer_id = parametrizer.identity();
+                before
+                    .placement
+                    .place(parametrizer_id.clone(), parametrizer.placement);
                 before
                     .schedule
                     .nodes
-                    .insert(parametrizer.identity(), parametrizer);
+                    .insert(parametrizer_id, parametrizer.node);
                 let node = before
                     .take_node(&relay)
                     .assured("the fixture schedules its relay");

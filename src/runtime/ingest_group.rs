@@ -10,8 +10,10 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use ahash::RandomState;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
+use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
 use nervix_execution::{CpuClass, MemoryClass};
 use nervix_models::UserName;
@@ -792,7 +794,7 @@ pub(super) struct IngestorMessageError<'a> {
 }
 
 /// Accumulates one ingestor's group before program execution, then holds its routed
-/// messages long enough to build one Arrow batch per consecutive key run on each relay.
+/// messages long enough to build one Arrow batch per (relay, branch key).
 ///
 /// An ingestor decodes its payloads into the open group through a [`BatchDecoding`] and accepts
 /// each run of messages with `collect`, so the group's records, metadata and ACKs stay
@@ -807,9 +809,14 @@ pub(super) struct IngestRouteCollector {
     metrics: MessageMetricsHandle,
     routing: Option<DomainRoutingCache>,
     pub(super) pending: PendingIngestGroup,
-    pub(super) routed: Vec<(RoutedGroupKey, Vec<RelayMessage>)>,
-    /// Last run for each output relay; branch membership remains with the partition owner.
-    last_routed_by_relay: HashMap<RelayName, usize>,
+    #[cfg_attr(
+        nervix_lint,
+        expect(
+            nervix::branch_inversion,
+            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
+        )
+    )]
+    pub(super) routed: IndexMap<RoutedGroupKey, Vec<RelayMessage>, RandomState>,
     pub(super) flush_at: Option<Instant>,
     idle_flush: Duration,
     /// Whether local input construction was refused during this collector's lifetime. This stays
@@ -839,8 +846,7 @@ impl IngestRouteCollector {
             context: None,
             metrics,
             routing: None,
-            routed: Vec::new(),
-            last_routed_by_relay: HashMap::new(),
+            routed: IndexMap::with_hasher(RandomState::default()),
             flush_at: None,
             input_refused: false,
             held: None,
@@ -997,16 +1003,11 @@ impl IngestRouteCollector {
     }
 
     pub(super) fn push(&mut self, relay: &RelayName, message: RelayMessage) {
-        // A, B, A on one relay must stay three runs. Another output relay can have its own
-        // consecutive A run without forcing this relay to make one batch per source record.
-        if let Some((last, messages)) = self
-            .last_routed_by_relay
-            .get(relay)
-            .and_then(|index| self.routed.get_mut(*index))
-            && last.key == message.key
-            && last.key.as_ref().and_then(BranchKey::inherited_origin)
-                == message.key.as_ref().and_then(BranchKey::inherited_origin)
-        {
+        let lookup = RoutedGroupLookup {
+            relay,
+            key: &message.key,
+        };
+        if let Some(messages) = self.routed.get_mut(&lookup) {
             messages.push(message);
             return;
         }
@@ -1015,9 +1016,7 @@ impl IngestRouteCollector {
             relay: relay.clone(),
             key: message.key.clone(),
         };
-        self.last_routed_by_relay
-            .insert(relay.clone(), self.routed.len());
-        self.routed.push((group_key, vec![message]));
+        self.routed.insert(group_key, vec![message]);
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1037,11 +1036,17 @@ impl IngestRouteCollector {
         self.flush_at
     }
 
-    /// Groups consecutive records for one relay and branch key, preserving source order.
+    /// Groups by relay and branch key, preserving arrival order within each group.
     /// `RelayRecordBatch::from_messages` requires a uniform key per batch.
     pub(super) fn drain_groups(&mut self) -> Vec<RoutedGroup> {
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
+            )
+        )]
         let routed = std::mem::take(&mut self.routed);
-        self.last_routed_by_relay.clear();
         let mut groups = Vec::with_capacity(routed.len());
         for (key, messages) in routed {
             groups.push(RoutedGroup {
@@ -1053,10 +1058,55 @@ impl IngestRouteCollector {
     }
 }
 
-/// The relay and branch key of one consecutive source run. A relay batch has one branch key.
+/// The relay and branch key a routed message is grouped under. Branch identity is part of the key
+/// because a relay batch carries exactly one branch key.
 pub(super) struct RoutedGroupKey {
     pub(super) relay: RelayName,
     pub(super) key: Option<BranchKey>,
+}
+
+/// A borrowed grouping key avoids reference-count traffic while an existing group is found.
+struct RoutedGroupLookup<'a> {
+    relay: &'a RelayName,
+    key: &'a Option<BranchKey>,
+}
+
+impl std::hash::Hash for RoutedGroupKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        RoutedGroupLookup {
+            relay: &self.relay,
+            key: &self.key,
+        }
+        .hash(state);
+    }
+}
+impl PartialEq for RoutedGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        RoutedGroupLookup {
+            relay: &self.relay,
+            key: &self.key,
+        }
+        .equivalent(other)
+    }
+}
+impl Eq for RoutedGroupKey {}
+impl std::hash::Hash for RoutedGroupLookup<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.relay.hash(state);
+        self.key.hash(state);
+        if let Some(partition) = self.key.as_ref().and_then(BranchKey::inherited_origin) {
+            partition.hash(state);
+        }
+    }
+}
+
+impl Equivalent<RoutedGroupKey> for RoutedGroupLookup<'_> {
+    fn equivalent(&self, key: &RoutedGroupKey) -> bool {
+        self.relay == &key.relay
+            && self.key == &key.key
+            && self.key.as_ref().and_then(BranchKey::inherited_origin)
+                == key.key.as_ref().and_then(BranchKey::inherited_origin)
+    }
 }
 
 /// Messages routed to one relay under one branch key, in arrival order.
@@ -1142,7 +1192,6 @@ impl EntrypointDispatchBatch {
         })
     }
 
-    #[cfg(test)]
     pub(super) fn branch_selections(
         &self,
     ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
@@ -1183,46 +1232,13 @@ impl EntrypointDispatchBatch {
         Ok(selections)
     }
 
-    /// Keep the order of source rows at a branch owner's new-key wait. A later row cannot be
-    /// grouped into an earlier key's batch ahead of the record whose key has no branch yet.
-    pub(super) fn branch_runs_in_source_order(
-        &self,
-    ) -> error_stack::Result<Vec<RoutedBranchSelection>, IngestGroupError> {
-        let row_count = self.batch.batch().num_rows();
-        if self.metadata.len() != row_count
-            || self.keys.len() != row_count
-            || self.acks.len() != row_count
-        {
-            return Err(Report::new(IngestGroupError::BranchInputRowCount {
-                arrow_rows: row_count,
-                metadata_rows: self.metadata.len(),
-                branch_keys: self.keys.len(),
-                ack_sets: self.acks.len(),
-            }));
-        }
-        let mut runs: Vec<RoutedBranchSelection> = Vec::new();
-        for (index, key) in self.keys.iter().enumerate() {
-            if let Some(last) = runs.last_mut()
-                && last.key == *key
-            {
-                last.rows.push(index);
-            } else {
-                runs.push(RoutedBranchSelection {
-                    key: key.clone(),
-                    rows: vec![index],
-                });
-            }
-        }
-        Ok(runs)
-    }
-
     pub(super) fn filter_branch(
         &self,
         selection: RoutedBranchSelection,
         ack_boundary: BranchAckBoundary,
     ) -> Result<RelayRecordBatch, IngestGroupFailure<Vec<AckSet>>> {
-        // Source-order branch runs are contiguous. Slice them without building a whole-input
-        // predicate for every run; the noncontiguous selection path remains for other callers.
+        // Contiguous branch rows can be sliced directly. Interleaved rows use the predicate
+        // path, which preserves their order within one branch batch.
         let contiguous = selection.rows.first().copied().is_some_and(|start| {
             selection
                 .rows
@@ -1231,6 +1247,16 @@ impl EntrypointDispatchBatch {
                 .all(|(offset, row)| start.checked_add(offset) == Some(*row))
         });
         let (filtered_batch, metadata, selected_rows) = if contiguous {
+            let row_count = self.batch.batch().num_rows();
+            if let Some(&row) = selection.rows.iter().find(|&&row| row >= row_count) {
+                return Err(IngestGroupFailure::new(
+                    Report::new(IngestGroupError::BranchSelectionRowOutOfBounds {
+                        row,
+                        batch_rows: row_count,
+                    }),
+                    self.acks.clone(),
+                ));
+            }
             let start = selection.rows[0];
             let length = selection.rows.len();
             let batch = self.batch.slice(start, length).map_err(|error| {
@@ -1395,7 +1421,7 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
             &acks,
             executor.run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
                 let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
-                let selections = match batch.branch_runs_in_source_order() {
+                let selections = match batch.branch_selections() {
                     Ok(selections) => selections,
                     Err(error) => {
                         return Err(IngestGroupFailure::new(error, batch.acks.clone()));

@@ -396,18 +396,16 @@ Feature: Interconnect relay admission
       {"tenant":"shared","seq":2}
       """
     Then the remote relay admission pause for branch '{"tenant":"shared"}' in domain "shared_expiry_{{test_id}}" is reached
-    And node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="shared_expiry_{{test_id}}"
       parametrizer="by_tenant"
-      physical_node_id="node-3"
       reason="ttl"
       """
-    And node "node-3" observability metric "nervix_branches" with labels eventually equals 1
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="shared_expiry_{{test_id}}"
       parametrizer="by_tenant"
-      physical_node_id="node-3"
       """
     When the remote relay admission pause for branch '{"tenant":"shared"}' in domain "shared_expiry_{{test_id}}" is released
     Then within "30s" the observed broker receives payloads

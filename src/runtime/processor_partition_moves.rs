@@ -222,7 +222,7 @@ impl ProcessorPartitionMoves {
             runtime,
             unit,
             &transition,
-            entries.iter().map(|entry| &entry.key),
+            entries.iter().map(|entry| entry.key.clone()),
         );
         let claimant = PartitionClaimant::for_transition(capacity, &transition);
         let builds = CancellationToken::new();

@@ -331,18 +331,18 @@ impl HoldingsTracker {
             reason = "the owner supplies an iterator over the keys of its own branch registry"
         )
     )]
-    pub(super) fn begin<'a>(
+    pub(super) fn begin(
         runtime: &Runtime,
         unit: DomainNodeUnitRef,
         transition: &UnitPartitionTransition,
-        held: impl IntoIterator<Item = &'a Option<BranchKey>>,
+        held: impl IntoIterator<Item = Option<BranchKey>>,
     ) -> Self {
         let mut misplaced = MisplacedKeys::new();
         for key in held {
-            if !transition.misplaces(key) {
+            if !transition.misplaces(&key) {
                 continue;
             }
-            if let (Some(concrete), Some(target)) = (key, transition.target_of(key)) {
+            if let (Some(concrete), Some(target)) = (key.as_ref(), transition.target_of(&key)) {
                 misplaced.insert(
                     concrete.fingerprint(),
                     MisplacedKey {

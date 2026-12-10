@@ -889,31 +889,18 @@ impl Runtime {
                                 .push(row);
                         }
                         if let Some(parametrizer) = source_parametrization.parametrizer() {
-                            #[cfg_attr(
-                                nervix_lint,
-                                expect(
-                                    nervix::branch_inversion,
-                                    reason = "this temporary list only refreshes the partition \
-                                              owner's table before follower handles are retained"
-                                )
-                            )]
-                            let missing = source_state_by_branch
-                                .keys()
-                                .filter_map(|branch_key| branch_key.as_ref())
-                                .filter(|key| {
-                                    !runtime
-                                        .entrypoint_branch_incarnation(
-                                            &task_domain,
-                                            parametrizer,
-                                            key,
-                                        )
-                                        .is_ok_and(|incarnation| incarnation.is_some())
-                                })
-                                .cloned()
-                                .collect::<Vec<_>>();
-                            for key in missing {
+                            // The source map remains stable while each missing owner's view is
+                            // refreshed. A second list of branch keys would duplicate lifetime
+                            // bookkeeping outside the partition owner.
+                            for key in source_state_by_branch.keys().filter_map(Option::as_ref) {
+                                if runtime
+                                    .entrypoint_branch_incarnation(&task_domain, parametrizer, key)
+                                    .is_ok_and(|incarnation| incarnation.is_some())
+                                {
+                                    continue;
+                                }
                                 if let Err(error) = runtime
-                                    .refresh_branch_partition_view(&task_domain, parametrizer, &key)
+                                    .refresh_branch_partition_view(&task_domain, parametrizer, key)
                                     .await
                                 {
                                     runtime.events().report_error(format!(
