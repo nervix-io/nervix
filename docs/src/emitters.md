@@ -4458,7 +4458,7 @@ a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_
 `ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
 violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
 time, and a row MySQL still refuses on its own follows the error arms, named by its error number
-and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+and SQLSTATE only, such as `MYSQL rejected record with SQLSTATE 23000 and code 1062`, because the
 server's message can quote a value.
 A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
 expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
@@ -4472,8 +4472,8 @@ through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a m
 refusing an account that does not exist: it picks one of its own methods for each account name, so
 that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
 shows it as misconfigured, such as
-`misconfigured: MySQL refused the connection with error 1045 (28000)`,
-`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: MYSQL refused the connection with error 1045 (28000)`,
+`misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use` or
 `misconfigured: table 'orders' does not exist`, and it retries from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
 not complete carries no `error.external_code`. A lost or refused
