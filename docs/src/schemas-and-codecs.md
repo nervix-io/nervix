@@ -712,8 +712,9 @@ record:
 | Format | Container | Three members |
 | --- | --- | --- |
 | `WIRE JSON` | Array | `[{"seq":1},{"seq":2},{"seq":3}]` |
-| JAQ-native `JSON` | Array | `[{"seq": 1}, {"seq": 2}, {"seq": 3}]` |
-| `WIRE CBOR`, JAQ-native `CBOR` | Definite-length array | Major type 4 with the member count, then the members |
+| `JAQ JSON` | Value sequence separated by newlines | One JSON value per line |
+| `WIRE CBOR` | Definite-length array | Major type 4 with the member count, then the members |
+| `JAQ CBOR` | Value sequence of consecutive CBOR items | The three encoded values back to back |
 | `YAML` | One document holding a sequence | `[{seq: 1}, {seq: 2}, {seq: 3}]` |
 | `WIRE AVRO` | One datum of type `array` whose items are the codec's record schema | One block: the member count, the members, then the terminating zero |
 | `TOML` | One document with a single key, `batch` | `[[batch]]` sections, one per member |
@@ -731,10 +732,34 @@ inside the array:
 <134>1 2026-09-24T10:15:00Z app-01 checkout - - - ["<134>1 2026-09-24T10:15:00Z app-01 checkout - - - order accepted","<134>1 2026-09-24T10:15:01Z app-01 checkout - - - order shipped"]
 ```
 
-A consumer reads a container back with the same codec: a JAQ-native codec whose `ON INGESTION`
-unfolds the array, such as `'.[]'`, yields the members as separate messages
-([Unfolding Payloads](#unfolding-payloads)), and a protobuf codec whose `MESSAGE` is the batch
-message can unfold its repeated field, such as `'.events[]'`.
+For example, use this codec when the emitter and ingestor exchange JSON objects with a `seq`
+field.
+
+```plexus
+CREATE SCHEMA batch_event (seq I64);
+CREATE JAQ JSON CODEC batch_event_codec TO SCHEMA batch_event
+  WITH JAQ TRANSFORMATIONS
+    ON INGESTION '.'
+    ON EMITTING '.';
+```
+
+A batching emitter writes three such records as one payload containing three values.
+
+```text
+{"seq": 1}
+{"seq": 2}
+{"seq": 3}
+```
+
+Nervix inserts one newline between JSON members. A single member or the last member has no
+trailing newline. With `JAQ CBOR`, the writer places each encoded item directly after the previous
+one. An ingestor using `ON INGESTION '.'` reads each object as a message, in payload order. The
+[streaming decoder](#unfolding-payloads) can read each complete value independently.
+
+Use `ON EMITTING BATCH` when the receiver expects one value such as an array or an object with a
+`records` field. The receiving JAQ program can then unfold that value with `'.[]'` or
+`'.records[]'`. A protobuf codec whose `MESSAGE` is the batch message can unfold its repeated
+field with `'.events[]'`.
 
 ### Unfolding Payloads
 

@@ -1081,7 +1081,8 @@ unit it was written in. `DESCRIBE EMITTER` reports it on its `batch:` line, as
 
 Its `batch container:` line identifies the effective format and container, including a codec's
 `ON EMITTING BATCH` transformation, a protobuf batch message, a native database write, an OTEL export
-or an Iceberg Parquet file. A protobuf batch retains its declared message type when a transformation
+or an Iceberg Parquet file. The default JAQ batches appear as `JSON value sequence` or
+`CBOR value sequence`. A protobuf batch retains its declared message type when a transformation
 constructs its value. The shared typed presentation and canonical configuration read the same
 validated policy; CLI and native-client commands use the existing inspection interface.
 The destination section separates source records, encoded payload preparations and retained work;
@@ -1102,12 +1103,12 @@ boundaries.
 ### Batch payloads
 
 A Kafka, Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter that declares
-the clause publishes batch payloads instead of one payload per record. Each payload is one message,
-one event or one frame whose value is the codec's
-[batch container](schemas-and-codecs.md#batch-containers): an array for JSON, CBOR, YAML and Avro, a
-single `batch` key for TOML, a single `batch` root element for XML, the codec's `BATCH MESSAGE` for
-protobuf and one RFC 5424 frame for `SYSLOG`, or the single value an `ON EMITTING BATCH`
-transformation built instead.
+the clause publishes each batch as one message, event or frame. The codec chooses its
+[batch container](schemas-and-codecs.md#batch-containers). JAQ JSON puts one value on each line, and
+JAQ CBOR writes consecutive values. WIRE JSON, WIRE CBOR, YAML and Avro use arrays. TOML uses a
+single `batch` key, XML uses a single `batch` root element, protobuf uses its `BATCH MESSAGE` and
+`SYSLOG` uses one RFC 5424 frame. An `ON EMITTING BATCH` transformation produces one value in the
+codec's format.
 
 The emitter walks the Arrow carriers released by one flush in arrival order, and each carrier's
 eligible rows in source order. A payload can span carriers only while their source relay, exact
