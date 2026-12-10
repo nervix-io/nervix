@@ -386,7 +386,13 @@ impl SessionServiceImpl {
     ) -> Result<(), Report<RemoteOperationFailure>> {
         let checkpoint_primaries = primaries
             .iter()
-            .filter(|primary| quiesced || primary.node.kind == ModelKind::Inferencer)
+            .filter(|primary| {
+                quiesced
+                    || matches!(
+                        primary.node.kind,
+                        ModelKind::Inferencer | ModelKind::Parametrizer
+                    )
+            })
             .cloned()
             .collect::<ahash::HashSet<_>>();
         if checkpoint_primaries.is_empty() {

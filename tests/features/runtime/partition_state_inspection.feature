@@ -68,13 +68,13 @@ Feature: A moving processor key has one inspection partition
     Then within "30s" the background DESCRIBE has streamed these lines
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       """
     And the background DESCRIBE has streamed node "node-1" in progress groups "<owner_groups>"
     And within "30s" the background DESCRIBE completes with every unit in order
       """
       keys pending: 2
-      keys claimed: 0
+      keys claimed: 1
       deduplicator quick partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
       deduplicator quick partition 1: owner=node-1 held=1 claiming=0 waiting=0 claimed=0
       deduplicator remembered partition 0: owner=<held_owner> held=0 claiming=0 waiting=0 claimed=0

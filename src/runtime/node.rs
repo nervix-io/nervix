@@ -72,6 +72,13 @@ pub(in crate::runtime) struct RuntimeInner {
         Arc<parametrizer_partition::ParametrizerPartitionService>,
         RandomState,
     >,
+    /// A prepared revision keeps the previous epoch's service available until the cluster
+    /// activates the revision. Old source tasks can still route records during that interval.
+    pub(in crate::runtime) previous_parametrizer_partitions: DashMap<
+        (DomainNodeUnitRef, nervix_models::PartitionEpochNumber),
+        Arc<parametrizer_partition::ParametrizerPartitionService>,
+        RandomState,
+    >,
     /// Distinguishes place requests from this node if its entry point is cancelled while waiting.
     pub(in crate::runtime) branch_place_sequence: AtomicU64,
     /// Stable per-domain publication handles retained across execution rebuilds. Data-plane tasks

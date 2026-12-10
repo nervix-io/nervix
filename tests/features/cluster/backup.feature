@@ -842,23 +842,16 @@ Feature: Configuration backup into a public archive
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "stateful.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    When these Plexus commands are executed on the leader node
-      """
-      SHOW CLUSTER STATUS;
-      """
-    Then the last cluster status owner for scheduled "wasm_processor" "filter_even_rows" is saved as placeholder "wasm_owner"
-    And node "{{wasm_owner}}" observability metric "nervix_branch_evictions_total" with labels eventually reaches at least 2
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="{{wasm_owner}}"
       reason="ttl"
       """
-    And node "{{wasm_owner}}" observability metric "nervix_branches" with labels eventually equals 0
+    And cluster observability metric "nervix_branches" with labels eventually totals 0
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
-      physical_node_id="{{wasm_owner}}"
       """
     When the CLI backs up "domain {{domain}} --timeout 30s" from node "{{leader}}" into "expired.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"

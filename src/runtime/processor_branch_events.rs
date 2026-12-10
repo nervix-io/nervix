@@ -61,11 +61,15 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: true,
                 ownership_handoff: true,
             },
-            // An inferencer publishes its carried state at the end of every batch that advances
-            // it, and the checkpoint that completed a WASM guest's last callback already holds the
-            // guest's state, so a backup cut takes what they published. A handoff moves the live
-            // state, which an event may be changing: it waits for the event's end.
-            ModelKind::Inferencer | ModelKind::WasmProcessor => Self {
+            // An inferencer can emit a result before publishing the updated carried state.
+            // A backup cut must wait for that event to finish so it saves the state that
+            // produced the result. A handoff likewise waits for live state.
+            ModelKind::Inferencer => Self {
+                backup_cut: false,
+                ownership_handoff: false,
+            },
+            // A checkpoint after a WASM callback already holds its guest state.
+            ModelKind::WasmProcessor => Self {
                 backup_cut: true,
                 ownership_handoff: false,
             },

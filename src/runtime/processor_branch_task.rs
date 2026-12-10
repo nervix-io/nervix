@@ -640,18 +640,19 @@ pub(super) async fn run_processor_node_runtime(
                     let current = runtime_handle
                         .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
                         .ok()?;
-                    // The owner can drain the old partition before this processor claims
-                    // the branch's durable state. Retain the old handle until the old table
-                    // actually removes the key; the new owner may already have its lifetime.
+                    // The owner can move the lifetime to another partition before that
+                    // partition's processor claims the state. Retain the old handle while any
+                    // published owner view still holds this incarnation, including a draining
+                    // old view. An eviction has no such owner and can be removed here.
                     if current.is_none()
                         && let Some(transition) = template.partition_transition.as_ref()
                         && transition.misplaces(&key)
-                        && runtime_handle.branch_partition_view_contains(
+                        && runtime_handle.branch_partition_views_hold_incarnation(
                             &domain,
                             parametrizer,
-                            template.owner.unit,
-                            transition.epoch,
+                            transition,
                             branch_key,
+                            entry.incarnation,
                         ) != Some(false)
                     {
                         return None;
@@ -665,6 +666,9 @@ pub(super) async fn run_processor_node_runtime(
                     &mut instances,
                     &mut steps,
                 );
+                if let Some(moves) = moves.as_mut() {
+                    moves.retain_held(&instances);
+                }
             }
             owner_removal_due = false;
             did_scheduled_work = true;
@@ -725,6 +729,11 @@ pub(super) async fn run_processor_node_runtime(
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&instances);
                 }
+            } else if template.parametrizer.is_some() {
+                // A holding unit can keep a moved key while the parametrizer's current
+                // partition owns its lifetime. That other partition's publication does
+                // not wake this unit, so check it on the maintenance cadence too.
+                owner_removal_due = true;
             }
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;

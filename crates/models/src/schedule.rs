@@ -457,6 +457,9 @@ impl ScheduledNode {
     /// The branch whose partition count decides this node's units: none for a node a branch's
     /// partitions do not divide.
     pub fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
+        if let Model::Parametrizer(parametrizer) = self.config.as_ref() {
+            return Some(&parametrizer.name);
+        }
         if !Self::uses_branch_units(self.config.as_ref()) {
             return None;
         }

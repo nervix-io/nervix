@@ -310,11 +310,10 @@ Feature: Interconnect relay admission
       """
       {"tenant":"shared","seq":2}
       """
-    Then node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="expiry_{{test_id}}"
       parametrizer="by_idle_tenant"
-      physical_node_id="node-3"
       reason="ttl"
       """
     When the remote relay admission pause for branch '{"tenant":"shared"}' in domain "expiry_{{test_id}}" is released
@@ -481,11 +480,10 @@ Feature: Interconnect relay admission
       """
     When 600 http payloads with distinct tenants and sequence 1 are acknowledged by node "node-3" with host "turnover-{{test_id}}.example.com" path "/events"
     Then within "120s" the observed broker receives every generated payload exactly once
-    And within "120s" node "node-3" observability metric "nervix_branch_evictions_total" with labels eventually equals 601
+    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 601
       """
       domain="turnover_{{test_id}}"
       parametrizer="by_tenant"
-      physical_node_id="node-3"
       reason="ttl"
       """
     When 600 http payloads with distinct tenants and sequence 2 are acknowledged by node "node-3" with host "turnover-{{test_id}}.example.com" path "/events"

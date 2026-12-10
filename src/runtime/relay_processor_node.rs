@@ -501,12 +501,6 @@ impl RelayProcessorNode {
         }
     }
 
-    pub(super) fn evict_deduplicator_state(&mut self) {
-        if let RelayProcessorOperationNode::Deduplicator { keyspace, .. } = &mut self.operation {
-            keyspace.evict();
-        }
-    }
-
     #[cfg_attr(
         nervix_lint,
         nervix::context(

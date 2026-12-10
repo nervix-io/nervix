@@ -588,7 +588,6 @@ impl BranchRuntime {
             processor.drop_collected_inputs("processor branch was evicted");
             processor.reset_window_state();
             processor.evict_inferencer_state();
-            processor.evict_deduplicator_state();
         }
     }
 

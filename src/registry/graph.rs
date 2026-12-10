@@ -729,6 +729,9 @@ impl ActiveNode {
     /// The branch whose partition count divides this node into units: none for a node whose kind
     /// a branch's partitions do not divide, or that is unparametrized.
     pub(in crate::registry) fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
+        if let Model::Parametrizer(parametrizer) = self.config.as_ref() {
+            return Some(&parametrizer.name);
+        }
         if !super::unit_placement::UnitLayout::divides_by_partitions(self.kind) {
             return None;
         }

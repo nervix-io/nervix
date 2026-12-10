@@ -328,6 +328,8 @@ impl Runtime {
                 .await;
         }
         self.clear_parametrizer_partitions(domain).await;
+        self.retire_previous_parametrizer_partitions(Some(domain))
+            .await;
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);

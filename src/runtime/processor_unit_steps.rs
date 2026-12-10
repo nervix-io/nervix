@@ -509,6 +509,13 @@ fn passed_over(
     }
 }
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the bounded branch-stop step visits each selected key once and only invokes the \
+                  already typed lifecycle callbacks"
+    )
+)]
 fn begin_branch_stops(
     context: &ProcessorRuntimeContext,
     template: &Arc<BranchTemplate>,
