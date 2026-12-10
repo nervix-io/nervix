@@ -621,6 +621,7 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | a leader change while a verdict stands | `transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out` | 621, 623 | 240 s / 400,000 / 120 s | Only the first leader loses the node. A successor whose own probes reach it withdraws the verdict; partitioned in turn, it records its own no sooner than the interval after its own cut; leadership back at the first leader, whose probes still fail, keeps that verdict unchanged; repair withdraws it |
 | a whole-cluster restart | `transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval` | 631, 633 | 240 s / 400,000 / 120 s | The leader and two nodes stop and the leader returns first, as a transport that has probed nobody: it records nothing while its own probes have failed for less than the interval. A node that returns within it answers as a run its record does not name yet and is never lost, and only the node that stays down is recorded lost, no sooner than the interval after the leader started. These four cases exercise the production probe, its history, its standing and its ruling over the transport. A register every host reads at once stands in for the replicated verdicts; their commands and fences, and what placement does with them, are covered by their owners' tests and the public scenarios. |
 | process-bound request across transport replacement | `transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport` | 137, 139 | 30 s / 50,000 / 90 s | An exact-process request succeeds; the receiver restarts its transport at the same address with a distinct authenticated process epoch; a request retaining the preceding epoch fails before its handler, and a request naming the replacement succeeds. The connection lease supplies the epoch fence without adding fields to each request payload. |
+| connection replacement while its predecessor drains | `transport::connection_replacement::a_replacement_carries_new_exchanges_while_its_predecessor_drains` | 141, 143 | 30 s / 50,000 / 90 s | A management connection holds a discovery exchange while the dialing node replaces its pool. The replacement answers a liveness request before the discovery exchange is released. The predecessor returns the original answer and both transports release their connections on shutdown. |
 
 The simulation target also holds 26 runner and driver checks, such as the supervision, bound, clock,
 entropy, and trace checks and the fresh-process record and replay checks, and two ignored scenarios
@@ -715,9 +716,10 @@ runs against its workers.
 
 Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
-shared operation waits for a stream until its caller's own deadline. A burst of eleven requests finds
-the one bulk worker busy with its first, the other ten wait for that worker, each holding only its
-own charge, and control work is admitted in the same pass. Unread 2 MiB resource streams stop at one
+shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
+requests encodes one at a time, because each leases the peer's one shared bulk stream before it
+encodes: the other ten wait for that stream holding no copy, and control work is admitted in the
+same pass. Unread 2 MiB resource streams stop at one
 bulk receive window each, which the stalled peer backs with one `bulk_window` reservation per
 stream. They keep their admission and the chunk their window refused for as long as the stalled
 peer lives, thirty simulated seconds included, and once it reads them they complete and return every

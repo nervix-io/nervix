@@ -27,7 +27,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT running_event_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}-alter.example.com;
@@ -111,7 +112,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT timeout_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE VHOST timeout_edge http-{{test_id}}-alter-timeout.example.com;
       CREATE HTTP ENDPOINT timeout_ingress
@@ -203,7 +205,7 @@ Feature: Altering schemas on a running domain
         TO SCHEMA stable_event;
 
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER tenant_branch SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY mutable_state
         SCHEMA mutable_event
@@ -324,7 +326,8 @@ Feature: Altering schemas on a running domain
       CREATE ZEROMQ CLIENT rollback_sink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST rollback_edge http-{{test_id}}-rollback.example.com;

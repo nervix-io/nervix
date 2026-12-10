@@ -1537,10 +1537,16 @@ async fn a_received_page_the_reader_could_never_hold_is_refused_at_once_as_too_l
         ..defaults
     })
     .assured("the least bulk class the section bound admits is valid");
+    let schema = SchemaField::arrow_schema(&declared_fields());
     let mut need = 0_u64;
     for body in &bodies {
         let encoded = u64::try_from(body.len()).assured("a body length fits u64");
-        need += encoded + RuntimeRecordBatch::snapshot_section_scratch(&coordinator, encoded);
+        let decoding = RuntimeRecordBatch::snapshot_section_decoding(&schema, encoded)
+            .assured("a fixture body's decoding is counted");
+        need += encoded
+            + decoding
+                .total()
+                .assured("a fixture body's decoding fits u64");
     }
     assert!(
         need > bulk,
@@ -1857,7 +1863,7 @@ async fn a_received_materialized_page_the_reader_could_never_hold_is_refused_at_
     let container = sent.container;
     let opening = sent
         .layout
-        .relay_opening(&coordinator, container)
+        .relay_opening(&coordinator, &schema)
         .assured("every section the owner wrote fits the reader's bounds")
         .need()
         .assured("the opening's parts add up within u64");

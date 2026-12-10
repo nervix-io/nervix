@@ -428,6 +428,7 @@ async fn a_host_that_does_not_resolve_is_the_typed_cause_of_the_insert_failure()
     assert_eq!(lookup.name(), SERVER);
     assert_eq!(lookup.failure(), DnsLookupFailure::NameNotFound);
     assert!(!error.current_context().is_record_error());
+    assert!(!error.contains::<UnconfirmedInsert>());
     let report = ClickHouseWriteError::into_report(error, &events());
     assert_eq!(
         report.current_context(),
@@ -470,6 +471,7 @@ async fn a_refused_connection_is_described_by_its_causes() {
         .expect_err("a closed port refuses the connection");
 
     assert!(error.current_context().lookup_failure().is_none());
+    assert!(!error.contains::<UnconfirmedInsert>());
     let report = ClickHouseWriteError::into_report(error, &events());
     assert!(report.contains::<ClickHouseWriteError>());
     assert!(report.downcast_ref::<DnsLookupError>().is_none());

@@ -283,7 +283,7 @@ Feature: Accepted work waits for internal worker room
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event (tenant STRING, id STRING, value I64);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE RELAY accepted SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY tenants;
@@ -405,7 +405,7 @@ Feature: Accepted work waits for internal worker room
       CREATE WIRE JSON SCHEMA features_wire MODE STRICT (tenant string, vector array);
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY tenants;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY tenants;
       CREATE VHOST edge model-{{test_id}}.example.com;

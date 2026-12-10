@@ -38,6 +38,10 @@ mod publication_tests;
 #[path = "state_inspection_read_cost_tests.rs"]
 mod cost_tests;
 
+#[cfg(test)]
+#[path = "state_inspection_read_memory_tests.rs"]
+mod memory_tests;
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StatePageReadError {
     #[error("the materialized state assignment is not ready")]
@@ -92,10 +96,16 @@ impl MaterializedPageReply {
     /// required, so it starts from the least share and a capture whose share has no room for one
     /// runs again within the share it needed. A page another node reads starts from the room the
     /// class has free now ([`Executor::memory`]), up to the most its reply takes by its own
-    /// charges: its container's encoding of `max_bytes` of columns and the descriptor it sets
-    /// aside ahead. Its rows after the first are optional, so a page whose share has no room for
+    /// charges: its container's encoding of `max_rows` rows of `schema` and `max_bytes` of their
+    /// columns, and the descriptor it sets aside ahead. Its rows after the first are optional, so a page whose share has no room for
     /// one ends before it.
-    pub(crate) fn initial_share(self, executor: &Executor, max_rows: u64, max_bytes: u64) -> u64 {
+    pub(crate) fn initial_share(
+        self,
+        executor: &Executor,
+        schema: &arrow_schema::SchemaRef,
+        max_rows: u64,
+        max_bytes: u64,
+    ) -> u64 {
         let Self::Remote { descriptor } = self else {
             return 1;
         };
@@ -105,7 +115,7 @@ impl MaterializedPageReply {
         let free = executor.memory(MemoryClass::Bulk).available_bytes();
         // A bound past what the plan can count is past the class, whose free room alone then
         // bounds the share.
-        let container = match ResidentEncodingPlan::bound(executor, max_bytes) {
+        let container = match ResidentEncodingPlan::bound(executor, schema, max_rows, max_bytes) {
             Ok(container) => container,
             Err(_past_the_class) => return free.max(1),
         };
@@ -156,6 +166,28 @@ impl Runtime {
         self.inner.inspection_settings
     }
 
+    /// The bulk share a page of `relay`'s materialized state in `domain` starts its capture from,
+    /// by [`MaterializedPageReply::initial_share`] for the relay's schema. A relay this node has not
+    /// installed starts from the least share; its capture refuses it as not ready.
+    pub(crate) fn materialized_page_share(
+        &self,
+        executor: &Executor,
+        domain: &DomainName,
+        relay: &RelayName,
+        reply: MaterializedPageReply,
+        max_rows: u64,
+        max_bytes: u64,
+    ) -> u64 {
+        let Some(routing) = self.domain_routing(domain) else {
+            return 1;
+        };
+        let routing = routing.load_full();
+        let Some(spec) = routing.materialized_stream_specs.get(relay) else {
+            return 1;
+        };
+        reply.initial_share(executor, &spec.schema, max_rows, max_bytes)
+    }
+
     /// Captures one unit's materialized records and selects a bounded page of them, taking every
     /// charge through `executor`.
     ///
@@ -192,15 +224,17 @@ impl Runtime {
             .domain_routing(domain)
             .ok_or_else(|| Report::new(StatePageReadError::NotReady))?
             .load_full();
-        let schema = routing
+        let spec = routing
             .materialized_stream_specs
             .get(relay)
-            .ok_or_else(|| Report::new(StatePageReadError::NotReady))?
-            .schema
-            .clone();
+            .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
+        let schema = spec.schema.clone();
+        let catalog = query
+            .catalog_requested
+            .then(|| KeyCatalogForm::of(&spec.parametrization));
         let executor = executor.clone();
         let census = UnitCensus::count(&executor, &routing, relay, query.unit).await?;
-        let memory = CaptureMemory::admit(&executor, &census, &query).await?;
+        let memory = CaptureMemory::admit(&executor, &census, &query, catalog).await?;
         let CaptureMemory {
             views,
             sources: source_charge,
@@ -306,6 +340,7 @@ impl Runtime {
             placement,
             schema,
             query,
+            catalog,
             memory: selection_memory,
         };
         executor
@@ -452,13 +487,14 @@ struct SelectionNeed {
 }
 
 impl SelectionNeed {
-    /// The need for a page of at most `rows` rows within `max_bytes`. A requested catalog that
-    /// alone passes the page's byte bound makes the page too large.
+    /// The need for a page of at most `rows` rows within `max_bytes`, with the key catalog of the
+    /// form `catalog` names when the read requested one. A requested catalog that alone passes the
+    /// page's byte bound makes the page too large.
     fn of(
         records: usize,
         rows: usize,
         max_bytes: u64,
-        catalog_requested: bool,
+        catalog: Option<KeyCatalogForm>,
     ) -> Result<Self, Report<StatePageReadError>> {
         let too_large = || Report::new(StatePageReadError::CaptureTooLarge);
         let selected = rows
@@ -469,23 +505,64 @@ impl SelectionNeed {
             )
             .ok_or_else(too_large)?;
         let selected = u64::try_from(selected).map_err(|_| too_large())?.max(1);
-        let catalog = if catalog_requested {
-            let bytes = records
-                .checked_mul(
-                    64 * (std::mem::size_of::<BranchKeyFingerprint>()
-                        + std::mem::size_of::<Option<nervix_models::InheritedPartitionOrigin>>()),
-                )
-                .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
-            let bytes =
-                u64::try_from(bytes).map_err(|_| Report::new(StatePageReadError::Admission))?;
-            if bytes > max_bytes {
-                return Err(Report::new(StatePageReadError::RowTooLarge));
+        let catalog = match catalog {
+            Some(form) => {
+                let bytes = form
+                    .bytes(records)
+                    .ok_or_else(|| Report::new(StatePageReadError::Admission))?;
+                if bytes > max_bytes {
+                    return Err(Report::new(StatePageReadError::RowTooLarge));
+                }
+                bytes.max(1)
             }
-            bytes.max(1)
-        } else {
-            0
+            None => 0,
         };
         Ok(Self { selected, catalog })
+    }
+}
+
+/// Which of its two representations a relay's key catalog takes
+/// ([`nervix_models::StateInspectionKeyCatalog`]), which the relay's parametrization decides: every
+/// key of an inherited parametrization carries the origin it was admitted under, and no key of a
+/// direct one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum KeyCatalogForm {
+    /// The ordered set of the keys' fingerprints.
+    Direct,
+    /// The boxed ordered map of the keys' fingerprints to their origins, which the catalog turns
+    /// into at its first key, while its set is still empty.
+    Inherited,
+}
+
+impl KeyCatalogForm {
+    /// The form the catalog of a relay parametrized as `parametrization` takes.
+    pub(in crate::runtime) fn of(parametrization: &nervix_models::ResolvedParametrization) -> Self {
+        match parametrization.partitions() {
+            Some(partitions) if partitions.is_inherited() => Self::Inherited,
+            _ => Self::Direct,
+        }
+    }
+
+    /// The most a catalog of this form holds for `keys` keys, by its representation, or nothing
+    /// when that does not fit a `u64`.
+    pub(in crate::runtime) fn bytes(self, keys: usize) -> Option<u64> {
+        type Origin = Option<nervix_models::InheritedPartitionOrigin>;
+        match self {
+            Self::Direct => {
+                crate::std_collection_memory::btree_map_bytes::<BranchKeyFingerprint, ()>(keys)
+            }
+            Self::Inherited => {
+                let map = crate::std_collection_memory::btree_map_bytes::<
+                    BranchKeyFingerprint,
+                    Origin,
+                >(keys)?;
+                let boxed = u64::try_from(std::mem::size_of::<
+                    std::collections::BTreeMap<BranchKeyFingerprint, Origin>,
+                >())
+                .ok()?;
+                map.checked_add(boxed)
+            }
+        }
     }
 }
 
@@ -516,6 +593,7 @@ impl CaptureMemory {
         executor: &Executor,
         census: &UnitCensus,
         query: &MaterializedPageQuery,
+        catalog: Option<KeyCatalogForm>,
     ) -> Result<Self, Report<StatePageReadError>> {
         let too_large = || Report::new(StatePageReadError::CaptureTooLarge);
         let views = bytes_of::<MaterializedGenerationRecord>(census.records)?;
@@ -527,7 +605,7 @@ impl CaptureMemory {
             census.records,
             query.bounds.rows,
             query.bounds.bytes,
-            query.catalog_requested,
+            catalog,
         )?;
         let descriptor = match query.reply {
             MaterializedPageReply::Local => 0,
@@ -603,6 +681,8 @@ struct PageSelection {
     placement: super::RuntimeStatePlacement,
     schema: nervix_primitives::sync::StdArc<arrow_schema::Schema>,
     query: MaterializedPageQuery,
+    /// The form of the key catalog the read requested, if it requested one.
+    catalog: Option<KeyCatalogForm>,
     memory: SelectionMemory,
 }
 
@@ -660,6 +740,7 @@ impl PageSelection {
             placement,
             schema,
             query,
+            catalog,
             memory,
         } = self;
         let SelectionMemory {
@@ -673,7 +754,7 @@ impl PageSelection {
             generation.records().len(),
             query.bounds.rows,
             query.bounds.bytes,
-            query.catalog_requested,
+            catalog,
         )?;
         metadata
             .grow_to(need.selected)
@@ -686,16 +767,16 @@ impl PageSelection {
                 let (container, descriptor) = descriptor
                     .split(0)
                     .change_context(StatePageReadError::Admission)?;
-                let reply = ReplySetAside {
-                    plan: ResidentEncodingPlan::new(runtime.inspection_executor(), &schema),
-                    container,
-                };
+                let plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
+                    .change_context(StatePageReadError::Admission)?;
+                let reply = ReplySetAside { plan, container };
                 (Some(descriptor), Some(reply))
             }
             None => (None, None),
         };
         let mut walk = PageWalk::new(
             query,
+            catalog,
             &placement,
             sources,
             generation.records().len(),
@@ -746,7 +827,8 @@ struct PageWalk {
     max_bytes: u64,
     /// The offset the page starts at.
     start: u64,
-    catalog_requested: bool,
+    /// The form of the key catalog the read requested, if it requested one.
+    catalog_form: Option<KeyCatalogForm>,
     catalog: nervix_models::StateInspectionKeyCatalog,
     fingerprint: nervix_crypto::digest::Sha256,
     counts: StateInspectionCounts,
@@ -764,6 +846,7 @@ struct PageWalk {
 impl PageWalk {
     fn new(
         query: MaterializedPageQuery,
+        catalog_form: Option<KeyCatalogForm>,
         placement: &super::RuntimeStatePlacement,
         sources: [u8; 32],
         records: usize,
@@ -773,14 +856,12 @@ impl PageWalk {
             selection,
             after,
             bounds,
-            catalog_requested,
             filter,
             ..
         } = query;
-        let catalog = if catalog_requested {
-            nervix_models::StateInspectionKeyCatalog::requested()
-        } else {
-            nervix_models::StateInspectionKeyCatalog::Unrequested
+        let catalog = match catalog_form {
+            Some(_) => nervix_models::StateInspectionKeyCatalog::requested(),
+            None => nervix_models::StateInspectionKeyCatalog::Unrequested,
         };
         let mut fingerprint = nervix_crypto::digest::Sha256::new();
         fingerprint.update(b"nervix/state-inspection/materialized-metadata");
@@ -799,7 +880,7 @@ impl PageWalk {
             max_rows: bounds.rows,
             max_bytes: bounds.bytes,
             start,
-            catalog_requested,
+            catalog_form,
             catalog,
             fingerprint,
             counts: StateInspectionCounts::default(),
@@ -821,11 +902,18 @@ impl PageWalk {
         if !self.selects(branch) {
             return Ok(());
         }
-        if self.catalog_requested
+        if let Some(form) = self.catalog_form
             && let Some(key) = &record.branch
         {
-            self.catalog
-                .insert(key.fingerprint(), key.inherited_origin());
+            let origin = key.inherited_origin();
+            // The catalog was charged for the one representation the relay's parametrization
+            // gives its keys, so a key of the other form would outgrow that charge.
+            debug_assert_eq!(
+                origin.is_some(),
+                form == KeyCatalogForm::Inherited,
+                "every key of a relay takes the form its parametrization gives its catalog"
+            );
+            self.catalog.insert(key.fingerprint(), origin);
         }
         if self.excludes(branch) {
             return Ok(());
@@ -956,7 +1044,7 @@ impl PageWalk {
             after,
             filter,
             start,
-            catalog_requested,
+            catalog_form,
             catalog,
             fingerprint,
             counts,
@@ -1018,7 +1106,7 @@ impl PageWalk {
                 _stored: stored,
             },
             catalog,
-            _catalog_charge: catalog_requested.then_some(catalog_charge),
+            _catalog_charge: catalog_form.is_some().then_some(catalog_charge),
         })
     }
 }

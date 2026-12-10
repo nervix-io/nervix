@@ -9,6 +9,13 @@
 # an ordering an assertion relies on.
 
 [[permission]]
+items = ["time::Instant"]
+limit = "The type appears in the external reactor signature. The adapter delegates timing to the driver runtime and its publish observation reads no clock."
+owner = "The RabbitMQ publishing transport adapter."
+path = "crates/connectors/rabbitmq/src/connection/publish_transport.rs"
+reason = "The async-rs reactor trait requires intervals to yield the standard library Instant type."
+
+[[permission]]
 items = ["sync::atomic::AtomicUsize", "sync::atomic::Ordering"]
 limit = "Runner bookkeeping that no invariant reads."
 owner = "The Shuttle runner of nervix-model-harness."
@@ -25,6 +32,13 @@ limit = "Records observe the node budget, the admission fence, and a forwarded b
 owner = "The client ingestor's Shuttle checks."
 path = "src/runtime/client_ingestor_shuttle_tests.rs"
 reason = "Each record must change in the same scheduling step as the reservation, drain, or clearance it records, so recording adds no scheduling point."
+
+[[permission]]
+items = ["sync::atomic::AtomicU64", "sync::atomic::Ordering"]
+limit = "A memo of the bytes a batch's columns carry, which never change: every read that finds it empty measures the same value and stores it, nothing branches on it but the choice to measure again, and no check reads it or relies on its order."
+owner = "The held-bytes measure a runtime batch keeps for every holder that counts it in a line of the node's held memory."
+path = "src/runtime_schema/held_claims.rs"
+reason = "Each holder on the relay path reads it for every batch it takes; a modeled atomic would add a scheduling point to every such read and enlarge every batch in a modeled build, though the value synchronizes nothing."
 
 [[permission]]
 items = ["sync::atomic::AtomicU64", "sync::atomic::Ordering"]
@@ -336,3 +350,10 @@ limit = "Only the external Hyper Timer signature uses the real type; selected cl
 owner = "The listener's Hyper timer adapter."
 path = "src/application/listener_io.rs"
 reason = "Hyper names std::time::Instant in its Timer trait. Conversion bridges its type to the selected timer without choosing a real wakeup or reading the real clock."
+
+[[permission]]
+items = ["thread_local"]
+limit = "Only allocation tests read the high-water mark, as evidence that a step's charge covers what it holds at once; no model reads it and it orders nothing."
+owner = "The test build's process allocator, which keeps each thread's live bytes and their high-water mark."
+path = "src/test_allocator.rs"
+reason = "The global allocator runs on every thread of every test binary, inside and outside model executions, and a modeled thread-local would allocate or enter a model from code no model runs."

@@ -1,7 +1,7 @@
 Feature: Web console visual emitter creation
 
   @visual_emitter_http
-  Scenario Outline: A visually created HTTP emitter sends its selected body and computed header
+  Scenario Outline: A visually created HTTP emitter sends its selected body with the headers it fixes
     Given HTTP receiver "visual_api" is running
     And HTTP receiver "visual_api" answers unscripted requests with "respond 204"
     And a <cluster_size> node nervix cluster is started
@@ -19,7 +19,8 @@ Feature: Web console visual emitter creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_codec
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE HTTP CLIENT visual_api CONFIG {
-        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000
+        'endpoint' = '{{http_receiver.visual_api}}', 'timeout_ms' = 5000,
+        'secret.visual_token' = 'Bearer visual-token'
       };
       """
     And the web console is opened on the leader node
@@ -34,8 +35,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "'POST'"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -45,15 +46,17 @@ Feature: Web console visual emitter creation
     When selector ".create-emitter-codec [data-value='visual_codec']" is clicked
     And selector ".create-emitter-body [data-body='<body>']" is clicked
     And selector ".create-emitter-inherit [data-inherit='<inherit>']" is clicked
-    And selector ".create-emitter-add-invocation" is clicked
-    And selector ".create-emitter-invocation-function" is filled with "write_header"
-    And selector ".create-emitter-add-argument" is clicked
-    And selector ".create-emitter-invocation-argument" is filled with "'X-Visual'"
-    And selector ".create-emitter-add-argument" is clicked
-    And selector ".create-emitter-invocation-arguments [data-argument='1'] textarea" is filled with "input.message"
+    And selector ".create-emitter-request-headers-add" is clicked
+    And selector ".create-emitter-request-header-name" is filled with "x-visual"
+    And selector ".create-emitter-request-header-value" is filled with "created visually"
+    And selector ".create-emitter-request-headers-add" is clicked
+    And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-name" is filled with "authorization"
+    And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-value" is filled with "secret.visual_token"
+    And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-secret" is clicked
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
     And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
+    And selector ".create-preview" contains "TO visual_api METHOD 'POST' PATH '/visual' HEADERS { 'x-visual' = 'created visually', 'authorization' = CLIENT SECRET 'secret.visual_token' }"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -70,6 +73,7 @@ Feature: Web console visual emitter creation
       """
       POST /visual
       X-Visual: created visually
+      Authorization: Bearer visual-token
 
       <payload>
       """
@@ -124,7 +128,7 @@ Feature: Web console visual emitter creation
         TO visual_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE KAFKA CLIENT visual_client CONFIG {'bootstrap.servers' = '{{kafka_addr}}'};
       CREATE SCHEMA visual_key (user_id I64);
-      CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m;
+      CREATE PARAMETRIZER visual_branch SCHEMA visual_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY visual_parametrized SCHEMA visual_event PARAMETRIZED BY visual_branch;
       CREATE HTTP ENDPOINT visual_other_endpoint ON visual_host PATH '/other';
       CREATE HTTP ENDPOINT INGESTOR visual_other_ingest FROM visual_other_endpoint MODE NO ACK
@@ -380,8 +384,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "'POST'"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -427,7 +431,7 @@ Feature: Web console visual emitter creation
   @visual_emitter_route_error
   Scenario Outline: A visual HTTP emitter sends a refused record through its selected error relay
     Given HTTP receiver "visual_api" is running
-    And HTTP receiver "visual_api" answers unscripted requests with "respond 204"
+    And HTTP receiver "visual_api" answers unscripted requests with "respond 422"
     And a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -460,8 +464,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "input.message"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -469,7 +473,7 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-inherit [data-inherit='none']" is clicked
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
     And selector ".create-error-arm-add" is clicked
-    And selector ".create-error-arm-class" is set to option "VALIDATION"
+    And selector ".create-error-arm-class" is set to option "REFUSED"
     And selector ".create-error-arm-where" is filled with "error.operation = 'publish'"
     And selector ".create-error-action-add-send" is clicked
     And selector ".create-error-relay .create-choice-search" is filled with "visual_errors"
@@ -485,7 +489,7 @@ Feature: Web console visual emitter creation
     And selector ".create-error-arm-rethrow" is clicked
     And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
-    And selector ".create-preview" contains "ON VALIDATION ERROR WHERE error.operation = 'publish' SEND TO visual_errors SET reason = error.message"
+    And selector ".create-preview" contains "ON REFUSED ERROR WHERE error.operation = 'publish' SEND TO visual_errors SET reason = error.message"
     And selector ".create-preview" contains "ON ANY ERROR LOG RETHROW"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
@@ -497,11 +501,16 @@ Feature: Web console visual emitter creation
       """
     And http payload is posted to host "visual-emitter-{{test_id}}.example.com" path "/input"
       """
-      {"message":"BAD METHOD"}
+      {"message":"refused visually"}
       """
-    Then within "5s" the relay subscription receives payloads containing all fragments
+    Then within "30s" the relay subscription receives payloads containing all fragments
       """
-      "reason":
+      "reason":"HTTP endpoint answered with status 422"
+      """
+    And HTTP receiver "visual_api" eventually receives at least 1 request
+    And HTTP receiver "visual_api" request 1 is
+      """
+      POST /visual
       """
 
     Examples:
@@ -548,8 +557,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "'POST'"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -609,8 +618,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "'POST'"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -620,12 +629,9 @@ Feature: Web console visual emitter creation
     When selector ".create-emitter-codec [data-value='visual_codec']" is clicked
     And selector ".create-emitter-body [data-body='codec']" is clicked
     And selector ".create-emitter-inherit [data-inherit='all']" is clicked
-    And selector ".create-emitter-add-invocation" is clicked
-    And selector ".create-emitter-invocation-function" is filled with "write_header"
-    And selector ".create-emitter-add-argument" is clicked
-    And selector ".create-emitter-invocation-argument" is filled with "'X-Visual'"
-    And selector ".create-emitter-add-argument" is clicked
-    And selector ".create-emitter-invocation-arguments [data-argument='1'] textarea" is filled with "input.message"
+    And selector ".create-emitter-request-headers-add" is clicked
+    And selector ".create-emitter-request-header-name" is filled with "x-visual"
+    And selector ".create-emitter-request-header-value" is filled with "created visually"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
     And selector ".create-emitter-general-error [data-error='log']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
@@ -688,8 +694,8 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-input .create-choice-search" is filled with "visual_input"
     Then selector ".create-emitter-input [data-value='visual_input']" exists
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
-    And selector ".create-emitter-method" is filled with "'POST'"
-    And selector ".create-emitter-path" is filled with "'/visual'"
+    And selector ".create-emitter-method" is filled with "POST"
+    And selector ".create-emitter-path" is filled with "/visual"
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"

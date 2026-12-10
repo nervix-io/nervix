@@ -288,7 +288,10 @@ A receiving coordinator admits a page's memory one step ahead of what spends it:
 length first, then everything the bodies take, before it reads a body. Processor pages charge for
 the selected column buffers, the views and indices that gather them, and the stored run records that
 name their branches. Inferencer pages size their column builders for the accepted tensors and
-headers. Owner pages add the descriptor and Arrow body charges when they send the page to another
+headers. Materialized pages charge a requested key catalog by its representation and set aside,
+for each selected row, what encoding that row into the page's container adds; their receiver admits
+the container's length and what opening a container of the layout the descriptor declares takes,
+which bounds what its rows keep from its sections' lengths. Owner pages add the descriptor and Arrow body charges when they send the page to another
 node. The reader reports what its current bulk memory can hold with the bodies' decoding charge. The
 owner stops before an optional row that would exceed that room. The reader can wait for memory to
 receive the first row. Only a size the whole class could never hold is refused, at once, as
@@ -413,12 +416,12 @@ A read does not provide:
 - metrics of its own: the command's typed outcome, its `debug` diagnostics and the `DESCRIBE`
   summaries are its observability;
 - state no statement reads yet: the lifecycle of a parametrizer's branches (which branches exist,
-  their incarnations and activity order), the keys, claims and parked input of a unit while its
-  partition count changes, of which `DESCRIBE PARAMETRIZER` shows only counts, and the messages a
-  `REQUIRED WAIT` dependency parks;
-- the state of ingestors and emitters, such as Kafka domain offsets, and lookup hash maps, which
-  are outside state inspection by decision, nor an archived guest save, which `DESCRIBE BACKUP`
-  owns.
+  their incarnations and activity order) and the messages a `REQUIRED WAIT` dependency parks;
+- the state of ingestors and emitters, such as Kafka domain offsets, lookup hash maps, and the keys,
+  claims and parked input of a unit while its partition count changes, which are outside state
+  inspection by decision (`DESCRIBE PARAMETRIZER` reports each unit's progress with them as counts,
+  as [Changing the partition count](./relay.md#changing-the-partition-count) describes), nor an
+  archived guest save, which `DESCRIBE BACKUP` owns.
 
 ## Clients
 

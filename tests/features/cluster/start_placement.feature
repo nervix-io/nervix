@@ -34,7 +34,7 @@ Feature: START placement when the cluster changes under it
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge restart-{{test_id}}.example.com;
@@ -142,7 +142,7 @@ Feature: START placement when the cluster changes under it
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge moving-{{test_id}}.example.com;
@@ -256,7 +256,7 @@ Feature: START placement when the cluster changes under it
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge publication-{{test_id}}.example.com;
@@ -366,7 +366,7 @@ Feature: START placement when the cluster changes under it
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge redirect-{{test_id}}.example.com;
@@ -441,7 +441,7 @@ Feature: START placement when the cluster changes under it
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge continued-{{test_id}}.example.com;

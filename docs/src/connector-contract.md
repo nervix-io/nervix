@@ -131,11 +131,20 @@ index only for a connector whose clients render it. The MQTT ingestor's connecto
 sessions of all its instances, so its node renders every instance once and shares that rendering
 between the units it runs.
 
-HTTP request and WebSockets connection ingestors live in their connector crates. Their endpoint
-entities are concrete host-owned ingestors over a shared private intake binding mechanism. The
-binding ends its exact intake lifetime before withdrawal, including when an ingestor drops. Native
-client producer and consumer entities also remain host-owned. Shared implementation mechanisms
-preserve these distinct entity types and declarations.
+The HTTP connector crate implements the paced `HTTP REQUEST` ingestor and the outbound
+`HTTP REQUEST` emitter. It interprets their typed client and entity plans, shares declared-header
+and client-transport rules between them, and owns their physical HTTP exchanges. The host schedules
+polls and admits their results, prepares emitter bodies, and owns graph routing, acknowledgements,
+retry scheduling and drain. The `HTTP ENDPOINT` ingestor is instead a concrete, server-owned
+listener: accepting an inbound request is a host intake boundary, not a third entity in the HTTP
+connector crate. The [HTTP emitter architecture](./http-emitter-architecture.md) traces these
+layers for an outbound request.
+
+The WebSockets connection ingestor lives in its connector crate. Its endpoint entity and the HTTP
+endpoint entity are concrete host-owned ingestors over a shared private intake binding mechanism.
+The binding ends its exact intake lifetime before withdrawal, including when an ingestor drops.
+Native client producer and consumer entities also remain host-owned. Shared implementation
+mechanisms preserve these distinct entity types and declarations.
 
 ### Public names and adding an entity
 
@@ -407,7 +416,7 @@ before its read completed. Resume, settlement and lifecycle scripts preserve the
 ordering assertions as the local fixtures they consolidate.
 
 Observations retain the complete current contract values: record identities, admission times,
-keys, groups, headers, payloads and HTTP request fields. Mapped-row observations share Arrow
+keys, groups, headers, payloads and HTTP request bodies. Mapped-row observations share Arrow
 columns and retain column names and selected row order. Payload preparation and row-request
 preparation run through the real host adapters, as do staged writes and commits. A failed
 commit retains its staged work and acknowledgements until a successful commit.
@@ -434,9 +443,15 @@ not change the applicability of the lifecycle Deloxide lanes.
 Each ingestor and emitter entity declares its accepted modes, quiesce forms, client kinds, payload
 form, codec and header support, and batching legality in the vocabulary. Direct-value entities
 also declare their mapped-value types there: destination columns accept the current Plexus scalar,
-array and vector types except `DURATION`, which every native store binding declares rejected
-because no column type holds it losslessly, while OTEL protocol fields require their declared exact
-types and refuse a `DURATION` as well. The OTEL
+array and vector types, and each row store declares its `StoreEncodings` (`EmitterDeclaration::
+STORE_ENCODINGS`): for every scalar type, at the top level and as a list element, either the
+representation it writes with the domain of values that representation holds exactly, or a
+refusal. A type the store refuses, such as `DURATION` in every store or `U64` in Iceberg, is
+refused when the statement is created or altered; a value outside its representation's domain,
+such as a NaN where JSON carries the value or a `DATETIME` finer than a BSON Date, refuses its row in
+the host's row projection before the write, as a `validation` error naming the field, so no driver
+ever converts a value into another one. OTEL protocol fields require their declared exact types and
+refuse a `DURATION` as well. The OTEL
 connector verifies its prepared input schema against that same type table as an internal plan
 guarantee. An impossible mapped type is not a retryable connector initialization failure.
 
@@ -1202,26 +1217,53 @@ is declared as it behaves, and a buffer that nothing bounds yet is declared unbo
 shows each gap until its connector closes it. A `PROMETHEUS QUERY` or `HTTP REQUEST` response is
 bounded by its statement's `MAX BODY SIZE` (16 MiB where omitted). A successful response that exceeds
 the bound fails the poll, which the ingestor reports as its transient error, and the next poll reads
-again. The HTTP polling request's method, literal or client-secret header declarations and captured
-committed header caps are carried by the typed ingestor plan. After the host resolves client
-configuration, the connector checks the complete header values and count before opening the
-request and retains sensitivity on secret values. Admission and parameter transitions check every
-known value and name; a templated secret's full value is checked at open. Its client supplies the
-required total `timeout_ms` and TLS settings. The polling client follows
+again. An `HTTP REQUEST` ingestor whose codec reads its payloads value by value, which the decision
+layer reads from the codec into the ingestor's plan, bounds each value by `MAX BODY SIZE` instead:
+the poll answers once the final response head arrived, with the body still arriving
+(`IngestorPollAnswer::Arriving`), and the host reads the body only as its decoding needs bytes. It
+holds a value that has not ended and the bytes the transport delivered with its last part, and a
+value larger than the bound ends the payload there as a decode rejection (`RejectValue`), with the
+messages before it already sent on. The HTTP polling request's method, literal or client-secret
+header declarations and captured committed header caps are carried by the typed ingestor plan.
+After the host resolves client configuration, the connector checks the complete header values and
+count before opening the request and retains sensitivity on secret values. Admission and parameter
+transitions check every known value and name; a templated secret's full value is checked at open.
+Its client supplies the required `timeout_ms` and TLS settings: `timeout_ms` bounds the whole
+exchange of a body read whole, and the exchange up to the final response head of a body read value
+by value, whose client the connector builds without the transport's whole-exchange deadline. Such
+a body's client also supplies `idle_timeout_ms`, which the ingestor then requires and which bounds
+each wait for the body's next bytes; a wait the host stops awaiting counts its time, and time the
+host spends between waits, while its graph applies backpressure, does not. The polling client follows
 redirects and uses a proxy only as [HTTP client transport](#http-client-transport) describes. An
 HTTP response carries its status and scheduled poll instant into the same metadata group as its
 response headers, including when quiescence buffers the poll.
 
-A per-connection bound does not bound the total when the listener accepts an unlimited number of
-connections. The Syslog listener declares frame assembly and completed frames waiting for its
-intake queue as separate unbounded totals, with their per-connection limits in each description.
-Its assembly buffer holds at most `max_message_size + 11` bytes per connection, and each connection
-may also hold one completed frame of at most `max_message_size` bytes while its queue send waits.
-An oversized stream frame closes only its connection; it neither fails the listener's ingestor read
-nor makes the host reconnect. UDP admission separately drops and counts a datagram above
-`max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The shared stream
-intake queue holds at most the node's `syslog-intake-queue-capacity` frames and applies backpressure;
-that queue does not limit the connection count or total connection-local retention.
+A per-connection bound only bounds a listener's total when the listener also limits how many
+connections it holds. A TCP or TLS Syslog listener's client therefore requires `max_connections`,
+with no default, and a collector's client refuses the key, so one client cannot serve both. The
+listener accepts a connection beyond the ceiling and closes it at once, keeping every connection it
+already holds reading; the declaration shows this as `RefuseRequest`. Each held connection's
+assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
+frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
+`max_connections` times both. An oversized stream frame closes only its connection; it neither fails
+the listener's ingestor read nor makes the host reconnect. UDP admission separately drops and counts
+a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
+shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
+applies backpressure.
+
+A byte bound a connector's driver offers is a declared client key whose default is the driver's own
+value, which Nervix writes into the driver's configuration so that no such option is left implicit;
+an operator who wants another bound sets the key. The Kafka consumer's `max.partition.fetch.bytes`,
+`queued.max.messages.kbytes` and `queued.min.messages`, the Kafka producer's
+`queue.buffering.max.kbytes`, and the `http2_stream_window_bytes` and
+`http2_connection_window_bytes` receive windows of every HTTP-based client (`HTTP`, `PROMETHEUS`,
+`SENTRY` and `OTEL`) work this way, and an entity's declaration names the key that bounds each
+buffer. A driver bound that drops or fails data at the limit, in place of holding the transport
+back, is not offered as a default. A byte bound Nervix fixes because the protocol requires the
+client to choose one is a declared constant instead, such as the largest packet an MQTT emitter's
+broker may send it, which the client advertises in its CONNECT packet and the broker honours by
+discarding what is larger. An OTEL emitter requires `BATCH`, so each Export request is divided at
+its `MAX SIZE` and no request is unbounded.
 
 A connector that refuses a request it cannot hold declares which refusal it gives. A full queue or
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
@@ -1403,11 +1445,14 @@ and runtime receives entries and pinned mounts rather than a Model.
 
 ZeroMQ uses its socket driver's endpoint parser for both TCP and IPC addresses. Its `bind` key
 uses the shared Boolean parser at the connector boundary, so a malformed value is a configuration
-refusal before either a PULL or PUSH socket opens; an omitted value selects connect.
+refusal before either a PULL or PUSH socket opens; an omitted value selects connect. Its required
+`max_message_size` is read by the same reader that gives every socket of the client its limit, so
+a size above the most one allocation holds is refused before the client is stored.
 
 The shared ingestor and emitter hosts pass the resolved client settings in each ZeroMQ entity's
 plan. `open` prepares the PULL ingestor or PUSH emitter without binding or connecting. On
-`resume`, the connector creates its socket if it has none and binds or connects as configured.
+`resume`, the connector creates its socket if it has none, with the client's `max_message_size`
+on every frame its peers send, and binds or connects as configured.
 A failed bind or connect leaves the same connector instance available for the host to resume
 again.
 
@@ -1486,7 +1531,7 @@ statement divider keeps every insert within, and its conflict rule is the vocabu
 grammar applies at `CREATE`. The pool reads `pool_acquire_timeout_ms`, `pool_idle_timeout_ms`,
 `pool_max_lifetime_ms` and `pool_test_before_acquire` from the client's effective entries, so each
 default is written once, in the client schema, and the same value reaches inspection and the pool.
-The [Postgres manual](emitters.md#postgres) gives its text binding and conflict semantics.
+The [Postgres manual](emitters.md#postgres) gives its native value bindings and conflict semantics.
 
 Offline refusals keep their driver cause beneath `OfflineClientConfigError`; lapin's URI parser
 exposes only a string, which remains an attached diagnostic. Public command outcomes select reviewed
@@ -1748,14 +1793,16 @@ and tombstone flag. A Kafka client
 requires `bootstrap.servers`, without which no consumer or producer reaches a broker. Every other
 property is librdkafka's, checked offline before commit, except the keys Nervix sets itself on the
 consumers and producers it runs, which the client refuses: `group.id`, `auto.offset.reset`,
-`enable.auto.commit`, `enable.partition.eof`, `allow.auto.create.topics` and
-`delivery.report.only.error`. The ingestor's offset and delivery modes own its group and automatic
-commits. The consumer group's `START AT`
+`enable.auto.commit`, `enable.partition.eof` and `delivery.report.only.error`.
+`allow.auto.create.topics` belongs to librdkafka and may be set in the client. The ingestor's
+offset and delivery modes own its group and automatic commits. The consumer group's `START AT`
 sets `auto.offset.reset`, and domain-offset consumers set it to `earliest`; a client that writes
 that key is refused with the statement clause to use. Consumers disable EOF events and
-topic auto-creation. Producers also disable topic auto-creation and request every delivery report
-so retained records can be released. The operator provisions input and output topics. Offline validation creates only a
-native configuration object; broker reachability, authentication and topic availability remain
+use librdkafka's default of no topic auto-creation when the client does not set the key. Producers
+use librdkafka's default of allowing it and request every delivery report so retained records can
+be released. If the broker allows implicit creation, a producer's topic lookup may cause it;
+otherwise the operator provisions the topic. Nervix sends no topic-creation request. Offline
+validation creates only a native configuration object; broker reachability, authentication and topic availability remain
 runtime checks.
 
 A Kafka fetch failure ends the batch being gathered. The ingestor hands any gathered records to
@@ -1928,7 +1975,6 @@ the `write_header` calls of one record become on the published message.
 | `ordered_repeats`, exact names | `KAFKA TOPIC`, `PULSAR TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | `KAFKA TOPIC`, `MQTT TOPIC`, `NATS SUBJECT`, `NATS STREAM` | every header in the order it was written; a repeated name keeps each of its values in its place; a name matches only a name spelled the same, letter case included |
 | `repeats_by_name`, lowercase names | `HTTP REQUEST`, `HTTP ENDPOINT`, `WEBSOCKETS CONNECTION`, `WEBSOCKETS ENDPOINT` | None | every value of a name, together and in the order written; the order of different names is not declared; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 | `sorted_by_name`, exact names | `RABBITMQ QUEUE` | `RABBITMQ QUEUE`, `RABBITMQ EXCHANGE` | one value per name, the last one written for it; names in ascending byte order; a name matches only a name spelled the same, letter case included |
-| `sorted_by_name`, lowercase names | None | `HTTP REQUEST` | one value per name, the last one written for it; names in ascending byte order; a name is recorded in ASCII lowercase, so names that differ only in letter case are one name |
 <!-- connector-matrix:headers:end -->
 
 `read_header` and `read_headers` are validated against the ingest side's declaration, and
@@ -2143,7 +2189,8 @@ host for
 `WEBSOCKETS ENDPOINT` upgrade hand over their request-header values the same way: a value whose
 bytes are valid UTF-8 is read as those bytes, and the server's endpoint intake drops an invalid
 value alone and counts it once for each ingestor the request or upgrade was routed to. An HTTP
-request emitter sends every admitted `write_header` value as its exact UTF-8 bytes.
+request emitter sends every header its statement declares, a literal or a rendered client secret,
+as its exact UTF-8 bytes.
 `read_header` and `read_headers` are validated against that declaration, and header values do not
 travel through relays unless an ingestor writes them into schema-backed fields. See
 [Header Context](./ingestors.md#header-context) for the exact expression behavior. The session
@@ -2792,7 +2839,12 @@ Nervix can finish applying the graph while the ingestor waits for the broker. A 
 or join appears in the ingestor's transient status, and the host retries the resume at its configured
 cadence. The shared builder gives the driver one attempt per connection or operation. A broker that
 refuses a join, including with `ConsumerBusy` or `ServiceNotReady`, leaves its server error and
-reason in `PulsarTopicIngestorError::SubscriptionRefused`.
+reason in `PulsarTopicIngestorError::SubscriptionRefused`. The ingestor's declared outcomes make a
+refused credential (`AuthenticationError`), a role the broker does not authorize
+(`AuthorizationError`), and a topic or a subscription the broker does not have and creates none of
+(`TopicNotFound`, `SubscriptionNotFound`) the ingestor's setup: its resume then fails as a
+misconfiguration, which names a missing topic or subscription with the broker's answer beneath it.
+A `PROVISIONED` subscription that the ingestor's check finds missing is the same misconfiguration.
 
 ### Pulsar subscription ownership
 
@@ -3020,9 +3072,11 @@ Each committed domain schedule becomes one complete typed execution revision bef
 host. That revision carries placement, entrypoint and emitter plans, and the exact ownership-handoff
 fingerprint of the committed schedule. It decides one typed emitter execution plan per scheduled
 emitter before publishing the domain execution. The plan resolves its emitter clients and codec,
-retains its ordered source relay edges and lowered source predicates, and lowers its route, HTTP
-request fields, SQS ordering group, envelope and the mappings of row and row request emitters. It
-also converts OTEL resource literals and the Iceberg commit cadence and size into connector values.
+retains its ordered source relay edges and lowered source predicates, and lowers its route, SQS
+ordering group, envelope and the mappings of row and row request emitters. It decides an HTTP
+emitter's request head, its method, its target normalized on the client's origin and its declared
+headers, and records whether an emitter publishes `WITHOUT BODY`. It also converts OTEL resource
+literals and the Iceberg commit cadence and size into connector values.
 A Kafka or Pulsar emitter's plan keeps the window and timeout its `MODE` declares, and the
 composition root converts them to the confirmation its connector publishes under. A Sentry emitter's
 plan keeps its client and its effective platform, and the composition root converts the rendered
@@ -3170,10 +3224,11 @@ acknowledgements; it encodes its external representation from those columns. A *
 emitter** receives the same projected columns one carrier at a time and prepares requests from them
 once: each prepared request is the exact bytes the connector will send and the source positions of
 the rows it carries. The host retains every prepared request and hands it back, under an identity
-it assigns for the write, until the connector answers for it. An **HTTP request emitter** receives
-prepared requests: each carries the identity the host assigned it, the validated method, the target
-normalized on the client's origin, the application headers after case-insensitive replacement, and
-the exact body bytes the codec produced or no body at all. The host evaluates `VALUES` once per
+it assigns for the write, until the connector answers for it. An **HTTP request emitter** opens
+with the request head its statement fixes, the validated method, the target normalized on the
+client's origin and the declared headers, and receives prepared requests: each carries the identity
+the host assigned it, its admission time, and the exact body bytes the codec produced or no body at
+all, which the connector sends with that head. The host evaluates `VALUES` once per
 batch and excludes rows with mapping errors before calling a row emitter or a row request emitter. It
 retains the ACKs of the source rows every record, mapped row or request carries, so no runtime ACK
 map enters the connector. Each publish is one call per write, never a virtual call per row. An HTTP
@@ -3232,11 +3287,12 @@ batch they came from rather than copying it, and a retained payload keeps it wit
 emitter that writes no envelope carries nothing beside its batches or in its payloads.
 
 Kafka verifies the topic on its retained producer before marking the emitter ready. The
-read-only metadata call runs under a connector permit, and the native call is bounded by the
+metadata request runs under a connector permit, and the native call is bounded by the
 client's effective `socket.timeout.ms`. Kafka also reads the destination partition count per
 publish attempt for `PARTITION FROM BRANCH`. Queue retries within that attempt reuse the discovered
-count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks disable
-automatic topic creation.
+count. Ordinary key or unkeyed publication reuses readiness. Both metadata checks use the
+producer's `allow.auto.create.topics` setting; with librdkafka's default, the broker may create a
+missing topic when its own policy permits it.
 
 A record emitter reads its record's `write_header` writes in the form its entity's header model
 declares. `EmitterRecord::headers` holds them, name and text, where the model's values are text,
@@ -3344,6 +3400,8 @@ inventory read the same declaration. `SYSLOG COLLECTOR` declares one in `MODE NO
 `tls`, its transfer unit being the frames of one write on one connection. `NATS SUBJECT` declares
 one in `MODE NO ACK` over every client transport, its transfer unit being the records one Core
 NATS write handed to its client before the same connection finished flushing them.
+Both `RABBITMQ` emitters declare it in `MODE NO ACK` over either transport. Their unit is the
+messages of one write whose round-trip answer was lost or late.
 
 The connector decides nothing about the action. When its transfer breaks, it fails the write with
 `PerRecordOutcome::fail_in_flight`, naming the infrastructure failure and every record the transfer
@@ -3692,7 +3750,9 @@ the NATS client and the Pulsar client check `message.max.bytes`, `max_payload` a
 `maxMessageSize` of the connection's `CommandConnected` with the key, headers or message metadata
 they write. A limit the connector cannot learn stays with the destination, and the destination's own
 answer decides the outcome. A Pulsar broker answers a message above a topic's own `maxMessageSize`
-policy with `NotAllowedError`, a definitive rejection of that message. RabbitMQ never tells a client
+policy, or one due beyond its namespace's or topic's maximum delivery delay, with `NotAllowedError`,
+a definitive rejection of that message. A `NotAllowedError` with a reason the Pulsar emitter's
+outcomes do not name is transient. RabbitMQ never tells a client
 its `max_message_size`, but its refusal of a larger body closes the channel with the limit named,
 so the RabbitMQ emitter rejects the first message of the write the broker had not answered whose body
 exceeds that limit, with the same kind of reason, and writes the messages the broker discarded
@@ -3769,8 +3829,8 @@ while the connector divides the unresolved rows on the next attempt.
 The database emitters divide the whole run. ClickHouse measures the `JSONEachRow` body of an insert,
 each row's line encoded once and sent as a slice of one buffer, before its driver compresses the body
 with LZ4. Postgres measures the one `unnest` statement every insert of the write executes and the
-text arrays it binds, exactly as the driver
-encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
+native parameters it binds, including the bounds of each list within its typed array, exactly as
+the driver encodes them; its declared batch maximum, which `CREATE` holds `MAX SIZE` to, is the largest
 protocol message the server reads, so the measure also bounds the Bind message that carries the
 arrays. MySQL measures each multi-row statement and every
 value's binary-protocol encoding, and narrows the row limit to the rows whose placeholders fit the
@@ -3928,10 +3988,17 @@ retained request lives with the buffer. Its rows are never mapped or converted a
 `partial_success` still acknowledges the whole request with a warning, because OTLP does not
 identify the rejected members.
 
-An OTLP/gRPC export whose receiver never answered is retried: tonic reports a request timeout, a
-connection lost before the answer, or an answer it cannot read as a status carrying the local
-failure as its source, which no status a receiver sends has. OTLP/HTTP likewise retries a
-connection failure, a timeout and a lost response. An answered status, the decimal gRPC status code
+An OTLP/gRPC export whose receiver never answered because of a timeout or lost connection is
+retried. Tonic gives those failures a local cause. A gRPC response above the declared 4 MiB receive
+bound, including after decompression, can follow an accepted export. OTLP requires that response
+limit to end the export without an automatic resend. The connector distinguishes the local size
+error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking those codes
+when the collector actually sends them in response headers or trailers. The host removes the
+unreadable request from its retryable store, keeps its member rows prepared while it reports one
+shared `unavailable` / `publish` error without an external code for each, and can resume that error
+delivery after an interrupted drain. Later prepared requests remain ready for another write.
+OTLP/HTTP still retries a connection failure, a timeout and a lost response. An answered status,
+the decimal gRPC status code
 or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
 for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
 outcomes`: `400` and `INVALID_ARGUMENT` refuse what the request carries, and so does `413`, which
@@ -3957,20 +4024,20 @@ requests after the divided one, so the receiver's answer to each part settles on
 record the receiver refuses alone is rejected, and the others are delivered. The division prepares
 no payload of its own, so payload preparation totals count the request once.
 
-An HTTP emitter's request fields are the host's, not the connector's. When the emitter admits a
-batch, the host evaluates one compiled program over each record's original input, its finalized
-codec record and the batch's materialized state, only for the rows route `WHERE` kept: `METHOD` and
-`PATH` are written into a write-only request namespace, and each `write_header` invocation is
-evaluated in written order. It validates each row's method, then its target on the client's
-origin, then each header write, rejects a row at the first field that fails, and buffers the rest
-with the fields they were admitted with, beside their Arrow rows, together with their original
-source records and the batch's materialized state, which the message error of a later rejection
-reads. The request-field program must compile before the emitter starts; a compile failure keeps the
-VM cause beneath the host's emitter context. When a flush releases a row, the host encodes its body
-and retains the request, as a prepared payload with that one member, in the
-same buffer that retains batch payloads. Every attempt hands the connector the retained requests
-unchanged, ahead of any request prepared after them, so a retry repeats the request the destination
-may already hold. One connector publish call awaits at most one request across the emitter
+An HTTP emitter's request head belongs to its plan, and its body to the host. The composition
+root converts the plan into the connector's `HttpRequestEmitterConfig`: the client's resolved
+entries, an `HttpRequestHead` of the method, the normalized target and the declared headers, and
+the cluster's header limits when the connector opens. The connector renders each client secret
+from those entries when it opens, marks that field sensitive and holds the fields to the limits;
+a field it cannot carry refuses its configuration. When the emitter admits a batch, its rows take
+the path every emitter's rows take, and route `WHERE` keeps or drops each. When a flush releases a
+row, the host encodes its body, the exact codec bytes or none for `WITHOUT BODY`, and retains it as
+an `EmitterHttpRequest` of the record's identity, body and admission time: a prepared payload with
+that one member, in the same buffer that retains batch payloads, beside the row's original source
+record and the batch's materialized state, which the message error of a later rejection reads.
+Every attempt hands the connector the retained requests unchanged, ahead of any request prepared
+after them, so a retry repeats the request the destination may already hold.
+One connector publish call awaits at most one request across the emitter
 execution's served sources and branches. It sends them in their handed-over order, each on a
 fresh connection using the node resolver and the shared rustls trust and client-identity
 configuration, through the client's declared proxy when it declares one. The connection closes
@@ -3993,9 +4060,8 @@ the authority as `:authority`. The request declares `Content-Length`: the length
 body, and `0` for a bodyless request whose method defines request content, `POST`, `PUT` or
 `PATCH` in any ASCII case, as RFC 9110 asks of a client so that a server requiring a length accepts
 it. Another bodyless request declares no length. It does not add `Accept-Encoding` or
-`Content-Type`. Application header writes
-can supply `Accept`, content type, authorization and cookie values. Without an application
-`Accept`, the transport adds `Accept: */*`.
+`Content-Type`. Declared headers can supply `Accept`, content type, authorization and cookie
+values. Without a declared `Accept`, the transport adds `Accept: */*`.
 
 hyper speaks HTTP over that connection, HTTP/2 where the endpoint's TLS negotiates it and HTTP/1.1
 otherwise, so no HTTP is written or parsed by the connector itself. hyper refuses an HTTP/1.1
@@ -4126,14 +4192,14 @@ scheduled, so a capped hint reads shorter there.
   retirement from `PartitionInspectorHost`. Nervix commits the partition changes it observes
   and uses them to plan ingestor units. The ingestor follows the committed partition plan.
 
-- **Kafka ingestor.** The connector sets `allow.auto.create.topics` to `false` on the ingestor's
-  consumer and both partition inspectors after applying the client's pass-through entries. The
-  registry refuses that key in a Kafka client's `CONFIG`, so neither subscribing nor inspecting
-  ever creates a topic. A topic the broker does not have is the typed missing-topic failure, from the
-  subscription's error or from the topic's metadata. The host shows it as `misconfigured` until
-  the topic is provisioned.
+- **Kafka ingestor.** The ingestor's consumer and both partition inspectors use the client's
+  `allow.auto.create.topics` entry when provided; otherwise librdkafka's consumer default is
+  `false`. A broker that permits implicit creation may create a missing topic when the client sets
+  the entry to `true`. A topic the broker still does not have is the typed missing-topic failure,
+  from the subscription's error or from the topic's metadata. The host shows it as
+  `misconfigured` until the topic becomes available. Nervix issues no topic-creation request.
   Partition inspectors preserve that typed outcome across their admitted control call so their
-  watches observe an empty topology until provisioning, then publish the available partitions.
+  watches observe an empty topology until the topic becomes available, then publish its partitions.
   The consumer settings Nervix owns are reserved in client `CONFIG`. They select the statement's
   `group.id`, disable partition EOF events and enable auto-commit only for consumer-group
   `MODE NO ACK`. `auto.offset.reset` follows the group's declared `START AT`, the client schema
@@ -4226,7 +4292,12 @@ scheduled, so a capped hint reads shorter there.
   fork also names an error code as librdkafka's `rd_kafka_err2name` does and tells a broker's codes
   from librdkafka's own, which the Kafka emitter's `error.external_code` reads. It flushes a
   producer on its polling thread while a `BackgroundFlush` lives, which the Kafka emitter's finish
-  asks for; the released crate's `flush` parks its caller. Its
+  asks for; the released crate's `flush` parks its caller. It gives every failed HTTP request of
+  librdkafka's OAUTHBEARER OIDC token refresh an error message: libcurl's name for its result when
+  libcurl described nothing, or the absence of a reason when a refusal's body has no text. librdkafka
+  records a failed token request, reports it as an authentication failure and asks again ten seconds
+  later only when the failure has a message, so without one a client would stay without a token,
+  reporting nothing. Its
   `aws-lc` feature compiles librdkafka with CMake against the libcrypto and libssl that
   `aws-lc-sys` builds with its `ssl` feature: the same `aws-lc-sys` `aws-lc-rs` links, so Kafka
   TLS, SASL SCRAM and OAUTHBEARER share the product's one AWS-LC. The fork's build reads the
@@ -4628,11 +4699,11 @@ scheduled, so a capped hint reads shorter there.
   distinguished. A positive mandatory answer in an interrupted window stays unresolved if another
   answer can still carry its return; known rejections and safe nonmandatory answers are retained
   before retry. Every message keeps its own handover deadline. Under `NO ACK` the emitter drains
-  returns once the round trip that ends the write is answered and attributes them by the same
-  transport contents in written order. A return is never attributed to a later window or write, and
-  an unmatched return fails the write. Size-refusal recovery cannot continue on a replacement
-  channel while a positive mandatory answer still has an undecidable return outcome; the host
-  retries that unresolved prefix.
+  the returns available at the end of the write, including on a lost or timed-out round trip.
+  It attributes them by the same transport contents to matching mandatory messages in written
+  order. An unmatched return fails the write. Size-refusal recovery waits for a determinate
+  mandatory outcome before continuing on a replacement channel. The host retries an undecidable
+  prefix.
 
   The publisher converts each retained record envelope into its complete AMQP basic properties
   before sending that message: persistence, whole-second timestamp, the declared string properties
@@ -4642,13 +4713,15 @@ scheduled, so a capped hint reads shorter there.
   those same prepared properties. Host retries rebuild them from the original retained envelope,
   whose expressions are never evaluated again.
 
-  The broker answers no `NO ACK` message itself, so the emitter ends a `NO ACK` write with one round
-  trip on its channel, which the broker answers only after it has taken every message written before
-  it, and the answer delivers the write; a write costs that one round trip, not one per message.
-  When the client sets `timeout_ms`, a round trip the broker does not answer within it fails the
-  write with that bound as its typed cause, the write's messages stay unresolved for the host's
-  retry, and the host resumes the emitter; without the key the round trip waits as long as the
-  connection lives. A broker that closes the channel names its reason, and Lapin hands it only to
+  The emitter ends a `NO ACK` write with one round trip on its channel. Once the broker takes
+  the preceding messages, its answer delivers the write. The connection records each publish
+  start at the AMQP stream boundary. If the channel is lost or the answer misses `timeout_ms`,
+  the publisher reports the written records that have no definite outcome through
+  `PerRecordOutcome::fail_in_flight`. This includes a publish whose first frame began before the
+  driver failed. The host applies the required `ON LOST IN FLIGHT` action and retries records
+  the writer had yet to reach. A missed deadline keeps the key and configured bound as its typed
+  cause. Omitting `timeout_ms` makes the round trip wait for an answer or the connection to end.
+  A broker that closes the channel names its reason, and Lapin hands it only to
   what was waiting on the channel at that moment, so the emitter reads the reason from its
   connection's events, once for every channel it loses. The size refusal leaves the connection open,
   and the emitter opens its next channel on it; a message the broker had not confirmed ahead of the
@@ -5277,11 +5350,29 @@ looks its stream up again before it publishes more.
 
 ### Verification of provisioned entities
 
+Nervix never creates an external entity explicitly: it sends no create command, administrative
+call or declaration that creates a queue, topic, stream, subscription, exchange, table or other
+database object, collection, catalog, namespace or bucket. Some drivers and servers create an
+entity implicitly as part of their own semantics: a Kafka or Pulsar broker can create a topic a
+producer opens, and MongoDB creates a collection on the first insert into it. That creation is the
+driver's or server's decision under its own configuration, and no connector switches it off with a
+setting it forces. A connector lookup sends no explicit create request, but the external system
+may still create an entity in response under its own policy, as a Kafka broker can when a producer
+asks for topic metadata. A lookup never refuses an entity the external system would create as part
+of its semantics, unless the statement itself declares the entity provisioned, as a Pulsar
+`SUBSCRIPTION … PROVISIONED` does: its connector then checks the entity without creating it, and a
+missing one is a misconfiguration. An entity the external system does not create is provisioned by
+test setup, deployment policy or operator action, and the lookups this section describes check it.
+
+[MongoDB Rules 05](https://app.clickup.com/t/86bd91ebq) removes MongoDB's refusal at open of a
+collection MongoDB would create on the first insert. Until it lands, this chapter's MongoDB
+passages, including the connector's row in the table below, describe the code as it stands.
+
 A connected client can still be missing the exact queue, topic or table it was configured to use.
 The ingestor and emitter hosts call the connector's `verify_entity` hook after a ready `resume`
-and before marking the instance ready. A connector that has a separate check uses a read-only
-lookup through its retained transport and existing deadline. The lookup never creates an external
-entity. Each readiness attempt records one connector outcome.
+and before marking the instance ready. A connector that has a separate check uses a lookup through
+its retained transport and existing deadline, without an explicit creation call. Each readiness
+attempt records one connector outcome.
 
 When the external system confirms that an entity is missing, the typed cause names its kind and
 its configured name. When it refuses the lookup itself, such as for a user without permission, the
@@ -5313,8 +5404,8 @@ lookup. The permissions for sending, receiving and committing work are additiona
 
 | Entity | Lookup | Permission for the lookup |
 | --- | --- | --- |
-| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. | `Describe` on the topic. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
-| `PULSAR TOPIC` | The ingestor probes a provisioned subscription and looks up partitions when it has an explicit assignment. The emitter opens the producer. | Consume access for the subscription. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
+| `KAFKA TOPIC` | The ingestor fetches topic metadata for partition assignment. The emitter verifies its topic on resume and fetches metadata for explicit partition routing. A broker that allows implicit creation may create a missing topic during either lookup when the client's `allow.auto.create.topics` setting permits it. Nervix sends no CreateTopics request. | `Describe` on an existing topic; broker policy and `Create` permission may also matter for implicit creation. [Kafka authorization and ACLs](https://kafka.apache.org/39/security/authorization-and-acls/) |
+| `PULSAR TOPIC` | The emitter registers its producer and the ingestor joins its subscription, each after the driver looks the topic up, and the ingestor looks up partitions when it has an explicit assignment. A broker whose namespace creates topics and subscriptions creates a missing one then; one whose namespace creates none answers `TopicNotFound` or `SubscriptionNotFound`, which names the missing topic or subscription. The ingestor checks a `PROVISIONED` subscription before it joins with a non-durable probe that creates nothing. | Produce access for the emitter and consume access for the ingestor's subscription; a role without them is refused with `AuthorizationError`. The standard broker grants topic lookup through consume or produce access. [Pulsar authorization](https://pulsar.apache.org/docs/next/security-authorization/) |
 | `NATS STREAM` | The ingestor's resume reads its durable pull consumer, including its stream and pull configuration, and performs no separate lookup. The emitter reads its destination stream after each connection, and again after an answer that no stream of its takes its subject. A lookup the server refuses is refused access. | JetStream consumer-info access on the ingestor and stream-info access on the emitter, with access to the corresponding reply inbox. [JetStream API](https://docs.nats.io/reference/jetstream/api/) |
 | `RABBITMQ QUEUE` | The ingestor opens a consumer on the named queue. The emitter checks the queue with a passive declaration. | Read access on the ingestor's queue. On RabbitMQ 4.3.1 and later, a passive declaration requires any of `configure`, `write` or `read` on the target. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
 | `RABBITMQ EXCHANGE` | The emitter checks the exchange with a passive declaration. | On RabbitMQ 4.3.1 and later, any of `configure`, `write` or `read` on the exchange. [RabbitMQ access control](https://www.rabbitmq.com/docs/next/access-control#passive-declarations) |
@@ -5418,9 +5509,10 @@ Each ingestor unit opens its connector before registration, so a failed unit sta
 intake for that unit; its sibling units retain their own lifecycles. An invalid emitter declaration
 or expression fails planning before its new
 execution plan is published. An emitter initialization failure is reported as an emitter initialization error;
-the emitter remains unavailable and retries opening on its configured backoff. Invalid settings
-and missing external topics, queues, tables, namespaces, or other required entities surface as
-start errors: Nervix does not create them as a side effect. During execution, read and publish
+the emitter remains unavailable and retries opening on its configured backoff. Invalid settings,
+and a missing topic, queue, table, namespace or other required entity that its external system
+does not create itself, surface as start errors, as [Verification of provisioned
+entities](#verification-of-provisioned-entities) describes. During execution, read and publish
 failures are classified separately from definitive record rejections. A connector builds each
 definitive record rejection with the helper that names its class: `RejectedEmitterMember::external`
 for a refusal of the outside system (`refused`), `over_destination_limit` for a record larger than
@@ -5647,18 +5739,19 @@ driver and ingestor task.
 ## Committed Host Bounds
 
 The Nervix host validates batch counts and client-emitter batch bytes against the committed
-cluster policy. HTTP request preparation captures typed header-byte and field-count bounds for that publication.
-Transition validation counts known HTTP header names independently of their values and preserves
-guaranteed byte contributions across dynamic replacements. `HttpApplicationHeaders` enforces the
-captured limits and the syntax contract on the evaluated envelope. Connector
-transport ownership and per-record acknowledgement boundaries are unchanged.
-HTTP polling headers are literal plan inputs. Their complete count and byte requirements are
-checked against that same committed policy at model admission and parameter transitions, with
-case-insensitive replacement and the last written value retained. A lowering cannot invalidate
-an existing request. The field-count setting ends at 16,384 application fields, leaving native
-capacity for client and transport fields. The connector receives the validated literal fields
-without a second fixed default.
-Each literal name/value write and the final retained envelope must fit the byte cap.
+cluster policy. An HTTP polling ingestor or request emitter captures the typed header-byte and
+field-count bounds when it opens. Transition validation counts the declared `HEADERS` of both, a
+client secret whose value is not known yet by its name alone. `HttpApplicationHeaders` enforces the
+captured limits and the syntax contract on the declared headers once their secrets are rendered.
+Connector transport ownership and per-record acknowledgement boundaries stay with the connector and
+the host as above.
+The `HEADERS` of an HTTP polling ingestor or request emitter are literal plan inputs. Their complete
+count and byte requirements are checked against that same committed policy at model admission and
+parameter transitions; a statement names each header once. A lowering cannot invalidate an existing
+request. The field-count setting ends at 16,384 application fields, leaving native capacity for
+client and transport fields. The connector receives the validated literal fields without a second
+fixed default.
+Each declared name and value, and all of them together, must fit the byte cap.
 WebSocket upgrade headers use the same committed caps at model admission and parameter
 transitions. Their canonical subprotocol offer counts as one field, and its comma-joined tokens
 contribute to the byte count. Syntax and plan conversion enforce physical HTTP representation

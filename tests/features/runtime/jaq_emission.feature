@@ -18,7 +18,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -78,7 +78,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -98,7 +98,7 @@ Feature: JAQ emission
         CONFIG {
           'addr' = '{{rabbitmq_addr}}'
         };
-        CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        CREATE RABBITMQ QUEUE EMITTER rabbit_notifications FROM notifications TO rabbit_main QUEUE 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
@@ -138,7 +138,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -198,7 +198,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -259,7 +259,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -318,7 +318,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -337,7 +337,8 @@ Feature: JAQ emission
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
         INHERIT ALL
@@ -379,7 +380,7 @@ Feature: JAQ emission
         TO SCHEMA notification
         WITH JAQ TRANSFORMATIONS ON INGESTION '.' ON EMITTING '{payload: .}';
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {

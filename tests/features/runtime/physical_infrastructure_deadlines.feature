@@ -208,7 +208,7 @@ Feature: Physical infrastructure deadlines under domain pacing
       CREATE SCHEMA physical_wait_tenant (
         tenant STRING
       );
-      CREATE PARAMETRIZER physical_wait_by_tenant SCHEMA physical_wait_tenant TTL 1h;
+      CREATE PARAMETRIZER physical_wait_by_tenant SCHEMA physical_wait_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY physical_wait_preferences
         SCHEMA physical_wait_preference PARAMETRIZED BY physical_wait_by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;

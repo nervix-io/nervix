@@ -83,7 +83,7 @@ Feature: Runtime node error policies
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
         CREATE RELAY error_stream SCHEMA error_record PARAMETRIZED BY by_http_notifications;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -102,7 +102,8 @@ Feature: Runtime node error policies
         CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
         CREATE ZEROMQ PUSH EMITTER zeromq_notifications
         FROM notifications
@@ -226,7 +227,7 @@ Feature: Runtime node error policies
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
         CREATE KAFKA CLIENT kafka_main
         CONFIG {

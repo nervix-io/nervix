@@ -1,7 +1,7 @@
 //! Network-free validation of a ZeroMQ client's socket configuration.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint and Boolean refusals with their complete typed causes.
+//! - **Owns.** Endpoint, Boolean and message-size refusals with their complete typed causes.
 //! - **Depends on.** The connector contract, configuration entries and the ZeroMQ driver.
 //! - **Must not know.** Models, transaction admission, resource resolution or graph execution.
 
@@ -20,7 +20,10 @@ use nervix_connector::{
 };
 use nervix_models::{ClientConfigEntry, ConnectorKind};
 
-/// Check the endpoint with the same parser a socket uses, without opening or resolving it.
+use crate::message_size::{MAX_MESSAGE_SIZE, ZeroMqMessageSize};
+
+/// Check the endpoint with the same parser a socket uses, and the message size with the same
+/// reader its sockets take it from, without opening or resolving anything.
 pub fn validate_client_configuration(
     config: &[ClientConfigEntry],
 ) -> error_stack::Result<(), OfflineClientConfigError> {
@@ -30,8 +33,10 @@ pub fn validate_client_configuration(
         .parse::<zeromq::Endpoint>()
         .change_context(OfflineClientConfigError::key("addr"))?;
     optional_bool_client_config_value(config, "bind")
+        .change_context(OfflineClientConfigError::key("bind"))?;
+    ZeroMqMessageSize::from_config(config)
         .map(|_| ())
-        .change_context(OfflineClientConfigError::key("bind"))
+        .change_context(OfflineClientConfigError::key(MAX_MESSAGE_SIZE))
 }
 
 #[cfg(test)]
@@ -45,15 +50,21 @@ mod tests {
     //! - **Depends on.** The production configuration validator and its public error contract.
     //! - **Must not know.** Running sockets, hosts or graph execution.
 
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
 
     fn entries(address: &str, bind: Option<&str>) -> Vec<ClientConfigEntry> {
-        let mut config = vec![ClientConfigEntry {
-            key: "addr".to_string(),
-            value: address.to_string(),
-        }];
+        let mut config = vec![
+            ClientConfigEntry {
+                key: "addr".to_string(),
+                value: address.to_string(),
+            },
+            ClientConfigEntry {
+                key: MAX_MESSAGE_SIZE.to_string(),
+                value: "1024".to_string(),
+            },
+        ];
         if let Some(bind) = bind {
             config.push(ClientConfigEntry {
                 key: "bind".to_string(),
@@ -116,5 +127,46 @@ mod tests {
         ));
         assert!(refusal.contains::<nervix_connector::ClientConfigError>());
         assert_eq!(refusal.to_string(), "invalid client config key 'bind'");
+    }
+
+    #[test]
+    fn a_message_size_no_socket_can_take_is_refused_with_its_cause() {
+        let mut missing = entries("tcp://127.0.0.1:5555", None);
+        missing.retain(|entry| entry.key != MAX_MESSAGE_SIZE);
+        let beyond_one_allocation = isize::MAX
+            .cast_unsigned()
+            .checked_add(1)
+            .assured("isize::MAX is below usize::MAX")
+            .to_string();
+        let mut too_large = entries("tcp://127.0.0.1:5555", None);
+        for entry in &mut too_large {
+            if entry.key == MAX_MESSAGE_SIZE {
+                entry.value.clone_from(&beyond_one_allocation);
+            }
+        }
+        for (config, cause) in [
+            (missing, crate::ZeroMqMessageSizeError::Missing),
+            (
+                too_large,
+                crate::ZeroMqMessageSizeError::AboveAllocationLimit {
+                    maximum: isize::MAX.cast_unsigned(),
+                },
+            ),
+        ] {
+            let refusal = validate_client_configuration(&config)
+                .expect_err("a socket needs a message size it can honor");
+            assert!(matches!(
+                refusal.current_context(),
+                OfflineClientConfigError::InvalidKey { key } if key == MAX_MESSAGE_SIZE
+            ));
+            assert_eq!(
+                refusal.downcast_ref::<crate::ZeroMqMessageSizeError>(),
+                Some(&cause)
+            );
+            assert_eq!(
+                refusal.to_string(),
+                "invalid client config key 'max_message_size'"
+            );
+        }
     }
 }

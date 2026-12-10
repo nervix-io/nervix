@@ -95,7 +95,6 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
         ],
         &[ClientConfigNamespace::All],
         &[
-            "allow.auto.create.topics",
             "auto.offset.reset",
             "delivery.report.only.error",
             "enable.auto.commit",
@@ -370,7 +369,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[
         "Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor \
          supplies group.id, auto.offset.reset and enable.auto.commit, and disables \
-         enable.partition.eof and allow.auto.create.topics.",
+         enable.partition.eof. The client may set allow.auto.create.topics; otherwise \
+         librdkafka's consumer default is false.",
         KAFKA_DRIVER_RECONNECT,
         "An inherited consumer-group reader disables automatic offset storage and stores only \
          positions in its committed external partition set. It pauses and rewinds an unadmitted \
@@ -463,8 +463,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
     driver_limits: &[
         "Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter \
-         disables allow.auto.create.topics and checks the topic before publishing. MODE ACK sets \
-         delivery.timeout.ms from ACK TIMEOUT.",
+         checks the topic with the producer's allow.auto.create.topics setting before publishing; \
+         librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.",
         KAFKA_DRIVER_RECONNECT,
         "librdkafka sends a failed produce request again by itself, up to \
          message.send.max.retries times, until the record's delivery.timeout.ms passes. Under ACK \

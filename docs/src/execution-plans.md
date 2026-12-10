@@ -144,7 +144,7 @@ both use the same schedule-to-revision planning boundary.
 
 | Revision part | Decision made before installation | Node-local binding or execution |
 | --- | --- | --- |
-| Domain activation | Compiled schemas; wire formats and codecs; relay schema, branch retention, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
+| Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with both its TTL and per-partition maximum, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
 | Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
@@ -240,6 +240,15 @@ caps; the connector takes the node's resolver from its handle. When it opens, it
 referenced secret from the client's resolved configuration and checks the complete resolved headers
 against those caps before opening a request, retaining sensitivity on secret values. Polling never
 reads a configuration Model to recover the method or the policy.
+
+An HTTP request emitter leaf carries the validated method, the path normalized on its client's
+origin as its target, and the header declarations with literal values or client-secret keys,
+beside its client reference. The emitter plan records whether an emitter publishes `WITHOUT BODY`,
+so a delivered bodyless record adds no payload bytes. Runtime composition renders the client and its
+mount once and captures the current HTTP header caps; when the connector opens, it reads each
+referenced secret from the client's resolved configuration and holds the complete headers to those
+caps, retaining sensitivity on secret values. No program is compiled for the request head, and the
+emitter never reads a configuration Model to recover it.
 
 An Iceberg plan carries the statement's validated catalog namespace with its table identity.
 Local opening uses exactly those namespace levels, independently of the Nervix domain name.

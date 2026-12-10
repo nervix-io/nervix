@@ -138,7 +138,7 @@ and finishes with a matrix whose cells are `F32`.
 ```plexus
 CREATE SCHEMA reading (tenant STRING, sample_id I64, value F64);
 CREATE SCHEMA tenant_key (tenant STRING);
-CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 100 EVICT LRU;
 CREATE SCHEMA history (
   values ARRAY<F64, 2>,
   neighborhoods ARRAY<F64, 2, 3>,

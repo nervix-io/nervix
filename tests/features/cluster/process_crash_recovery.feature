@@ -13,7 +13,7 @@ Feature: Real process crash recovery
       CREATE WIRE JSON SCHEMA window_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC window_codec FROM WIRE SCHEMA window_wire TO SCHEMA window_input;
       CREATE SCHEMA window_tenant (tenant STRING);
-      CREATE PARAMETRIZER by_window_tenant SCHEMA window_tenant TTL 5m;
+      CREATE PARAMETRIZER by_window_tenant SCHEMA window_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY window_inputs SCHEMA window_input PARAMETRIZED BY by_window_tenant;
       CREATE RELAY window_outputs SCHEMA window_output PARAMETRIZED BY by_window_tenant;
       CREATE VHOST window_edge window-crash-{{test_id}}.example.com;
@@ -95,7 +95,7 @@ Feature: Real process crash recovery
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT (tenant string, value integer);
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA reading_tenant (tenant STRING);
-      CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 5m;
+      CREATE PARAMETRIZER by_reading_tenant SCHEMA reading_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
       CREATE RELAY reading_windows SCHEMA reading_window PARAMETRIZED BY by_reading_tenant;
       CREATE RELAY unique_readings SCHEMA reading PARAMETRIZED BY by_reading_tenant;
@@ -218,7 +218,7 @@ Feature: Real process crash recovery
       CREATE SCHEMA crash_tenant (
         tenant STRING
       );
-      CREATE PARAMETRIZER by_crash_tenant SCHEMA crash_tenant TTL 5m;
+      CREATE PARAMETRIZER by_crash_tenant SCHEMA crash_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY crash_input SCHEMA crash_event PARAMETRIZED BY by_crash_tenant;
       CREATE RELAY crash_unique SCHEMA crash_event PARAMETRIZED BY by_crash_tenant;
       CREATE VHOST crash_edge crash-{{test_id}}.example.com;

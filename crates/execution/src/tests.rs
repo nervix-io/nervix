@@ -14,6 +14,7 @@ use crate::{
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 mod blocking_clock;
+mod held_charges;
 
 fn one() -> NonZeroUsize {
     NonZeroUsize::MIN

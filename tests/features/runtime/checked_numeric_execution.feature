@@ -309,7 +309,7 @@ Feature: Checked numeric execution
       CREATE SCHEMA operand_id_branch (
         id STRING
       );
-      CREATE PARAMETRIZER by_operand_id SCHEMA operand_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_operand_id SCHEMA operand_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY operands SCHEMA operand UNPARAMETRIZED;
       CREATE RELAY partitioned_operands SCHEMA operand PARAMETRIZED BY by_operand_id;
       CREATE RELAY numeric_errors SCHEMA numeric_error UNPARAMETRIZED;
@@ -337,7 +337,8 @@ Feature: Checked numeric execution
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER operand_emitter
         FROM operands

@@ -6,9 +6,12 @@ use std::{collections::VecDeque, num::NonZeroUsize};
 use async_trait::async_trait;
 use nervix_connector::{
     EmitterConnector as _, EmitterRecordId, PerRecordOutcomeParts, RowRequestDivision,
-    RowRequestOutcomeParts,
+    RowRequestOutcomeParts, RowRequestWriteEnd,
 };
-use nervix_models::{ConnectorOutcome, ExternalErrorCode, RejectedErrorClass};
+use nervix_models::{
+    ConnectorOutcome, ExternalErrorCode, FailedErrorClass, MessageErrorOperation,
+    RejectedErrorClass,
+};
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
 use otel_tonic::Code as GrpcCode;
 use reqwest::StatusCode;
@@ -543,8 +546,8 @@ fn handed_over(preparation: &RowRequestPreparation) -> Vec<EmitterRowRequest> {
 
 /// The answers of a write that divided no request.
 fn undivided(outcome: RowRequestOutcome) -> PerRecordOutcomeParts<EmitterRecordId> {
-    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
-    assert!(division.is_none(), "the write divided {division:?}");
+    let RowRequestOutcomeParts { answers, end } = outcome.into_parts();
+    assert!(end.is_none(), "the write ended at {end:?}");
     answers.into_parts()
 }
 
@@ -727,6 +730,79 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
     }
 }
 
+#[nervix_primitives::test]
+async fn an_oversized_grpc_export_response_does_not_leave_the_request_for_retry() {
+    let response = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 0,
+            error_message: "x".repeat(4 * 1024 * 1024),
+        }),
+    };
+    let (endpoint, received) = grpc_receiver(vec![Ok(response)]).await;
+    let mut connector =
+        logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let batch = mapped_logs(&[
+        Some("accepted with an oversized reply"),
+        Some("next export"),
+    ]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let RowRequestOutcomeParts { answers, end } = connector
+        .publish(handed_over(&preparation))
+        .await
+        .into_parts();
+    let Some(RowRequestWriteEnd::Unavailable(unavailable)) = end else {
+        panic!("the unreadable response must end its export without a resend");
+    };
+    assert_eq!(unavailable.id, EmitterRecordId::new(0));
+    let error = (*unavailable).into_error();
+    assert_eq!(error.class, FailedErrorClass::Unavailable);
+    assert_eq!(error.operation, MessageErrorOperation::Publish);
+    assert!(error.external_code.is_none());
+    let answers = answers.into_parts();
+    assert!(answers.infrastructure_error.is_none());
+    assert!(answers.rejected.is_empty());
+    assert!(answers.delivered.is_empty());
+
+    let next = handed_over(&preparation).into_iter().skip(1).collect();
+    let next_outcome = undivided(connector.publish(next).await);
+    assert_eq!(next_outcome.delivered, [EmitterRecordId::new(1)]);
+    let received = received.lock();
+    assert_eq!(received.len(), 2);
+    for (request, original) in received.iter().zip(&preparation.requests) {
+        assert_eq!(request.encode_to_vec(), original.body);
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_collector_out_of_range_answer_keeps_its_code_and_can_be_retried() {
+    let (endpoint, received) = grpc_receiver(vec![Err(GrpcStatus::out_of_range(
+        "the collector asked the sender to retry",
+    ))])
+    .await;
+    let mut connector =
+        logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
+    let batch = mapped_logs(&[Some("send again when the collector answers OUT_OF_RANGE")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    let failure = outcome
+        .infrastructure_error
+        .assured("an OUT_OF_RANGE answer from the collector is transient");
+    assert_eq!(
+        failure.downcast_ref::<ExternalErrorCode>(),
+        ExternalErrorCode::new("11").as_ref()
+    );
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let retried = undivided(connector.publish(handed_over(&preparation)).await);
+    assert_eq!(retried.delivered, [EmitterRecordId::new(0)]);
+    let received = received.lock();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0], received[1]);
+}
+
 /// Asserts that `division` divides request `id` of `prepared` into one request for each record
 /// it carries, in its order, each with the resource and scope of the request and its record
 /// exactly as the request carried it, observed time included.
@@ -758,12 +834,14 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
     let preparation = prepare_all(&mut connector, &batch).await;
     assert_eq!(preparation.requests.len(), 2);
 
-    let RowRequestOutcomeParts { answers, division } = connector
+    let RowRequestOutcomeParts { answers, end } = connector
         .publish(handed_over(&preparation))
         .await
         .into_parts();
 
-    let division = division.expect("a refused request of three records is divided");
+    let Some(RowRequestWriteEnd::Divide(division)) = end else {
+        panic!("a refused request of three records is divided");
+    };
     assert_divided_one_record_at_a_time(
         &division,
         EmitterRecordId::new(0),
@@ -791,12 +869,14 @@ async fn a_request_of_several_records_refused_over_grpc_is_divided_one_record_at
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
-    let RowRequestOutcomeParts { answers, division } = connector
+    let RowRequestOutcomeParts { answers, end } = connector
         .publish(handed_over(&preparation))
         .await
         .into_parts();
 
-    let division = division.expect("a refused request of three records is divided");
+    let Some(RowRequestWriteEnd::Divide(division)) = end else {
+        panic!("a refused request of three records is divided");
+    };
     assert_divided_one_record_at_a_time(
         &division,
         EmitterRecordId::new(0),
@@ -1089,9 +1169,12 @@ fn an_answered_grpc_status_keeps_its_code_and_the_outcome_the_otel_emitters_decl
         (GrpcCode::AlreadyExists, ConnectorOutcome::Misconfiguration),
     ];
     for (code, outcome) in expected {
-        let OtelTransportOutcome::Answered(answer) =
-            OtelTransport::grpc_failure(GrpcStatus::new(code, "answered"))
-        else {
+        let status = GrpcStatus::new(code, "answered");
+        let status = match code {
+            GrpcCode::OutOfRange | GrpcCode::ResourceExhausted => CollectorStatus::marked(status),
+            _ => status,
+        };
+        let OtelTransportOutcome::Answered(answer) = OtelTransport::grpc_failure(status) else {
             panic!("{code:?} the receiver answered with is an answer");
         };
         assert_eq!(answer.status, OtlpStatus::Grpc(code));

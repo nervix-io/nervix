@@ -29,8 +29,8 @@ use nervix_models::{
     CanonicalPlexusError, ClusterNodeName, CreateCorrelator, CreateDeduplicator, CreateEmitter,
     CreateEndpoint, CreateIngestor, CreateJunction, CreateReingestor, CreateReorderer,
     CreateWindowProcessor, EmitterBody, EmitterPayloadPresentation, ErrorArms, FieldPath,
-    HeaderModel, IcebergTableEmitter, IngestTimestampSource, IngestorEntity, IngestorInput,
-    KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
+    HeaderModel, HttpBodyReading, IcebergTableEmitter, IngestTimestampSource, IngestorEntity,
+    IngestorInput, KafkaIngestor, KafkaOffsetMode, KafkaTopicIngestor, Model, ModelKind, ModelName,
     NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef, PlacementName, PlacementPolicy,
     ProcessorInputs, ProcessorOutputs, RequestedResourceVersion, ResourceDescription,
     ResourceEntryContent, ResourceManifestEntry, ResourceUsage, ResourceVersionEntries, Unit,
@@ -343,12 +343,16 @@ pub(in crate::application) fn format_endpoint_describe_output(
     lines.join("\n")
 }
 
+/// The `DESCRIBE INGESTOR` text of one unit of `ingestor`. `body` is how an ingestor that polls
+/// an HTTP request reads each answer through its codec, which says what its `MAX BODY SIZE`
+/// bounds; every other ingestor has none.
 pub(in crate::application) fn format_ingestor_describe_output(
     name: impl Into<ModelName>,
     ingestor: &CreateIngestor,
     ingestor_node: &NodeSchedule,
     unit: Unit,
     summary: &RuntimeIngestorDescribe,
+    body: Option<HttpBodyReading>,
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -414,6 +418,9 @@ pub(in crate::application) fn format_ingestor_describe_output(
         IngestorInput::Client(client) => {
             lines.push(format!("schema: {}", client.schema.as_str()));
         }
+    }
+    if let Some(body) = body {
+        lines.push(format!("body: {body}"));
     }
     lines.extend([
         format!(
@@ -2000,6 +2007,7 @@ mod tests {
                 &scheduled,
                 Unit::SINGLE,
                 &summary,
+                None,
             )
             .assured("the current ingestor configuration renders");
 

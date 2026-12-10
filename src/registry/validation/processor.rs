@@ -248,7 +248,6 @@ pub(in crate::registry) fn ensure_window_processor_output_schemas(
         sketch::validate(
             domain,
             identifier,
-            models,
             window_processor,
             &route,
             &sketch_demands,

@@ -45,7 +45,7 @@ fn apply_batch_accepts_inferencer_generated_output() {
         CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE INFERENCER score_model
           FROM features
@@ -156,7 +156,7 @@ fn apply_batch_accepts_window_processor_generated_output_schema() {
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR latency_window
           FROM metrics
@@ -197,7 +197,7 @@ fn apply_batch_rejects_window_processor_unassigned_output_field() {
         CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY metric_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR latency_window
           FROM metrics
@@ -245,7 +245,7 @@ fn apply_batch_accepts_window_output_route_filter_on_generated_output() {
         CREATE RELAY high_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY low_summaries SCHEMA metric_summary PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE WINDOW PROCESSOR first_window
           FROM metrics
@@ -922,7 +922,7 @@ fn apply_batch_rejects_correlate_where_non_input_namespace() {
         CREATE RELAY right_events SCHEMA event PARAMETRIZED BY by_tenant_branch;
         CREATE RELAY correlated_events SCHEMA correlated_event PARAMETRIZED BY by_tenant_branch;
         CREATE PARAMETRIZER by_tenant_branch
-          SCHEMA tenant_branch TTL 5m;
+          SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
         CREATE CORRELATOR correlate_events
           LEFT FROM left_events

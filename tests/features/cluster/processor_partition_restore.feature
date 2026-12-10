@@ -24,7 +24,7 @@ Feature: Partitioned processor state in backup archives
         pairs ARRAY<I64, 2, 2>
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY by_tenant;
       CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;

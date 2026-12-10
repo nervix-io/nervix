@@ -35,7 +35,7 @@ Feature: Branch activity sampling
 
       CREATE SCHEMA user_id_branch ( user_id I64 );
 
-      CREATE PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL <branch_ttl>;
+      CREATE PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL <branch_ttl> MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
 

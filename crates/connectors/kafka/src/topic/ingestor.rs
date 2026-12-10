@@ -86,10 +86,7 @@ use retirement::KafkaConsumerHandle;
 use thiserror::Error;
 use tracing::debug;
 
-use super::{
-    ALLOW_TOPIC_CREATION,
-    outcomes::{ingestor_outcome, names_missing_topic},
-};
+use super::outcomes::{ingestor_outcome, names_missing_topic};
 
 const KAFKA: &str = "kafka";
 
@@ -588,6 +585,8 @@ impl IngestMessageHeaders for KafkaTopicIngestorMessage {
         let Some(headers) = self.message.headers() else {
             return;
         };
+        // The driver reads each name whole, zero bytes included, and skips a header whose name is
+        // not UTF-8: Kafka does not check names, and no STRING given to read_header names it.
         for header in headers.iter() {
             let value = match header.value {
                 Some(value) => String::from_utf8_lossy(value),
@@ -1776,8 +1775,8 @@ pub fn earliest_message_offsets(
 }
 
 /// The configuration of every Kafka consumer Nervix runs: the client's pass-through entries, then
-/// the keys Nervix decides, which override any entry of the same name. A consumer never lets the
-/// broker create a topic it names, because Nervix provisions nothing in an external system.
+/// the keys Nervix decides, which override any entry of the same name. Topic creation follows the
+/// client's setting or librdkafka's consumer default; Nervix sends no explicit creation request.
 fn consumer_config(
     entries: &[ClientConfigEntry],
     group_id: &str,
@@ -1792,7 +1791,6 @@ fn consumer_config(
     config.set("group.id", group_id);
     config.set("enable.partition.eof", "false");
     config.set("enable.auto.commit", auto_commit);
-    config.set(ALLOW_TOPIC_CREATION, "false");
     config
 }
 
@@ -2068,6 +2066,62 @@ mod tests {
         assert_eq!(read_written_headers(&written), written);
     }
 
+    /// A header name is read whole, a zero byte included, so a name that begins like another
+    /// one stays apart from it.
+    #[test]
+    fn a_header_name_with_a_zero_byte_reads_whole_and_apart_from_its_prefix() {
+        let written = [
+            ("tenant\0id", "orders"),
+            ("tenant", "acme"),
+            ("tenant\0id", "invoices"),
+            ("\0lead", "zero first"),
+            ("", "empty"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(read_written_headers(&written), written);
+    }
+
+    /// A header whose name is not UTF-8 is skipped, and the record keeps every other header in
+    /// its place.
+    #[test]
+    fn a_header_name_that_is_not_utf8_is_skipped_and_the_others_kept() {
+        use rdkafka::message::{OwnedHeaders, RawHeader};
+
+        let written = [
+            (&b"route"[..], &b"primary"[..]),
+            (&b"\xffroute"[..], &b"hidden"[..]),
+            (&b"tenant\0id"[..], &b"orders"[..]),
+            (&b"route"[..], &b"secondary"[..]),
+        ];
+        let mut headers = OwnedHeaders::new_with_capacity(written.len());
+        for (key, value) in written {
+            headers = headers.insert_raw(RawHeader {
+                key,
+                value: Some(value),
+            });
+        }
+        let message = rdkafka::message::OwnedMessage::new(
+            Some(b"{}".to_vec()),
+            None,
+            "events".to_string(),
+            rdkafka::Timestamp::NotAvailable,
+            0,
+            0,
+            Some(headers),
+        );
+        let message = KafkaTopicIngestorMessage::from_message(message)
+            .assured("offset zero has a next offset");
+        let mut visited = Vec::new();
+        message.visit(&mut |name, value| visited.push((name.to_string(), value.to_string())));
+        let expected = [
+            ("route", "primary"),
+            ("tenant\0id", "orders"),
+            ("route", "secondary"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(visited, expected);
+    }
+
     #[derive(Debug, bolero::TypeGenerator)]
     struct GeneratedHeaderWrite {
         name_index: u8,
@@ -2090,14 +2144,16 @@ mod tests {
             .with_max_len(1024)
             .with_type::<GeneratedHeaderWrites>()
             .for_each(|generated| {
-                // The driver exposes header names as zero-terminated UTF-8, and values by length.
-                let custom_name: String = generated
-                    .custom_name
-                    .iter()
-                    .copied()
-                    .filter(|character| *character != '\0')
-                    .collect();
-                let names = ["trace", "Trace", "", custom_name.as_str()];
+                // A name is read whole by its length, so a zero byte anywhere in it stays.
+                let custom_name: String = generated.custom_name.iter().copied().collect();
+                let names = [
+                    "trace",
+                    "Trace",
+                    "",
+                    "trace\0id",
+                    "\0trace",
+                    custom_name.as_str(),
+                ];
                 let written: Vec<_> = generated
                     .entries
                     .iter()
@@ -2164,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn a_consumer_never_lets_the_broker_create_a_topic_whatever_the_client_sets() {
+    fn a_consumer_keeps_the_clients_topic_creation_setting() {
         let entries = [
             ClientConfigEntry {
                 key: "bootstrap.servers".to_string(),
@@ -2182,13 +2238,16 @@ mod tests {
 
         let config = consumer_config(&entries, "nervix_domain_orders_events", true);
 
-        assert_eq!(config.get("allow.auto.create.topics"), Some("false"));
+        assert_eq!(config.get("allow.auto.create.topics"), Some("true"));
         assert_eq!(config.get("group.id"), Some("nervix_domain_orders_events"));
         assert_eq!(config.get("enable.auto.commit"), Some("true"));
         assert_eq!(config.get("enable.partition.eof"), Some("false"));
         assert_eq!(config.get("bootstrap.servers"), Some("127.0.0.1:9092"));
         let manual = consumer_config(&entries, "nervix_domain_orders_events", false);
         assert_eq!(manual.get("enable.auto.commit"), Some("false"));
+        assert_eq!(manual.get("allow.auto.create.topics"), Some("true"));
+        let default = consumer_config(&entries[..1], "nervix_domain_orders_events", true);
+        assert_eq!(default.get("allow.auto.create.topics"), None);
     }
 
     /// A consumer is created with the bounds of what it prefetches set explicitly: the client's

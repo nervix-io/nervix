@@ -474,6 +474,10 @@ pub trait EmitterDeclaration {
     /// operation declares [`ExternalAnswers::WholeOperation`] and no record rejection.
     const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::Classified;
 
+    /// How this entity's row store holds each mapped value, for an entity that writes `VALUES` into
+    /// a store's columns; a codec, native or protocol entity declares none.
+    const STORE_ENCODINGS: Option<&'static crate::StoreEncodings> = None;
+
     /// The outcomes this entity declares for specific answers of an outside system that answers
     /// with no code an error route could read, such as a refused login or a notice naming the
     /// subject it refused. An entity whose outside system answers with a code declares its
@@ -550,6 +554,9 @@ pub trait EmitterEntityMetadata {
     /// Whether the entity's outside system answers its connector at all.
     fn external_answers(&self) -> ExternalAnswers;
 
+    /// How the entity's row store holds each mapped value, where it declares a store.
+    fn store_encodings(&self) -> Option<&'static crate::StoreEncodings>;
+
     /// The outcomes the entity declares for specific answers of its outside system, wherever its
     /// declaration states them.
     fn external_outcomes(&self) -> &'static [ExternalOutcomeDeclaration];
@@ -614,6 +621,11 @@ impl EmitterEntityKind {
     /// Whether this pair's outside system answers its connector at all.
     pub fn external_answers(self) -> ExternalAnswers {
         self.entity().external_answers()
+    }
+
+    /// How this pair's row store holds each mapped value, where it declares a store.
+    pub fn store_encodings(self) -> Option<&'static crate::StoreEncodings> {
+        self.entity().store_encodings()
     }
 
     /// The outcomes this pair declares for specific answers of its outside system: those beside

@@ -35,7 +35,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -89,7 +90,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -159,7 +161,7 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC configuration_codec TO SCHEMA tenant_configuration
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY settings SCHEMA tenant_configuration PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -182,7 +184,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -269,7 +272,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -367,7 +371,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched
         FROM plain_events, first_events, second_events
@@ -438,7 +443,7 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC ingest_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge batch-expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -451,7 +456,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -515,7 +521,7 @@ Feature: Emitter batch lifecycle
       CREATE JAQ JSON CODEC configuration_codec TO SCHEMA tenant_configuration
         WITH JAQ TRANSFORMATIONS ON INGESTION '.';
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 400s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY settings SCHEMA tenant_configuration PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -538,7 +544,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -614,7 +621,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED
@@ -738,7 +746,8 @@ Feature: Emitter batch lifecycle
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT destination CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER batched FROM events
         ATTACHED

@@ -342,7 +342,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA transaction PARAMETRIZED BY by_tenant;
       CREATE VHOST edge follower-drain-{{test_id}}.example.com;
@@ -495,7 +495,8 @@ Feature: Graceful shutdown
         TO shutdown_ack_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT shutdown_ack_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_ack_output_emitter FROM shutdown_ack_output
         TO shutdown_ack_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -569,7 +570,8 @@ Feature: Graceful shutdown
         TO held_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT held_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER held_output FROM held_routed
         TO held_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -725,7 +727,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA shutdown_order_wire
         TO SCHEMA shutdown_order;
       CREATE SCHEMA shutdown_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m;
+      CREATE PARAMETRIZER by_shutdown_tenant SCHEMA shutdown_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY shutdown_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE RELAY shutdown_unique_orders SCHEMA shutdown_order PARAMETRIZED BY by_shutdown_tenant;
       CREATE KAFKA CLIENT shutdown_kafka CONFIG {
@@ -752,7 +754,8 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT shutdown_order_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER shutdown_order_output FROM shutdown_unique_orders
         TO shutdown_order_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1012,7 +1015,8 @@ Feature: Graceful shutdown
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1087,7 +1091,8 @@ Feature: Graceful shutdown
         TO handoff_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT eligible_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER eligible_output FROM eligible_routed
         TO eligible_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1168,7 +1173,8 @@ Feature: Graceful shutdown
         TO everyone_routed INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT everyone_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER everyone_output FROM everyone_routed
         TO everyone_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1286,6 +1292,46 @@ Feature: Graceful shutdown
       """
       {"event_id":2}
       """
+
+  # The leader plans its own unit's move onto a peer it still sees staying, and holds that peer in
+  # the move's gate. Both peers then stop and leave before the leader asks whether the gate has
+  # drained. A node that left the cluster holds nothing the move must wait for, so once the
+  # cluster's liveness finds the peers gone, the leader stops waiting for an answer that cannot
+  # come instead of waiting out its shutdown timeout: the move ends, no other node can take the
+  # unit, and the leader saves it in place, which is no disruption.
+  @shutdown_gate_participant_left
+  Scenario: A stopping leader whose gated peers stop and leave ends its moves without waiting out its shutdown timeout
+    Given graceful shutdown drain is enabled
+    And shutdown timeout is configured as "30s"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA gated_event ( id I64 );
+      CREATE RELAY gated_input SCHEMA gated_event UNPARAMETRIZED;
+      CREATE RELAY gated_output SCHEMA gated_event UNPARAMETRIZED;
+      CREATE JUNCTION gated_route FROM gated_input UNPARAMETRIZED
+        TO gated_output INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    Then node "node-1" eventually reports status containing "kind=junction name=gated_route owner=node-1"
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When node "node-1" begins stopping
+    Then the entity gate pause for domain "{{domain}}" is reached
+    When node "node-2" begins stopping
+    And node "node-3" begins stopping
+    And node "node-2" is gracefully stopped
+    And node "node-3" is gracefully stopped
+    And the entity gate pause for domain "{{domain}}" is released
+    And node "node-1" is gracefully stopped
+    Then the last shutdown of node "node-1" reports its moves "NowhereToMove"
+    And every node reports that its last shutdown did not disrupt the cluster
 
   @shutdown_unactivated_handoff @deloxide_stress
   Scenario: A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops
@@ -1410,7 +1456,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA tenant_total_wire
         TO SCHEMA tenant_total;
       CREATE SCHEMA generated_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m;
+      CREATE PARAMETRIZER by_generated_tenant SCHEMA generated_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_amounts SCHEMA tenant_amount PARAMETRIZED BY by_generated_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY generated_totals SCHEMA tenant_total PARAMETRIZED BY by_generated_tenant;
@@ -1435,7 +1481,8 @@ Feature: Graceful shutdown
           FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE ZEROMQ CLIENT generated_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER generated_output FROM generated_totals
         TO generated_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1516,7 +1563,8 @@ Feature: Graceful shutdown
           FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT wait_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER wait_output FROM waiting_output
         TO wait_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 5s
@@ -1585,7 +1633,8 @@ Feature: Graceful shutdown
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT stalled_sink CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER stalled_output FROM stalled_events
         TO stalled_sink MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -1642,7 +1691,7 @@ Feature: Graceful shutdown
 
       CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY inbound SCHEMA transaction PARAMETRIZED BY by_source_txns;
 
@@ -1751,7 +1800,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;
@@ -1808,7 +1857,7 @@ Feature: Graceful shutdown
         FROM WIRE SCHEMA teardown_wire
         TO SCHEMA teardown_event;
       CREATE SCHEMA teardown_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA teardown_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY teardown_input SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE RELAY teardown_output SCHEMA teardown_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge teardown-{{test_id}}.example.com;

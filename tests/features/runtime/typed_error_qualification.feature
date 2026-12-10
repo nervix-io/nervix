@@ -105,8 +105,8 @@ Feature: Typed error qualification through public streams
       CREATE SCHEMA calculation (tenant STRING, id STRING);
       CREATE SCHEMA calculation_error (source_id STRING);
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_other_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_results SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_other_tenant;
@@ -242,7 +242,7 @@ Feature: Typed error qualification through public streams
         FROM WIRE SCHEMA calculation_wire
         TO SCHEMA calculation;
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY calculations SCHEMA calculation PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_results SCHEMA calculation_result PARAMETRIZED BY by_tenant;
       CREATE RELAY calculation_errors SCHEMA calculation_error PARAMETRIZED BY by_tenant;

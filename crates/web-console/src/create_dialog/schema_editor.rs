@@ -463,30 +463,18 @@ pub(super) fn ParametrizerEditor(
                     signals.edit();
                 } />
         </label>
-        <label class="create-check">
-            <input class="create-limit-branches" type="checkbox"
-                prop:checked=move || signals.structured.get().parametrizer.limit_branches
+        <label class="create-field">
+            <span>"Maximum branches per partition"</span>
+            <input class="create-max-branches" type="text" inputmode="numeric" autocomplete="off"
+                aria-required="true"
+                prop:value=move || signals.structured.get().parametrizer.max_branches
                 disabled=move || signals.progress.get().is_pending()
-                on:change=move |event| {
-                    let checked = event_target_checked(&event);
-                    signals.structured.update(|drafts| drafts.parametrizer.limit_branches = checked);
+                on:input=move |event| {
+                    let max_branches = event_target_value(&event);
+                    signals.structured.update(|drafts| drafts.parametrizer.max_branches = max_branches);
                     signals.edit();
                 } />
-            <span>"Maximum branches with LRU eviction"</span>
         </label>
-        <Show when=move || signals.structured.get().parametrizer.limit_branches fallback=|| ()>
-            <label class="create-field">
-                <span>"Maximum branches"</span>
-                <input class="create-max-branches" type="number" min="1"
-                    prop:value=move || signals.structured.get().parametrizer.max_branches
-                    disabled=move || signals.progress.get().is_pending()
-                    on:input=move |event| {
-                        let max = event_target_value(&event);
-                        signals.structured.update(|drafts| drafts.parametrizer.max_branches = max);
-                        signals.edit();
-                    } />
-            </label>
-        </Show>
     }
     .into_any()
 }

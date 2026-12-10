@@ -28,8 +28,9 @@ use crate::{
     ClientName, ConnectorKind, ConnectorOutcome, EmitterBatchLegality, EmitterBodyForm,
     EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
     EmitterReference, EmitterReferenceKind, EmitterValueMapping, EmitterValueMappings,
-    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, LocatorDeclaration,
-    LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence, ParseAsType,
+    ExternalCodeDeclaration, ExternalOutcomeDeclaration, ExternalResponseCode, JSON_TEXT_ELEMENTS,
+    LocatorDeclaration, LocatorName, OptionChoice, OptionDeclaration, OptionForm, OptionPresence,
+    ScalarEncoding, StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
 
 configured_client!(MySql: pooled, config CLIENT_CONFIG, CreateClientMySql => MySqlConfigEntry);
@@ -90,60 +91,52 @@ pub enum MySqlConflictAction {
 )]
 pub const MYSQL_MAX_PLACEHOLDERS: usize = 65_535;
 
-/// The binary-protocol representation of a declared direct-value type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
-pub enum MySqlValueEncoding {
-    #[strum(serialize = "integer 0 or 1")]
-    BooleanInteger,
-    #[strum(serialize = "signed 64-bit integer")]
-    SignedInteger,
-    #[strum(serialize = "signed integer through i64::MAX, unsigned integer above it")]
-    UnsignedInteger,
-    #[strum(serialize = "double, including non-finite values")]
-    Double,
-    #[strum(serialize = "UTF-8 bytes")]
-    Utf8Bytes,
-    #[strum(serialize = "original octets")]
-    Bytes,
-    #[strum(serialize = "RFC 3339 timestamp bytes")]
-    TimestampBytes,
-    #[strum(serialize = "rejected: no MySQL column holds a DURATION losslessly")]
-    Rejected,
-    #[strum(
-        serialize = "recursive JSON text; bytes use padded base64 and non-finite floats use null"
-    )]
-    JsonText,
-}
-
-impl MySqlValueEncoding {
-    /// Every current Plexus scalar or collection has an explicit binding; nullability is separate.
-    /// A `DURATION`, alone or as the element of a list at any depth, is declared rejected.
-    pub fn for_type(ty: &ParseAsType) -> Self {
-        match ty {
-            ParseAsType::Bool => Self::BooleanInteger,
-            ParseAsType::U8
-            | ParseAsType::I8
-            | ParseAsType::U16
-            | ParseAsType::I16
-            | ParseAsType::U32
-            | ParseAsType::I32
-            | ParseAsType::I64 => Self::SignedInteger,
-            ParseAsType::U64 => Self::UnsignedInteger,
-            ParseAsType::F32 | ParseAsType::F64 => Self::Double,
-            ParseAsType::String => Self::Utf8Bytes,
-            ParseAsType::Bytes => Self::Bytes,
-            ParseAsType::Datetime => Self::TimestampBytes,
-            ParseAsType::Duration => Self::Rejected,
-            ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
-                if ty.holds_duration() {
-                    Self::Rejected
-                } else {
-                    Self::JsonText
-                }
-            }
-        }
-    }
-}
+/// How an insert binds each mapped value as a binary-protocol parameter. MySQL holds no NaN or
+/// infinite double, so such a value is refused; a list binds as recursive JSON text. No MySQL
+/// column holds a `DURATION` losslessly.
+pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
+    use StoreEncoding as E;
+    use StoreScalar as S;
+    const SIGNED: StoreEncoding = E::exact("signed 64-bit integer");
+    StoreEncodings::new(
+        [
+            ScalarEncoding::new(S::Bool, E::exact("integer 0 or 1")),
+            ScalarEncoding::new(S::U8, SIGNED),
+            ScalarEncoding::new(S::I8, SIGNED),
+            ScalarEncoding::new(S::U16, SIGNED),
+            ScalarEncoding::new(S::I16, SIGNED),
+            ScalarEncoding::new(S::U32, SIGNED),
+            ScalarEncoding::new(S::I32, SIGNED),
+            ScalarEncoding::new(
+                S::U64,
+                E::exact("signed integer through i64::MAX, unsigned integer above it"),
+            ),
+            ScalarEncoding::new(S::I64, SIGNED),
+            ScalarEncoding::new(
+                S::F32,
+                E::narrowed("double, widened from F32", StorePrecision::Finite),
+            ),
+            ScalarEncoding::new(S::F64, E::narrowed("double", StorePrecision::Finite)),
+            ScalarEncoding::new(S::String, E::exact("UTF-8 bytes")),
+            ScalarEncoding::new(S::Bytes, E::exact("original octets")),
+            ScalarEncoding::new(
+                S::Datetime,
+                E::exact(
+                    "RFC 3339 timestamp bytes with every nanosecond digit; the column keeps its \
+                     own precision",
+                ),
+            ),
+            ScalarEncoding::new(
+                S::Duration,
+                E::Rejected {
+                    reason: "no MySQL column holds a DURATION losslessly",
+                },
+            ),
+        ],
+        "recursive JSON text",
+        JSON_TEXT_ELEMENTS,
+    )
+};
 
 /// What the connector of a MYSQL TABLE holds and how long it waits.
 const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
@@ -310,6 +303,8 @@ pub const MYSQL_SERVER_ERROR_CODES: ExternalCodeDeclaration = ExternalCodeDeclar
 };
 
 impl EmitterDeclaration for MySqlTableEmitter {
+    const STORE_ENCODINGS: Option<&'static StoreEncodings> = Some(&MYSQL_STORE_ENCODINGS);
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -361,7 +356,7 @@ impl EmitterEntityBody for MySqlTableEmitter {
     }
 
     fn mapped_value_types(&self) -> Option<crate::MappedValueTypes> {
-        Some(crate::MappedValueTypes::Columns)
+        Self::STORE_ENCODINGS.map(crate::MappedValueTypes::Columns)
     }
 
     fn value_mappings(&self) -> EmitterValueMappings<'_> {
@@ -488,7 +483,6 @@ fn table_path(text: &str) -> Result<(), super::external_name::ExternalNameError>
     nervix::layer(harness, reason = "tests the declared MySQL client contract")
 )]
 mod tests {
-    use meticulous::OptionExt as _;
 
     use super::*;
     use crate::{ClientConfigEntry, ClientConfigSchemaError};
@@ -569,60 +563,6 @@ mod tests {
             assert!(
                 matches!(report.current_context(), ClientConfigSchemaError::InvalidValue { key, .. } if key == "timeout_ms")
             );
-        }
-    }
-
-    #[test]
-    fn every_plexus_type_has_its_declared_binding_and_a_duration_at_any_depth_is_rejected() {
-        let length = std::num::NonZeroU32::new(2).assured("two is positive");
-        for (ty, encoding) in [
-            (ParseAsType::Bool, MySqlValueEncoding::BooleanInteger),
-            (ParseAsType::U8, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::I8, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::U16, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::I16, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::U32, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::I32, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::I64, MySqlValueEncoding::SignedInteger),
-            (ParseAsType::U64, MySqlValueEncoding::UnsignedInteger),
-            (ParseAsType::F32, MySqlValueEncoding::Double),
-            (ParseAsType::F64, MySqlValueEncoding::Double),
-            (ParseAsType::String, MySqlValueEncoding::Utf8Bytes),
-            (ParseAsType::Bytes, MySqlValueEncoding::Bytes),
-            (ParseAsType::Datetime, MySqlValueEncoding::TimestampBytes),
-            (
-                ParseAsType::Vec {
-                    element: Box::new(ParseAsType::I64),
-                },
-                MySqlValueEncoding::JsonText,
-            ),
-            (
-                ParseAsType::Array {
-                    element: Box::new(ParseAsType::Vec {
-                        element: Box::new(ParseAsType::String),
-                    }),
-                    len: length,
-                },
-                MySqlValueEncoding::JsonText,
-            ),
-            (ParseAsType::Duration, MySqlValueEncoding::Rejected),
-            (
-                ParseAsType::Vec {
-                    element: Box::new(ParseAsType::Duration),
-                },
-                MySqlValueEncoding::Rejected,
-            ),
-            (
-                ParseAsType::Array {
-                    element: Box::new(ParseAsType::Vec {
-                        element: Box::new(ParseAsType::Duration),
-                    }),
-                    len: length,
-                },
-                MySqlValueEncoding::Rejected,
-            ),
-        ] {
-            assert_eq!(MySqlValueEncoding::for_type(&ty), encoding, "{ty}");
         }
     }
 }

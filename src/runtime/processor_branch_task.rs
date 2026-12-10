@@ -679,12 +679,10 @@ pub(super) async fn run_processor_node_runtime(
             did_scheduled_work = true;
         }
         // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
-        // until it is complete.
-        if pending_restore.is_none()
-            && Instant::now() >= next_lru_snapshot
-            && prepared_reset.is_none()
-            && steps.reset_scope().is_none()
-        {
+        // until it is complete, so the unit takes no lifecycle snapshot of its own meanwhile.
+        let snapshots_lifecycle =
+            pending_restore.is_none() && prepared_reset.is_none() && steps.reset_scope().is_none();
+        if snapshots_lifecycle && Instant::now() >= next_lru_snapshot {
             if let Err(error) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "explicit checkpoint cadence or terminal teardown captures one branch lifecycle \
@@ -719,27 +717,30 @@ pub(super) async fn run_processor_node_runtime(
             // restore is pending.
             None
         } else {
-            let mut next_maintenance = match pending_restore.as_ref() {
-                Some(restore) => restore.retry_at(),
-                // The end of the build or of the step wakes the task, and the expiry scan waits
-                // for it, as it does for the unit's end.
-                None if pending_build.is_some()
-                    || steps.branch_step_runs()
-                    || steps.visits_whole_unit()
-                    || ending.is_some() =>
-                {
-                    next_lru_snapshot
-                }
-                None => next_expiration_scan.min(next_lru_snapshot),
-            };
-            if let Some(retry_at) = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry) {
-                next_maintenance = next_maintenance.min(retry_at);
-            }
-            Some(
-                next_maintenance
-                    .checked_duration_since(Instant::now())
-                    .unwrap_or(Duration::ZERO),
-            )
+            // Only maintenance the unit can do now falls due. A due wake comes before the unit's
+            // input, so a deadline it could not act on would keep it from taking any. The end of a
+            // build, a step, a reset or the unit wakes the task for the rest: the expiry scan
+            // waits for a build, a step that changes single branches or visits every branch, and
+            // the unit's end, and the lifecycle snapshot waits for a reset.
+            let restore_retry = pending_restore
+                .as_ref()
+                .map(PendingProcessorBranchRestore::retry_at);
+            let expiry_scan = (pending_restore.is_none()
+                && pending_build.is_none()
+                && !steps.branch_step_runs()
+                && !steps.visits_whole_unit()
+                && ending.is_none())
+            .then_some(next_expiration_scan);
+            let lifecycle_snapshot = snapshots_lifecycle.then_some(next_lru_snapshot);
+            let claim_retry = moves.as_ref().and_then(ProcessorPartitionMoves::next_retry);
+            [restore_retry, expiry_scan, lifecycle_snapshot, claim_retry]
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|due| {
+                    due.checked_duration_since(Instant::now())
+                        .unwrap_or(Duration::ZERO)
+                })
         };
         let wake = match maintenance_timeout {
             Some(timeout) => match RuntimeWake::after(timeout) {

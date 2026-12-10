@@ -248,9 +248,9 @@ share a name. The preview and submitted command come from the completed semantic
 canonical renderer, just as they do for the earlier forms.
 
 A parametrizer form selects an internal key schema from a server-backed, searchable, paged list,
-then requires a TTL. Its partition count starts at 1 and accepts a whole number from 1 through 65535; the
-preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The form accepts a positive maximum
-branch count with LRU eviction. The schema list
+then requires a TTL and a positive maximum branch count for each partition. The preview includes
+`MAX BRANCHES <n> EVICT LRU`. The partition count starts at 1 and accepts a whole number from 1
+through 65535. The preview omits `PARTITIONS 1` as `SHOW CREATE PARAMETRIZER` does. The schema list
 uses the draft's captured domain and the session's attached transaction prefix, so a schema staged
 earlier in the same transaction is selectable. Changing the captured domain keeps a previous
 selection visible but marks it invalid until it is selected again. An invalid branch key schema,
@@ -494,8 +494,9 @@ require their declared batching bounds, and Iceberg requires its catalog, locati
 cadence. External names retain their spelling, and configured client keys remain with the client.
 
 Payload controls choose a compatible encoding codec, direct ordered `VALUES` mappings, native
-client output, or HTTP `WITHOUT BODY`, as the entity permits. HTTP method and path expressions
-and supported header invocations remain editable independently of the body. Ordered construction,
+client output, or HTTP `WITHOUT BODY`, as the entity permits. An HTTP emitter's method, path and
+declared headers, each a literal or a client secret, and other emitters' supported header
+invocations remain editable independently of the body. Ordered construction,
 materialized dependencies, flush, error arms and the general error policy use the same semantic
 Models as the REPL. Materialized-state and error-relay choices must fit every input's
 parametrization. Changing a domain or prerequisite selection invalidates dependent references while
@@ -519,7 +520,7 @@ as its form; where a contract is source text, the form embeds an editor for exac
 | `CREATE PLACEMENT` | Placement | `DOMAIN WIDE`, corridor `FROM` / `TO`, all four colocation policies; node rules with `FOR` members or `DOMAIN WIDE`, `REQUIRE NODES WHERE`, `PREFER NODES WHERE` and `ANY NODE` | node selector |
 | `CREATE SCHEMA` | Schema | every internal scalar type with vector and array layers | — |
 | `CREATE WIRE JSON`, `CBOR`, `AVRO SCHEMA` | Wire schema, one per format | each format's wire types, `STRICT` and `LOOSE` | — |
-| `CREATE PARAMETRIZER` | Parametrizer | key schema, TTL, partitions, LRU eviction | — |
+| `CREATE PARAMETRIZER` | Parametrizer | key schema, TTL, partitions, maximum branches | — |
 | `CREATE RELAY` | Relay | `UNPARAMETRIZED`, `PARAMETRIZED BY`, materialized state | — |
 | `CREATE ... CODEC` | Codec | declared wire schemas, `SYSLOG`, every JAQ-native format, Protobuf | jaq programs |
 | `CREATE SIGNALING PROTOCOL` | Signaling protocol | JSON, YAML, TOML, XML, CBOR, RAW, Protobuf | jaq programs |
@@ -780,8 +781,8 @@ while an accepted commit continues on the leader without the browser. See
 [Client Session Protocol](client-session-protocol.md).
 
 Connector expression completion follows the same entity declarations as the
-[CLI](./client-tools-cli.md#completion), including filters, HTTP request expressions, `ALTER`
-constructions and typed metadata fields. Header functions are offered only in a supported scope.
+[CLI](./client-tools-cli.md#completion), including filters, `ALTER` constructions and typed
+metadata fields. Header functions are offered only in a supported scope.
 
 `Tab` cycles through completions offered by the server for the current cursor position. `ArrowUp`
 and `ArrowDown` walk the session's command history, `Ctrl`/`Cmd` with `Enter` submits, and `clear`

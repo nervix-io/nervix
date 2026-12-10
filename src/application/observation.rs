@@ -49,11 +49,11 @@ use nervix_models::{
     DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
     DescribeIngestor, DescribeJunction, DescribeLookup, DescribePlacement, DescribeReingestor,
     DescribeRelay, DescribeReorderer, DescribeResource, DescribeUdf, DescribeWasmProcessor,
-    DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, IngestorName,
-    LookupName, LookupQuery, Model, ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType,
-    ResourceDescription, ResourceId, ResourceName, ResourceUsage, ResourceVersion,
-    ResourceVersionDescription, ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit,
-    UnitKind,
+    DescribeWindowProcessor, DomainName, DomainStatus, EmitterName, FieldName, HttpBodyReading,
+    HttpIngestor, IngestorEntity, IngestorInput, IngestorName, LookupName, LookupQuery, Model,
+    ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType, ResourceDescription, ResourceId,
+    ResourceName, ResourceUsage, ResourceVersion, ResourceVersionDescription,
+    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind,
 };
 use nervix_vm::window::{WindowAggregateProgram, lower_window_assignments};
 use tracing::{debug, warn};
@@ -879,6 +879,10 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
 
+        let body = match self.http_body_reading(domain, &ingestor) {
+            Ok(body) => body,
+            Err(error) => return command_error(format!("{error:#}")),
+        };
         let mut outputs = Vec::with_capacity(ingestor_node.placement.units.len());
         let mut metric_lines = std::collections::BTreeSet::new();
         for unit in ingestor_node.placement.units.keys() {
@@ -895,6 +899,7 @@ impl SessionServiceImpl {
                 &ingestor_node,
                 *unit,
                 &summary,
+                body,
             ) {
                 Ok(output) => output,
                 Err(error) => return command_error(format!("{error:#}")),
@@ -906,6 +911,30 @@ impl SessionServiceImpl {
             outputs.join("\n\n"),
             metric_lines.into_iter().collect(),
         ))
+    }
+
+    /// How `ingestor`, when it polls an HTTP request, reads each answer through the codec it
+    /// decodes with, which says what its `MAX BODY SIZE` bounds. Every other ingestor, and one
+    /// whose codec the domain no longer holds, has none.
+    fn http_body_reading(
+        &self,
+        domain: &DomainName,
+        ingestor: &CreateIngestor,
+    ) -> error_stack::Result<Option<HttpBodyReading>, RegistryError> {
+        let IngestorInput::Transport(transport) = &ingestor.input else {
+            return Ok(None);
+        };
+        let IngestorEntity::Http(HttpIngestor::Request(request)) = &transport.source else {
+            return Ok(None);
+        };
+        let Some(codec) = self
+            .inner
+            .registry
+            .get::<CreateCodec>(domain, &transport.codec)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(request.body_reading(&codec)))
     }
 
     pub(in crate::application) async fn dataflow_node_status_for_graph(

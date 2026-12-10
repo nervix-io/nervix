@@ -17,7 +17,7 @@ Feature: List shape functions
       CREATE WIRE JSON SCHEMA samples_wire MODE STRICT (tenant string, sequence array);
       CREATE WIRE JSON CODEC samples_codec FROM WIRE SCHEMA samples_wire TO SCHEMA samples;
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY samples SCHEMA samples PARAMETRIZED BY by_tenant;
       CREATE RELAY retained SCHEMA samples PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;

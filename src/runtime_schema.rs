@@ -44,7 +44,7 @@ use arrow_array::{
     },
     make_array, new_empty_array,
 };
-use arrow_data::transform::MutableArrayData;
+use arrow_data::transform::{Capacities, MutableArrayData};
 use arrow_schema::{
     ArrowError, DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema,
     TimeUnit as ArrowTimeUnit,
@@ -62,7 +62,7 @@ use nervix_approx_into::ApproxInto;
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_columnar_json::{FieldNulls, JsonColumnSpec, JsonColumns, NestedNulls};
 use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Written};
-use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError};
+use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError, JaqStreamingFormat};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
     DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
@@ -102,24 +102,37 @@ mod duration;
 mod duration_codec_properties;
 #[cfg(test)]
 pub(crate) mod generated_batches;
+mod held_claims;
 mod ipc_stream;
 mod payload_decoding;
+mod representation_memory;
 mod syslog;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-pub(crate) use arrow_body::ArrowBodyError;
+#[cfg(test)]
+pub(crate) use arrow_body::write_ipc_stream;
+pub(crate) use arrow_body::{
+    ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
+};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
 pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
+pub(crate) use held_claims::HeldArrowPool;
+use held_claims::HeldMeasure;
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
-pub use payload_decoding::UnfoldPosition;
 pub(crate) use payload_decoding::{
-    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PieceHistory, SetEnd, SetLimit,
-    UnfoldedSet,
+    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
+    SetLimit, SourcedStop, UnfoldedSet,
+};
+pub use payload_decoding::{UnfoldPosition, ValueLimit};
+pub(crate) use representation_memory::{
+    ARROW_BUFFER_ALIGNMENT, JSON_ESCAPED_BYTE_MAX, REMOTE_DATETIME_TEXT_CAPACITY,
+    REMOTE_DATETIME_WRITER_CAPACITY, RemoteFootprint, RowsLayout, alignment_padding,
+    grown_text_capacity, inline_conversion_bound, json_string_length,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -340,9 +353,18 @@ struct CompiledAvroWireField {
 /// The batch carries its own schema, so there is no second description of these columns that
 /// could disagree with them. [`RuntimeRecordBatch::from_record_batch`] is where a batch decoded
 /// from outside is checked against the schema its relay expects.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct RuntimeRecordBatch {
     batch: RecordBatch,
+    /// [`Self::held_bytes`], measured once for every holder of this batch.
+    held: HeldMeasure,
+}
+
+/// A copy shares the columns and measures them again if a holder asks.
+impl Clone for RuntimeRecordBatch {
+    fn clone(&self) -> Self {
+        Self::of(self.batch.clone())
+    }
 }
 
 /// The Arrow columns one batch is built into, one row at a time.
@@ -582,6 +604,10 @@ pub enum CodecError {
     /// grant. The admission refusal beneath names the class and both sizes.
     #[error("codec '{codec}' cannot hold one value of its payload in memory")]
     ValueExceedsMemory { codec: String },
+    /// One value of a payload read value by value is larger than the most bytes one value may
+    /// take, which the statement that reads the payload declares.
+    #[error("codec '{codec}' read a value larger than {limit}")]
+    ValueExceedsLimit { codec: String, limit: ValueLimit },
     #[error("codec '{codec}' missing field '{field}'")]
     MissingField { codec: String, field: String },
     #[error("codec '{codec}' has unexpected field '{field}'")]
@@ -625,7 +651,8 @@ impl CodecError {
             | Self::JaqTransform { .. }
             | Self::JaqIngestionEvaluation { .. }
             | Self::Unfold { .. }
-            | Self::ValueExceedsMemory { .. } => None,
+            | Self::ValueExceedsMemory { .. }
+            | Self::ValueExceedsLimit { .. } => None,
         }
     }
 }
@@ -671,6 +698,9 @@ pub(crate) enum CodecContractError {
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
     DecodedValueByValue,
+    /// Only a codec that reads its payloads value by value reads one as it arrives.
+    #[error("a codec that reads a payload whole cannot read one as it arrives")]
+    ArrivingReadWhole,
     #[error("SYSLOG codecs do not support ENCODE field rules")]
     SyslogEncodingRules,
     #[error("SYSLOG schema field '{field}' is outside the fixed field contract")]
@@ -1038,15 +1068,23 @@ impl CompiledCodec {
     /// program, whose payload's messages move on as each value is decoded. Every other codec reads
     /// a payload whole.
     pub(crate) fn decodes_in_pieces(&self) -> bool {
+        self.piece_format().is_some()
+    }
+
+    /// The format of the values this codec reads a payload in pieces as, when it reads one so:
+    /// JSON values, which are text, or CBOR data items.
+    pub(crate) fn piece_format(&self) -> Option<JaqStreamingFormat> {
         match &self.wire_schema {
             CompiledWireSchema::JaqNative(native) => {
-                native.transformations.on_ingestion.is_some() && native.format.streaming().is_some()
+                // Only a codec with an ON INGESTION program reads a payload at all.
+                native.transformations.on_ingestion.as_ref()?;
+                native.format.streaming()
             }
             CompiledWireSchema::Json(_)
             | CompiledWireSchema::Cbor(_)
             | CompiledWireSchema::Avro(_)
             | CompiledWireSchema::Syslog(_)
-            | CompiledWireSchema::Protobuf(_) => false,
+            | CompiledWireSchema::Protobuf(_) => None,
         }
     }
 
@@ -1307,6 +1345,190 @@ impl fmt::Display for PayloadLimitExceeded {
     }
 }
 
+/// Two byte counts of what memory holds, which together still fit memory.
+fn add_held_bytes(sum: u64, bytes: u64) -> u64 {
+    sum.checked_add(bytes)
+        .assured("the bytes one batch holds in memory fit in u64")
+}
+
+/// The bytes `slice` occupies.
+fn slice_bytes<T>(slice: &[T]) -> u64 {
+    std::mem::size_of_val(slice).arch_into()
+}
+
+/// The bytes a builder's offsets carry once finished, as Arrow measures a column's visible part:
+/// one offset for each row, not the leading one every offsets buffer opens with.
+fn offsets_bytes<T>(offsets: &[T]) -> u64 {
+    slice_bytes(offsets.get(1..).unwrap_or_default())
+}
+
+/// The bytes a column builder of `data_type` holds for the rows appended to it: its values, its
+/// offsets and its validity bits, recursing into a list's values. A runtime schema's columns are
+/// the types `ParseAsType::arrow_data_type` names, which `make_builder` builds; a builder of
+/// another type holds nothing this measure knows of.
+fn column_builder_bytes(builder: &mut dyn ArrayBuilder, data_type: &ArrowDataType) -> u64 {
+    use arrow_array::types::{
+        DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
+        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+    };
+    match data_type {
+        ArrowDataType::UInt8 => primitive_builder_bytes::<UInt8Type>(builder),
+        ArrowDataType::Int8 => primitive_builder_bytes::<Int8Type>(builder),
+        ArrowDataType::UInt16 => primitive_builder_bytes::<UInt16Type>(builder),
+        ArrowDataType::Int16 => primitive_builder_bytes::<Int16Type>(builder),
+        ArrowDataType::UInt32 => primitive_builder_bytes::<UInt32Type>(builder),
+        ArrowDataType::Int32 => primitive_builder_bytes::<Int32Type>(builder),
+        ArrowDataType::UInt64 => primitive_builder_bytes::<UInt64Type>(builder),
+        ArrowDataType::Int64 => primitive_builder_bytes::<Int64Type>(builder),
+        ArrowDataType::Float32 => primitive_builder_bytes::<Float32Type>(builder),
+        ArrowDataType::Float64 => primitive_builder_bytes::<Float64Type>(builder),
+        ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => {
+            primitive_builder_bytes::<TimestampNanosecondType>(builder)
+        }
+        ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => {
+            primitive_builder_bytes::<DurationNanosecondType>(builder)
+        }
+        ArrowDataType::Boolean => boolean_builder_bytes(builder),
+        ArrowDataType::Utf8 => string_builder_bytes(builder),
+        ArrowDataType::Binary => binary_builder_bytes(builder),
+        ArrowDataType::FixedSizeList(element, _) => fixed_size_list_builder_bytes(builder, element),
+        ArrowDataType::List(element) => list_builder_bytes(builder, element),
+        _ => 0,
+    }
+}
+
+/// The bytes a validity bitmap holds, when the builder keeps one.
+fn validity_bytes(bits: Option<&[u8]>) -> u64 {
+    match bits {
+        Some(bits) => slice_bytes(bits),
+        None => 0,
+    }
+}
+
+/// The bytes a primitive builder of `T` holds: its values and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn primitive_builder_bytes<T: arrow_array::ArrowPrimitiveType>(
+    builder: &mut dyn ArrayBuilder,
+) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<arrow_array::builder::PrimitiveBuilder<T>>()
+    else {
+        return 0;
+    };
+    add_held_bytes(
+        slice_bytes(builder.values_slice()),
+        validity_bytes(builder.validity_slice()),
+    )
+}
+
+/// The bytes a boolean builder holds: its value bits and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn boolean_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<BooleanBuilder>() else {
+        return 0;
+    };
+    add_held_bytes(
+        slice_bytes(builder.values_slice()),
+        validity_bytes(builder.validity_slice()),
+    )
+}
+
+/// The bytes a string builder holds: its values, its offsets and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn string_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<StringBuilder>() else {
+        return 0;
+    };
+    [
+        slice_bytes(builder.values_slice()),
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    ]
+    .into_iter()
+    .fold(0, add_held_bytes)
+}
+
+/// The bytes a binary builder holds: its values, its offsets and its validity bits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn binary_builder_bytes(builder: &mut dyn ArrayBuilder) -> u64 {
+    let Some(builder) = builder.as_any_mut().downcast_mut::<BinaryBuilder>() else {
+        return 0;
+    };
+    [
+        slice_bytes(builder.values_slice()),
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    ]
+    .into_iter()
+    .fold(0, add_held_bytes)
+}
+
+/// The bytes a fixed-size list builder holds: its validity bits and its elements' builder.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn fixed_size_list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<FixedSizeListBuilder<Box<dyn ArrayBuilder>>>()
+    else {
+        return 0;
+    };
+    let bits = validity_bytes(builder.validity_slice());
+    add_held_bytes(
+        bits,
+        column_builder_bytes(builder.values().as_mut(), element.data_type()),
+    )
+}
+
+/// The bytes a list builder holds: its offsets, its validity bits and its elements' builder.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "external Arrow arrays and builders own their generic data access effects"
+    )
+)]
+fn list_builder_bytes(builder: &mut dyn ArrayBuilder, element: &ArrowField) -> u64 {
+    let Some(builder) = builder
+        .as_any_mut()
+        .downcast_mut::<ListBuilder<Box<dyn ArrayBuilder>>>()
+    else {
+        return 0;
+    };
+    let own = add_held_bytes(
+        offsets_bytes(builder.offsets_slice()),
+        validity_bytes(builder.validity_slice()),
+    );
+    add_held_bytes(
+        own,
+        column_builder_bytes(builder.values().as_mut(), element.data_type()),
+    )
+}
+
 /// The bytes a batch's columns actually hold.
 ///
 /// Every relay size limit is written in these terms: `MAX BATCH SIZE`, the relay metrics, and the
@@ -1332,6 +1554,14 @@ pub(crate) fn batch_payload_bytes(batch: &RecordBatch) -> u64 {
 }
 
 impl RuntimeRecordBatch {
+    /// The batch of `batch`'s columns, not measured yet.
+    fn of(batch: RecordBatch) -> Self {
+        Self {
+            batch,
+            held: HeldMeasure::new(),
+        }
+    }
+
     pub(crate) fn from_record_batch(
         expected_schema: StdArc<ArrowSchema>,
         batch: RecordBatch,
@@ -1342,7 +1572,7 @@ impl RuntimeRecordBatch {
                 found: batch.schema(),
             }));
         }
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub fn schema(&self) -> StdArc<ArrowSchema> {
@@ -1361,6 +1591,43 @@ impl RuntimeRecordBatch {
         batch_payload_bytes(&self.batch)
     }
 
+    /// The bytes this batch's columns carry, as a holder's line of the node's held memory counts
+    /// them: the visible part of each column, or the memory of a column whose visible part Arrow
+    /// cannot measure. Unlike [`Self::estimated_bytes`] it never stands above every limit, since it
+    /// is added to a count rather than compared with one.
+    pub(crate) fn held_bytes(&self) -> u64 {
+        if let Some(bytes) = self.held.measured() {
+            return bytes;
+        }
+        let bytes = self.measure_held_bytes();
+        self.held.record(bytes);
+        bytes
+    }
+
+    fn measure_held_bytes(&self) -> u64 {
+        self.batch
+            .columns()
+            .iter()
+            .map(|column| {
+                let data = column.to_data();
+                let bytes = data
+                    .get_slice_memory_size()
+                    .unwrap_or_else(|_| column.get_array_memory_size());
+                let bytes: u64 = bytes.arch_into();
+                bytes
+            })
+            .fold(0_u64, |sum, bytes| {
+                sum.checked_add(bytes)
+                    .assured("the columns of one batch in memory fit in u64")
+            })
+    }
+
+    /// Count this batch's Arrow buffers once in the node's held memory, until they are freed. The
+    /// holder that makes the batch claims it; one that shares or slices it later needs no claim.
+    pub(crate) fn claim(&self, pool: &HeldArrowPool) {
+        self.batch.claim(pool);
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -1370,6 +1637,45 @@ impl RuntimeRecordBatch {
     pub(crate) fn from_rows<'a>(
         expected_schema: StdArc<ArrowSchema>,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        Self::gather_rows(expected_schema, rows, None)
+    }
+
+    /// Projects `rows` as [`Self::from_rows`] does, into arrays allocated at exactly the sizes
+    /// `layout` counted for these rows, so the projection holds no more than the layout's charge
+    /// names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
+    pub(crate) fn from_rows_in_layout<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: &RowsLayout,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let counted: u64 = rows.len().arch_into();
+        debug_assert_eq!(
+            layout.rows(),
+            counted,
+            "a projection's layout counts the rows it projects"
+        );
+        Self::gather_rows(expected_schema, rows, Some(layout))
+    }
+
+    /// Gathers `rows` into one batch, each array sized for every row as it is, or exactly as
+    /// `layout` counted them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
+    fn gather_rows<'a>(
+        expected_schema: StdArc<ArrowSchema>,
+        rows: impl ExactSizeIterator<Item = &'a RuntimeRow>,
+        layout: Option<&RowsLayout>,
     ) -> error_stack::Result<Self, RuntimeSchemaError> {
         let row_count = rows.len();
         if row_count == 0 {
@@ -1382,7 +1688,7 @@ impl RuntimeRecordBatch {
                 RecordBatch::try_new(expected_schema.clone(), columns).map_err(|source| {
                     RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildEmptyBatch, source)
                 })?;
-            return Ok(Self { batch });
+            return Ok(Self::of(batch));
         }
 
         let mut source_indices = HashMap::default();
@@ -1427,23 +1733,28 @@ impl RuntimeRecordBatch {
             }
         }
 
-        let columns = (0..expected_schema.fields().len())
-            .map(|column| {
-                let source_data = sources
-                    .iter()
-                    .map(|source| source.batch.column(column).to_data())
-                    .collect::<Vec<_>>();
-                let mut output =
-                    MutableArrayData::new(source_data.iter().collect(), false, row_count);
-                for (source, row) in &selections {
-                    let end = row
-                        .checked_add(1)
-                        .verified("the selection names a row of a batch held in memory");
-                    output.extend(*source, *row, end);
-                }
-                make_array(output.freeze())
-            })
-            .collect::<Vec<_>>();
+        let mut columns = Vec::with_capacity(expected_schema.fields().len());
+        for column in 0..expected_schema.fields().len() {
+            let capacities = match layout {
+                Some(layout) => layout
+                    .capacities(column)
+                    .ok_or_else(|| Report::new(RuntimeSchemaError::LayoutUnaddressable))?,
+                None => Capacities::Array(row_count),
+            };
+            let source_data = sources
+                .iter()
+                .map(|source| source.batch.column(column).to_data())
+                .collect::<Vec<_>>();
+            let mut output =
+                MutableArrayData::with_capacities(source_data.iter().collect(), false, capacities);
+            for (source, row) in &selections {
+                let end = row
+                    .checked_add(1)
+                    .verified("the selection names a row of a batch held in memory");
+                output.extend(*source, *row, end);
+            }
+            columns.push(make_array(output.freeze()));
+        }
         let batch = if columns.is_empty() {
             RecordBatch::try_new_with_options(
                 expected_schema.clone(),
@@ -1456,7 +1767,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildSelectedBatch, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn shared_from_rows(
@@ -1581,9 +1892,7 @@ impl RuntimeRecordBatch {
                 rows: self.batch.num_rows(),
             }));
         }
-        Ok(Self {
-            batch: self.batch.slice(offset, length),
-        })
+        Ok(Self::of(self.batch.slice(offset, length)))
     }
 
     pub(crate) fn take(&self, rows: &[usize]) -> error_stack::Result<Self, RuntimeSchemaError> {
@@ -1620,7 +1929,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::BuildSelectedBatch, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn runtime_row(
@@ -1675,7 +1984,7 @@ impl RuntimeRecordBatch {
         .map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::ProjectColumns, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub(crate) fn filter(
@@ -1691,7 +2000,7 @@ impl RuntimeRecordBatch {
         let batch = filter_record_batch(&self.batch, predicate).map_err(|source| {
             RuntimeSchemaError::arrow(RuntimeSchemaOperation::FilterRows, source)
         })?;
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 
     pub fn concat(batches: &[&Self]) -> error_stack::Result<Self, RuntimeSchemaError> {
@@ -1749,7 +2058,7 @@ impl RuntimeRecordBatch {
         }
         .map_err(|source| RuntimeSchemaError::arrow(RuntimeSchemaOperation::FinishBatch, source))?;
 
-        Ok(Self { batch })
+        Ok(Self::of(batch))
     }
 }
 
@@ -1881,9 +2190,7 @@ impl RuntimeRow {
     }
 
     pub(crate) fn one_row_batch(&self) -> RuntimeRecordBatch {
-        RuntimeRecordBatch {
-            batch: self.batch.batch.slice(self.row, 1),
-        }
+        RuntimeRecordBatch::of(self.batch.batch.slice(self.row, 1))
     }
 }
 
@@ -2085,6 +2392,18 @@ impl RuntimeRecordBatchBuilder {
             .assured("`abandoned` counts entries of `keep`, so it never exceeds their number")
     }
 
+    /// The bytes the rows appended so far carry in the columns `finish` builds, abandoned rows
+    /// included until `finish` drops them: each column's values, offsets and validity, as a
+    /// holder's line of the node's held memory counts a batch.
+    pub(crate) fn held_bytes(&mut self) -> u64 {
+        let schema = StdArc::clone(&self.schema);
+        self.builders
+            .iter_mut()
+            .zip(schema.fields().iter())
+            .map(|(builder, field)| column_builder_bytes(builder.as_mut(), field.data_type()))
+            .fold(0_u64, add_held_bytes)
+    }
+
     pub(crate) fn finish(mut self) -> error_stack::Result<RuntimeRecordBatch, RuntimeSchemaError> {
         if self.next_column != 0 {
             return Err(Report::new(RuntimeSchemaError::BuilderArity {
@@ -2125,7 +2444,7 @@ impl RuntimeRecordBatchBuilder {
             RecordBatch::try_new(self.schema.clone(), columns)
         }
         .map_err(|source| RuntimeSchemaError::arrow(RuntimeSchemaOperation::FinishBatch, source))?;
-        Ok(RuntimeRecordBatch { batch })
+        Ok(RuntimeRecordBatch::of(batch))
     }
 }
 
@@ -2504,6 +2823,10 @@ pub enum RuntimeSchemaError {
         code: nervix_vm::ErrorCode,
         span: nervix_vm::program::Span,
     },
+    #[error("Arrow type {data_type} is not a type Nervix carries")]
+    UnsupportedLayout { data_type: ArrowDataType },
+    #[error("a projection's buffers are past what u64 counts")]
+    LayoutUnaddressable,
     #[error("Arrow batch row {row} is outside batch with {rows} rows")]
     RowOutOfBounds { row: usize, rows: usize },
     #[error("Arrow column index {column} is outside collection with {columns} columns")]

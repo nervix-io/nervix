@@ -21,8 +21,8 @@ use error_stack::ResultExt as _;
 use nervix_connector::{
     EmitterFinish, EmitterFinishResult, EmitterLifecycle, EmitterRecordPosition,
     EmitterStagedCommit, EmitterWriteError, PerRecordOutcome, PerRecordOutcomeParts,
-    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, measure_client_capacity_wait,
-    physical_time::PhysicalDeadline,
+    RejectedEmitterMember, RowRequestOutcome, RowRequestOutcomeParts, RowRequestWriteEnd,
+    measure_client_capacity_wait, physical_time::PhysicalDeadline,
 };
 use nervix_models::{ConnectorKind, ConnectorOutcome, ExternalErrorCode};
 
@@ -1565,7 +1565,7 @@ fn stalled_row_requests_after_resolving(
     resolved: usize,
     connector: ConnectorKind,
 ) -> RowRequestOutcome {
-    let RowRequestOutcomeParts { answers, division } = outcome.into_parts();
+    let RowRequestOutcomeParts { answers, end } = outcome.into_parts();
     let answers = answers.into_parts();
     let answered = answers
         .delivered
@@ -1574,10 +1574,13 @@ fn stalled_row_requests_after_resolving(
         .assured("both counts total answers this node already holds in memory");
     let mut stalled =
         RowRequestOutcome::from(stalled_after_resolving(answers, resolved, connector));
-    if let Some(division) = division
+    if let Some(end) = end
         && answered < resolved
     {
-        stalled.divide(division);
+        match end {
+            RowRequestWriteEnd::Divide(division) => stalled.divide(division),
+            RowRequestWriteEnd::Unavailable(request) => stalled.unavailable(*request),
+        }
     }
     stalled
 }
@@ -1828,6 +1831,7 @@ mod tests {
                 nervix_models::ConnectorKind::ClickHouse,
             ),
             &values,
+            None,
         )
         .assured("the fixture maps its integer input unchanged");
         let projection = super::super::emitter_values::MappedValuesProjection::compile(
@@ -2209,14 +2213,17 @@ mod tests {
                 parts: Vec::new(),
             });
 
-            let RowRequestOutcomeParts { answers, division } =
+            let RowRequestOutcomeParts { answers, end } =
                 stalled_row_requests_after_resolving(outcome, resolved, ConnectorKind::Otel)
                     .into_parts();
 
             let answers = answers.into_parts();
             assert_eq!(answers.delivered, delivered, "stalled after {resolved}");
             assert_eq!(
-                division.map(|division| division.id),
+                end.map(|end| match end {
+                    RowRequestWriteEnd::Divide(division) => division.id,
+                    RowRequestWriteEnd::Unavailable(request) => request.id,
+                }),
                 divided.then_some(EmitterRecordId::new(2)),
                 "stalled after {resolved}"
             );
@@ -2252,7 +2259,7 @@ mod tests {
             .received_row_request_outcome(ConnectorKind::Otel, 0, divided_write())
             .into_parts();
         assert!(
-            empty.division.is_some(),
+            empty.end.is_some(),
             "a write that handed over no request arrives as the emitter reported it"
         );
 
@@ -2260,7 +2267,7 @@ mod tests {
             .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
             .into_parts();
         assert!(
-            stalled.division.is_none(),
+            stalled.end.is_none(),
             "the emitter stalled before it divided request 1"
         );
         let answers = stalled.answers.into_parts();
@@ -2273,7 +2280,7 @@ mod tests {
         let after = context
             .received_row_request_outcome(ConnectorKind::Otel, 2, divided_write())
             .into_parts();
-        assert!(after.division.is_some(), "the stall cut one write");
+        assert!(after.end.is_some(), "the stall cut one write");
         assert!(after.answers.into_parts().infrastructure_error.is_none());
     }
 

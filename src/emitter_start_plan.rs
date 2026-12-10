@@ -34,16 +34,17 @@ use nervix_models::{
     ClientConfigEntry, ClientConsumerEmitter, ClientEmitter, ClientName, ClientPoolBounds,
     ClientResourceMount, ConnectorKind, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy,
     EmitterDeclaration, EmitterEntity, EmitterEntityKind, EmitterEntityModel, EmitterRetryPolicy,
-    EmitterValueMapping, Expression, FieldName, HttpEmitter, HttpOrigin, HttpRequestEmitter,
-    IcebergCatalog, IcebergEmitter, IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter,
-    KafkaTopicEmitter, Literal, LostInFlightAction, Model, MongoDbCollectionEmitter,
-    MongoDbEmitter, MqttEmitter, MqttQos, MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter,
-    MySqlTableEmitter, NatsEmitter, NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter,
-    OtelMappings, OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter,
-    PulsarTopicEmitter, RabbitMqEmitter, RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
-    RedisEmitter, RedisPubSubEmitter, RetryPolicy, RouteConstruction, SchemaName, SentryEmitter,
-    SqsEmitter, SqsQueueEmitter, SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement,
-    ZeroMqEmitter, ZeroMqPushEmitter, parse_duration_text,
+    EmitterValueMapping, Expression, FieldName, HttpBodyMode, HttpEmitter, HttpMethod, HttpOrigin,
+    HttpRequestEmitter, HttpRequestHeader, HttpTarget, IcebergCatalog, IcebergEmitter,
+    IcebergStorageBackend, IcebergTableEmitter, KafkaEmitter, KafkaTopicEmitter, Literal,
+    LostInFlightAction, Model, MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MqttQos,
+    MqttTopicEmitter, MqttTopicPublishingMode, MySqlEmitter, MySqlTableEmitter, NatsEmitter,
+    NatsStreamEmitter, NatsSubjectEmitter, OtelEmitter, OtelMappings, OtelMetricsEmitter,
+    PostgresEmitter, PostgresTableEmitter, PulsarEmitter, PulsarTopicEmitter, RabbitMqEmitter,
+    RabbitMqExchangeEmitter, RabbitMqQueueEmitter, RedisEmitter, RedisPubSubEmitter, RetryPolicy,
+    RouteConstruction, SchemaName, SentryEmitter, SqsEmitter, SqsQueueEmitter,
+    SyslogCollectorEmitter, SyslogEmitter, UnmetPublishingRequirement, ZeroMqEmitter,
+    ZeroMqPushEmitter, parse_duration_text,
 };
 use nervix_vm::{
     SemanticScopePolicy, lower_route_construction,
@@ -129,6 +130,8 @@ pub(super) enum EmitterStartPlanError {
     UnmetPublishing(UnmetPublishingRequirement),
     #[error("{} emitter client '{client}' declares no http or https origin endpoint", <HttpRequestEmitter as nervix_models::EmitterEntityModel>::KIND)]
     InvalidHttpEndpoint { client: ClientName },
+    #[error("{} emitter declares a METHOD or PATH no request through client '{client}' can carry", <HttpRequestEmitter as nervix_models::EmitterEntityModel>::KIND)]
+    InvalidHttpRequestHead { client: ClientName },
     #[error("{connector} emitter '{emitter}' requires at least one VALUES mapping")]
     EmptyValues {
         connector: &'static str,
@@ -176,6 +179,9 @@ pub(super) struct MappedValuesPlan {
     pub(super) label: &'static str,
     pub(super) columns: Vec<String>,
     pub(super) program: SpannedNode<Program>,
+    /// How the row store holds each mapped value, for a store that declares it; a protocol
+    /// emitter's named fields declare exact types instead.
+    pub(super) encodings: Option<&'static nervix_models::StoreEncodings>,
 }
 
 impl MappedValuesPlan {
@@ -183,6 +189,7 @@ impl MappedValuesPlan {
         emitter: &nervix_models::EmitterName,
         label: &EmitterPlanLabel,
         mappings: &[EmitterValueMapping],
+        encodings: Option<&'static nervix_models::StoreEncodings>,
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         if mappings.is_empty() {
             return Err(Report::new(EmitterStartPlanError::EmptyValues {
@@ -220,6 +227,7 @@ impl MappedValuesPlan {
                 .map(|mapping| mapping.column.clone())
                 .collect(),
             program,
+            encodings,
         })
     }
 
@@ -824,8 +832,14 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 .batch
                 .verified("the registry checked this entity's required BATCH declaration")
         };
+        // A row store's declaration travels with its mapping, so the host refuses each value the
+        // store cannot hold before the write.
+        let encodings = match connector.mapped_value_types() {
+            Some(nervix_models::MappedValueTypes::Columns(encodings)) => Some(encodings),
+            Some(nervix_models::MappedValueTypes::Fields { .. }) | None => None,
+        };
         let decide_values = |mappings: &[EmitterValueMapping]| {
-            MappedValuesPlan::decide(&emitter.name, &label, mappings)
+            MappedValuesPlan::decide(&emitter.name, &label, mappings, encodings)
         };
         // The registry required the action where a transfer can break partway and refused it
         // elsewhere, against the client this plan is decided with.
@@ -869,21 +883,28 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         };
         let emitter_plan = match (connector, client) {
             (
-                EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
-                    client: expected,
-                    ..
-                })),
+                EmitterEntity::Http(HttpEmitter::Request(
+                    request @ HttpRequestEmitter {
+                        client: expected, ..
+                    },
+                )),
                 Model::ClientHttp(client),
-            ) => EmitterConnectorPlan::Http(HttpEmitterPlan::Request(HttpRequestEmitterPlan {
-                client: EmitterClientSpec::declared(
-                    expected,
-                    &client.name,
-                    client.mount.as_ref(),
-                    &client.config,
-                )?,
-                origin: Self::decide_http_origin(expected, &client.config)?,
-                max_requests: client.max_requests,
-            })),
+            ) => {
+                let (method, target) =
+                    Self::decide_http_request_head(request, &emitter.body, &client.config)?;
+                EmitterConnectorPlan::Http(HttpEmitterPlan::Request(HttpRequestEmitterPlan {
+                    client: EmitterClientSpec::declared(
+                        expected,
+                        &client.name,
+                        client.mount.as_ref(),
+                        &client.config,
+                    )?,
+                    method,
+                    target,
+                    headers: request.headers.clone(),
+                    max_requests: client.max_requests,
+                }))
+            }
             (
                 EmitterEntity::Kafka(KafkaEmitter::Topic(KafkaTopicEmitter {
                     client: expected,
@@ -1336,6 +1357,32 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         };
         let limit = EmitterDurationSetting::GiveUpAfter.parse(give_up_after)?;
         Ok(Some(limit))
+    }
+
+    /// The method and the target every request of `request`, an HTTP emitter publishing `body`,
+    /// sends: its `METHOD`, which the registry accepted for that body, and its `PATH` on the origin
+    /// of its client's `config`.
+    fn decide_http_request_head(
+        request: &HttpRequestEmitter,
+        body: &nervix_models::EmitterBody,
+        config: &[ClientConfigEntry],
+    ) -> Result<(HttpMethod, HttpTarget), Report<EmitterStartPlanError>> {
+        let origin = Self::decide_http_origin(&request.client, config)?;
+        let body = match body {
+            nervix_models::EmitterBody::Codec { .. } => HttpBodyMode::Codec,
+            nervix_models::EmitterBody::WithoutBody => HttpBodyMode::WithoutBody,
+            nervix_models::EmitterBody::Values | nervix_models::EmitterBody::Client => {
+                return Err(Report::new(EmitterStartPlanError::InvalidHttpRequestHead {
+                    client: request.client.clone(),
+                }));
+            }
+        };
+        let invalid = || EmitterStartPlanError::InvalidHttpRequestHead {
+            client: request.client.clone(),
+        };
+        let method = HttpMethod::parse(&request.method, body).change_context_lazy(invalid)?;
+        let target = origin.target(&request.path).change_context_lazy(invalid)?;
+        Ok((method, target))
     }
 
     /// The origin an HTTP emitter's client sends every request to: its `endpoint`, which the

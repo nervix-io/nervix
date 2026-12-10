@@ -449,6 +449,9 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let (branch_sender, _) = mpsc::channel(1);
     let route_task = IngestorRouteTask {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        held: super::held_batches::HeldBatchLine::detached(
+            nervix_models::HeldMemoryHolder::Buffers,
+        ),
         runtime_handle: runtime.clone(),
         domain: domain.clone(),
         ingestor: named("tenant_partition"),
@@ -706,8 +709,11 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             .now(),
         remote_ack_timing: &remote_ack_timing,
     };
-    let mut output_buffers =
-        ReingestorOutputBuffers::new(input.routes.len(), output_counters.clone());
+    let mut output_buffers = ReingestorOutputBuffers::new(
+        input.routes.len(),
+        output_counters.clone(),
+        runtime.executor(),
+    );
     let materialized_values = HashMap::default();
     let mut reingestor_drop = ReingestorDrop::never_requested();
     let input_batch = |tenant: &str, user_id, acks| {
@@ -892,8 +898,9 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
         .expect("relay owner should stop");
 }
 
-/// A reingestor task whose one route buffers its output on a cadence that never comes due:
-/// logical time holds still, so only a force flush or a stop releases what it buffers.
+/// A reingestor task whose route buffers its output on a cadence that never comes due:
+/// logical time holds still, so only a force flush, a stop or a test that moves the domain's
+/// clock releases what it buffers.
 struct BufferingReingestor {
     runtime: Runtime,
     domain: DomainName,
@@ -905,13 +912,16 @@ struct BufferingReingestor {
     /// The route's entry point, as the task hands its output to it.
     output_tx: mpsc::Sender<EntrypointInput>,
     output_rx: mpsc::Receiver<EntrypointInput>,
+    /// The entry point of the second route, to `audit_orders`, which always has room.
+    audit_rx: mpsc::Receiver<EntrypointInput>,
     output_counters: Arc<NodeQuiesceCounters>,
     task: ReingestorTask,
 }
 
-/// How a [`BufferingReingestor`] runs: on which runtime, where its route's program runs, how
-/// its route flushes, how many batches its route's entry point holds, and whether each batch
-/// waits for materialized state that never arrives.
+/// How a [`BufferingReingestor`] runs: on which runtime, where its routes' programs run, how
+/// they flush, how many batches its route's entry point holds, whether each batch waits for
+/// materialized state that never arrives, whether its domain's routing is ever published, which
+/// input predicate it applies, and how its routes build their rows and handle their errors.
 struct BufferingReingestorSetup {
     runtime: Runtime,
     vm: nervix_vm::VmSettings,
@@ -920,6 +930,77 @@ struct BufferingReingestorSetup {
     /// The reingestor reads the state of a materialized relay under `REQUIRED WAIT`, and the
     /// relay never holds any, so each batch waits for it.
     required_state: bool,
+    /// The task starts before its domain is installed, and nothing installs it, so the task waits
+    /// for its domain's routing for as long as it runs.
+    unpublished_routing: bool,
+    /// The reingestor's `FILTER WHERE`.
+    filter_where: Option<&'static str>,
+    /// How the route to `tenant_orders` builds its rows.
+    route: &'static str,
+    /// The error arms of the route to `tenant_orders`.
+    route_arms: Option<FixtureRouteArms>,
+    /// How a second route, to `audit_orders`, builds its rows, when the reingestor has one.
+    audit_route: Option<&'static str>,
+    /// The second route's flush policy when it has a different policy from the first.
+    audit_flush: Option<FlushPolicy>,
+}
+
+/// The error arms a [`BufferingReingestor`]'s route writes after its flush, and the settings
+/// their programs run with.
+struct FixtureRouteArms {
+    plexus: &'static str,
+    vm: nervix_vm::VmSettings,
+}
+
+impl FixtureRouteArms {
+    /// The arms as the route's Model holds them, parsed from a reingestor whose route writes
+    /// them.
+    fn parsed(&self) -> nervix_models::ErrorArms {
+        let source = format!(
+            "CREATE REINGESTOR arms_carrier FROM orders TO tenant_orders INHERIT ALL \
+             UNPARAMETRIZED FLUSH IMMEDIATE {};",
+            self.plexus
+        );
+        let statement = nervix_plexus::server_statement::parse_server_statement(&source)
+            .assured("the fixture writes valid Plexus");
+        let nervix_models::Statement::Create(create) = statement else {
+            panic!("the fixture writes a CREATE statement");
+        };
+        let model: nervix_models::Model = create
+            .body
+            .try_map_resource_versions(|resource, _| Err(resource.clone()))
+            .assured("the fixture binds no resource");
+        let nervix_models::Model::Reingestor(carrier) = model else {
+            panic!("the fixture writes a reingestor");
+        };
+        let Some(route) = carrier.output_routes.routes.into_iter().next() else {
+            panic!("the fixture's reingestor writes one route");
+        };
+        route.error_arms
+    }
+
+    /// Binds the arms the domain's scheduled `nodes` write, as an installation binds them. The
+    /// arms only log, so they send to no relay.
+    fn bind(&self, domain: &DomainName, nodes: &nervix_models::ScheduledNodes) -> BoundErrorArms {
+        let activation = DomainActivationPlan::from_scheduled_nodes(domain, nodes)
+            .assured("the fixture's surfaces resolve");
+        let specs = ErrorArmsSpecs::from_scheduled_nodes(domain, nodes, &activation)
+            .assured("the fixture's arms are planned");
+        BoundErrorArms::bind(
+            specs,
+            MessageErrorRouteBindingContext {
+                immediate_minimum: nervix_models::DataPlaneSettings::default()
+                    .immediate_flush_minimum(),
+                vm_settings: self.vm,
+                counters: &MessageErrorCounters::default(),
+                relay_services: &HashMap::default(),
+                materialized_stream_specs: &HashMap::default(),
+                lookups: &HashMap::default(),
+                udfs: &UdfExecutor::default(),
+            },
+        )
+        .assured("the fixture's arms compile")
+    }
 }
 
 impl Default for BufferingReingestorSetup {
@@ -933,6 +1014,12 @@ impl Default for BufferingReingestorSetup {
             },
             entry_point_capacity: 4,
             required_state: false,
+            unpublished_routing: false,
+            filter_where: None,
+            route: "INHERIT ALL",
+            route_arms: None,
+            audit_route: None,
+            audit_flush: None,
         }
     }
 }
@@ -951,10 +1038,17 @@ impl BufferingReingestor {
             flush,
             entry_point_capacity,
             required_state,
+            unpublished_routing,
+            filter_where,
+            route,
+            route_arms,
+            audit_route,
+            audit_flush,
         } = setup;
         let domain = domain("default");
         let input_relay = named::<RelayName>("orders");
         let output_relay = named::<RelayName>("tenant_orders");
+        let audit_relay = named::<RelayName>("audit_orders");
         let state_relay = named::<RelayName>("profiles");
         let reingestor = named::<ReingestorName>("tenant_partition");
         let schema = test_schema(&[
@@ -965,6 +1059,7 @@ impl BufferingReingestor {
             relay_schemas: [
                 (input_relay.clone(), schema.clone()),
                 (output_relay.clone(), schema.clone()),
+                (audit_relay.clone(), schema.clone()),
             ]
             .into_iter()
             .collect(),
@@ -975,6 +1070,10 @@ impl BufferingReingestor {
                 ),
                 (
                     output_relay.clone(),
+                    ResolvedParametrization::unparametrized(),
+                ),
+                (
+                    audit_relay.clone(),
                     ResolvedParametrization::unparametrized(),
                 ),
             ]
@@ -994,83 +1093,57 @@ impl BufferingReingestor {
                 ),
             );
         }
-        // Actual UTC stays before the mapping's origin, so logical time holds still: the
-        // route's 10s cadence never comes due.
-        let clock_lifecycle = DomainClockLifecycle::new(domain.clone());
-        clock_lifecycle.install_paced(
-            0,
-            DomainClockState::new(
-                Timestamp::from_unix_nanos(i64::MAX),
-                Timestamp::from_unix_nanos(0),
-                DomainTimeRate::ONE,
-            ),
-        );
-        let (execution_shutdown, _) = watch::channel(false);
-        runtime.install_domain_execution(
-            &domain,
-            DomainExecution {
-                mqtt_ingestor_clients: HashMap::default(),
-                revision: test_execution_revision(&domain, Vec::new()),
-                start_version: 0,
-                domain_clock: clock_lifecycle
-                    .bind()
-                    .expect("the fixture installs its controlled domain clock"),
-                shutdown: execution_shutdown,
-                routing: runtime.stage_domain_routing(&domain, routing_snapshot),
-
-                parametrized_entrypoints: HashMap::default(),
-                endpoint_routes: HashMap::default(),
-                node_tasks: HashMap::default(),
-                emitter_tasks: HashMap::default(),
-                generator_tasks: HashMap::default(),
-                reingestor_tasks: HashMap::default(),
-                placement_tasks: HashMap::default(),
-                relay_state_tasks: BTreeMap::default(),
-                relay_owner_tasks: BTreeMap::default(),
-                tasks: Vec::new(),
-            },
-        );
-        if required_state {
-            // The relay's state has its place on this node, so a read finds it absent rather than
-            // unplaced.
-            publish_state_identity(
-                &runtime,
-                &domain,
-                ModelKind::Relay,
-                ModelName::from(&state_relay),
-            );
+        let route_error_arms = match &route_arms {
+            Some(arms) => arms.parsed(),
+            None => nervix_models::ErrorArms::NONE,
+        };
+        let mut routes = vec![nervix_models::ProcessorOutput {
+            relay: output_relay.clone(),
+            construction: construction(route),
+            flush_policy: Some(flush.clone()),
+            error_arms: route_error_arms,
+            parametrization: None,
+        }];
+        if let Some(audit_route) = audit_route {
+            routes.push(nervix_models::ProcessorOutput {
+                relay: audit_relay.clone(),
+                construction: construction(audit_route),
+                flush_policy: Some(audit_flush.unwrap_or(flush)),
+                error_arms: nervix_models::ErrorArms::NONE,
+                parametrization: None,
+            });
         }
-        let (shutdown_tx, _) = watch::channel(false);
-        let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
-        let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
-        let (output_tx, output_rx) = mpsc::channel(entry_point_capacity);
-        let plan = EntrypointTestDomain {
-            relays: &["orders", "tenant_orders"],
+        let plans = EntrypointTestDomain {
+            relays: &["orders", "tenant_orders", "audit_orders"],
             fields: &[
                 ("tenant", ParseAsType::String),
                 ("user_id", ParseAsType::U32),
             ],
             branch_fields: &[],
         }
-        .plan_reingestor(
+        .plans(
             &domain,
-            CreateReingestor {
+            vec![nervix_models::Model::Reingestor(CreateReingestor {
                 labels: Default::default(),
                 name: reingestor.clone(),
                 from: ProcessorInputs::single(input_relay.clone()),
-                output_routes: with_inherit_all(ProcessorOutputs::single(output_relay.clone()))
-                    .with_flush_policy(flush)
+                output_routes: ProcessorOutputs::new(routes)
                     .with_parametrization(RouteParametrization::Unparametrized),
                 mode: AckMode::Attached,
-                filter_where: None,
+                filter_where: filter_where.map(expression),
                 materialized_state: Vec::new(),
-            },
+            })],
         );
-        let routing = runtime
-            .domain_routing(&domain)
-            .expect("the test domain routing is installed")
-            .load_full();
-        let mut input = ExecutionBuildDeps::from_routing(&domain, &routing, vm)
+        let plan = plans
+            .entrypoints
+            .reingestor(&reingestor)
+            .cloned()
+            .assured("the fixture schedules the reingestor");
+        if let Some(arms) = &route_arms {
+            routing_snapshot.error_arms =
+                Arc::new(arms.bind(&domain, &plans.scheduled.schedule.nodes));
+        }
+        let mut input = ExecutionBuildDeps::from_routing(&domain, &routing_snapshot, vm)
             .bind_reingestor_input(
                 &plan,
                 &plan.inputs[0],
@@ -1084,14 +1157,70 @@ impl BufferingReingestor {
                 policy: MaterializedStatePolicy::RequiredWait,
             }];
         }
+        // Actual UTC stays before the mapping's origin, so logical time holds still: the
+        // route's 10s cadence never comes due.
+        let clock_lifecycle = DomainClockLifecycle::new(domain.clone());
+        clock_lifecycle.install_paced(
+            0,
+            DomainClockState::new(
+                Timestamp::from_unix_nanos(i64::MAX),
+                Timestamp::from_unix_nanos(0),
+                DomainTimeRate::ONE,
+            ),
+        );
+        if !unpublished_routing {
+            let (execution_shutdown, _) = watch::channel(false);
+            runtime.install_domain_execution(
+                &domain,
+                DomainExecution {
+                    mqtt_ingestor_clients: HashMap::default(),
+                    revision: test_execution_revision(&domain, Vec::new()),
+                    start_version: 0,
+                    domain_clock: clock_lifecycle
+                        .bind()
+                        .expect("the fixture installs its controlled domain clock"),
+                    shutdown: execution_shutdown,
+                    routing: runtime.stage_domain_routing(&domain, routing_snapshot),
+
+                    parametrized_entrypoints: HashMap::default(),
+                    endpoint_routes: HashMap::default(),
+                    node_tasks: HashMap::default(),
+                    emitter_tasks: HashMap::default(),
+                    generator_tasks: HashMap::default(),
+                    reingestor_tasks: HashMap::default(),
+                    placement_tasks: HashMap::default(),
+                    relay_state_tasks: BTreeMap::default(),
+                    relay_owner_tasks: BTreeMap::default(),
+                    tasks: Vec::new(),
+                },
+            );
+            if required_state {
+                // The relay's state has its place on this node, so a read finds it absent rather
+                // than unplaced.
+                publish_state_identity(
+                    &runtime,
+                    &domain,
+                    ModelKind::Relay,
+                    ModelName::from(&state_relay),
+                );
+            }
+        }
+        let (shutdown_tx, _) = watch::channel(false);
+        let broadcast = RelayBroadcast::with_capacity(nonzero_capacity(4));
+        let fan_in = RelayRuntimeFanIn::new(broadcast.new_receiver());
+        let (output_tx, output_rx) = mpsc::channel(entry_point_capacity);
+        let (audit_tx, audit_rx) = mpsc::channel(4);
+        let mut parametrized_senders = HashMap::default();
+        parametrized_senders.insert(output_relay.clone(), output_tx.clone());
+        if audit_route.is_some() {
+            parametrized_senders.insert(audit_relay.clone(), audit_tx);
+        }
         let output_counters = runtime
             .node_quiesce_counters(&domain, NodeRef::new(ModelKind::Reingestor, &reingestor));
         let task = runtime.spawn_reingestor_task(
             &domain,
             &shutdown_tx,
-            [(output_relay.clone(), output_tx.clone())]
-                .into_iter()
-                .collect(),
+            parametrized_senders,
             input,
             fan_in,
         );
@@ -1105,6 +1234,7 @@ impl BufferingReingestor {
             broadcast,
             output_tx,
             output_rx,
+            audit_rx,
             output_counters,
             task,
         }
@@ -1171,6 +1301,144 @@ impl BufferingReingestor {
     fn node(&self) -> NodeRef {
         NodeRef::new(ModelKind::Reingestor, &self.reingestor)
     }
+
+    /// Drops the reingestor through its coordinator, as a `DROP` does, and keeps what the drop
+    /// answered and what the ended task leaves behind.
+    async fn request_drop(self) -> DroppedReingestor {
+        let node = self.node();
+        let Self {
+            runtime,
+            domain,
+            output_rx,
+            audit_rx,
+            output_counters,
+            task,
+            ..
+        } = self;
+        let released = drop_reingestor_task(&runtime, &domain, &node, task).await;
+        DroppedReingestor {
+            _runtime: runtime,
+            released,
+            output_rx,
+            audit_rx,
+            output_counters,
+        }
+    }
+}
+
+/// The scenario barrier at a reingestor's accepted input, which holds the next batch its task
+/// takes before the batch's first poll and again after it.
+#[cfg(feature = "testing")]
+impl BufferingReingestor {
+    /// The reingestor, as the barrier names it.
+    fn accepted_input(&self) -> DomainNodeRef {
+        DomainNodeRef::node_in(self.domain.clone(), ModelKind::Reingestor, &self.reingestor)
+    }
+
+    /// Arms the barrier for the next batch the task takes.
+    fn hold_the_next_batch(&self) {
+        self.runtime
+            .inner
+            .fault_injection
+            .pause_accepted_processor_input(self.accepted_input());
+    }
+
+    /// Requests the drop just as the held batch's program has run to its end, and keeps what the
+    /// drop answered and what the ended task leaves behind.
+    ///
+    /// The batch's first poll ends where its program waits for a data worker of `executor`,
+    /// whose only worker `filled` holds, and the barrier holds the batch there. Releasing the
+    /// class lets the worker run the program to its end while the batch stays held. Then the
+    /// drop's coordinator raises the drop's signal, which wakes the task's forwarder before the
+    /// barrier's release wakes the task, so the drop is requested by the time the batch resumes.
+    /// The wait the batch resumes began before the drop and polls its work first, so it keeps
+    /// the program's result, and the batch meets the drop just after its program. A drop
+    /// requested before a wait begins ends that wait without polling its work.
+    async fn request_drop_as_the_held_program_ends(
+        self,
+        executor: &Executor,
+        filled: FilledCpuPlace,
+    ) -> DroppedReingestor {
+        let runtime = self.runtime.clone();
+        let faults = &runtime.inner.fault_injection;
+        let accepted_input = self.accepted_input();
+        timeout(
+            Duration::from_secs(10),
+            faults.wait_for_accepted_processor_input(&accepted_input, false),
+        )
+        .await
+        .expect("the task takes the batch within its test deadline");
+        faults.release_accepted_processor_input(&accepted_input, false);
+        timeout(
+            Duration::from_secs(10),
+            faults.wait_for_accepted_processor_input(&accepted_input, true),
+        )
+        .await
+        .expect("the batch's first poll ends within its test deadline");
+        assert_eq!(
+            executor.snapshot().data_cpu.waiting,
+            2,
+            "the filler's queued job and the batch's program wait for the class's worker"
+        );
+        // The release returns once no job of the class runs or waits, the program's included.
+        filled.release().await;
+        let mut dropping = std::pin::pin!(self.request_drop());
+        assert!(
+            futures_util::poll!(dropping.as_mut()).is_pending(),
+            "the task cannot answer the drop while the barrier holds its batch"
+        );
+        faults.release_accepted_processor_input(&accepted_input, true);
+        dropping.await
+    }
+}
+
+/// What a dropped [`BufferingReingestor`] answered, and what its task leaves behind once it ended.
+struct DroppedReingestor {
+    /// The runtime the task ran on, kept so that its events stay open for the test to read.
+    _runtime: Runtime,
+    /// What the drop's coordinator answered the task released as done.
+    released: entity_drop::DiscardedWorkCounts,
+    output_rx: mpsc::Receiver<EntrypointInput>,
+    audit_rx: mpsc::Receiver<EntrypointInput>,
+    output_counters: Arc<NodeQuiesceCounters>,
+}
+
+impl DroppedReingestor {
+    /// Checks that no route's entry point received anything more and that the task left no
+    /// quiesce work behind.
+    fn assert_nothing_handed_on(&mut self) {
+        assert!(
+            self.output_rx.try_recv().is_err(),
+            "nothing of the dropped work reaches the route"
+        );
+        assert!(
+            self.audit_rx.try_recv().is_err(),
+            "nothing of the dropped work reaches the audit route"
+        );
+        assert_eq!(
+            self.output_counters.outstanding_work(),
+            0,
+            "the dropped task leaves no quiesce work behind"
+        );
+    }
+}
+
+/// What a drop's report says when the drop released `messages` messages as done.
+fn released_messages(messages: u64) -> entity_drop::DiscardedWorkCounts {
+    let mut released = entity_drop::DiscardedWorkCounts::default();
+    released.add(DiscardedWorkKind::UnprocessedMessages, messages);
+    released
+}
+
+/// Checks that the source of released messages hears every one of them done.
+async fn assert_heard_done(completion: AckCompletion) {
+    assert_eq!(
+        timeout(Duration::from_secs(10), completion.wait())
+            .await
+            .expect("the released messages resolve their source at once"),
+        AckOutcome::Ack,
+        "the source hears every message done"
+    );
 }
 
 /// Drops `task`, the task of the reingestor `node` in `domain`, as a `DROP` does, within the test
@@ -1320,6 +1588,77 @@ async fn a_drop_ends_a_batch_waiting_for_required_state_and_releases_each_messag
     );
 }
 
+#[nervix_primitives::test]
+async fn a_drop_counts_every_message_buffered_for_one_reingestor_route() {
+    let reingestor = BufferingReingestor::start();
+    let completion = reingestor.deliver_rows(&[7, 7]).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
+        .await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(dropped.released, released_messages(2));
+    assert_heard_done(completion).await;
+    dropped.assert_nothing_handed_on();
+}
+
+#[nervix_primitives::test]
+async fn a_drop_counts_each_message_buffered_for_two_reingestor_routes_once() {
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        audit_route: Some("INHERIT ALL"),
+        ..BufferingReingestorSetup::default()
+    });
+    let first = reingestor.deliver_rows(&[7, 7]).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 2)
+        .await;
+    let second = reingestor.deliver(7).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 4)
+        .await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(3),
+        "equal rows in and across input batches are different messages"
+    );
+    assert_heard_done(first).await;
+    assert_heard_done(second).await;
+    dropped.assert_nothing_handed_on();
+}
+
+#[nervix_primitives::test]
+async fn a_drop_counts_a_reingestor_message_one_route_handed_on_and_one_still_buffers() {
+    let mut reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        audit_route: Some("INHERIT ALL"),
+        audit_flush: Some(FlushPolicy::Immediate),
+        ..BufferingReingestorSetup::default()
+    });
+    let completion = reingestor.deliver(7).await;
+    let handed_on = timeout(Duration::from_secs(10), reingestor.audit_rx.recv())
+        .await
+        .expect("the immediate route hands its batch on within the test deadline")
+        .expect("the immediate route sends a batch");
+    assert_eq!(user_ids(&handed_on), vec![RuntimeValue::U32(7)]);
+    let payload_bytes = handed_on.held_bytes();
+    handed_on.ack_success();
+    drop(handed_on);
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
+        .await;
+    let memory = reingestor.runtime.executor().held_memory().clone();
+    let holder = nervix_models::HeldMemoryHolder::Buffers;
+    let position_bytes: u64 = std::mem::size_of::<usize>().arch_into();
+    assert_eq!(
+        memory.report().bytes_of(holder),
+        Some(payload_bytes + position_bytes),
+        "the pending route's batch and its message position both count as buffered memory"
+    );
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(dropped.released, released_messages(1));
+    assert_eq!(memory.report().bytes_of(holder), Some(0));
+    assert_heard_done(completion).await;
+    dropped.assert_nothing_handed_on();
+}
+
 /// A drop of a reingestor whose force flush waits for room in its route's full entry point is
 /// answered at once: the flush's batch is released as done and counted once, and the entry
 /// point receives nothing more.
@@ -1335,7 +1674,7 @@ async fn a_drop_ends_a_flush_waiting_for_room_in_the_entry_point_and_releases_it
         .try_send(reingestor.input_batch(0, AckSet::empty()))
         .expect("the empty entry point takes one batch");
     let completion = reingestor.deliver(1).await;
-    wait_until_one_output_is_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters)
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
         .await;
     reingestor.runtime.force_flush_domain(&reingestor.domain);
     // The task stops waiting for its flush deadline to flush, and waits for room instead.
@@ -1379,6 +1718,267 @@ async fn a_drop_ends_a_flush_waiting_for_room_in_the_entry_point_and_releases_it
         output_rx.try_recv().is_err(),
         "the dropped flush sends nothing"
     );
+}
+
+/// A drop of a reingestor whose task still waits for its domain's routing, which nothing
+/// publishes, is answered at once while the routing stays unpublished: the task took nothing
+/// yet, so it releases as done what its relay delivered to it, each message once, and nothing
+/// reaches its route.
+#[nervix_primitives::test]
+async fn a_drop_ends_the_wait_for_routing_and_releases_what_the_relay_delivered() {
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        unpublished_routing: true,
+        ..BufferingReingestorSetup::default()
+    });
+    // The relay delivers two batches while the task waits for its domain's routing.
+    let first = reingestor.deliver_rows(&[1, 2]).await;
+    let second = reingestor.deliver(3).await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(3),
+        "the task answers the drop with the three messages its relay delivered, each once, while \
+         the routing stays unpublished"
+    );
+    assert_heard_done(first).await;
+    assert_heard_done(second).await;
+    dropped.assert_nothing_handed_on();
+}
+
+/// A drop that comes just as the input predicate's program ends reaches the batch between the
+/// rows the predicate rejected: the rejected row in hand, the rejected row not offered yet and
+/// the rows the predicate kept are released as done, each message once, no rejected row is
+/// reported, and nothing reaches the route.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_drop_between_an_input_predicates_rejected_rows_releases_them_and_the_rows_it_kept() {
+    let executor = single_worker_executor();
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        runtime: Runtime::with_environment(
+            RuntimeEnvironment::transient(executor.clone()),
+            RuntimeSettings::default(),
+        )
+        .assured("the test executor is valid"),
+        // The predicate's program runs on a data worker.
+        vm: offloaded_vm_settings(),
+        flush: FlushPolicy::Immediate,
+        // A row whose user id is zero divides by zero, so the predicate rejects it with an error.
+        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        ..BufferingReingestorSetup::default()
+    });
+    let mut events = reingestor.runtime.subscribe_events();
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    reingestor.hold_the_next_batch();
+    let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
+
+    let mut dropped = reingestor
+        .request_drop_as_the_held_program_ends(&executor, filled)
+        .await;
+    assert_eq!(
+        dropped.released,
+        released_messages(4),
+        "the drop releases the two rejected messages and the two kept ones, each once"
+    );
+    assert_heard_done(completion).await;
+    assert_no_runtime_events(&mut events).await;
+    dropped.assert_nothing_handed_on();
+    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+}
+
+/// A drop that comes just as the route's program ends reaches the batch between the rows the
+/// route failed: the failed row in hand, the other failed row's share and the output the route
+/// built are released as done, each message once, no failed row is reported, and nothing
+/// reaches the route.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_drop_between_a_routes_failed_rows_releases_their_shares_and_the_routes_output() {
+    let executor = single_worker_executor();
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        runtime: Runtime::with_environment(
+            RuntimeEnvironment::transient(executor.clone()),
+            RuntimeSettings::default(),
+        )
+        .assured("the test executor is valid"),
+        // The route's program runs on a data worker.
+        vm: offloaded_vm_settings(),
+        flush: FlushPolicy::Immediate,
+        // A row whose user id is zero divides by zero, so the route fails it with an error.
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        ..BufferingReingestorSetup::default()
+    });
+    let mut events = reingestor.runtime.subscribe_events();
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    reingestor.hold_the_next_batch();
+    let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
+
+    let mut dropped = reingestor
+        .request_drop_as_the_held_program_ends(&executor, filled)
+        .await;
+    assert_eq!(
+        dropped.released,
+        released_messages(4),
+        "the drop releases the two failed messages and the two the route built, each once"
+    );
+    assert_heard_done(completion).await;
+    assert_no_runtime_events(&mut events).await;
+    dropped.assert_nothing_handed_on();
+    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
+}
+
+/// A drop of a reingestor whose route's arm waits for a data worker on a full class, to decide
+/// whether it handles the first row the route failed, is answered at once while the class stays
+/// full: the arm releases its row, and the drop releases the other failed row's share and the
+/// output the route built, each message once; nothing is reported and nothing reaches the route.
+#[nervix_primitives::test]
+async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_rows_once() {
+    let executor = single_worker_executor();
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        runtime: Runtime::with_environment(
+            RuntimeEnvironment::transient(executor.clone()),
+            RuntimeSettings::default(),
+        )
+        .assured("the test executor is valid"),
+        flush: FlushPolicy::Immediate,
+        // The route's program runs inline. A row whose user id is zero divides by zero, so the
+        // route fails it with an error.
+        route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
+        // The arm's condition runs on a data worker.
+        route_arms: Some(FixtureRouteArms {
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            vm: offloaded_vm_settings(),
+        }),
+        audit_route: Some("INHERIT ALL"),
+        ..BufferingReingestorSetup::default()
+    });
+    let mut events = reingestor.runtime.subscribe_events();
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
+    // The filler's queued job and the arm's condition.
+    wait_until_data_jobs_wait(&executor, 2).await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(4),
+        "the drop counts each input message once when one route rejects it and another builds \
+         output for it"
+    );
+    assert_heard_done(completion).await;
+    assert_no_runtime_events(&mut events).await;
+    dropped.assert_nothing_handed_on();
+    filled.release().await;
+    assert_eq!(
+        executor.snapshot().data_cpu.waiting,
+        0,
+        "the dropped arm gave up its place in line"
+    );
+}
+
+/// A drop of a reingestor whose first route's hand-over waits for room in that route's full
+/// entry point, while the second route's output waits its turn, is answered at once while the
+/// entry point stays full: the hand-over's batch and the second route's output are released as
+/// done, each message once, and no entry point receives anything more.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_hand_over_while_a_later_routes_output_waits_and_releases_each_once() {
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        // Any output reaches a one-byte batch size, so each route hands its output on as soon as
+        // it buffers it.
+        flush: FlushPolicy::Each {
+            interval: "10s".to_string(),
+            max_batch_size: "1B".to_string(),
+        },
+        entry_point_capacity: 1,
+        // Both routes carry user 3. The other messages still belong to only one route each.
+        route: "INHERIT ALL WHERE input.user_id <= (3 AS U32)",
+        audit_route: Some("INHERIT ALL WHERE input.user_id >= (3 AS U32)"),
+        ..BufferingReingestorSetup::default()
+    });
+    // A batch nobody takes holds the first route's entry point's one place.
+    reingestor
+        .output_tx
+        .try_send(reingestor.input_batch(0, AckSet::empty()))
+        .expect("the empty entry point takes one batch");
+    let completion = reingestor.deliver_rows(&[1, 2, 3, 4]).await;
+    // The task took the batch. Its routes run inline, so what it waits for now is room in the
+    // first route's entry point.
+    timeout(Duration::from_secs(10), async {
+        while reingestor.output_counters.outstanding_work() == 0 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the task takes the batch within its test deadline");
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(4),
+        "the drop counts user 3 once across the two routes while the entry point stays full"
+    );
+    assert_heard_done(completion).await;
+    let blocking = dropped
+        .output_rx
+        .try_recv()
+        .expect("the batch that filled the entry point stays");
+    assert_eq!(user_ids(&blocking), vec![RuntimeValue::U32(0)]);
+    dropped.assert_nothing_handed_on();
+}
+
+/// A drop of a reingestor whose due flush waits for room in its route's full entry point is
+/// answered at once while the entry point stays full: the flush's batch is released as done and
+/// counted once, and the entry point receives nothing more.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_due_flush_waiting_for_room_in_the_entry_point_and_releases_its_batch_once() {
+    use nervix_models::{DomainClockState, DomainTimeRate};
+
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        entry_point_capacity: 1,
+        ..BufferingReingestorSetup::default()
+    });
+    // A batch nobody takes holds the entry point's one place.
+    reingestor
+        .output_tx
+        .try_send(reingestor.input_batch(0, AckSet::empty()))
+        .expect("the empty entry point takes one batch");
+    let completion = reingestor.deliver(1).await;
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
+        .await;
+    // Logical time moves a minute on, past the route's 10s flush deadline, and holds still
+    // there.
+    reingestor.clock_lifecycle.install_paced(
+        0,
+        DomainClockState::new(
+            Timestamp::from_unix_nanos(i64::MAX),
+            Timestamp::from_unix_nanos(60_000_000_000),
+            DomainTimeRate::ONE,
+        ),
+    );
+    // The task stops waiting for its flush deadline to flush, and waits for room instead.
+    timeout(Duration::from_secs(10), async {
+        while reingestor.clock_lifecycle.notification_receivers() != 0 {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the flush comes due within its test deadline");
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(1),
+        "the task answers the drop with the flushed message, once, while the entry point stays \
+         full"
+    );
+    assert_heard_done(completion).await;
+    let blocking = dropped
+        .output_rx
+        .try_recv()
+        .expect("the batch that filled the entry point stays");
+    assert_eq!(user_ids(&blocking), vec![RuntimeValue::U32(0)]);
+    dropped.assert_nothing_handed_on();
 }
 
 /// The user ids of `batch`, in row order.
@@ -1432,7 +2032,7 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
         .await
         .expect("first input should broadcast");
     first_acks.ack_success();
-    wait_until_one_output_is_buffered(&clock_lifecycle, &output_counters).await;
+    wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
         output_rx.recv().now_or_never().is_none(),
         "long-cadence reingestor output must remain buffered"
@@ -1504,7 +2104,7 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
         .await
         .expect("second input should broadcast");
     second_acks.ack_success();
-    wait_until_one_output_is_buffered(&clock_lifecycle, &output_counters).await;
+    wait_until_outputs_are_buffered(&clock_lifecycle, &output_counters, 1).await;
     assert!(
         output_rx.recv().now_or_never().is_none(),
         "shutdown output must remain buffered until the reingestor stops"
@@ -1553,16 +2153,15 @@ async fn reingestor_force_and_shutdown_flush_buffered_routes() {
     );
 }
 
-/// Waits until the reingestor holds one admitted output batch and waits for that batch's flush
-/// deadline. Its loop waits on the logical clock only after a processed input entered an output
-/// buffer, so the clock's one waiter shows the reingestor finished producing that output, which
-/// a window of silence cannot show.
-async fn wait_until_one_output_is_buffered(
+/// Waits until the reingestor holds the expected output batches and waits for their flush
+/// deadlines. Each buffered route registers a wait on the logical clock.
+async fn wait_until_outputs_are_buffered(
     clock: &DomainClockLifecycle,
     counters: &NodeQuiesceCounters,
+    expected_batches: usize,
 ) {
     timeout(Duration::from_secs(10), async {
-        while clock.notification_receivers() != 1 {
+        while clock.notification_receivers() == 0 || counters.admitted_work() < expected_batches {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1571,8 +2170,8 @@ async fn wait_until_one_output_is_buffered(
     .expect("the reingestor buffers its output and waits for that output's flush deadline");
     assert_eq!(
         counters.admitted_work(),
-        1,
-        "the reingestor must hold exactly the buffered output batch"
+        expected_batches,
+        "the reingestor holds exactly the expected output batches"
     );
 }
 
@@ -1583,7 +2182,7 @@ async fn wait_until_one_output_is_buffered(
 async fn a_reingestor_task_stopped_on_its_own_drains_its_input_and_flushes_its_output() {
     let reingestor = BufferingReingestor::start();
     let first = reingestor.deliver(1).await;
-    wait_until_one_output_is_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters)
+    wait_until_outputs_are_buffered(&reingestor.clock_lifecycle, &reingestor.output_counters, 1)
         .await;
     let second = reingestor.deliver(2).await;
 

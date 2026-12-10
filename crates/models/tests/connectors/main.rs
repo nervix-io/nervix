@@ -884,7 +884,6 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             modes: &["ClientAck"],
         },
         EmitterEntityKind::Http(HttpEmitterEntity::Request) => EmitterDeclaration {
-            headers: Some(HeaderModel::lowercase(HeaderLayout::SortedByName)),
             body: EmitterBodyForm::CodecOrWithoutBody,
             ..request(EmitterBatchLegality::Unavailable {
                 reason: BatchUnavailability::OneRequestPerRecord,
@@ -1271,7 +1270,7 @@ fn direct_value_mappings_cover_all_external_value_sections() {
                         max_backoff: "30s".to_string(),
                     },
                     give_up_after: None,
-                    lost_in_flight: None,
+                    lost_in_flight: Some(nervix_models::LostInFlightAction::Resend),
                 },
             },
             client: client.clone(),

@@ -427,7 +427,8 @@ async fn container_need(
         .assured("an idle owner answers a page")
         .page;
     let schema = page.generation.records()[0].row.arrow_schema();
-    let mut plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema);
+    let mut plan = ResidentEncodingPlan::new(runtime.inspection_executor(), &schema)
+        .assured("the plan of the fixture schema's container is counted");
     for record in &page.generation.records()[..rows] {
         plan = plan
             .with(record)

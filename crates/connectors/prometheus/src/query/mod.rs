@@ -49,9 +49,9 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BackoffHint, HttpClientConfig, HttpClientConfigError, IngestorConnector, IngestorError,
-    IngestorHost, IngestorPoll, IngestorPollMessage, IngestorResult, PacedIngestorConnector,
-    RetainedIngestHeaders, RetainedIngestMetadata, RetainedIngestMetadataValue,
-    physical_time::actual_utc_now,
+    IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollMessage, IngestorResult,
+    PacedIngestorConnector, RetainedIngestHeaders, RetainedIngestMetadata,
+    RetainedIngestMetadataValue, physical_time::actual_utc_now,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -234,7 +234,7 @@ impl PacedIngestorConnector for PrometheusQueryIngestor {
             }
         }
         Ok(IngestorPoll {
-            messages,
+            answer: IngestorPollAnswer::Messages(messages),
             undecodable,
             dropped_header_values: 0,
             observed_at: actual_utc_now(),
@@ -1235,8 +1235,10 @@ mod tests {
             "{request}"
         );
 
-        let payloads: Vec<&str> = poll
-            .messages
+        let IngestorPollAnswer::Messages(messages) = &poll.answer else {
+            panic!("a Prometheus poll answers with messages read whole");
+        };
+        let payloads: Vec<&str> = messages
             .iter()
             .map(|message| std::str::from_utf8(&message.payload).expect("a payload is JSON"))
             .collect();
@@ -1247,7 +1249,7 @@ mod tests {
                 r#"{"metric":{},"value":"+Inf","timestamp":"2026-04-07T00:00:00.123Z"}"#,
             ]
         );
-        let [first, second] = poll.messages.as_slice() else {
+        let [first, second] = messages.as_slice() else {
             panic!("two of the three samples are valid");
         };
         assert_eq!(

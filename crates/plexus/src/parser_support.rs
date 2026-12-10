@@ -31,14 +31,14 @@ use nervix_models::{
     ClientName, ClusterNodeName, CodecName, ConstructionAlteration, CorrelatorName,
     DeduplicatorName, DomainClockPeriod, DomainName, EmitterName, EmitterRetryPolicy, EndpointName,
     Expression, ExternalName, FieldName, FlushPolicy, GeneralErrorPolicy, GeneratorName,
-    InferencerName, IngestorName, InputCollectPolicy, InspectionFormat, JunctionName, LookupName,
-    LostInFlightAction, MaterializedStateDependency, MaterializedStatePolicy, ModelName, MqttQos,
-    NameError, NodeParametrization, ParametrizerName, PayloadSizeLimit, PlacementName,
-    ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs, ReingestorName,
-    RelayName, ReordererName, RequestedResourceVersion, ResourceName, RetryPolicy,
-    RouteConstruction, RouteParametrization, SchemaName, SignalingProtocolName, SubscriptionName,
-    TransactionOperationNumber, UdfName, UserName, VhostName, WasmProcessorName,
-    WindowProcessorName, WireSchemaName,
+    HttpRequestHeader, HttpRequestHeaderValue, InferencerName, IngestorName, InputCollectPolicy,
+    InspectionFormat, JunctionName, LookupName, LostInFlightAction, MaterializedStateDependency,
+    MaterializedStatePolicy, ModelName, MqttQos, NameError, NodeParametrization, ParametrizerName,
+    PayloadSizeLimit, PlacementName, ProcessorInputWhere, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, ReingestorName, RelayName, ReordererName, RequestedResourceVersion,
+    ResourceName, RetryPolicy, RouteConstruction, RouteParametrization, SchemaName,
+    SignalingProtocolName, SubscriptionName, TransactionOperationNumber, UdfName, UserName,
+    VhostName, WasmProcessorName, WindowProcessorName, WireSchemaName,
 };
 use sorted_vec::SortedSet;
 
@@ -1253,6 +1253,36 @@ pub fn max_body_size_clause<'src>()
                 .map_err(|issue| Rich::custom(span, format!("MAX BODY SIZE {issue}")))
         }))
         .boxed()
+}
+
+/// `'<value>'`, or `CLIENT SECRET '<key>'` for a value the statement must not state.
+fn request_header_value<'src>()
+-> impl Parser<'src, &'src [Token], HttpRequestHeaderValue, extra::Err<ParseError<'src>>> + Clone {
+    let literal = string_lit()
+        .labelled("string_literal")
+        .map(HttpRequestHeaderValue::Literal);
+    let secret = kw_phrase2(Identifier::Client, Identifier::Secret)
+        .ignore_then(string_lit().labelled("client_secret_key"))
+        .map(HttpRequestHeaderValue::ClientSecret);
+    choice((literal, secret))
+}
+
+/// `HEADERS { '<name>' = '<value>' | CLIENT SECRET '<key>', … }`: the fields an HTTP request
+/// carries, in written order, each a literal or the key of a secret on the statement's client.
+pub fn request_headers<'src>()
+-> impl Parser<'src, &'src [Token], Vec<HttpRequestHeader>, extra::Err<ParseError<'src>>> + Clone {
+    let header = string_lit()
+        .labelled("request_header_name")
+        .then_ignore(tok(Token::Eq))
+        .then(request_header_value())
+        .map(|(name, value)| HttpRequestHeader { name, value });
+    kw(Identifier::Headers).ignore_then(
+        header
+            .separated_by(tok(Token::Comma))
+            .allow_trailing()
+            .collect::<Vec<_>>()
+            .delimited_by(tok(Token::LBrace), tok(Token::RBrace)),
+    )
 }
 
 pub fn collect_for<'src>()
@@ -2791,8 +2821,8 @@ mod tests {
             EmbeddedRejection {
                 statement: "CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications TO \
                             clickhouse_client TABLE 'my_table' MODE ACK RETRY POLICY BACKOFF \
-                            250ms MAX 30s VALUES { 'tags' = 1e9 } BATCH MAX MESSAGES 500 MAX SIZE \
-                            8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                            250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'tags' = 1e9 } BATCH \
+                            MAX MESSAGES 500 MAX SIZE 8MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
                 token: "1e9",
                 standalone: expression("1e9"),
             },

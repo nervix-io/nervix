@@ -178,7 +178,7 @@ impl RuntimeStateStore {
             // From its first chunk until its receipt is committed this checkpoint is entries no
             // measurement accounts for, and a write cut short leaves them behind.
             self.restore_staging_usage.forget();
-            let prefix = chunk_prefix(&placement_key, lsm);
+            let prefix = chunk_prefix(&placement_key, &metadata);
             let mut buffer = vec![0; RESTORE_STATE_CHUNK_BYTES];
             let mut offset = 0_u64;
             let mut hasher = blake3::Hasher::new();
@@ -1286,7 +1286,11 @@ mod tests {
             &StateNamespace::Restored(authority.generation)
                 .key(&offsets)
                 .assured("the placement encoding is bounded"),
-            10,
+            &CheckpointMetadata {
+                lsm: 10,
+                length: 8,
+                digest: *blake3::hash(b"complete").as_bytes(),
+            },
         );
         key.extend_from_slice(&0_u64.to_be_bytes());
         store

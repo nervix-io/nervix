@@ -14,6 +14,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
+
 use super::*;
 
 fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
@@ -92,6 +94,81 @@ async fn a_relay_send_that_reached_its_receiver_records_the_exchange() {
         progress.receiver_run(),
         Some(receiver_run),
         "a delivery whose body reached its receiver started an exchange with the receiver's run"
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+/// Membership can temporarily take a peer out of its live set while retaining its endpoint for
+/// health probes. The first relay delivery after it returns must reach that live peer.
+#[nervix_primitives::test]
+async fn a_relay_delivery_reaches_a_peer_whose_endpoint_stayed_during_its_absence() {
+    let mut pair = connected_transports().await;
+    let endpoint = NodeEndpoint::new("localhost", pair.transport_b.local_addr().port());
+    let targets = BTreeMap::from([(pair.node_b.clone(), endpoint)]);
+    let receiver = ClusterNodeIdentity::new(pair.node_b.clone(), ClusterNodeIncarnation::new(1));
+    let probe_identity = receiver.clone();
+    pair.transport_b
+        .register_handler::<ApplicationHealthProbe, _, _>(move |_, _| {
+            let identity = probe_identity.clone();
+            async move { identity }
+        })
+        .expect("the receiver registers its health probe");
+    assert_eq!(
+        pair.transport_a
+            .probe_health(&pair.node_b)
+            .await
+            .expect("the first probe establishes a management connection"),
+        receiver
+    );
+    assert_eq!(
+        pair.transport_a.peer_run(&pair.node_b),
+        Some(run_of(&pair.transport_b))
+    );
+
+    pair.transport_a.keep_outbound_targets(&targets);
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone()]));
+    pair.transport_a.replace_outbound_targets(&BTreeMap::new());
+    assert_eq!(pair.transport_a.peer_run(&pair.node_b), None);
+    assert_eq!(
+        pair.transport_a
+            .probe_health(&pair.node_b)
+            .await
+            .expect("the retained management connection still carries health probes"),
+        receiver
+    );
+
+    pair.transport_a.keep_outbound_targets(&BTreeMap::new());
+    pair.transport_a
+        .replace_live_nodes(&BTreeSet::from([pair.node_a.clone(), pair.node_b.clone()]));
+    pair.transport_a.replace_outbound_targets(&targets);
+
+    let progress = RelaySendProgress::default();
+    let payload = progress_payload(&pair.node_a, 0);
+    timeout(
+        Duration::from_secs(10),
+        pair.transport_a
+            .send_relay(&pair.node_b, payload, &progress),
+    )
+    .await
+    .expect("the returning peer accepts a relay send within the fixture deadline")
+    .expect("the relay reaches the live peer at its retained endpoint");
+    let received = timeout(Duration::from_secs(10), pair.incoming_b.recv())
+        .await
+        .expect("the first relay body reaches the peer within the fixture deadline")
+        .expect("the receiver remains connected");
+    assert_eq!(
+        received
+            .relay_admission
+            .expect("the relay body carries its admission")
+            .admit(),
+        RelayAdmissionDecision::Admitted
     );
 
     pair.transport_a

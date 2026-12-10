@@ -50,8 +50,20 @@ load leaves the entered draft visible for inspection. The transaction can alread
 the Model before a malformed line fails activation, so a retry under the same name does not replace
 that Model.
 
-A resource file is read line by line, and each non-blank line is one payload for the codec. With a
-schemaful codec, such as a JSON wire schema over JSON Lines, each line is one entry:
+How the file is read depends on the codec:
+
+- A `JAQ JSON` or `JAQ CBOR` codec reads the file value by value, as it reads a message's payload
+  ([unfolding payloads](schemas-and-codecs.md#unfolding-payloads)). A JSON value may span lines
+  and needs no line end after it; a CBOR file is a sequence of data items. The file is read in
+  parts through the decoder messages use, and its values are decoded in sets. Reading holds the
+  part of the file it is reading, the value it parsed and the entries it produced, counted in the
+  node's relay memory as a message's payload is. A part is at most one relay operation's encoded
+  bytes (`--execution-relay-encoded-bytes`) unless a single value is larger.
+- Every other codec reads the file line by line, and each non-blank line is one payload for the
+  codec. A line ends at a line feed, a carriage return before the line feed is not part of the
+  line, and the last line needs no line end. A line must be UTF-8 text.
+
+With a schemaful codec, such as a JSON wire schema over JSON Lines, each line is one entry:
 
 ```plexus
 CREATE RESOURCE zip_codes;
@@ -80,10 +92,36 @@ CREATE HASH MAP zip_codes_by_zip
   DECODE USING zip_code_entry_codec;
 ```
 
-A JAQ-backed codec [unfolds](schemas-and-codecs.md#unfolding-payloads) each line, so one line may
-contribute zero, one, or several entries, in the order its program yields them. When two entries
-carry the same key, whether from two lines or from one, the later entry replaces the earlier one.
-A line that fails to decode fails the hash map's creation with a diagnostic naming the line.
+A JAQ-backed codec [unfolds](schemas-and-codecs.md#unfolding-payloads) each line or value, so one
+line or value may contribute zero, one, or several entries, in the order its program yields them.
+When two entries carry the same key, whether from two lines or values or from one, the later entry
+replaces the earlier one.
+
+A pretty-printed JSON file, or a file of JSON values written over several lines, needs a `JAQ JSON`
+codec:
+
+```plexus
+CREATE JAQ JSON CODEC zip_code_json
+  TO SCHEMA zip_code_entry
+  WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+
+CREATE HASH MAP zip_codes_from_json
+  KEY zip
+  FROM RESOURCE zip_codes VERSION 1
+  PATH 'zip_codes.json'
+  DECODE USING zip_code_json;
+```
+
+A line is read through a buffer of one bulk chunk (`--execution-bulk-chunk-bytes`). A longer line
+is counted in the node's relay memory class while it is held: when the class has no room for it,
+loading waits for room rather than failing, and only a line larger than the whole class
+(`--execution-relay-memory-bytes`) is refused, naming the line.
+
+A payload that fails to decode fails the hash map's creation with a diagnostic naming where it
+starts in the file: the line, counted from one, for a codec that reads lines; for a codec that
+reads values, the value's position, counted from zero, and in a JSON file the line its text starts
+on, as in `failed to decode lookup 'zip_codes_from_json' value 2 starting on line 7`. An entry
+without its key field is named the same way.
 
 Direct lookup commands are session/control commands:
 
@@ -112,7 +150,7 @@ Example enrichment:
 
 ```plexus
 CREATE PARAMETRIZER by_zip
-  SCHEMA zip_branch TTL 5m;
+  SCHEMA zip_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE DEDUPLICATOR enrich_zip
   FROM inbound

@@ -45,7 +45,8 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         'addr' = 'redis://127.0.0.1:1', 'connect_timeout_ms' = '1000'
       };
       CREATE ZEROMQ CLIENT zeromq_down CONFIG {
-        'addr' = 'tcp://127.0.0.1:1', 'bind' = 'false', 'timeout_ms' = '1000'
+        'addr' = 'tcp://127.0.0.1:1', 'bind' = 'false', 'timeout_ms' = '1000',
+        'max_message_size' = '16777216'
       };
       CREATE SQS CLIENT sqs_down CONFIG {
         'endpoint' = 'http://127.0.0.1:1', 'region' = 'eu-west-1',
@@ -232,7 +233,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_stranded FROM events
         TO clickhouse_down TABLE 'stranded_{{test_id}}'
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s ON LOST IN FLIGHT RESEND
           VALUES { 'id' = input.id }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB
         FLUSH IMMEDIATE

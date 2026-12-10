@@ -166,8 +166,6 @@ Feature: Declared connector client configuration
       | 3            | enable.auto.commit         | true       |
       | 1            | enable.partition.eof       | false      |
       | 3            | enable.partition.eof       | false      |
-      | 1            | allow.auto.create.topics   | false      |
-      | 3            | allow.auto.create.topics   | false      |
       | 1            | delivery.report.only.error | false      |
       | 3            | delivery.report.only.error | false      |
 
@@ -216,7 +214,8 @@ Feature: Declared connector client configuration
       """
       CREATE ZEROMQ CLIENT checked CONFIG {
         'addr' = 'tcp://127.0.0.1:5555',
-        'bind' = 'sometimes'
+        'bind' = 'sometimes',
+        'max_message_size' = '16777216'
       };
       """
 

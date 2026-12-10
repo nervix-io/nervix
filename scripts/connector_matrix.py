@@ -220,6 +220,12 @@ def entity_rows(row, side, notes):
         ])
         rows.extend(outcome_rows(row["external_outcomes"], row["answers"]))
         rows.extend(bounds_rows(row["bounds"]))
+        encodings = row["store_encodings"]
+        if encodings is not None:
+            rows.extend([
+                ("VALUES held at the top level", "\n".join(encodings["top_level"])),
+                (f"VALUES held in a list ({encodings['list']})", "\n".join(encodings["elements"])),
+            ])
         contract = row["value_contract"]
         if contract is not None:
             rows.extend([
@@ -284,7 +290,7 @@ def readers_text(surface, client):
     for readers, names in restricted.items():
         if not names:
             continue
-        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["connector"] == client["kind"]]
+        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["client"] == client["kind"]]
         if not entities:
             raise ValueError(f"{client['kind']} client: {names[0]} is read only by {readers}, "
                              f"but no {client['kind']} {readers[:-1]} references the client")
@@ -454,7 +460,7 @@ def side_headers(surface, side):
         closing = "carry no transport headers and refuse `read_header` and `read_headers`"
     else:
         text = table(rows, ("Emitter", "Header model", "What a record's `write_header` calls become"))
-        closing = "write no transport headers and refuse `write_header`"
+        closing = "refuse `write_header`: their records write no headers of their own"
     if without:
         text += f"\n{', '.join(without)} {closing}.\n"
     return text

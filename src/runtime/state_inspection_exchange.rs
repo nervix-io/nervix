@@ -948,7 +948,7 @@ pub(crate) async fn receive_materialized_page(
         return Err(framing());
     }
     let opening = match layout
-        .relay_opening(executor, length)
+        .relay_opening(executor, schema)
         .and_then(|opening| opening.need())
     {
         Ok(opening) => opening,
@@ -1058,7 +1058,7 @@ pub(crate) async fn receive_processor_page(
         }
     };
     let section_rows = processor_page_rows(&descriptor, request, payload)?;
-    let need = page_body_need(executor, &descriptor, &section_rows, payload)?;
+    let need = page_body_need(&descriptor, &section_rows, payload)?;
     if need.bytes > u64::from(request.max_bytes) || need.bytes != bodies {
         return Err(framing());
     }
@@ -1135,7 +1135,6 @@ struct BodyNeed {
 /// what its bodies take on the reading node: each body's exact length and the decoder's charge for
 /// it. A section names no body exactly when it returns no row, and no more bodies than rows.
 fn page_body_need(
-    executor: &Executor,
     descriptor: &ProcessorStatePageDescriptor,
     section_rows: &[u64],
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
@@ -1166,8 +1165,14 @@ fn page_body_need(
         if named > rows {
             return Err(framing());
         }
+        let schema = SchemaField::arrow_schema(&transfer.fields);
         for identity in &transfer.bodies {
-            let decoding = RuntimeRecordBatch::snapshot_section_scratch(executor, identity.bytes);
+            let Some(decoding) =
+                RuntimeRecordBatch::snapshot_section_decoding(&schema, identity.bytes)
+            else {
+                return Err(framing());
+            };
+            let decoding = decoding.total().ok_or_else(framing)?;
             need.bytes = need.bytes.checked_add(identity.bytes).ok_or_else(framing)?;
             need.total = need.total.checked_add(identity.bytes).ok_or_else(framing)?;
             need.total = need.total.checked_add(decoding).ok_or_else(framing)?;
@@ -1208,7 +1213,7 @@ impl ReceivedBodies<'_> {
             let end = self.offset.checked_add(length).ok_or_else(framing)?;
             let body = self.bytes.slice(self.offset, end).ok_or_else(framing)?;
             self.offset = end;
-            let charge = self.decoding_charge(executor, identity.bytes)?;
+            let charge = self.decoding_charge(&schema, identity.bytes)?;
             let (body, charge) =
                 verified_body_within(executor, body, identity.clone(), charge).await?;
             // The body holds rows the owner already read, so a full bulk queue holds its decoding
@@ -1236,13 +1241,18 @@ impl ReceivedBodies<'_> {
         Ok(batches)
     }
 
-    /// The share of the admitted memory decoding a body of `encoded` bytes takes.
+    /// The share of the admitted memory decoding a body of `encoded` bytes into a batch of
+    /// `schema` takes.
     fn decoding_charge(
         &mut self,
-        executor: &Executor,
+        schema: &arrow_schema::Schema,
         encoded: u64,
     ) -> Result<Reservation, Report<StatePageExchangeError>> {
-        let wanted = RuntimeRecordBatch::snapshot_section_scratch(executor, encoded);
+        let framing = || Report::new(StatePageExchangeError::Framing);
+        let Some(decoding) = RuntimeRecordBatch::snapshot_section_decoding(schema, encoded) else {
+            return Err(framing());
+        };
+        let wanted = decoding.total().ok_or_else(framing)?;
         let left = self
             .decoding
             .take()

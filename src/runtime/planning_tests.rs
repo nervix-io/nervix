@@ -1051,9 +1051,7 @@ fn processor_instance_materialization_requires_an_input_relay() {
                 output_routes: ParametrizedProcessorOutputsSpec { routes: Vec::new() },
             },
         },
-        parametrizer: None,
-        branch_ttl: None,
-        branch_max_branches: None,
+        branch_policy: None,
         binding: Default::default(),
     };
     let error = materialize_processor_instance_template(
@@ -1348,12 +1346,13 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
         .expect("input collection policy must be planned for its source relay");
     assert_eq!(collect_policy.collect_for, "25ms");
     assert_eq!(collect_policy.max_batch_size.as_deref(), Some("2MiB"));
-    assert_eq!(
-        dedup_orders.parametrizer.as_ref(),
-        Some(&named("by_orders"))
-    );
-    assert_eq!(dedup_orders.branch_ttl.as_deref(), Some("5m"));
-    assert_eq!(dedup_orders.branch_max_branches, None);
+    let retention = dedup_orders
+        .branch_policy
+        .as_ref()
+        .verified("the orders processor is parametrized");
+    assert_eq!(retention.parametrizer, named("by_orders"));
+    assert_eq!(retention.ttl, "5m");
+    assert_eq!(retention.max_branches, nonzero_ext::nonzero!(1024u64));
     let ParametrizedProcessorOperationSpec::Deduplicator { output_routes, .. } =
         &dedup_orders.spec.operation
     else {
@@ -1373,7 +1372,11 @@ fn parametrized_node_specs_capture_downstream_processing_tree() {
         dedup_projected.spec.input_relays,
         vec![named("projected_orders")]
     );
-    assert_eq!(dedup_projected.branch_ttl.as_deref(), Some("5m"));
+    let retention = dedup_projected
+        .branch_policy
+        .as_ref()
+        .verified("the projected orders processor is parametrized");
+    assert_eq!(retention.ttl, "5m");
 }
 
 #[test]
@@ -1682,11 +1685,12 @@ fn parametrized_node_specs_capture_the_processor_behind_a_reingestor() {
         specs.processors[0].spec.input_relays,
         vec![named("tenant_orders")]
     );
-    assert_eq!(
-        specs.processors[0].parametrizer.as_ref(),
-        Some(&named("by_tenant_orders"))
-    );
-    assert_eq!(specs.processors[0].branch_ttl.as_deref(), Some("5m"));
+    let retention = specs.processors[0]
+        .branch_policy
+        .as_ref()
+        .verified("the tenant orders processor is parametrized");
+    assert_eq!(retention.parametrizer, named("by_tenant_orders"));
+    assert_eq!(retention.ttl, "5m");
 }
 
 #[test]
@@ -2172,9 +2176,7 @@ fn parametrized_node_specs_include_singleton_branch_for_empty_parametrization() 
 
     assert_eq!(specs.processors.len(), 1);
     assert_eq!(specs.processors[0].spec.processor, named("dedup_orders"));
-    assert_eq!(specs.processors[0].branch_ttl, None);
-    assert_eq!(specs.processors[0].parametrizer, None);
-    assert_eq!(specs.processors[0].branch_max_branches, None);
+    assert_eq!(specs.processors[0].branch_policy, None);
 }
 
 #[test]
@@ -2220,7 +2222,7 @@ fn parametrized_processor_specs_do_not_require_an_entrypoint() {
     assert_eq!(specs.processors.len(), 1);
     assert_eq!(specs.processors[0].spec.processor, named("dedup_orders"));
     assert_eq!(specs.processors[0].spec.input_relays, vec![named("orders")]);
-    assert_eq!(specs.processors[0].branch_ttl, None);
+    assert_eq!(specs.processors[0].branch_policy, None);
 }
 
 #[test]

@@ -71,7 +71,7 @@ Feature: Inferencer resources
         FROM WIRE SCHEMA features_wire
         TO SCHEMA features;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -171,7 +171,7 @@ Feature: Inferencer resources
         FROM WIRE SCHEMA features_wire
         TO SCHEMA features;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_feature_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_feature_source;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_feature_source;
       CREATE VHOST edge http-{{test_id}}.example.com;
@@ -813,7 +813,7 @@ Feature: Inferencer resources
       );
       CREATE WIRE JSON CODEC features_codec FROM WIRE SCHEMA features_wire TO SCHEMA features;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY features SCHEMA features PARAMETRIZED BY by_tenant;
       CREATE RELAY scored SCHEMA scored PARAMETRIZED BY by_tenant;
       CREATE VHOST edge infer-branch-batch-{{test_id}}.example.com;

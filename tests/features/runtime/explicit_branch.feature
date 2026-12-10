@@ -17,10 +17,10 @@ Feature: Explicit branches
       );
 
       CREATE PARAMETRIZER by_input_tenant
-        SCHEMA tenant_branch TTL 5m;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE PARAMETRIZER by_output_tenant
-        SCHEMA tenant_branch TTL 5m;
+        SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY input_notifications
         SCHEMA notification

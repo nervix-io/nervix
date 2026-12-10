@@ -14,17 +14,15 @@
 
 use error_stack::Report;
 use nervix_models::{
-    CreateWindowProcessor, DomainName, ModelIndex, ModelName, RelayName, WindowStateLimit,
-    parse_duration_text,
+    CreateWindowProcessor, DomainName, ModelName, RelayName, WindowStateLimit, parse_duration_text,
 };
 use nervix_vm::window::{WindowPaneLayout, WindowSketchConfig};
 
-use crate::registry::{error::RegistryError, validation::parametrization::parametrizer_model};
+use crate::registry::error::RegistryError;
 
 pub(super) fn validate(
     domain: &DomainName,
     identifier: &ModelName,
-    models: &ModelIndex,
     processor: &CreateWindowProcessor,
     route: &RelayName,
     demands: &[WindowSketchConfig],
@@ -60,18 +58,6 @@ pub(super) fn validate(
             route: route.clone(),
         }));
     };
-    if let Some(branch) = processor.parametrized_by.parametrizer() {
-        let branch = parametrizer_model(domain, identifier, models, branch)?;
-        if branch.eviction.is_none() {
-            return Err(Report::new(
-                RegistryError::WindowSketchRequiresBranchLimit {
-                    domain: domain.clone(),
-                    processor: identifier.clone(),
-                    route: route.clone(),
-                },
-            ));
-        }
-    }
     let mut sketch_bytes = 0_u128;
     for demand in demands {
         let Some(total) = sketch_bytes.checked_add(demand.reserved_bytes()) else {
@@ -157,15 +143,8 @@ mod tests {
                 messages: None,
                 duration: Some(step.to_string()),
             };
-            let error = validate(
-                &domain,
-                &identifier,
-                &ModelIndex::new(),
-                &processor,
-                &route,
-                &[],
-            )
-            .expect_err("a sketch needs duration panes");
+            let error = validate(&domain, &identifier, &processor, &route, &[])
+                .expect_err("a sketch needs duration panes");
             assert!(
                 matches!(
                     error.current_context(),
@@ -228,38 +207,5 @@ mod tests {
             }
             fs::remove_dir_all(path).reported("remove sketch registry test directory");
         }
-    }
-
-    #[test]
-    fn parametrized_sketch_window_requires_a_branch_limit() {
-        let (domain, models) = example_graph_models(
-            "sketch branch limit",
-            r#"
-            CREATE SCHEMA sketch_input (tenant STRING, value I64);
-            CREATE SCHEMA sketch_output (tenant STRING, distinct_values I64);
-            CREATE SCHEMA sketch_key (tenant STRING);
-            CREATE PARAMETRIZER sketch_branch SCHEMA sketch_key TTL 5m;
-            CREATE RELAY sketch_in SCHEMA sketch_input PARAMETRIZED BY sketch_branch;
-            CREATE RELAY sketch_out SCHEMA sketch_output PARAMETRIZED BY sketch_branch;
-            CREATE WINDOW PROCESSOR sketch_window FROM sketch_in
-              WIDTH 2s DURATION STEP 1s DURATION MAX STATE SIZE 1MiB
-              PARAMETRIZED BY sketch_branch
-              TO sketch_out SET tenant = FIRST(input.tenant),
-                distinct_values = APPROX_COUNT_DISTINCT(input.value, 10);
-        "#,
-        );
-        let path = temp_db_path();
-        let registry = Registry::open(&path)
-            .assured("the test fixture supplies a writable temporary registry path");
-        let error = registry
-            .apply_batch(&domain, models)
-            .expect_err("a parametrized sketch requires MAX BRANCHES");
-        assert!(
-            error
-                .to_string()
-                .contains("requires its parametrizer to declare MAX BRANCHES"),
-            "{error:#}"
-        );
-        fs::remove_dir_all(path).reported("remove sketch registry test directory");
     }
 }

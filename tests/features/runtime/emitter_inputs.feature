@@ -24,8 +24,8 @@ Feature: Emitter relay inputs
         FROM WIRE SCHEMA event_wire
         TO SCHEMA event;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_source_a SCHEMA tenant_branch TTL 5m;
-      CREATE PARAMETRIZER by_source_b SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_source_a SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_source_b SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY source_a_events SCHEMA event PARAMETRIZED BY by_source_a;
       CREATE RELAY source_b_events SCHEMA event PARAMETRIZED BY by_source_b;
       CREATE VHOST edge emitter-inputs-{{test_id}}.example.com;
@@ -52,7 +52,8 @@ Feature: Emitter relay inputs
       CREATE ZEROMQ CLIENT emitter
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER combined_emitter
         FROM source_a_events WHERE input.source = 'a',

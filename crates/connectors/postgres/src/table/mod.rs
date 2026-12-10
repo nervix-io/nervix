@@ -37,14 +37,7 @@
 
 use std::{ops::Range, time::Duration};
 
-use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array,
-    Int8Array, Int16Array, Int32Array, Int64Array, ListArray, RecordBatch, StringArray,
-    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
-};
 use async_trait::async_trait;
-use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use chrono::DateTime;
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
@@ -58,20 +51,23 @@ use nervix_connector::{
 };
 use nervix_models::{
     ClientConfigEntry, ClientDeadline, ClientPoolBounds, ConnectorKind, ConnectorOutcome,
-    EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, POSTGRES_MESSAGE_SIZE_MAXIMUM,
-    POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName, Timestamp,
+    EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
+    POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName,
+    Timestamp,
 };
 use nervix_primitives::{sync::OwnedSemaphorePermit, time::Instant};
 use sqlx::{
     AssertSqlSafe, Row as _,
     pool::PoolConnection,
-    postgres::{PgConnectOptions, PgPoolOptions, PgSslMode, Postgres},
+    postgres::{PgBindIterExt, PgConnectOptions, PgPoolOptions, PgRow, PgSslMode, Postgres},
 };
 use tracing::{debug, trace};
 use url::Url;
 
+mod bindings;
 mod statement_deadline;
 
+use bindings::{Bindings, BindingsSql, add_bytes, count};
 use statement_deadline::PostgresStatementDeadline;
 
 const POSTGRES: &str = "postgres";
@@ -186,7 +182,7 @@ pub enum PostgresConflictAction {
     DoUpdate { target: Vec<String> },
 }
 
-/// The Postgres emitter, which binds each mapped column as one text array of an `unnest` insert.
+/// The Postgres emitter, which binds mapped values in typed arrays for each insert.
 pub struct PostgresTableEmitter {
     host: EmitterHost,
     connections: Box<dyn ConnectionCheckout>,
@@ -196,7 +192,7 @@ pub struct PostgresTableEmitter {
     /// The declared type of each mapped column, in the order of `columns`, as the emitter last read
     /// them from its table, or nothing until it reads them again: when it opens, and after an
     /// answer that says the table, a mapped column or a type its insert names is gone.
-    column_types: Option<Vec<String>>,
+    column_types: Option<Vec<ColumnType>>,
     conflict_action: PostgresConflictAction,
     /// The emitter's `BATCH` limits, narrowed to the longest protocol message the Postgres server
     /// reads, which the vocabulary declares as the largest `BATCH MAX SIZE` a Postgres emitter
@@ -298,31 +294,33 @@ const COLUMN: &str = "column";
 /// through this one query, so an insert compares exactly what verification kept.
 macro_rules! column_types_sql {
     () => {
-        "SELECT array_agg(a.atttypid::regtype::text ORDER BY c.number) FROM unnest($2::text[]) \
-         WITH ORDINALITY AS c(name, number) LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = \
-         to_regclass($1) AND a.attname = c.name AND a.attnum > 0 AND NOT a.attisdropped"
+        "SELECT array_agg(a.atttypid::regtype::text ORDER BY c.number), \
+         array_agg(COALESCE(t.typcategory = 'A' OR t.typndims > 0, false) ORDER BY c.number) FROM \
+         unnest($2::text[]) WITH ORDINALITY AS c(name, number) LEFT JOIN pg_catalog.pg_attribute a \
+         ON a.attrelid = to_regclass($1) AND a.attname = c.name AND a.attnum > 0 AND NOT \
+         a.attisdropped LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid"
     };
 }
 
 /// The table's verification: whether the relation `$1` names exists, and the declared type of
 /// each mapped column `$2` names.
 const TABLE_LOOKUP_SQL: &str = concat!(
-    "SELECT to_regclass($1) IS NOT NULL, (",
+    "WITH \"column types\"(types, arrays) AS (",
     column_types_sql!(),
-    ")"
+    ") SELECT to_regclass($1) IS NOT NULL, types, arrays FROM \"column types\""
 );
 
-/// The parameters every insert binds before its arrays: the table, its mapped columns and the
-/// types the insert assumes they have.
+/// The guard parameters every insert binds before its values: the table, its mapped columns,
+/// and those columns' assumed type names and array flags.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
         reason = "the self-checking insert's check reads the table as $1, its mapped columns as \
-                  $2 and the types it assumes as $3, so its arrays start at $4"
+                  $2 and the types it assumes as $3 and $4, so the value bindings start at $5"
     )
 )]
-const GUARD_PARAMETERS: usize = 3;
+const GUARD_PARAMETERS: usize = 4;
 
 /// The SQLSTATE PostgreSQL answers a statement it canceled with, `query_canceled`.
 const QUERY_CANCELED: &str = "57014";
@@ -811,7 +809,7 @@ impl PostgresTableEmitter {
             reason = "the host's pool lease and the PostgreSQL driver own the lookup's effects"
         )
     )]
-    async fn look_up_table(&self) -> Result<Vec<String>, Report<EntityVerificationError>> {
+    async fn look_up_table(&self) -> Result<Vec<ColumnType>, Report<EntityVerificationError>> {
         let mut connection = match self.connections.connection().await {
             Ok(connection) => connection,
             Err(failure) => return Err(self.undecided_lookup(failure)),
@@ -849,14 +847,14 @@ impl PostgresTableEmitter {
                 return Err(self.undecided_lookup(failure));
             }
         };
-        let types: Option<Vec<Option<String>>> = match row.try_get(1) {
-            Ok(types) => types,
+        let catalog = match CatalogColumns::read(&row, 1) {
+            Ok(catalog) => catalog,
             Err(error) => {
                 let failure = Report::new(error).change_context(PostgresLookupError::Request);
                 return Err(self.undecided_lookup(failure));
             }
         };
-        TableLookup { exists, types }.column_types(&self.table, &self.columns)
+        TableLookup { exists, catalog }.column_types(&self.table, &self.columns)
     }
 
     /// What a lookup that gave no answer it can keep means for the table's verification: a refused
@@ -876,64 +874,68 @@ impl PostgresTableEmitter {
         failure.change_context(verification)
     }
 
-    /// The self-checking insert of `columns`, whose declared types are `column_types`, in the same
-    /// order.
-    ///
-    /// It binds the table, its mapped columns and those types as its first three parameters, then
-    /// one text array per mapped column however many rows the insert carries, and casts each text
-    /// to its column's type. It stores its rows only while every mapped column still has the type
-    /// it casts to: Postgres reads the columns' types again within the same statement, under the
-    /// same snapshot as the insert, so an insert that finds a type changed stores nothing, and its
-    /// answer is always the types the columns have.
-    fn insert_sql(
-        &self,
-        columns: &[String],
-        column_types: &[String],
-    ) -> EmitterWriteResult<String> {
-        let mut arrays = Vec::with_capacity(columns.len());
-        for index in 1..=columns.len() {
-            let parameter = index
-                .checked_add(GUARD_PARAMETERS)
-                .assured("a write maps far fewer columns than a usize counts");
-            arrays.push(format!("${parameter}::text[]"));
-        }
-        let param_refs = arrays.join(", ");
-        let unnest_columns = columns
+    /// The insert uses native SQLx parameters and checks the live table's types in the same
+    /// statement. If a column changed, it stores nothing and answers with the current types.
+    fn insert_sql(&self, columns: &[String], layout: &BindingsSql) -> EmitterWriteResult<String> {
+        let insert_columns = columns
             .iter()
             .map(|column| Self::quote_ident(column))
             .collect::<Vec<_>>()
             .join(", ");
-        let select_columns = columns
-            .iter()
-            .zip(column_types.iter())
-            .map(|(column, ty)| format!("t.{}::{}", Self::quote_ident(column), ty))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let insert_columns = unnest_columns.clone();
+        let select_columns = layout.select.join(", ");
+        let param_refs = layout.unnest.join(", ");
+        let unnest_columns = layout.aliases.join(", ");
         let conflict_clause = Self::conflict_clause(columns, &self.conflict_action)
             .map_err(|error| PostgresWriteError::into_report(error, &self.table))?;
-        // A table name the emitter accepts holds no space, so no table it inserts into is named by
-        // the query of the columns' types, which an insert names before its own target.
+        // The CTE's name has a space; the table name the emitter accepts cannot shadow it.
         Ok(format!(
-            "WITH \"column types\"(types) AS ({}), written AS (INSERT INTO {} ({insert_columns}) \
-             SELECT {select_columns} FROM unnest({param_refs}) AS t({unnest_columns}) WHERE \
-             (SELECT types FROM \"column types\") IS NOT DISTINCT FROM \
-             $3::text[]{conflict_clause}) SELECT types FROM \"column types\"",
+            "WITH \"column types\"(types, arrays) AS ({}), written AS (INSERT INTO {} \
+             ({insert_columns}) SELECT {select_columns} FROM unnest({param_refs}) AS \
+             t({unnest_columns}) WHERE (SELECT types FROM \"column types\") IS NOT DISTINCT FROM \
+             $3::text[] AND (SELECT arrays FROM \"column types\") IS NOT DISTINCT FROM \
+             $4::boolean[]{conflict_clause}) SELECT types, arrays FROM \"column types\"",
             column_types_sql!(),
             self.table_sql(),
         ))
     }
 
-    /// The insert every write runs while the table's mapped columns have `column_types`, with the
-    /// parameters its check binds.
-    fn insert_statement(&self, column_types: Vec<String>) -> EmitterWriteResult<InsertStatement> {
-        let sql = self.insert_sql(&self.columns, &column_types)?;
+    fn insert_statement(
+        &self,
+        column_types: Vec<ColumnType>,
+        bindings: &Bindings<'_>,
+    ) -> EmitterWriteResult<InsertStatement> {
+        let layout = bindings.sql(&column_types);
+        let sql = self.insert_sql(&self.columns, &layout)?;
         Ok(InsertStatement::new(
             sql,
             self.table_sql(),
             &self.columns,
             column_types,
+            layout.header_bytes(),
         ))
+    }
+
+    /// A list mapping requires an array column. Recheck a mismatched catalog before refusing any
+    /// rows so an operator can correct the table while the emitter stays open.
+    async fn check_array_columns(
+        &mut self,
+        column_types: Vec<ColumnType>,
+        bindings: &Bindings<'_>,
+    ) -> EmitterWriteResult<Vec<ColumnType>> {
+        if bindings
+            .array_columns()
+            .all(|index| column_types[index].is_array)
+        {
+            return Ok(column_types);
+        }
+        let current = self
+            .look_up_table()
+            .await
+            .change_context(EmitterWriteError::Publish {
+                connector: POSTGRES,
+            })?;
+        self.column_types = Some(current.clone());
+        Ok(current)
     }
 
     /// One insert of `members` on `connection`, and what Postgres answered it: that the insert ran
@@ -947,22 +949,31 @@ impl PostgresTableEmitter {
     async fn insert(
         &self,
         connection: &mut PostgresConnection,
-        inserts: &UnnestInserts,
+        inserts: &UnnestInserts<'_>,
         members: Range<usize>,
     ) -> error_stack::Result<InsertAnswer, PostgresWriteError> {
-        // Every value is a bound parameter and every identifier went through `quote_ident`, so the
-        // only things interpolated into this statement are quoted names, the types the table's
-        // lookup returned and positional placeholders.
-        let mut query = sqlx::query(AssertSqlSafe(inserts.statement.sql.as_str()))
+        // The projection contains only generated aliases, verified database type names and
+        // placeholders. Every value is bound by the driver.
+        let query = sqlx::query(AssertSqlSafe(inserts.statement.sql.as_str()))
             .bind(inserts.statement.table.as_str())
             .bind(self.columns.as_slice())
-            .bind(inserts.statement.column_types.as_slice());
-        for column in &inserts.columns {
-            let texts = column
-                .get(members.clone())
-                .assured("an insert carries rows of the write whose texts were bound");
-            query = query.bind(texts);
-        }
+            .bind(
+                inserts
+                    .statement
+                    .column_types
+                    .iter()
+                    .map(|ty| ty.name.as_str())
+                    .bind_iter(),
+            )
+            .bind(
+                inserts
+                    .statement
+                    .column_types
+                    .iter()
+                    .map(|ty| ty.is_array)
+                    .bind_iter(),
+            );
+        let query = inserts.bindings.bind(query, members);
         let statement = connection.statement;
         let execution = query.fetch_one(&mut *connection.connection);
         let response = match statement {
@@ -976,8 +987,7 @@ impl PostgresTableEmitter {
             None => execution.await,
         };
         let row = response.map_err(|error| PostgresWriteError::report_execute(error, statement))?;
-        let current: Option<Vec<Option<String>>> = row
-            .try_get(0)
+        let current = CatalogColumns::read(&row, 0)
             .map_err(|error| Report::new(PostgresWriteError::Execute(error)))?;
         InsertAnswer::of(current, &inserts.statement.column_types)
     }
@@ -994,7 +1004,7 @@ impl PostgresTableEmitter {
     async fn write_insert(
         &self,
         connection: &mut PostgresConnection,
-        inserts: &UnnestInserts,
+        inserts: &UnnestInserts<'_>,
         written: Range<usize>,
         rows: &MappedEmitterRows<'_>,
         members: &[MappedEmitterMember],
@@ -1162,42 +1172,71 @@ impl RowEmitter for PostgresTableEmitter {
         &mut self,
         rows: MappedEmitterRows<'_>,
     ) -> PerRecordOutcome<EmitterRecordPosition> {
-        let members = rows.members();
-        let mut outcome = PerRecordOutcome::with_capacity(members.len());
-        let mut carriers = Vec::with_capacity(rows.carriers.len());
-        for carrier in &rows.carriers {
-            match MappedTextColumns::new(carrier.batch, rows.target_columns) {
-                Ok(columns) => carriers.push(columns),
-                Err(error) => {
-                    outcome.fail(
-                        Report::new(EmitterWriteError::Publish {
-                            connector: POSTGRES,
-                        })
-                        .attach_printable(error.to_string()),
-                    );
-                    return outcome;
-                }
-            }
-        }
+        let mut outcome = PerRecordOutcome::with_capacity(rows.member_count());
         let Some(column_types) = self.column_types.clone() else {
             let unverified = Report::new(PostgresWriteError::Unverified);
             outcome.fail(PostgresWriteError::into_report(unverified, &self.table));
             return outcome;
         };
-        let statement = match self.insert_statement(column_types) {
-            Ok(statement) => statement,
+        let bindings = match Bindings::new(&rows, &mut outcome) {
+            Ok(bindings) => bindings,
             Err(error) => {
-                outcome.fail(error);
+                outcome.fail(
+                    Report::new(error).change_context(EmitterWriteError::Publish {
+                        connector: POSTGRES,
+                    }),
+                );
                 return outcome;
             }
         };
-        let mut inserts =
-            UnnestInserts::bind(statement, &carriers, &members, rows.target_columns.len());
+        if bindings.members.is_empty() {
+            return outcome;
+        }
+        let mut column_types = column_types;
         // The first row of the write with no answer yet, from which a write the table's changed
         // column types interrupted is divided again.
         let mut first = 0;
         let mut retyped = false;
-        'write: while first < members.len() {
+        'write: while first < bindings.members.len() {
+            nervix_primitives::task::consume_budget().await;
+            column_types = match self.check_array_columns(column_types, &bindings).await {
+                Ok(types) => types,
+                Err(error) => {
+                    self.column_types = None;
+                    outcome.fail(error);
+                    return outcome;
+                }
+            };
+            if let Some(index) = bindings
+                .array_columns()
+                .find(|index| !column_types[*index].is_array)
+            {
+                let name = &self.columns[index];
+                for member in &bindings.members[first..] {
+                    outcome.reject(RejectedEmitterMember::invalid(
+                        rows.position(*member),
+                        rows.occurred_at(*member),
+                        format!(
+                            "{} VALUES column '{name}' requires a Postgres array column",
+                            Self::KIND
+                        ),
+                        [FieldPath::new(format!("{POSTGRES}.{name}"))],
+                    ));
+                }
+                return outcome;
+            }
+            let statement = match self.insert_statement(column_types, &bindings) {
+                Ok(statement) => statement,
+                Err(error) => {
+                    outcome.fail(error);
+                    return outcome;
+                }
+            };
+            let inserts = UnnestInserts {
+                statement,
+                bindings: &bindings,
+            };
+            let members = &bindings.members;
             let remaining = members
                 .len()
                 .checked_sub(first)
@@ -1257,7 +1296,7 @@ impl RowEmitter for PostgresTableEmitter {
                         &inserts,
                         written,
                         &rows,
-                        &members,
+                        members,
                         &mut outcome,
                     )
                     .await;
@@ -1265,10 +1304,10 @@ impl RowEmitter for PostgresTableEmitter {
                     Ok(WriteProgress::Answered) => {}
                     Ok(WriteProgress::Retyped {
                         first: unanswered,
-                        column_types,
+                        column_types: current,
                     }) => {
+                        self.column_types = Some(current.clone());
                         if retyped {
-                            self.column_types = Some(column_types);
                             let again = Report::new(PostgresWriteError::ColumnTypesChangedAgain);
                             outcome.fail(PostgresWriteError::into_report(again, &self.table));
                             return outcome;
@@ -1279,15 +1318,7 @@ impl RowEmitter for PostgresTableEmitter {
                             "a mapped Postgres column changed its type; writing with the current \
                              types"
                         );
-                        let statement = match self.insert_statement(column_types.clone()) {
-                            Ok(statement) => statement,
-                            Err(error) => {
-                                outcome.fail(error);
-                                return outcome;
-                            }
-                        };
-                        self.column_types = Some(column_types);
-                        inserts.statement = statement;
+                        column_types = current;
                         first = unanswered;
                         continue 'write;
                     }
@@ -1304,7 +1335,7 @@ impl RowEmitter for PostgresTableEmitter {
         }
         trace!(
             table = self.table.as_str(),
-            rows = members.len(),
+            rows = bindings.members.len(),
             "emitter published postgres rows"
         );
         outcome
@@ -1324,33 +1355,66 @@ fn offset(members: Range<usize>, first: usize) -> Range<usize> {
     start..end
 }
 
-/// What Postgres answered an insert that ran: that it stored its rows with the column types it
-/// assumed, or that the table's mapped columns have other types now, which it names.
+/// The declared SQL type of a column and whether it accepts a PostgreSQL array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ColumnType {
+    name: String,
+    is_array: bool,
+}
+
+/// The catalog query returns one type name and one array flag per mapped column, in the order
+/// it received the names. A missing column gives a NULL type name.
+struct CatalogColumns {
+    types: Vec<Option<String>>,
+    arrays: Vec<bool>,
+}
+
+impl CatalogColumns {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::error_boundary(library, reason = "this boundary returns SQLx's row decode error")
+    )]
+    fn read(row: &PgRow, first: usize) -> Result<Self, sqlx::Error> {
+        let next = first
+            .checked_add(1)
+            .assured("the query returns its catalog in two columns");
+        let types: Option<Vec<Option<String>>> = row.try_get(first)?;
+        let arrays: Option<Vec<bool>> = row.try_get(next)?;
+        Ok(Self {
+            types: types.unwrap_or_default(),
+            arrays: arrays.unwrap_or_default(),
+        })
+    }
+
+    fn typed(self) -> impl Iterator<Item = Option<ColumnType>> {
+        self.types
+            .into_iter()
+            .zip(self.arrays)
+            .map(|(name, is_array)| name.map(|name| ColumnType { name, is_array }))
+    }
+
+    fn matches_count(&self, count: usize) -> bool {
+        self.types.len() == count && self.arrays.len() == count
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum InsertAnswer {
     Ran,
-    Retyped { column_types: Vec<String> },
+    Retyped { column_types: Vec<ColumnType> },
 }
 
 impl InsertAnswer {
-    /// The answer the insert's check of `current` types gives, which `assumed` were.
     fn of(
-        current: Option<Vec<Option<String>>>,
-        assumed: &[String],
+        current: CatalogColumns,
+        assumed: &[ColumnType],
     ) -> error_stack::Result<Self, PostgresWriteError> {
-        let Some(current) = current else {
-            return Err(Report::new(PostgresWriteError::ColumnGone));
-        };
-        if current.len() != assumed.len() {
+        if !current.matches_count(assumed.len()) {
             return Err(Report::new(PostgresWriteError::ColumnGone));
         }
-        let mut column_types = Vec::with_capacity(current.len());
-        for ty in current {
-            let Some(ty) = ty else {
-                return Err(Report::new(PostgresWriteError::ColumnGone));
-            };
-            column_types.push(ty);
-        }
+        let column_types: Option<Vec<_>> = current.typed().collect();
+        let column_types =
+            column_types.ok_or_else(|| Report::new(PostgresWriteError::ColumnGone))?;
         if column_types == assumed {
             Ok(Self::Ran)
         } else {
@@ -1361,31 +1425,24 @@ impl InsertAnswer {
 
 /// How far the inserts of one run of rows got.
 enum WriteProgress {
-    /// Every row of the run has its answer.
     Answered,
-    /// The rows from `first` on have no answer yet, because the table's mapped columns have other
-    /// types than the insert assumed: `column_types`, which the rest is written with.
     Retyped {
         first: usize,
-        column_types: Vec<String>,
+        column_types: Vec<ColumnType>,
     },
 }
 
-/// What the table's lookup answered: whether the relation exists, and the declared type of each
-/// mapped column it has, in their order, `None` for one it does not have.
 struct TableLookup {
     exists: bool,
-    types: Option<Vec<Option<String>>>,
+    catalog: CatalogColumns,
 }
 
 impl TableLookup {
-    /// The declared type of every one of `columns` of `table`, or the table, or the first of the
-    /// columns, that the lookup found missing.
     fn column_types(
         self,
         table: &PostgresTableName,
         columns: &[String],
-    ) -> Result<Vec<String>, Report<EntityVerificationError>> {
+    ) -> Result<Vec<ColumnType>, Report<EntityVerificationError>> {
         if !self.exists {
             return Err(Report::new(EntityVerificationError::Missing(
                 MissingExternalEntity {
@@ -1394,432 +1451,100 @@ impl TableLookup {
                 },
             )));
         }
-        // `array_agg` answers NULL only when it aggregates no row, which is no mapped column.
-        let types = self.types.unwrap_or_default();
-        if types.len() != columns.len() {
+        if !self.catalog.matches_count(columns.len()) {
             return Err(Report::new(PostgresLookupError::Shape {
                 mapped: columns.len(),
-                found: types.len(),
+                found: self.catalog.types.len(),
             })
             .change_context(EntityVerificationError::Unavailable {
                 kind: TABLE,
                 name: table.as_str().to_string(),
             }));
         }
-        let mut column_types = Vec::with_capacity(types.len());
-        for (column, ty) in columns.iter().zip(types) {
-            match ty {
-                Some(ty) => column_types.push(ty),
-                None => {
-                    return Err(Report::new(EntityVerificationError::Missing(
-                        MissingExternalEntity {
-                            kind: COLUMN,
-                            name: format!("{}.{column}", table.as_str()),
-                        },
-                    )));
-                }
-            }
+        let mut column_types = Vec::with_capacity(columns.len());
+        for (column, ty) in columns.iter().zip(self.catalog.typed()) {
+            let Some(ty) = ty else {
+                return Err(Report::new(EntityVerificationError::Missing(
+                    MissingExternalEntity {
+                        kind: COLUMN,
+                        name: format!("{}.{column}", table.as_str()),
+                    },
+                )));
+            };
+            column_types.push(ty);
         }
         Ok(column_types)
     }
 }
 
-/// The insert a write runs, and what its check binds before the arrays: the table, its mapped
-/// columns and the types the insert assumes they have.
 struct InsertStatement {
     sql: String,
-    /// The table as the statement names it, which the check looks its columns up by.
     table: String,
-    /// The declared type of each mapped column the insert casts to and checks.
-    column_types: Vec<String>,
-    /// The bytes the check's three parameters add to every insert, as the extended-query protocol
-    /// encodes them: the table's name, then the mapped columns and their types as text arrays.
+    column_types: Vec<ColumnType>,
+    /// Encoded size of the catalog guard parameters.
     guard_bytes: u64,
+    /// Headers of the typed array parameters. The number of headers is independent of row count.
+    header_bytes: u64,
 }
 
 impl InsertStatement {
-    fn new(sql: String, table: String, columns: &[String], column_types: Vec<String>) -> Self {
-        let table_bytes = u64::try_from(table.len())
-            .assured("Nervix builds for 64-bit targets only, where u64 holds usize");
-        let named = table_bytes
-            .checked_add(UnnestInserts::array_bytes(columns))
-            .assured("the names of a table and its mapped columns are held in memory");
-        let guard_bytes = named
-            .checked_add(UnnestInserts::array_bytes(&column_types))
-            .assured("the names and types of a table's mapped columns are held in memory");
+    fn new(
+        sql: String,
+        table: String,
+        columns: &[String],
+        column_types: Vec<ColumnType>,
+        header_bytes: u64,
+    ) -> Self {
+        let columns = columns.iter().map(String::as_str);
+        let types = column_types.iter().map(|ty| ty.name.as_str());
+        let array_flags = count(column_types.len())
+            .checked_mul(add_bytes(ELEMENT_LENGTH_BYTES, 1))
+            .assured("each flag is one length word and one boolean");
+        let guard_bytes = add_bytes(
+            add_bytes(
+                count(table.len()),
+                add_bytes(ARRAY_HEADER_BYTES, array_flags),
+            ),
+            add_bytes(
+                Self::text_array_bytes(columns),
+                Self::text_array_bytes(types),
+            ),
+        );
         Self {
             sql,
             table,
             column_types,
             guard_bytes,
-        }
-    }
-}
-
-/// The inserts of one write: the one `unnest` statement they all execute, the text every mapped
-/// column binds for each of the write's rows, and the size those texts add to an insert.
-struct UnnestInserts {
-    statement: InsertStatement,
-    /// One text per row for each mapped column, in the order the write carries its rows.
-    columns: Vec<Vec<Option<String>>>,
-    /// The bytes the elements of the first `n + 1` rows add to the arrays an insert binds, for
-    /// each `n`.
-    element_ends: Vec<u64>,
-}
-
-impl UnnestInserts {
-    fn bind(
-        statement: InsertStatement,
-        carriers: &[MappedTextColumns<'_>],
-        members: &[MappedEmitterMember],
-        column_count: usize,
-    ) -> Self {
-        let mut columns = Vec::with_capacity(column_count);
-        for _ in 0..column_count {
-            columns.push(Vec::with_capacity(members.len()));
-        }
-        let mut element_ends = Vec::with_capacity(members.len());
-        let mut elements = 0_u64;
-        for member in members {
-            let mapped = carriers
-                .get(member.carrier)
-                .assured("every carrier of the write was mapped before its rows were bound");
-            for (column, values) in columns.iter_mut().zip(&mapped.values) {
-                let text = values.text(member.row);
-                elements = elements
-                    .checked_add(Self::element_bytes(text.as_deref()))
-                    .assured("the texts one write binds are held in memory");
-                column.push(text);
-            }
-            element_ends.push(elements);
-        }
-        Self {
-            statement,
-            columns,
-            element_ends,
+            header_bytes,
         }
     }
 
-    /// The bytes a text array of `texts` binds as, as the extended-query protocol encodes it: the
-    /// array header, then a length word and the text for each element.
-    fn array_bytes(texts: &[String]) -> u64 {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller iterates mapped column names or catalog type names")
+    )]
+    fn text_array_bytes<'a>(texts: impl Iterator<Item = &'a str>) -> u64 {
         let mut bytes = ARRAY_HEADER_BYTES;
         for text in texts {
-            bytes = bytes
-                .checked_add(Self::element_bytes(Some(text)))
-                .assured("the texts one array binds are held in memory");
+            bytes = add_bytes(bytes, add_bytes(ELEMENT_LENGTH_BYTES, count(text.len())));
         }
         bytes
     }
+}
 
-    /// The bytes one element adds to a text array as the extended-query protocol encodes it: a
-    /// length word, then the text, or the length word alone for a NULL.
-    fn element_bytes(text: Option<&str>) -> u64 {
-        let text_bytes = match text {
-            Some(text) => u64::try_from(text.len())
-                .assured("Nervix builds for 64-bit targets only, where u64 holds usize"),
-            None => 0,
-        };
-        ELEMENT_LENGTH_BYTES
-            .checked_add(text_bytes)
-            .assured("one text this node holds in memory")
-    }
+struct UnnestInserts<'a> {
+    statement: InsertStatement,
+    bindings: &'a Bindings<'a>,
+}
 
-    /// The exact size an insert of `members` is measured at: its statement text, the parameters
-    /// its check binds and every array it binds, each as the extended-query protocol encodes it.
-    /// The protocol messages around them, such as each parameter's own length word, are framing
-    /// outside the measure.
+impl UnnestInserts<'_> {
+    /// The SQL text, guard parameters and native bindings, as the driver encodes them.
+    /// The protocol messages around them are outside the configured payload measure.
     fn measure(&self, members: Range<usize>) -> u64 {
-        let start = match members.start.checked_sub(1) {
-            Some(previous) => *self
-                .element_ends
-                .get(previous)
-                .assured("an insert starts at a row the write bound"),
-            None => 0,
-        };
-        let last = members
-            .end
-            .checked_sub(1)
-            .assured("an insert carries at least one row");
-        let end = *self
-            .element_ends
-            .get(last)
-            .assured("an insert ends at a row the write bound");
-        let elements = end
-            .checked_sub(start)
-            .assured("the running size of later rows is at least that of earlier ones");
-        let arrays = u64::try_from(self.columns.len())
-            .assured("Nervix builds for 64-bit targets only, where u64 holds usize")
-            .checked_mul(ARRAY_HEADER_BYTES)
-            .assured("an insert binds one array per mapped column");
-        let statement = u64::try_from(self.statement.sql.len())
-            .assured("Nervix builds for 64-bit targets only, where u64 holds usize");
-        let checked = statement
-            .checked_add(self.statement.guard_bytes)
-            .assured("the statement and the parameters of its check are held in memory");
-        let framed = checked.checked_add(arrays).assured(
-            "the statement, parameters and array headers of one insert are held in memory",
-        );
-        framed
-            .checked_add(elements)
-            .assured("every term measures bytes this node holds in memory")
+        let statement = add_bytes(count(self.statement.sql.len()), self.statement.guard_bytes);
+        let framed = add_bytes(statement, self.statement.header_bytes);
+        add_bytes(framed, self.bindings.element_bytes(members))
     }
-}
-
-/// A mapped column this emitter cannot bind, named with the exact type it carries.
-#[derive(Debug, thiserror::Error)]
-#[error("Postgres VALUES column '{column}' has unsupported exact type {data_type}")]
-#[cfg_attr(
-    nervix_lint,
-    nervix::error_boundary(
-        outcome,
-        reason = "unsupported mapped columns produce definitive semantic record rejections"
-    )
-)]
-struct UnsupportedMappedColumn {
-    column: String,
-    data_type: arrow_schema::DataType,
-}
-
-/// The mapped columns of one batch, downcast once so every row binds from the column that holds it.
-struct MappedTextColumns<'a> {
-    values: Vec<MappedTextColumn<'a>>,
-}
-
-impl<'a> MappedTextColumns<'a> {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "external Arrow access and PostgreSQL driver preparation own their effects"
-        )
-    )]
-    fn new(
-        batch: &'a RecordBatch,
-        target_columns: &[String],
-    ) -> Result<Self, UnsupportedMappedColumn> {
-        let mut values = Vec::with_capacity(target_columns.len());
-        for (index, column) in target_columns.iter().enumerate() {
-            let array = batch.column(index);
-            let mapped = MappedTextColumn::new(array).ok_or_else(|| UnsupportedMappedColumn {
-                column: column.clone(),
-                data_type: array.data_type().clone(),
-            })?;
-            values.push(mapped);
-        }
-        Ok(Self { values })
-    }
-}
-
-/// One mapped column, held as the typed Arrow array it arrived in.
-enum MappedTextColumn<'a> {
-    Bool(&'a BooleanArray),
-    U8(&'a UInt8Array),
-    I8(&'a Int8Array),
-    U16(&'a UInt16Array),
-    I16(&'a Int16Array),
-    U32(&'a UInt32Array),
-    I32(&'a Int32Array),
-    U64(&'a UInt64Array),
-    I64(&'a Int64Array),
-    F32(&'a Float32Array),
-    F64(&'a Float64Array),
-    String(&'a StringArray),
-    /// Octets, bound in the hex format a `bytea` column reads back as those octets.
-    Bytes(&'a BinaryArray),
-    Datetime(&'a TimestampNanosecondArray),
-    List {
-        offsets: &'a ListArray,
-        elements: Box<MappedTextColumn<'a>>,
-    },
-    /// A fixed-size array, such as an array literal, whose rows all hold the same element count.
-    FixedList {
-        list: &'a FixedSizeListArray,
-        elements: Box<MappedTextColumn<'a>>,
-    },
-}
-
-impl<'a> MappedTextColumn<'a> {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(
-            reason = "external Arrow access and PostgreSQL driver preparation own their effects"
-        )
-    )]
-    fn new(array: &'a ArrayRef) -> Option<Self> {
-        let array = array.as_ref();
-        if let Some(values) = array.as_any().downcast_ref::<BooleanArray>() {
-            return Some(Self::Bool(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<UInt8Array>() {
-            return Some(Self::U8(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Int8Array>() {
-            return Some(Self::I8(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<UInt16Array>() {
-            return Some(Self::U16(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Int16Array>() {
-            return Some(Self::I16(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<UInt32Array>() {
-            return Some(Self::U32(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Int32Array>() {
-            return Some(Self::I32(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<UInt64Array>() {
-            return Some(Self::U64(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Int64Array>() {
-            return Some(Self::I64(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Float32Array>() {
-            return Some(Self::F32(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<Float64Array>() {
-            return Some(Self::F64(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<StringArray>() {
-            return Some(Self::String(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<BinaryArray>() {
-            return Some(Self::Bytes(values));
-        }
-        if let Some(values) = array.as_any().downcast_ref::<TimestampNanosecondArray>() {
-            return Some(Self::Datetime(values));
-        }
-        if let Some(list) = array.as_any().downcast_ref::<FixedSizeListArray>() {
-            let elements = Self::new(list.values())?;
-            return Some(Self::FixedList {
-                list,
-                elements: Box::new(elements),
-            });
-        }
-        let values = array.as_any().downcast_ref::<ListArray>()?;
-        let elements = Self::new(values.values())?;
-        Some(Self::List {
-            offsets: values,
-            elements: Box::new(elements),
-        })
-    }
-
-    /// The text this row binds as, which the insert casts to the column's declared type.
-    fn text(&self, row: usize) -> Option<String> {
-        if self.is_null(row) {
-            return None;
-        }
-        let text = match self {
-            Self::Bool(values) => values.value(row).to_string(),
-            Self::U8(values) => values.value(row).to_string(),
-            Self::I8(values) => values.value(row).to_string(),
-            Self::U16(values) => values.value(row).to_string(),
-            Self::I16(values) => values.value(row).to_string(),
-            Self::U32(values) => values.value(row).to_string(),
-            Self::I32(values) => values.value(row).to_string(),
-            Self::U64(values) => values.value(row).to_string(),
-            Self::I64(values) => values.value(row).to_string(),
-            // A float binds in the shortest form that reads back as the same value, and a value
-            // no decimal form represents binds as NULL rather than as a word Postgres rejects.
-            Self::F32(values) => return float_text(f64::from(values.value(row))),
-            Self::F64(values) => return float_text(values.value(row)),
-            Self::String(values) => values.value(row).to_string(),
-            Self::Bytes(values) => format!("\\x{}", faster_hex::hex_string(values.value(row))),
-            Self::Datetime(values) => DateTime::from_timestamp_nanos(values.value(row))
-                .fixed_offset()
-                .to_rfc3339(),
-            // A list binds as the JSON text of its elements, which is what a JSON column reads.
-            Self::List { .. } | Self::FixedList { .. } => self.json_value(row).to_string(),
-        };
-        Some(text)
-    }
-
-    fn json_value(&self, row: usize) -> serde_json::Value {
-        if self.is_null(row) {
-            return serde_json::Value::Null;
-        }
-        match self {
-            Self::Bool(values) => serde_json::Value::from(values.value(row)),
-            Self::U8(values) => serde_json::Value::from(values.value(row)),
-            Self::I8(values) => serde_json::Value::from(values.value(row)),
-            Self::U16(values) => serde_json::Value::from(values.value(row)),
-            Self::I16(values) => serde_json::Value::from(values.value(row)),
-            Self::U32(values) => serde_json::Value::from(values.value(row)),
-            Self::I32(values) => serde_json::Value::from(values.value(row)),
-            Self::U64(values) => serde_json::Value::from(values.value(row)),
-            Self::I64(values) => serde_json::Value::from(values.value(row)),
-            Self::F32(values) => serde_json::Value::from(values.value(row)),
-            Self::F64(values) => serde_json::Value::from(values.value(row)),
-            Self::String(values) => serde_json::Value::from(values.value(row)),
-            // Inside JSON, octets are the canonical padded base64 text every Nervix JSON value
-            // carries them as.
-            Self::Bytes(values) => serde_json::Value::from(BASE64.encode(values.value(row))),
-            Self::Datetime(values) => serde_json::Value::from(
-                DateTime::from_timestamp_nanos(values.value(row))
-                    .fixed_offset()
-                    .to_rfc3339(),
-            ),
-            Self::List { offsets, elements } => {
-                let offsets = offsets.value_offsets();
-                let non_negative = "Arrow builds list offsets as non-negative element positions";
-                let start = usize::try_from(offsets[row]).assured(non_negative);
-                let end = usize::try_from(
-                    offsets[row.checked_add(1).assured(
-                        "a list array holds one offset more than it holds rows, so the position \
-                         after the last row is addressable",
-                    )],
-                )
-                .assured(non_negative);
-                elements.json_array(start..end)
-            }
-            Self::FixedList { list, elements } => {
-                let non_negative = "Arrow builds fixed-size list offsets and widths as \
-                                    non-negative element counts";
-                let start = usize::try_from(list.value_offset(row)).assured(non_negative);
-                let width = usize::try_from(list.value_length()).assured(non_negative);
-                let end = start
-                    .checked_add(width)
-                    .assured("a fixed-size list row ends inside its element array");
-                elements.json_array(start..end)
-            }
-        }
-    }
-
-    /// The elements `elements` of this column as one JSON array.
-    fn json_array(&self, elements: Range<usize>) -> serde_json::Value {
-        let mut items = Vec::with_capacity(elements.len());
-        for element in elements {
-            items.push(self.json_value(element));
-        }
-        serde_json::Value::Array(items)
-    }
-
-    fn is_null(&self, row: usize) -> bool {
-        match self {
-            Self::Bool(values) => values.is_null(row),
-            Self::U8(values) => values.is_null(row),
-            Self::I8(values) => values.is_null(row),
-            Self::U16(values) => values.is_null(row),
-            Self::I16(values) => values.is_null(row),
-            Self::U32(values) => values.is_null(row),
-            Self::I32(values) => values.is_null(row),
-            Self::U64(values) => values.is_null(row),
-            Self::I64(values) => values.is_null(row),
-            Self::F32(values) => values.is_null(row),
-            Self::F64(values) => values.is_null(row),
-            Self::String(values) => values.is_null(row),
-            Self::Bytes(values) => values.is_null(row),
-            Self::Datetime(values) => values.is_null(row),
-            Self::List { offsets, .. } => offsets.is_null(row),
-            Self::FixedList { list, .. } => list.is_null(row),
-        }
-    }
-}
-
-/// The decimal text of a float, or nothing for a value no decimal form represents.
-fn float_text(value: f64) -> Option<String> {
-    let number = serde_json::Number::from_f64(value)?;
-    Some(number.to_string())
 }
 
 impl nervix_connector::EmitterConnector for PostgresTableEmitter {

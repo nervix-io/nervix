@@ -113,7 +113,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
@@ -127,7 +127,7 @@ Feature: Domain entity labels
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
+        TO publication_api METHOD 'POST' PATH '/orders'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -190,7 +190,7 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA event ( id STRING, tenant STRING );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY received SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY deduped SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE DEDUPLICATOR dedup FROM received
@@ -313,9 +313,11 @@ Feature: Domain entity labels
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA incoming (id STRING, amount I64, tenant STRING);
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY distinct_orders SCHEMA incoming PARAMETRIZED BY tenants;
+      CREATE JAQ JSON CODEC order_body TO SCHEMA incoming
+        WITH JAQ TRANSFORMATIONS ON EMITTING '{tenant: .tenant, id: .id}';
       CREATE CLIENT PRODUCER INGESTOR orders_in
         FROM SCHEMA incoming
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -332,8 +334,9 @@ Feature: Domain entity labels
       };
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
-        TO publication_api METHOD 'POST' PATH concat('/orders/', input.tenant, '/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO publication_api METHOD 'POST' PATH '/orders'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING order_body
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -372,19 +375,27 @@ Feature: Domain entity labels
     And HTTP receiver "emitter" has captured exactly 4 requests
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-1
+      POST /orders
+
+      {"tenant": "acme", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-1
+      POST /orders
+
+      {"tenant": "globex", "id": "o-1"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/acme/o-2
+      POST /orders
+
+      {"tenant": "acme", "id": "o-2"}
       """
     And HTTP receiver "emitter" captured one request that is
       """
-      POST /orders/globex/o-2
+      POST /orders
+
+      {"tenant": "globex", "id": "o-2"}
       """
     And producer "orders" holds no batches
 
@@ -1198,7 +1209,7 @@ Feature: Domain entity labels
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU
         LABELS { 'kind' = 'parametrizer' };
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_region
         LABELS { 'kind' = 'relay' };
@@ -1256,7 +1267,7 @@ Feature: Domain entity labels
         LABELS { 'kind' = 'client' };
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.region)
+        TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG
         LABELS { 'kind' = 'emitter' };

@@ -27,7 +27,7 @@ Feature: Deduplicator state replication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;

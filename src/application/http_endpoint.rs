@@ -15,6 +15,8 @@
 
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
 
+use arch_into::ArchInto as _;
+use error_stack::Report;
 use http_body_util::{Either, Empty, Full};
 use hyper::{
     Method, Request as HyperRequest, Response as HyperResponse, StatusCode,
@@ -53,8 +55,9 @@ use tokio_tungstenite::{
 use tracing::warn;
 
 use super::{
-    listener_settings::ListenerSettings, node_initialization::NodeInitialization,
-    public_listener::PublicListener, service_tasks::ServiceTasks, tls::HttpsListenerCertificates,
+    listener_io::OwedAnswers, listener_settings::ListenerSettings,
+    node_initialization::NodeInitialization, public_listener::PublicListener,
+    service_tasks::ServiceTasks, tls::HttpsListenerCertificates,
 };
 use crate::runtime::{
     EndpointDispatchOutcome, EndpointFramePause, EndpointPayload, EndpointRequestOutcome,
@@ -276,6 +279,10 @@ impl EndpointWebsocketConnection {
             connection: &self,
             shutdown: &shutdown,
             watch_pause: self.route.holds_frames_in_a_pause(),
+            held_frames: runtime
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::Ingest),
         };
         if let Some(protocol) = self.route.signaling_protocol() {
             let session = WebsocketSignalingSession::new(protocol.clone());
@@ -353,6 +360,9 @@ struct EndpointSignalingDataEmitter<'a> {
     connection: &'a EndpointWebsocketConnection,
     shutdown: &'a CancellationToken,
     watch_pause: bool,
+    /// The node's line for ingest, resolved when the connection was upgraded: each frame counts in
+    /// it as a payload the endpoint holds before decoding.
+    held_frames: nervix_execution::HeldLine,
 }
 
 impl SignalingDataEmitter for EndpointSignalingDataEmitter<'_> {
@@ -395,6 +405,9 @@ impl EndpointSignalingDataEmitter<'_> {
         websocket: &mut WebsocketSessionSocket<'_, S>,
         phase: EndpointFramePhase,
     ) -> error_stack::Result<bool, WebsocketSignalingError> {
+        // The frame is a payload the endpoint holds before decoding, until it is answered.
+        let payload_bytes: u64 = frame.payload().len().arch_into();
+        let _held = self.held_frames.hold(payload_bytes);
         let received_at = websocket
             .take_deferred_arrival()
             .unwrap_or_else(Instant::now);
@@ -543,37 +556,49 @@ impl IngestMessageHeaders for HyperRequestHeaders<'_> {
     }
 }
 
+/// A connection an endpoint listener accepted, with the answers its node will owe the client.
+struct AcceptedEndpointConnection<S> {
+    stream: S,
+    remote_addr: SocketAddr,
+    answers: OwedAnswers,
+}
+
+/// What each request of an endpoint connection reaches of its connection.
+#[derive(Clone)]
+struct EndpointRequestConnection {
+    remote_addr: SocketAddr,
+    accounting: super::listener_input::InputAccounting,
+    /// Marked while the endpoint prepares a request's answer, so the client waiting for it does not
+    /// count as idle.
+    answers: OwedAnswers,
+}
+
 async fn handle_http_request(
     runtime: Runtime,
     initialization: Arc<NodeInitialization>,
     request_tasks: ServiceTasks,
     shutdown: CancellationToken,
-    remote_addr: SocketAddr,
+    connection: EndpointRequestConnection,
     request: HyperRequest<HyperIncoming>,
-    accounting: super::listener_input::InputAccounting,
 ) -> Result<HyperResponse<EndpointResponseBody>, Infallible> {
     if shutdown.is_cancelled() || !initialization.is_ready() {
         return Ok(endpoint_rejection_response(None).map(Either::Left));
     }
-    dispatch_http_request(
-        runtime,
-        request_tasks,
-        shutdown,
-        remote_addr,
-        request,
-        accounting,
-    )
-    .await
+    dispatch_http_request(runtime, request_tasks, shutdown, connection, request).await
 }
 
 async fn dispatch_http_request(
     runtime: Runtime,
     request_tasks: ServiceTasks,
     shutdown: CancellationToken,
-    remote_addr: SocketAddr,
+    connection: EndpointRequestConnection,
     mut request: HyperRequest<HyperIncoming>,
-    accounting: super::listener_input::InputAccounting,
 ) -> Result<HyperResponse<EndpointResponseBody>, Infallible> {
+    let EndpointRequestConnection {
+        remote_addr,
+        accounting,
+        answers,
+    } = connection;
     let mut host = String::new();
     if let Some(value) = request.headers().get(HOST)
         && let Ok(value) = value.to_str()
@@ -692,6 +717,10 @@ async fn dispatch_http_request(
             headers: IngestRowHeaders::Borrowed(&request_headers),
             position: None,
         };
+        // From the complete body until its outcome, the client waits on the node, not idly: that
+        // wait ends as the ingestor's mode declares, at its ACK TIMEOUT, the client's disconnect or
+        // the intake's end.
+        let owed = answers.owe();
         let outcome = route
             .dispatch_received(
                 &runtime,
@@ -704,6 +733,7 @@ async fn dispatch_http_request(
                 None,
             )
             .await;
+        drop(owed);
         return Ok(endpoint_dispatch_response(outcome));
     }
 
@@ -713,8 +743,7 @@ async fn dispatch_http_request(
 /// Admission shutdown refuses further requests while finishing active responses. The caller's
 /// existing node shutdown deadline bounds joining these connections.
 async fn serve_endpoint_connection<S>(
-    stream: S,
-    remote_addr: SocketAddr,
+    accepted: AcceptedEndpointConnection<S>,
     runtime: Runtime,
     initialization: Arc<NodeInitialization>,
     request_tasks: ServiceTasks,
@@ -724,11 +753,20 @@ async fn serve_endpoint_connection<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
+    let AcceptedEndpointConnection {
+        stream,
+        remote_addr,
+        answers,
+    } = accepted;
     let request_shutdown = shutdown.clone();
     let accounting = super::listener_input::InputAccounting::new(settings);
     let stream = super::listener_input::AccountedIo::new(stream, accounting.clone());
     // The service owns its handle while serving; this owner keeps one through final teardown.
-    let service_accounting = accounting.clone();
+    let request_connection = EndpointRequestConnection {
+        remote_addr,
+        accounting: accounting.clone(),
+        answers,
+    };
     let mut connection = super::listener_io::http_builder(settings)
         .serve_connection(
             TokioIo::new(stream),
@@ -738,9 +776,8 @@ where
                     initialization.clone(),
                     request_tasks.clone(),
                     request_shutdown.clone(),
-                    remote_addr,
+                    request_connection.clone(),
                     request,
-                    service_accounting.clone(),
                 )
             }),
         )
@@ -777,21 +814,25 @@ pub(in crate::application) async fn serve_http(
 
     loop {
         nervix_primitives::task::consume_budget().await;
-        let (stream, remote_addr) = nervix_primitives::select! {
+        let (mut stream, remote_addr) = nervix_primitives::select! {
             _ = shutdown.cancelled() => {
                 break;
             }
             _ = connection_tasks.join_next(), if !connection_tasks.is_empty() => continue,
             accepted = listener.accept() => accepted,
         };
+        let answers = stream.owed_answers();
         let runtime = runtime.clone();
         let initialization = initialization.clone();
         let request_tasks = request_tasks.clone();
         let request_shutdown = shutdown.clone();
         connection_tasks.spawn(async move {
             if let Err(error) = serve_endpoint_connection(
-                stream,
-                remote_addr,
+                AcceptedEndpointConnection {
+                    stream,
+                    remote_addr,
+                    answers,
+                },
                 runtime,
                 initialization,
                 request_tasks,
@@ -800,7 +841,9 @@ pub(in crate::application) async fn serve_http(
             )
             .await
             {
-                warn!(error = %error, "http connection failed");
+                // The connection's own failure, such as its idle expiry, lies beneath Hyper's.
+                let error = Report::new(error);
+                warn!(error = %format_args!("{error:#}"), "http connection failed");
             }
         });
     }
@@ -820,13 +863,14 @@ pub(in crate::application) async fn serve_https(
 
     loop {
         nervix_primitives::task::consume_budget().await;
-        let (stream, remote_addr) = nervix_primitives::select! {
+        let (mut stream, remote_addr) = nervix_primitives::select! {
             _ = shutdown.cancelled() => {
                 break;
             }
             _ = connection_tasks.join_next(), if !connection_tasks.is_empty() => continue,
             accepted = listener.accept() => accepted,
         };
+        let answers = stream.owed_answers();
         let runtime = runtime.clone();
         let initialization = initialization.clone();
         let request_tasks = request_tasks.clone();
@@ -845,8 +889,11 @@ pub(in crate::application) async fn serve_https(
             match accepted {
                 Ok(Ok(tls_stream)) => {
                     if let Err(error) = serve_endpoint_connection(
-                        tls_stream,
-                        remote_addr,
+                        AcceptedEndpointConnection {
+                            stream: tls_stream,
+                            remote_addr,
+                            answers,
+                        },
                         runtime,
                         initialization,
                         request_tasks,
@@ -855,7 +902,10 @@ pub(in crate::application) async fn serve_https(
                     )
                     .await
                     {
-                        warn!(error = %error, "https connection failed");
+                        // The connection's own failure, such as its idle expiry, lies beneath
+                        // Hyper's.
+                        let error = Report::new(error);
+                        warn!(error = %format_args!("{error:#}"), "https connection failed");
                     }
                 }
                 Ok(Err(error)) => {

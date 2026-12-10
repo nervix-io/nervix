@@ -1533,6 +1533,14 @@ that node reports a runtime revision prepared, wait until the hold is reached, a
 asserting command completion. These are per-scenario injected conditions; their waits have harness
 bounds and do not shorten the product's completion deadline.
 
+A scenario can also keep one node's health rounds from hearing of a peer through gossip, as at the
+start of a run whose gossip has not introduced that peer yet; the rounds still probe the peer as a
+member. It can hold a node's next health round before the round begins, armed while the node is
+stopped so the first round of its next run is the one held, wait for the hold, release it, wait for
+the live set the node publishes afterwards, and read whether that set lists a peer. Holding the
+first round orders what the restarted node does before it publishes against that publication, as
+the relay consumer restart scenario does with a batch it takes for admission.
+
 An injected hold is the opposite case: a product deadline races it. The scenario holds a controlled
 operation at a gate for a workload duration, and the node keeps its own deadline running while the
 operation waits. The scenario's margin is the part of the deadline the hold leaves.
@@ -3502,6 +3510,33 @@ commits with `GROUP_AUTHORIZATION_FAILED`, which a consumer does not retry; a sc
 refuse only the next commit. The scenario publishes to it, observes its topics and reads a consumer
 group's committed offset through clients of its own, so no refusal reaches the shared broker.
 
+The shared Kafka broker also signs clients in on two TLS listeners, each presenting the scenario
+certificate authority's certificate for `localhost`: `{{kafka_scram_addr}}` with SCRAM-SHA-512 and
+`{{kafka_oauth_addr}}` with OAUTHBEARER. A scenario gives a user of its own a SCRAM credential through
+Kafka's `kafka-configs.sh` in the broker's container, as an operator does, before a client signs in
+as that user; the broker keeps the credential in its metadata. The OAUTHBEARER listener verifies a
+token's signature against a key set the broker is given when it starts, and accepts only a token
+issued for its expected audience. The broker therefore needs no token server to start or to verify,
+and a Kafka scenario that signs in with no token starts none.
+
+A scenario that signs in with a token starts the token server: a mock OAuth 2.0 authorization
+server, `ghcr.io/navikt/mock-oauth2-server`, behind an HTTPS front at `{{kafka_token_url}}` that
+presents the same certificate. The mock signs every token with a fixed test key, which protects
+nothing outside the suite's own containers, and issues a token to any client that asks. The front
+therefore authenticates each request to the token endpoint as RFC 6749 `client_secret_basic`
+against the clients scenarios admitted with their secrets, so a wrong client secret is refused
+before a token is issued. A client asks for the scope `{{kafka_token_scope}}` to get a token for the
+broker's audience; a token for any other audience is refused by the broker. Startup reads the
+issuer's key set before any token is issued, which gives the fixed key to the issuer the broker
+trusts, and then checks through the front that the issuer serves that key, so a mismatch fails
+the startup instead of every token scenario.
+
+The front also serves a second token endpoint, `{{kafka_unexplained_token_url}}`, for the same
+admitted clients. It issues an admitted client the same token, and refuses any other client with
+an error body whose first byte is a zero byte, so the refusal's text is empty. A scenario admits
+its client only after it has started against that endpoint, to show that a client reports a
+refusal that gives no reason and signs in by itself, without `ALTER CLIENT`, once it is admitted.
+
 The attached- and detached-window Kafka acknowledgement scenarios create their input topic before
 `START` and observe the consumer group's membership and the ingestor's readiness before injecting
 the output failure. Their bounded subscription assertions therefore exercise replay and
@@ -3591,9 +3626,12 @@ unresolved, until a scenario step releases it with a response of its own choice;
 own timeout or the receiver's stop ends it sooner, so a scenario can observe state that must hold
 while a request is unresolved without betting on how long a scripted delay lasts. A request for a
 target the scenario answered by target takes that answer instead of the next scripted response,
-which gives each request of independent branches or source relays its own outcome whatever order
-they arrive in. Answering the same target again replaces its answer, so an endpoint that kept
-failing one request can recover while the scenario watches the retries.
+and a request whose body contains a text the scenario answered by body text takes that answer
+next, so requests that share one target, as every request of an HTTP emitter does, can still be
+told apart by the record their body carries. Either gives each request of independent branches or
+source relays its own outcome whatever order they arrive in. Answering the same target or text
+again replaces its answer, so an endpoint that kept failing one request can recover while the
+scenario watches the retries.
 
 The receiver also records two facts about how its clients treat their answers, each read once the
 requests it concerns have arrived. It keeps the most requests that were ever awaiting a response at

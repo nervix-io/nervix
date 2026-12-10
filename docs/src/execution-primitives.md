@@ -243,6 +243,7 @@ unverified:
 | Process-wide one-time state: the SIMD instruction level, the checked interconnect and maintained JWS providers in `nervix-crypto`, the production licensing trust bundle, the ONNX Runtime environment, and the test and benchmark schema and certificate fixtures | Initialized once per process and read by every later model execution in it; ONNX Runtime allows a process one environment, so every node and model inspection in it shares the first | Detection, installation, parsing, environment creation and fixture construction |
 | The browser console: its executor installation, and the `futures` channel, `select!` and abort handles its tasks use on the browser's event loop | The browser target runs in no execution mode and has no native capability, so the console takes those families from the `futures` crate, which a native build takes from Tokio | Everything the console runs |
 | The VM benchmarks' allocation probe | A global allocator counts allocations made on every thread | Nothing; the benchmark claims nothing about synchronization |
+| The server's test allocator | A global allocator runs on every thread of a test binary, inside and outside model executions, and keeps each thread's live bytes and their high-water mark in the standard library's thread-local storage | Nothing a check claims; only allocation tests read the high-water mark |
 | The application unit-test fixtures | Test databases and node ports must differ across every unit test the process runs in parallel, so their identities outlive each test | Nothing a check claims; no model builds the fixtures |
 | The records of the relay gate and fan-out, relay branch presence, entity gate, emitter record-write, durability barrier, WASM checkpoint, ingestor host-loop, stream-slot, retained-archive and client ingestor Shuttle checks | A record changes in the same scheduling step as the operation it records, so recording adds no scheduling point | Nothing the owner does: records observe and never synchronize, and the owners' own primitives are modeled |
 | The Turmoil runner's real-time bound and the scenario driver's attempt deadline | A run's bound must expire even when a host blocks the scheduler thread and simulated time stops advancing, and the driver kills an attempt process that outlived its bound; both read the operating system's monotonic clock | Nothing a scenario claims: they decide only when a run fails, never how a simulated request proceeds |
@@ -494,8 +495,10 @@ the other waits for. So no operation waits for state-read or restore metadata ro
 bulk memory or an open bulk stream:
 
 - An operation that knows what it keeps of the earlier classes takes it first. A transferred
-  snapshot's install reads its state-read share from the container in place and takes it before it
-  charges the container, and a checkpoint fetch admits its payload before it opens the stream.
+  snapshot's install opens the copy the transfer left in its store, taking its state-read share
+  before it charges any section it reads. A checkpoint fetch that decodes its copy at once admits the
+  whole payload before it opens the stream, and a receive into the store admits the one chunk it
+  holds before it opens its stream.
 - An operation that keeps memory across steps that take classes of their own keeps it in the class
   it takes first. A state inspection keeps the census of a moving partition in state-read memory,
   and admits it together with one share of that class for the steps that may need it

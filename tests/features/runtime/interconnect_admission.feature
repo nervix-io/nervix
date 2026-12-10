@@ -20,7 +20,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge blocked-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -43,7 +44,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge runnable-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -110,7 +112,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge branches-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT blocked_ingress ON edge PATH '/blocked';
@@ -185,7 +188,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge cancellation-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -250,8 +254,8 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_active_tenant SCHEMA tenant_branch TTL 1h;
-      CREATE PARAMETRIZER by_idle_tenant SCHEMA tenant_branch TTL 500ms;
+      CREATE PARAMETRIZER by_active_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_idle_tenant SCHEMA tenant_branch TTL 500ms MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -261,7 +265,8 @@ Feature: Interconnect relay admission
       CREATE RELAY idle_events SCHEMA event PARAMETRIZED BY by_idle_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT active_ingress ON edge PATH '/active';
@@ -338,7 +343,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10s;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10s MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -347,7 +352,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge shared-expiry-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT active_ingress ON edge PATH '/active';
@@ -436,7 +442,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30s;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 30s MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -445,7 +451,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge turnover-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -514,7 +521,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -523,7 +530,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge watermarks-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -583,7 +591,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10m MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -592,7 +600,8 @@ Feature: Interconnect relay admission
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge retention-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -727,7 +736,8 @@ Feature: Interconnect relay admission
       CREATE RELAY input SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE VHOST edge slow-owner-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';

@@ -1925,10 +1925,10 @@ async fn relay_owner_enforces_branch_capacity_across_batches() {
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: None,
-                branch_capacity: Some(nonzero!(2usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(2usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let schema = test_schema(&[]);
@@ -2002,10 +2002,10 @@ async fn relay_owner_expires_branch_presence_by_ttl() {
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_millis(20)),
-                branch_capacity: None,
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_millis(20),
+                max_branches: nonzero!(1024usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let batch = RelayRecordBatch::single(
@@ -2133,10 +2133,10 @@ async fn relay_owner_expiry_retires_only_its_own_channels_for_the_branch_key() {
             &relays.ending,
             Unit::SINGLE,
             relays.ending_services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_millis(20)),
-                branch_capacity: None,
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_millis(20),
+                max_branches: nonzero!(1024usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     relays.enqueue_owner_batch(&key).await;
@@ -2178,10 +2178,10 @@ async fn relay_owner_lru_eviction_retires_only_its_own_channels_for_the_branch_k
             &relays.ending,
             Unit::SINGLE,
             relays.ending_services.clone(),
-            RelayRetention {
-                branch_ttl: None,
-                branch_capacity: Some(nonzero!(1usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(1usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     relays.enqueue_owner_batch(&evicted).await;
@@ -2333,10 +2333,10 @@ async fn an_established_relay_branch_publishes_its_presence_once_across_successi
             &relay,
             Unit::SINGLE,
             services.clone(),
-            RelayRetention {
-                branch_ttl: Some(Duration::from_secs(300)),
-                branch_capacity: Some(nonzero!(4usize)),
-            },
+            Some(crate::registry::PlannedRelayRetention {
+                ttl: Duration::from_secs(300),
+                max_branches: nonzero!(4usize),
+            }),
         )
         .expect("a whole relay schedules its single unit");
     let acme = string_branch_key("tenant", "acme");
@@ -2851,6 +2851,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         .clone()]),
         acks: vec![AckSet::empty()],
         relay_hold: None,
+        claimed: false,
     };
 
     let admitted_before = executor.snapshot().data_cpu.admitted;

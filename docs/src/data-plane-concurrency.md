@@ -556,13 +556,14 @@ State Read share, which it waits for while it holds nothing of that class; a loa
 share gives everything back and reads the container again within the share it needed, so it never
 waits for more while retaining earlier groups. Each section's bytes and its decoding scratch are one
 bulk charge, taken while the load holds nothing else of the bulk class. A container another node
-transferred lies whole in memory, and its frames state exactly what its opened rows keep. Its load
-reads that in place, takes it as one State Read share, and only then takes the container with its
-decoding scratch as one bulk charge, so it holds no bulk memory while it waits for State Read. Work
-that holds State Read and waits for the bulk class therefore never waits for the load. A pinned
-database reader retains one snapshot and one stored chunk through all section reads. Replica
-installation checks monotonic revision under the existing exclusive assignment barrier before
-replacing any entry.
+transferred is written to disk as it arrives, and its load reads it from there like any stored
+container. A load's first share is an estimate from the container's size, or, for a container
+already in memory, a bound from its section lengths. Each group's branch keys are charged by what
+they keep once decoded, and the load returns the unused part of its share when the snapshot is
+open. A load holds no bulk memory while it waits for State Read, so work that holds State Read and
+waits for the bulk class never waits for it. A pinned database reader retains one snapshot and one
+stored chunk through all section reads. Replica installation checks monotonic revision under the
+existing exclusive assignment barrier before replacing any entry.
 
 The interconnect's outer and nested rkyv receive decoders acquire overlapping memory only through
 immediate admission. A queued reservation that needs the retained input therefore cannot form a
@@ -979,6 +980,13 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   step holds waits for that step, and the loop takes no further command until that one has started.
   A claim's report and a retired transition install branches and hand input to them, so they wait
   for a running checkpoint or reset.
+- It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
+  deadline whose work waits for a step would keep the unit from taking any input until that step
+  ended. A WASM reset offers and confirms the branch lifecycle it changes itself, so from its
+  preparation until it is complete the unit's lifecycle snapshot sets no wake, and the reset's end
+  wakes the unit to take the snapshot it skipped. The owner test
+  `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
+  reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
 A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
 takes no input until it ends. An eviction to the branch limit holds the unit's input until the
@@ -1026,14 +1034,9 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. Two other owners still serve both planes
-from one task, each with the task that splits it:
-
-- a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
-  ([its task](https://app.clickup.com/t/86bd8azya));
-- a branched entry point's lifecycle task, which answers a checkpoint request only once its
-  dispatches have ended and builds a new key's branch inline
-  ([its task](https://app.clickup.com/t/86bd8azyw)).
+removes it once every branch reads its own relay channel. One other owner still serves both planes
+from one task: a processor branch's task, whose inspections, checkpoints and stop wait behind the
+batch it runs ([its task](https://app.clickup.com/t/86bd8azya)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -1041,11 +1044,38 @@ room in a route's entry point, for an error relay while one of its routes' error
 required materialized state, and every one of those waits ends at the drop. A step that waits resolves none
 of the batch's acknowledgement shares before it ends, and a hand-over to an entry point reserves its
 place before it sends the batch, so the drop finds exactly what the batch still holds and releases
-it as done. It counts each message once while the batch is whole, and each route's share of a
-message once after the batch was split among its routes, as the route buffers count it. A drop that
-comes while the task still waits for its domain's routing releases what the task's relay delivered
-to it. A stop and a force flush still wait for the batch in hand, which they order behind in the data
-stream.
+it as done. The report counts each input message once if the drop releases any of its copies. This
+includes a message one route has handed on while another still holds its copy. With several routes,
+each route keeps the input positions until it hands the batch on and accounts for them in the node's
+held memory. A drop that comes while the task still waits for its domain's routing releases what the
+task's relay delivered to it. A stop and a force flush still wait for the batch in hand, which they
+order behind in the data stream.
+
+A branched entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers its
+commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
+of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
+supervisor keeps answering the checkpoints of its branch record, which a planned move's capture
+and a quiesced backup ask for. A new key's branch build waits for nothing there: the entry point's
+branch has no processors, and a relay part opens its materialized state on the dispatch task at
+its first batch. So the supervisor builds inline, and holds no heavy work of its own.
+
+A checkpoint is answered once every hand-over the entry point accepted before the request has been
+handed on, the dispatches in hand and the batches queued behind them alike. Hand-overs accepted
+after the request do not delay the answer, so input that keeps arriving behind a full relay never
+holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
+stop the entry point's input before they ask, and they treat the answer as the point where
+everything it accepted has been handed on. A planned move's drain sees an acknowledged hand-over
+through its acknowledgement root, but not an unacknowledged one (`MODE NO ACK` input, an endpoint
+request that waits for no reply), whose batch carries no root once the supervisor has it. For that
+input the checkpoint's wait is what keeps the move from capturing, and the successor from
+starting, while the old owner still holds an accepted batch, so a key's batches never reach its
+relay out of order. A planned move therefore still waits behind a slow consumer, as backpressure,
+until a batch waiting for room in a relay can be carried with the move.
+
+The supervisor holds one checkpoint request at a time. It marks the request's place in the order
+of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
+its dispatch completed, or the branch it was queued for expired or was evicted. The count is the
+supervisor's own; no other task reads it.
 
 ## Mutable Execution State
 
@@ -1113,7 +1143,7 @@ A payload offered to the emitter stays in the same task's buffer until the emitt
 task marks each member row prepared, and the one answer for the payload resolves every member: a
 row resolves once, so neither a repeated answer nor a later attempt resolves its acknowledgement
 share again. An HTTP emitter's prepared request is such a payload with exactly one member,
-retained by the same owner with its request fields and body bytes, so its answers follow the same
+retained by the same owner with its body bytes, so its answers follow the same
 rules, and so is an OTEL emitter's Export request, retained with the protobuf bytes its connector
 prepared and the rows they carry. No lock guards this state; only the emitter task touches its
 buffer, and resolving a member is one operation on the lock-free ACK tree. A confirmed payload's members are acknowledged
@@ -1519,13 +1549,15 @@ entity a node holds no state for wakes nothing and creates no state.
 A replica installs a branch checkpoint only while the branch lifecycle it holds names the branch.
 Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
 installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
-replica task retains, instead of copying and decoding the lifecycle each time. Holding a replica's
-copy of a branch checkpoint compares revisions and moves the newer payload into an immutable
-publication owned by the entity lifecycle. Lifecycle pruning visits only that entity's passive
-copies without acquiring a registry shard. Catch-up steps and installation read the assignment
-slot the lifecycle retains. Cold assignment cleanup also discards superseded passive generations,
-while an already borrowed checkpoint can finish. Cold promotion consumes the passive copy;
-non-branch handoff snapshots remain in a cold recovery registry.
+replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
+a branch checkpoint lives in its state store, written there chunk by chunk as it arrives; holding
+it records only the newer revision in an immutable publication owned by the entity lifecycle, and
+no payload stays in memory. Lifecycle pruning visits only that entity's passive revisions without
+acquiring a registry shard. Catch-up steps and installation read the assignment slot the lifecycle
+retains. Cold assignment cleanup also discards superseded passive revisions. Cold promotion
+consumes the passive revision and reads the copy from the store under one `restore_metadata`
+charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
+recovery registry the same way.
 
 ### Replica catch-up
 
@@ -1686,7 +1718,32 @@ Sealing retains bounded identity and Arrow pieces on quota-owned staging disk an
 through one 64 KiB read buffer. Row projection and its IPC result share one bulk admission and
 one CPU job; projected columns never wait for a second grant while holding the first. Typed
 identity conversion is charged before it allocates. The sealed cache holds the immutable file and descriptor, so its
-memory does not grow with container size. Periodic writers select their namespace before executor
+memory does not grow with container size.
+
+Every step of encoding or opening a sealed container charges what that step builds, by one rule
+both the pool and a page's set-aside memory use, and a debug build asserts the rule where the step
+allocates, so an underestimate fails its owner's test rather than a node:
+
+- A group's identity seal charges its records' remote keys with their heap and the string a
+  datetime's text writer frees as it grows, the one arena block whose capacity holds the
+  serializer's resolvers for every identity beside the most one key's archive holds at once, and
+  the section the keys archive to at most, counted from the keys.
+- A group's column seal projects its rows into arrays allocated at exactly the sizes the rows'
+  layout counts, and charges those buffers, the gather's working memory for every source batch,
+  Arrow's IPC writer, whose copy of the body grows as a vector does and holds up to three times what
+  it writes while it moves, and the section: the framing of the schema's empty section, one
+  alignment more for the lengths a non-empty batch's messages carry, and the padded body.
+- The header takes exactly its archive.
+- Opening an identity section charges, from its length, its aligned copy and the remote identities
+  it decodes into, which the expansion of the remote form's representation bounds, and keeps what
+  the branch keys it converts into hold, counted from the decoded keys, within the bound a reader
+  admits from the section's length alone. Opening a column section keeps its bytes, which the
+  decoded batch reads in place, beside the decoded schema and arrays, and borrows the array data
+  each array is built from.
+
+Groups fill by the same section bounds the seals charge, so a page's plan and its container agree.
+The owner tests hold every rule against the most its step holds at once, which the test build's
+allocator measures on the step's thread. Periodic writers select their namespace before executor
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
 replacement checkpoint header. A queued writer whose namespace was replaced is inert, and a
 pinned reader continues through the same database snapshot. Replica installation rejects a lower
@@ -2089,9 +2146,12 @@ and a materialized relay's holding unit has a state task but no owner task.
 
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
-fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; and the
-claims it has in flight. Claimants read catalog pages from that publication and DESCRIBE PARAMETRIZER
-and the leader's retirement read the counts; neither reaches the owner's registry.
+fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
+claims it has in flight; and the keys whose input it parks. The last count changes when a key's
+first input parks and when its parked input is released, never for a further input of a key that
+already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
+publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
+the owner's registry.
 
 A claim moves one key's durable state from its holding unit to the unit the current count places
 it in. Its key is `(domain, entity, epoch, branch key)`.
@@ -4416,8 +4476,9 @@ again within the share it needed, so a full class holds the read back and never 
 bulk share starts from the room the class has free, up to the most the page can take. The capture
 counts the unit's records first, then takes everything capturing and selecting them requires: the
 views it copies, its states' identities, the largest state's own capture, the selected views, the
-requested key catalog and, for a page another node reads, the reply's descriptor and stream
-framing; records added after the count grow those charges as required. A capture the whole bulk
+requested key catalog, charged by its representation (the B-tree of the unit's key fingerprints,
+and of their origins when the relay's parametrization is inherited), and, for a page another node
+reads, the reply's descriptor and stream framing; records added after the count grow those charges as required. A capture the whole bulk
 class could never hold is refused at once as too large. A page another node reads also sets aside,
 for every row it selects, what encoding that row into its container adds, by the container
 encoder's own charges: its first row is required, and every later row is optional, taken only

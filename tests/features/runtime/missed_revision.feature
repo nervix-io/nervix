@@ -28,7 +28,7 @@ Feature: A node plans each domain's change from the revision that domain runs
         FROM WIRE SCHEMA lag_event_wire
         TO SCHEMA lag_event;
       CREATE SCHEMA lag_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_lag_tenant SCHEMA lag_tenant TTL 1h;
+      CREATE PARAMETRIZER by_lag_tenant SCHEMA lag_tenant TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY lag_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
       CREATE RELAY lag_checked_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;
       CREATE RELAY lag_unique_events SCHEMA lag_event PARAMETRIZED BY by_lag_tenant;

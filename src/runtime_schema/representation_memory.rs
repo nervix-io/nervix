@@ -1,0 +1,958 @@
+//! What runtime values and projected rows take in each representation they pass through.
+//!
+//! Layer: engines and infrastructure.
+//! - **Owns.** The sizes a runtime value's remote form takes and writes when archived, and what
+//!   converting it back and rendering its canonical JSON text take; and the buffer layout a
+//!   projection of rows into new arrays allocates, writes into an Arrow IPC body and gathers
+//!   through, counted from the rows themselves, with the capacities that build exactly that layout.
+//! - **Depends on.** The runtime value and row representations, the remote value forms, Arrow's
+//!   buffer layout and the IPC writer's padding, and the collection sizes std defines.
+//! - **Must not know.** Who charges these sizes, which memory class they draw on, or what the
+//!   values mean.
+//!
+//! Every size here is an upper bound its owner tests measure against what building the
+//! representation allocates.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        engine,
+        reason = "owns the engines and infrastructure boundary declared above"
+    )
+)]
+
+use arch_into::ArchInto as _;
+use arrow_array::{Array, ArrayRef, cast::AsArray as _};
+use arrow_data::transform::{Capacities, MutableArrayData};
+use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use error_stack::Report;
+use meticulous::OptionExt as _;
+use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeValue};
+use serde_json::Value as JsonValue;
+
+use super::{RuntimeRecordBatch, RuntimeRow, RuntimeSchemaError, RuntimeValue, arrow_body};
+use crate::std_collection_memory::{grown_vector_peak, hash_set_bytes, hash_table_peak};
+
+/// The string chrono's RFC 3339 writer renders a datetime's remote text into before it writes a
+/// byte.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "chrono's RFC 3339 writer renders into a string it creates with a capacity of 32 \
+                  bytes"
+    )
+)]
+pub(crate) const REMOTE_DATETIME_WRITER_CAPACITY: u64 = 32;
+
+/// What a datetime's remote text holds at most, and so what its archive writes beyond the
+/// archived value: the longest datetime chrono represents, six-digit year, nanoseconds and offset
+/// included, stays within one doubling of the string its writer starts from, which it frees as it
+/// grows ([`REMOTE_DATETIME_WRITER_CAPACITY`]).
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "chrono's longest RFC 3339 text fits one doubling of the 32-byte string its \
+                  writer starts from"
+    )
+)]
+pub(crate) const REMOTE_DATETIME_TEXT_CAPACITY: u64 = REMOTE_DATETIME_WRITER_CAPACITY * 2;
+
+/// What one value's remote form takes and what archiving it writes, by the representation of the
+/// remote forms ([`RemoteRuntimeValue`] and [`RemoteRuntimeElementValue`], which carry the same
+/// payloads and have the same archived size).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RemoteFootprint {
+    /// The heap the remote value owns: its text, or its elements and theirs.
+    pub(crate) heap: u64,
+    /// What its archive writes beyond the archived value its parent holds inline: its text, or its
+    /// elements, each list behind the padding that aligns it, and theirs.
+    pub(crate) archived: u64,
+    /// The serializer resolvers that writing it holds at once: those of the elements of one list,
+    /// beside those of the one element written at that moment.
+    pub(crate) resolvers: u64,
+    /// The most any one of its texts' writers holds beside the text it grows into, for the moment
+    /// it moves: the string it started from. Each text is written apart, so one at most.
+    pub(crate) growing: u64,
+}
+
+impl RemoteFootprint {
+    /// What a list of `elements` takes in its remote form: the elements' remote values and their
+    /// own heap; their archived values, aligned, and their own archives; and one resolver per
+    /// element, aligned, beside the most any one element's archive holds.
+    fn of_elements(elements: &[RuntimeValue]) -> Option<Self> {
+        type Element = RemoteRuntimeElementValue;
+        let count = elements.len();
+        let heap = count.checked_mul(std::mem::size_of::<Element>())?;
+        let archived = count
+            .checked_mul(std::mem::size_of::<rkyv::Archived<Element>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<Element>>())?;
+        let resolvers = count
+            .checked_mul(std::mem::size_of::<rkyv::Resolver<Element>>())?
+            .checked_add(alignment_padding::<rkyv::Resolver<Element>>())?;
+        let mut footprint = Self {
+            heap: u64::try_from(heap).ok()?,
+            archived: u64::try_from(archived).ok()?,
+            resolvers: u64::try_from(resolvers).ok()?,
+            growing: 0,
+        };
+        let mut nested = 0_u64;
+        for element in elements {
+            let element = element.remote_footprint()?;
+            footprint.heap = footprint.heap.checked_add(element.heap)?;
+            footprint.archived = footprint.archived.checked_add(element.archived)?;
+            footprint.growing = footprint.growing.max(element.growing);
+            nested = nested.max(element.resolvers);
+        }
+        footprint.resolvers = footprint.resolvers.checked_add(nested)?;
+        Some(footprint)
+    }
+}
+
+/// The longest text a float renders to in canonical JSON: serde_json writes the shortest text that
+/// reads back as the same `f64`, which is never longer than its most negative subnormal's
+/// scientific form.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the shortest round-trip text of an f64 is at most twenty-four characters"
+    )
+)]
+const JSON_FLOAT_TEXT_BYTES: u64 = 24;
+
+/// The longest text a duration renders to: its literal form, from days down to nanoseconds, of the
+/// most negative count of nanoseconds a duration holds.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the literal text of i64::MIN nanoseconds is thirty-nine characters"
+    )
+)]
+const DURATION_TEXT_BYTES: u64 = 39;
+
+/// What converting one remote value into a runtime value takes, and what rendering that value's
+/// canonical JSON text takes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ValueConversion {
+    /// The heap the runtime value owns: a text moved in from the remote value, or a list of
+    /// runtime elements and their heap.
+    pub(crate) decoded_heap: u64,
+    /// The length of the value's canonical JSON text, at most.
+    pub(crate) json_text: u64,
+    /// The heap of the JSON value the text is rendered through, at most.
+    pub(crate) json_heap: u64,
+}
+
+/// One remote value or list element, as the payload both remote enums carry alike.
+enum RemoteValuePart<'a> {
+    Text(&'a String),
+    Datetime,
+    Duration,
+    Integer(i128),
+    Float,
+    Bool(bool),
+    List(&'a [RemoteRuntimeElementValue]),
+}
+
+impl<'a> RemoteValuePart<'a> {
+    fn of_value(value: &'a RemoteRuntimeValue) -> Self {
+        match value {
+            RemoteRuntimeValue::U8(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::I8(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::U16(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::I16(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::U32(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::I32(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::U64(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::I64(v) => Self::Integer((*v).into()),
+            RemoteRuntimeValue::Bool(v) => Self::Bool(*v),
+            RemoteRuntimeValue::String(text) => Self::Text(text),
+            RemoteRuntimeValue::Datetime(_) => Self::Datetime,
+            RemoteRuntimeValue::Duration(_) => Self::Duration,
+            RemoteRuntimeValue::F32(_) | RemoteRuntimeValue::F64(_) => Self::Float,
+            RemoteRuntimeValue::Array(elements) | RemoteRuntimeValue::Vec(elements) => {
+                Self::List(elements)
+            }
+        }
+    }
+
+    fn of_element(value: &'a RemoteRuntimeElementValue) -> Self {
+        match value {
+            RemoteRuntimeElementValue::U8(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::I8(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::U16(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::I16(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::U32(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::I32(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::U64(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::I64(v) => Self::Integer((*v).into()),
+            RemoteRuntimeElementValue::Bool(v) => Self::Bool(*v),
+            RemoteRuntimeElementValue::String(text) => Self::Text(text),
+            RemoteRuntimeElementValue::Datetime(_) => Self::Datetime,
+            RemoteRuntimeElementValue::Duration(_) => Self::Duration,
+            RemoteRuntimeElementValue::F32(_) | RemoteRuntimeElementValue::F64(_) => Self::Float,
+            RemoteRuntimeElementValue::Array(elements)
+            | RemoteRuntimeElementValue::Vec(elements) => Self::List(elements),
+        }
+    }
+
+    /// What [`RuntimeValue::from_remote`] builds from this part and [`RuntimeValue::to_json_value`]
+    /// renders it through. A text keeps the remote string it is moved from; a datetime and a
+    /// duration render as quoted text, a datetime's within the capacity its RFC 3339 writer holds
+    /// and a duration's within its literal form's longest text, and their JSON values hold a string
+    /// grown to that text; an integer renders as its exact decimal text, a float within its longest
+    /// round-trip text and a boolean as its word, none of them on the heap; a list holds its
+    /// elements and renders them between brackets, separated by commas.
+    fn conversion(&self) -> Option<ValueConversion> {
+        match self {
+            Self::Text(text) => Some(ValueConversion {
+                decoded_heap: text.capacity().arch_into(),
+                json_text: json_string_length(text)?,
+                json_heap: text.len().arch_into(),
+            }),
+            Self::Datetime => Some(ValueConversion {
+                decoded_heap: 0,
+                json_text: REMOTE_DATETIME_TEXT_CAPACITY.checked_add(2)?,
+                json_heap: REMOTE_DATETIME_TEXT_CAPACITY,
+            }),
+            Self::Duration => Some(ValueConversion {
+                decoded_heap: 0,
+                json_text: DURATION_TEXT_BYTES.checked_add(2)?,
+                json_heap: grown_text_capacity(DURATION_TEXT_BYTES)?,
+            }),
+            Self::Integer(value) => Some(ValueConversion {
+                decoded_heap: 0,
+                json_text: decimal_length(*value),
+                json_heap: 0,
+            }),
+            Self::Float => Some(ValueConversion {
+                decoded_heap: 0,
+                json_text: JSON_FLOAT_TEXT_BYTES,
+                json_heap: 0,
+            }),
+            Self::Bool(value) => {
+                let word = if *value { "true" } else { "false" };
+                Some(ValueConversion {
+                    decoded_heap: 0,
+                    json_text: word.len().arch_into(),
+                    json_heap: 0,
+                })
+            }
+            Self::List(elements) => {
+                let count = elements.len();
+                // The brackets, and a comma between each two elements.
+                let separators = nervix_primitives::expect_lint!(
+                    nervix::clamped_arithmetic,
+                    "an empty or one-element list renders no comma",
+                    count.saturating_sub(1)
+                );
+                let mut conversion = ValueConversion {
+                    decoded_heap: u64::try_from(
+                        count.checked_mul(std::mem::size_of::<RuntimeValue>())?,
+                    )
+                    .ok()?,
+                    json_text: u64::try_from(separators.checked_add(2)?).ok()?,
+                    json_heap: u64::try_from(count.checked_mul(std::mem::size_of::<JsonValue>())?)
+                        .ok()?,
+                };
+                for element in *elements {
+                    let element = Self::of_element(element).conversion()?;
+                    conversion.decoded_heap =
+                        conversion.decoded_heap.checked_add(element.decoded_heap)?;
+                    conversion.json_text = conversion.json_text.checked_add(element.json_text)?;
+                    conversion.json_heap = conversion.json_heap.checked_add(element.json_heap)?;
+                }
+                Some(conversion)
+            }
+        }
+    }
+}
+
+/// The most characters one byte of a text takes in JSON: a control character without a short form,
+/// escaped as `\u00XX`.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "RFC 8259 escapes a control character without a short form in six characters"
+    )
+)]
+pub(crate) const JSON_ESCAPED_BYTE_MAX: u64 = 6;
+
+/// The most converting one remote value whose text, if it holds one, takes at most `inline` bytes
+/// takes, whatever its kind, by [`RemoteValuePart::conversion`]: the text on the heap, and the
+/// longest canonical JSON text any kind renders to, a text of that many bytes each escaped, a
+/// datetime, a duration, an integer, a float, a boolean or a list's brackets. A list's elements
+/// count apart. Nothing when that does not fit a `u64`.
+pub(crate) fn inline_conversion_bound(inline: u64) -> Option<ValueConversion> {
+    let text = inline.checked_mul(JSON_ESCAPED_BYTE_MAX)?.checked_add(2)?;
+    let json_text = text
+        .max(REMOTE_DATETIME_TEXT_CAPACITY.checked_add(2)?)
+        .max(DURATION_TEXT_BYTES.checked_add(2)?)
+        .max(decimal_length(i128::MIN))
+        .max(JSON_FLOAT_TEXT_BYTES)
+        .max(5)
+        .max(2);
+    Some(ValueConversion {
+        decoded_heap: inline,
+        json_text,
+        json_heap: 0,
+    })
+}
+
+/// The length of `text` as a JSON string: its quotes, and every character as RFC 8259 requires it
+/// escaped, as serde_json writes it: a quote, a backslash and the control characters with a short
+/// form (backspace, form feed, newline, carriage return, tab) in two characters, every other
+/// control character in six (`\u00XX`), and every other character as itself. Nothing when that
+/// does not fit a `u64`.
+pub(crate) fn json_string_length(text: &str) -> Option<u64> {
+    let mut length: u64 = text.len().arch_into();
+    for byte in text.bytes() {
+        let escape: u64 = match byte {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 1,
+            0x00..=0x1f => 5,
+            _ => 0,
+        };
+        length = length.checked_add(escape)?;
+    }
+    length.checked_add(2)
+}
+
+/// The length of `value`'s decimal text, its sign included.
+fn decimal_length(value: i128) -> u64 {
+    let sign = u64::from(value < 0);
+    let digits = match value.unsigned_abs().checked_ilog10() {
+        Some(exponent) => u64::from(exponent)
+            .checked_add(1)
+            .assured("an i128 has at most thirty-nine decimal digits"),
+        None => 1,
+    };
+    sign.checked_add(digits)
+        .assured("an i128's decimal text is at most forty characters")
+}
+
+/// The capacity a byte vector's first growth takes at least.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "std's vector of one-byte elements grows to at least eight bytes"
+    )
+)]
+const MIN_GROWN_TEXT_CAPACITY: u64 = 8;
+
+/// The capacity a string grown one write at a time holds once it reaches `length` bytes: a
+/// vector's growth doubles its capacity or takes what the write needs, from at least eight bytes,
+/// so it never holds more than twice its length or those eight bytes. Nothing when that does not
+/// fit a `u64`.
+pub(crate) fn grown_text_capacity(length: u64) -> Option<u64> {
+    Some(length.checked_mul(2)?.max(MIN_GROWN_TEXT_CAPACITY))
+}
+
+/// The most padding that aligns a `T` placed after arbitrary bytes: one byte short of its
+/// alignment, as an archive writer or an arena pads before an out-of-line value.
+pub(crate) fn alignment_padding<T>() -> usize {
+    std::mem::align_of::<T>()
+        .checked_sub(1)
+        .assured("every type is aligned to at least one byte")
+}
+
+/// How one array of a schema lays its values out, as a projection of rows builds it and Arrow's
+/// IPC writer writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeShape {
+    /// Values of a fixed width, in bytes: an integer, a float, a timestamp or a duration.
+    Fixed(u64),
+    /// One bit per value: a boolean.
+    Bits,
+    /// Offsets beside a buffer of the bytes they delimit: text or bytes.
+    Bytes,
+    /// Offsets delimiting the elements of the array that follows: a list.
+    List,
+    /// A fixed number of elements of the array that follows, and no buffer of its own: a
+    /// fixed-size list.
+    FixedList(u64),
+}
+
+/// One array of a projection: its shape, whether its field or a field it is nested in may hold
+/// nulls, and what the rows put in it.
+#[derive(Debug, Clone, Copy)]
+struct LayoutNode {
+    shape: NodeShape,
+    may_be_null: bool,
+    /// Its elements: one per row for a column, the rows' list elements for a nested array.
+    elements: u64,
+    /// The bytes its values hold, for text or bytes.
+    value_bytes: u64,
+}
+
+impl LayoutNode {
+    /// What projecting its values allocates: a buffer for each of them as Arrow allocates it, at
+    /// a multiple of 64 bytes, sized exactly from these counts; and the validity bitmap, allocated
+    /// at its exact size, of an array whose values may be null.
+    fn projected_buffers(&self) -> Option<u64> {
+        let mut bytes = match self.shape {
+            NodeShape::Fixed(width) => allocated(self.elements.checked_mul(width)?)?,
+            NodeShape::Bits => allocated(self.elements.div_ceil(8))?,
+            NodeShape::Bytes => {
+                allocated(self.offsets_bytes()?)?.checked_add(allocated(self.value_bytes)?)?
+            }
+            NodeShape::List => allocated(self.offsets_bytes()?)?,
+            NodeShape::FixedList(_) => 0,
+        };
+        if self.may_be_null {
+            bytes = bytes.checked_add(self.elements.div_ceil(8))?;
+        }
+        Some(bytes)
+    }
+
+    /// What Arrow's IPC writer writes for its values into a section's body: each buffer padded to
+    /// the 64-byte alignment it writes at, the offsets of an empty array still one offset long,
+    /// and the validity bitmap of an array whose values may be null.
+    fn body_bytes(&self) -> Option<u64> {
+        let mut bytes = match self.shape {
+            NodeShape::Fixed(width) => padded(self.elements.checked_mul(width)?)?,
+            NodeShape::Bits => padded(self.elements.div_ceil(8))?,
+            NodeShape::Bytes => {
+                padded(self.offsets_bytes()?)?.checked_add(padded(self.value_bytes)?)?
+            }
+            NodeShape::List => padded(self.offsets_bytes()?)?,
+            NodeShape::FixedList(_) => 0,
+        };
+        if self.may_be_null {
+            bytes = bytes.checked_add(padded(self.elements.div_ceil(8))?)?;
+        }
+        Some(bytes)
+    }
+
+    /// The buffers of its own its array data names: its validity, and its offsets or values.
+    fn buffers(&self) -> u64 {
+        let own = match self.shape {
+            NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::List => 1,
+            NodeShape::Bytes => 2,
+            NodeShape::FixedList(_) => 0,
+        };
+        own + u64::from(self.may_be_null)
+    }
+
+    /// Its offsets: one more than its elements, four bytes each.
+    fn offsets_bytes(&self) -> Option<u64> {
+        let offsets = self.elements.checked_add(1)?;
+        offsets.checked_mul(std::mem::size_of::<i32>().arch_into())
+    }
+}
+
+/// What a buffer of `bytes` bytes allocates in Arrow, which rounds every buffer it allocates up to
+/// a multiple of 64 bytes.
+fn allocated(bytes: u64) -> Option<u64> {
+    bytes.checked_next_multiple_of(ARROW_BUFFER_ALIGNMENT)
+}
+
+/// What a buffer of `bytes` bytes occupies in an IPC body, which pads every buffer to a multiple
+/// of 64 bytes.
+fn padded(bytes: u64) -> Option<u64> {
+    bytes.checked_next_multiple_of(ARROW_BUFFER_ALIGNMENT)
+}
+
+/// The alignment Arrow allocates buffers at and its IPC writer pads every buffer and message to.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "Arrow allocates buffers in multiples of 64 bytes and its IPC writer aligns to 64"
+    )
+)]
+pub(crate) const ARROW_BUFFER_ALIGNMENT: u64 = 64;
+
+/// What the boxed closures one source array costs a gather of one array: Arrow builds one to copy
+/// its values and one to copy its validity bits, each capturing at most two slices and an offset,
+/// and keeps a pointer to each and to the source's array data.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "arrow-data's extend closures capture at most two slices and an offset"
+    )
+)]
+const GATHER_EXTEND_CAPTURE_BYTES: usize =
+    2 * std::mem::size_of::<&[u8]>() + std::mem::size_of::<usize>();
+
+/// What a projection of rows takes at most, for rows a page counts by their bytes alone
+/// ([`RowsLayout::bound`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutBound {
+    /// The projected arrays' buffers.
+    pub(crate) projected: u64,
+    /// The body Arrow's IPC writer writes for them.
+    pub(crate) body: u64,
+    /// What gathering the rows holds beside the buffers.
+    pub(crate) gather: u64,
+}
+
+/// What a projection of rows of one schema holds, array by array of the schema in depth-first
+/// order (a column's array, then the array of the item field it nests), counted from the rows
+/// themselves: the elements each array holds and the value bytes each text or bytes array holds.
+/// [`RuntimeRecordBatch::from_rows`] allocates the projection at exactly these counts.
+#[derive(Debug, Clone)]
+pub(crate) struct RowsLayout {
+    nodes: Vec<LayoutNode>,
+    /// Where each column's array is among `nodes`.
+    columns: Vec<usize>,
+    rows: u64,
+}
+
+impl RowsLayout {
+    /// The layout of no rows of `schema`, or the field whose type Nervix does not carry.
+    pub(crate) fn new(schema: &ArrowSchema) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let mut nodes = Vec::new();
+        let mut columns = Vec::with_capacity(schema.fields().len());
+        for field in schema.fields() {
+            columns.push(nodes.len());
+            Self::push_nodes(&mut nodes, field, false)?;
+        }
+        Ok(Self {
+            nodes,
+            columns,
+            rows: 0,
+        })
+    }
+
+    /// Appends the arrays `field` lays out, its own and those of the item fields it nests.
+    fn push_nodes(
+        nodes: &mut Vec<LayoutNode>,
+        field: &ArrowField,
+        within_nullable: bool,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let may_be_null = within_nullable || field.is_nullable();
+        let (shape, item) = match field.data_type() {
+            ArrowDataType::Boolean => (NodeShape::Bits, None),
+            ArrowDataType::Utf8 | ArrowDataType::Binary => (NodeShape::Bytes, None),
+            ArrowDataType::List(item) => (NodeShape::List, Some(item)),
+            ArrowDataType::FixedSizeList(item, size) => {
+                let size = u64::try_from(*size).map_err(|_| {
+                    Report::new(RuntimeSchemaError::UnsupportedLayout {
+                        data_type: field.data_type().clone(),
+                    })
+                })?;
+                (NodeShape::FixedList(size), Some(item))
+            }
+            data_type => match data_type.primitive_width() {
+                Some(width) => (NodeShape::Fixed(width.arch_into()), None),
+                None => {
+                    return Err(Report::new(RuntimeSchemaError::UnsupportedLayout {
+                        data_type: data_type.clone(),
+                    }));
+                }
+            },
+        };
+        nodes.push(LayoutNode {
+            shape,
+            may_be_null,
+            elements: 0,
+            value_bytes: 0,
+        });
+        match item {
+            Some(item) => Self::push_nodes(nodes, item, may_be_null),
+            None => Ok(()),
+        }
+    }
+
+    /// The rows counted so far.
+    pub(crate) fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Counts `row`, whose batch has this layout's schema, as one more row of the projection.
+    pub(crate) fn add(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
+        let batch = row.batch.batch();
+        if batch.num_columns() != self.columns.len() {
+            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
+                expected: self.columns.len(),
+                found: batch.num_columns(),
+            }));
+        }
+        let end = row.row.checked_add(1).ok_or_else(|| {
+            Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row: row.row,
+                rows: batch.num_rows(),
+            })
+        })?;
+        for column in 0..self.columns.len() {
+            let Some(&start) = self.columns.get(column) else {
+                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                    column,
+                    columns: self.columns.len(),
+                }));
+            };
+            self.count(start, batch.column(column).as_ref(), row.row, end)?;
+        }
+        self.rows = self.rows.checked_add(1).ok_or_else(|| {
+            Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row: row.row,
+                rows: batch.num_rows(),
+            })
+        })?;
+        Ok(())
+    }
+
+    /// Counts the elements `start..end` of `array`, the array of node `node`, and the elements of
+    /// the arrays they nest.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "external Arrow arrays and builders own their generic data access effects"
+        )
+    )]
+    fn count(
+        &mut self,
+        node: usize,
+        array: &dyn Array,
+        start: usize,
+        end: usize,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let out_of_bounds = || {
+            Report::new(RuntimeSchemaError::RowOutOfBounds {
+                row: end,
+                rows: array.len(),
+            })
+        };
+        let Some(entry) = self.nodes.get_mut(node) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column: node,
+                columns: self.nodes.len(),
+            }));
+        };
+        let unsupported = || {
+            Report::new(RuntimeSchemaError::UnsupportedLayout {
+                data_type: array.data_type().clone(),
+            })
+        };
+        let count: u64 = end
+            .checked_sub(start)
+            .ok_or_else(out_of_bounds)?
+            .arch_into();
+        entry.elements = entry
+            .elements
+            .checked_add(count)
+            .ok_or_else(out_of_bounds)?;
+        match entry.shape {
+            NodeShape::Fixed(_) | NodeShape::Bits => Ok(()),
+            NodeShape::Bytes => {
+                let offsets = if let Some(text) = array.as_string_opt::<i32>() {
+                    text.value_offsets()
+                } else if let Some(bytes) = array.as_binary_opt::<i32>() {
+                    bytes.value_offsets()
+                } else {
+                    return Err(unsupported());
+                };
+                let bytes = offset_span(offsets, start, end).ok_or_else(out_of_bounds)?;
+                entry.value_bytes = entry
+                    .value_bytes
+                    .checked_add(bytes.arch_into())
+                    .ok_or_else(out_of_bounds)?;
+                Ok(())
+            }
+            NodeShape::List => {
+                let list = array.as_list_opt::<i32>().ok_or_else(unsupported)?;
+                let offsets = list.value_offsets();
+                let first = offsets.get(start).ok_or_else(out_of_bounds)?;
+                let last = offsets.get(end).ok_or_else(out_of_bounds)?;
+                let first = usize::try_from(*first).map_err(|_| out_of_bounds())?;
+                let last = usize::try_from(*last).map_err(|_| out_of_bounds())?;
+                let child = node.checked_add(1).ok_or_else(out_of_bounds)?;
+                self.count(child, list.values().as_ref(), first, last)
+            }
+            NodeShape::FixedList(size) => {
+                let list = array.as_fixed_size_list_opt().ok_or_else(unsupported)?;
+                let size = usize::try_from(size).map_err(|_| out_of_bounds())?;
+                let first = start.checked_mul(size).ok_or_else(out_of_bounds)?;
+                let last = end.checked_mul(size).ok_or_else(out_of_bounds)?;
+                let child = node.checked_add(1).ok_or_else(out_of_bounds)?;
+                self.count(child, list.values().as_ref(), first, last)
+            }
+        }
+    }
+
+    /// What projecting the counted rows allocates for their arrays' buffers, each sized exactly
+    /// from its counts. Nothing when that does not fit a `u64`.
+    pub(crate) fn projected_buffers(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            bytes = bytes.checked_add(node.projected_buffers()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// What Arrow's IPC writer writes for the counted rows into a section's body, at most. Nothing
+    /// when that does not fit a `u64`.
+    pub(crate) fn body_bytes(&self) -> Option<u64> {
+        let mut bytes = 0_u64;
+        for node in &self.nodes {
+            bytes = bytes.checked_add(node.body_bytes()?)?;
+        }
+        Some(bytes)
+    }
+
+    /// What gathering the counted rows into new arrays holds beside the arrays' buffers, at most,
+    /// counting every row as a batch of its own, which is the most sources a gather can have:
+    /// - the row selections, sized for every row; the list of sources and the table that finds a
+    ///   source by its batch, each grown one source at a time;
+    /// - for the one column gathered at a time: every source's array data, cloned with the list of
+    ///   its buffers; the source's array data, the closures that copy its values and validity, and
+    ///   the closure state they capture, for every array of the column; and the builder of every
+    ///   array of the column with the array data it freezes into;
+    /// - and every gathered array's own shared allocation, the shared handle of each of its
+    ///   buffers, and the batch's list of columns.
+    ///
+    /// Nothing when that does not fit a `u64`.
+    pub(crate) fn gather_working(&self) -> Option<u64> {
+        let rows = usize::try_from(self.rows).ok()?;
+        self.row_bookkeeping(rows)?
+            .checked_add(self.column_working(rows)?.arch_into())?
+            .checked_add(self.gathered_arrays()?)
+    }
+
+    /// What a gather of `rows` rows keeps for the rows themselves: their selections, the list of
+    /// their sources and the table that finds a source by its batch.
+    fn row_bookkeeping(&self, rows: usize) -> Option<u64> {
+        let selections = rows.checked_mul(std::mem::size_of::<(usize, usize)>())?;
+        let sources =
+            grown_vector_peak(rows.checked_mul(std::mem::size_of::<&RuntimeRecordBatch>())?)?;
+        let lookup = hash_table_peak(hash_set_bytes::<(usize, usize)>(rows)?)?;
+        u64::try_from(selections.checked_add(sources)?)
+            .ok()?
+            .checked_add(lookup)
+    }
+
+    /// The most gathering one column of `rows` rows, each from a source of its own, holds while it
+    /// builds that column: every source's array data and the closures that copy its values and
+    /// validity, for every array of the column, and every array's builder.
+    fn column_working(&self, rows: usize) -> Option<usize> {
+        let data = std::mem::size_of::<arrow_data::ArrayData>();
+        let data_buffers = arrow_body::ARRAY_DATA_BUFFERS
+            .checked_mul(std::mem::size_of::<arrow_buffer::Buffer>())?;
+        let closure =
+            std::mem::size_of::<Box<dyn Fn()>>().checked_add(GATHER_EXTEND_CAPTURE_BYTES)?;
+        let per_source_node = data
+            .checked_add(data_buffers)?
+            .checked_add(std::mem::size_of::<&arrow_data::ArrayData>())?
+            .checked_add(closure.checked_mul(2)?)?;
+        let per_node = std::mem::size_of::<MutableArrayData<'static>>()
+            .checked_add(closure)?
+            .checked_add(data)?
+            .checked_add(data_buffers)?;
+        let mut most = 0_usize;
+        for (index, start) in self.columns.iter().enumerate() {
+            let end = match self.columns.get(index.checked_add(1)?) {
+                Some(next) => *next,
+                None => self.nodes.len(),
+            };
+            let nodes = end.checked_sub(*start)?;
+            let sources = rows.checked_mul(nodes)?.checked_mul(per_source_node)?;
+            let builders = nodes.checked_mul(per_node)?;
+            most = most.max(sources.checked_add(builders)?);
+        }
+        Some(most)
+    }
+
+    /// What the gathered arrays hold beside their buffers: every array's own shared allocation,
+    /// the shared handle of each of its buffers, and the batch's list of columns.
+    fn gathered_arrays(&self) -> Option<u64> {
+        let array: u64 = arrow_body::decoded_array_bytes()?.arch_into();
+        let mut arrays = 0_u64;
+        for node in &self.nodes {
+            let handles = node
+                .buffers()
+                .checked_mul(arrow_body::SHARED_BUFFER_BYTES)?;
+            arrays = arrays.checked_add(array)?.checked_add(handles)?;
+        }
+        let columns = self
+            .columns
+            .len()
+            .checked_mul(std::mem::size_of::<ArrayRef>())?;
+        arrays.checked_add(columns.arch_into())
+    }
+
+    /// Makes this layout's counts those of `other`, a layout of the same schema, keeping this
+    /// layout's own allocation.
+    pub(crate) fn copy_counts_from(&mut self, other: &Self) {
+        self.nodes.clone_from(&other.nodes);
+        self.columns.clone_from(&other.columns);
+        self.rows = other.rows;
+    }
+
+    /// Forgets every row counted so far.
+    pub(crate) fn clear_counts(&mut self) {
+        for node in &mut self.nodes {
+            node.elements = 0;
+            node.value_bytes = 0;
+        }
+        self.rows = 0;
+    }
+
+    /// What a projection of at most `rows` rows of `schema` takes at most when the rows hold
+    /// `bytes` bytes of their batches' columns, as a page counts each row in the one-row slice of
+    /// its batch: every value, offset and validity bit a row's projection holds also takes its place
+    /// in that slice, whose offsets carry one more than the row's and whose bits round up to a
+    /// byte, and every nested element takes at least one bit of it. So the projected buffers and
+    /// the body hold those bytes and, for every array, its buffers' rounding to 64 bytes, the one
+    /// offset more an array of offsets carries and the validity a nullable array allocates beside
+    /// them; and the gather holds what it holds for that many rows.
+    pub(crate) fn bound(
+        schema: &ArrowSchema,
+        rows: u64,
+        bytes: u64,
+    ) -> error_stack::Result<LayoutBound, RuntimeSchemaError> {
+        let mut layout = Self::new(schema)?;
+        layout.rows = rows;
+        let too_large = || Report::new(RuntimeSchemaError::LayoutUnaddressable);
+        let mut slack = 0_u64;
+        for (index, node) in layout.nodes.iter().enumerate() {
+            let column = layout.columns.binary_search(&index).is_ok();
+            let elements = if column {
+                rows
+            } else {
+                bytes.checked_mul(8).ok_or_else(too_large)?
+            };
+            let own = node
+                .buffers()
+                .checked_sub(u64::from(node.may_be_null))
+                .ok_or_else(too_large)?;
+            let mut node_slack = own
+                .checked_mul(ARROW_BUFFER_ALIGNMENT)
+                .ok_or_else(too_large)?;
+            if let NodeShape::Bytes | NodeShape::List = node.shape {
+                let offset: u64 = std::mem::size_of::<i32>().arch_into();
+                node_slack = node_slack.checked_add(offset).ok_or_else(too_large)?;
+            }
+            if node.may_be_null {
+                let validity = elements
+                    .div_ceil(8)
+                    .checked_add(ARROW_BUFFER_ALIGNMENT)
+                    .ok_or_else(too_large)?;
+                node_slack = node_slack.checked_add(validity).ok_or_else(too_large)?;
+            }
+            slack = slack.checked_add(node_slack).ok_or_else(too_large)?;
+        }
+        let held = bytes.checked_add(slack).ok_or_else(too_large)?;
+        Ok(LayoutBound {
+            projected: held,
+            body: held,
+            gather: layout.gather_working().ok_or_else(too_large)?,
+        })
+    }
+
+    /// The capacities that gather column `column` at exactly the counted sizes.
+    pub(super) fn capacities(&self, column: usize) -> Option<Capacities> {
+        let start = *self.columns.get(column)?;
+        self.node_capacities(start)
+    }
+
+    fn node_capacities(&self, node: usize) -> Option<Capacities> {
+        let entry = self.nodes.get(node)?;
+        let elements = usize::try_from(entry.elements).ok()?;
+        match entry.shape {
+            NodeShape::Fixed(_) | NodeShape::Bits => Some(Capacities::Array(elements)),
+            NodeShape::Bytes => Some(Capacities::Binary(
+                elements,
+                Some(usize::try_from(entry.value_bytes).ok()?),
+            )),
+            NodeShape::List | NodeShape::FixedList(_) => {
+                let child = self.node_capacities(node.checked_add(1)?)?;
+                Some(Capacities::List(elements, Some(Box::new(child))))
+            }
+        }
+    }
+}
+
+/// The bytes `offsets` delimit between elements `start` and `end`.
+fn offset_span(offsets: &[i32], start: usize, end: usize) -> Option<usize> {
+    let first = usize::try_from(*offsets.get(start)?).ok()?;
+    let last = usize::try_from(*offsets.get(end)?).ok()?;
+    last.checked_sub(first)
+}
+
+impl RuntimeValue {
+    /// What this value's remote form ([`Self::to_remote`]) takes, as a field value or a list
+    /// element alike, by the representation of both remote forms: the heap the remote value owns,
+    /// what archiving it writes beyond the archived value its parent holds inline, and the
+    /// serializer resolvers that writing holds at once. Nothing when that does not fit a `u64`.
+    pub(crate) fn remote_footprint(&self) -> Option<RemoteFootprint> {
+        match self {
+            Self::String(text) => {
+                // A clone is exactly as long as its text, and the archive writes the text at most
+                // once beyond the archived value.
+                let length: u64 = text.len().arch_into();
+                Some(RemoteFootprint {
+                    heap: length,
+                    archived: length,
+                    resolvers: 0,
+                    growing: 0,
+                })
+            }
+            Self::Datetime(_) => Some(RemoteFootprint {
+                heap: REMOTE_DATETIME_TEXT_CAPACITY,
+                archived: REMOTE_DATETIME_TEXT_CAPACITY,
+                resolvers: 0,
+                growing: REMOTE_DATETIME_WRITER_CAPACITY,
+            }),
+            Self::Array(elements) | Self::Vec(elements) => RemoteFootprint::of_elements(elements),
+            Self::U8(_)
+            | Self::I8(_)
+            | Self::U16(_)
+            | Self::I16(_)
+            | Self::U32(_)
+            | Self::I32(_)
+            | Self::U64(_)
+            | Self::I64(_)
+            | Self::Bool(_)
+            | Self::Duration(_)
+            | Self::F32(_)
+            | Self::F64(_) => Some(RemoteFootprint::default()),
+        }
+    }
+
+    /// What converting `remote` takes, from the remote value itself: the heap of the runtime value
+    /// [`Self::from_remote`] builds from it, and the canonical JSON text [`Self::to_json_value`]
+    /// renders that value to, with the heap of the JSON value it renders through. Nothing when that
+    /// does not fit a `u64`.
+    pub(crate) fn conversion_from_remote(remote: &RemoteRuntimeValue) -> Option<ValueConversion> {
+        RemoteValuePart::of_value(remote).conversion()
+    }
+
+    /// The heap this value owns: a text's capacity, or a list's elements and theirs. Nothing when
+    /// that does not fit a `u64`.
+    pub(crate) fn heap_bytes(&self) -> Option<u64> {
+        match self {
+            Self::String(text) => Some(text.capacity().arch_into()),
+            Self::Array(elements) | Self::Vec(elements) => {
+                let mut heap = u64::try_from(
+                    elements
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<RuntimeValue>())?,
+                )
+                .ok()?;
+                for element in elements {
+                    heap = heap.checked_add(element.heap_bytes()?)?;
+                }
+                Some(heap)
+            }
+            Self::U8(_)
+            | Self::I8(_)
+            | Self::U16(_)
+            | Self::I16(_)
+            | Self::U32(_)
+            | Self::I32(_)
+            | Self::U64(_)
+            | Self::I64(_)
+            | Self::Bool(_)
+            | Self::Datetime(_)
+            | Self::Duration(_)
+            | Self::F32(_)
+            | Self::F64(_) => Some(0),
+        }
+    }
+}

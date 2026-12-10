@@ -38,13 +38,14 @@ pub(in crate::runtime) mod column_index;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 pub(crate) use checkpoint_reader::CapturedMaterializedCheckpoint;
-use container_memory::{
-    ColumnCharge, EncodingCharges, GroupFill, identity_job_bytes, identity_metadata_bytes,
-    retained_column_bytes,
-};
 pub(in crate::runtime) use container_memory::{
     ContainerOpening, ResidentContainer, ResidentEncodingPlan, SealedContainerLayout,
     SealedGroupLayout,
+};
+use container_memory::{
+    EncodingCharges, GroupFill, GroupOpening, IdentityTally, column_decoding, column_encoding,
+    empty_section_length, header_bytes, identity_decode_scratch, identity_kept_bound,
+    identity_kept_bytes,
 };
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -65,7 +66,7 @@ use super::{
     },
 };
 use crate::runtime_schema::{
-    ArrowBodyError, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
+    ArrowBodyError, RowsLayout, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
 };
 
 /// The first bytes of every sealed runtime snapshot. A file that does not start with them is not
@@ -101,18 +102,6 @@ const SECTION_FRAME_BYTES: usize = 1 + LENGTH_PREFIX_BYTES;
     )
 )]
 const CONTAINER_FRAME_BYTES: usize = SEALED_SNAPSHOT_MAGIC.len() + LENGTH_PREFIX_BYTES;
-
-/// What one record's identity costs beside the bytes of its branch key: two watermarks, the option
-/// discriminant, and the relative pointers rkyv writes for the vector holding it.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "snapshot admission accounts for two watermarks option discriminants and \
-                  archived relative pointers"
-    )
-)]
-const IDENTITY_OVERHEAD_BYTES: u64 = 96;
 
 /// Why a materialized relay snapshot could not be sealed or opened.
 #[derive(Debug, Error)]
@@ -628,13 +617,16 @@ impl MaterializedGeneration {
         executor: &Executor,
         charges: &mut EncodingCharges,
     ) -> Result<ResidentContainer, Report<MaterializedSnapshotError>> {
-        let groups = self.groups(executor);
+        let framing = empty_section_length(&self.schema)?;
+        let groups = self.groups(executor, framing)?;
         let mut sections = Vec::new();
         let mut group_layouts = Vec::with_capacity(groups.len());
         for group in &groups {
             nervix_primitives::task::consume_budget().await;
             let identities = self.seal_identities_with(executor, group, charges).await?;
-            let columns = self.seal_columns_with(executor, group, charges).await?;
+            let columns = self
+                .seal_columns_with(executor, group, framing, charges)
+                .await?;
             group_layouts.push(SealedGroupLayout {
                 identities: identities.bytes.len().arch_into(),
                 columns: columns.bytes.len().arch_into(),
@@ -667,12 +659,19 @@ impl MaterializedGeneration {
         })
     }
 
-    /// Split the records into groups that each fit one Arrow section and one identity record.
+    /// Split the records into groups that each fit one Arrow section and one identity record,
+    /// for a schema whose empty column section takes `framing` bytes.
     ///
-    /// Grouping is by measured payload bytes rather than by a row-count guess, so one enormous
-    /// record occupies a group of its own instead of pushing a section past its limit.
-    fn groups(&self, executor: &Executor) -> Vec<Range<usize>> {
-        self.bounded_groups(
+    /// Grouping is by the bound of the sections each group seals into rather than by a row-count
+    /// guess, so one enormous record occupies a group of its own instead of pushing a section past
+    /// its limit.
+    fn groups(
+        &self,
+        executor: &Executor,
+        framing: u64,
+    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
+        self.groups_within(
+            framing,
             executor.limits().snapshot_record_bytes.as_u64(),
             executor.limits().snapshot_section_bytes.as_u64(),
         )
@@ -690,17 +689,29 @@ impl MaterializedGeneration {
         Ok(self.seal_columns(executor, group).await?.bytes)
     }
 
-    /// Bound both scalar identities and columns independently before either conversion allocates.
+    /// Bound both scalar identities and columns independently before either conversion allocates:
+    /// every group's identity section within `identity_limit` and its column section within
+    /// `section_limit`, by the bounds the seals charge.
     pub(crate) fn bounded_groups(
         &self,
         identity_limit: u64,
         section_limit: u64,
-    ) -> Vec<Range<usize>> {
+    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
+        let framing = empty_section_length(&self.schema)?;
+        self.groups_within(framing, identity_limit, section_limit)
+    }
+
+    fn groups_within(
+        &self,
+        framing: u64,
+        identity_limit: u64,
+        section_limit: u64,
+    ) -> Result<Vec<Range<usize>>, Report<MaterializedSnapshotError>> {
         let mut groups = Vec::new();
         let mut start = 0;
-        let mut fill = GroupFill::new(identity_limit, section_limit);
+        let mut fill = GroupFill::new(&self.schema, framing, identity_limit, section_limit)?;
         for (index, record) in self.records.iter().enumerate() {
-            if fill.add(record) {
+            if fill.add(record)? {
                 groups.push(start..index);
                 start = index;
             }
@@ -708,7 +719,7 @@ impl MaterializedGeneration {
         if start < self.records.len() {
             groups.push(start..self.records.len());
         }
-        groups
+        Ok(groups)
     }
 
     async fn seal_identities(
@@ -727,29 +738,32 @@ impl MaterializedGeneration {
         charges: &mut EncodingCharges,
     ) -> Result<SealedSection, Report<MaterializedSnapshotError>> {
         let limit = executor.limits().snapshot_record_bytes.as_u64();
-        let estimate = self.records[group.clone()]
-            .iter()
-            .try_fold(0_u64, |bytes, record| {
-                bytes.checked_add(estimated_identity_bytes(record.branch.as_ref()))
-            });
-        let size = estimate.ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
-        if size > limit {
+        let mut tally = IdentityTally::default();
+        for record in &self.records[group.clone()] {
+            tally.add(&record.branch)?;
+        }
+        let seal = tally.seal()?;
+        if seal.section > limit {
             return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
-                size,
+                size: seal.section,
                 limit,
             }));
         }
-        // Remote identities, the aligned serialization, and the bounded output overlap in one
-        // job. Admit all three before converting a branch key or allocating their vectors.
-        let job = charges.take(executor, identity_job_bytes(limit)?).await?;
+        // The remote identities, the serializer's arena and the section overlap in one job. Admit
+        // all three before converting a branch key or allocating any of them.
+        let job = seal
+            .working
+            .checked_add(seal.section)
+            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
+        let job = charges.take(executor, job).await?;
         let records = Arc::clone(&self.records);
         let group = group.clone();
-        let (bytes, scratch) = executor
+        let (bytes, working) = executor
             .run_cpu(CpuClass::Bulk, job, move |charge, cancellation| {
-                // The output takes one bound of the job, and the rest covers the identities
-                // and their serialization while they exist.
-                let (output, scratch) = charge
-                    .split(limit)
+                // The section takes its bound of the job, and the rest covers the identities and
+                // the arena while they exist.
+                let (output, working) = charge
+                    .split(seal.section)
                     .change_context(MaterializedSnapshotError::Admission)?;
                 let mut identities = Vec::with_capacity(group.len());
                 for record in &records[group] {
@@ -761,25 +775,25 @@ impl MaterializedGeneration {
                         watermarks: record.row.metadata().to_remote(),
                     });
                 }
-                let encoded =
-                    rkyv::to_bytes::<rkyv::rancor::Error>(&SealedRecordIdentities { identities })
-                        .map_err(MaterializedSnapshotError::encoding)?;
-                let size = encoded.len().arch_into();
-                if size > limit {
-                    return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
-                        size,
-                        limit,
-                    }));
-                }
-                let mut buffer = BudgetedBuffer::with_limit(output, limit);
-                buffer
-                    .write_all(&encoded)
-                    .map_err(MaterializedSnapshotError::encoding)?;
-                Ok((ChargedBytes::from_buffer(buffer), scratch))
+                let section = archive_identities(
+                    SealedRecordIdentities { identities },
+                    seal.arena,
+                    BudgetedBuffer::with_limit(output, limit),
+                )?;
+                let written: u64 = section.len().arch_into();
+                debug_assert!(
+                    written <= seal.section,
+                    "an identity section of {written} bytes outgrew the {} bytes it was charged",
+                    seal.section
+                );
+                Ok::<_, Report<MaterializedSnapshotError>>((
+                    ChargedBytes::from_buffer(section),
+                    working,
+                ))
             })
             .await
             .change_context(MaterializedSnapshotError::Execution)??;
-        charges.give_back(scratch)?;
+        charges.give_back(working)?;
         Ok(SealedSection {
             kind: SealedSectionKind::RecordIdentities,
             bytes,
@@ -791,42 +805,44 @@ impl MaterializedGeneration {
         executor: &Executor,
         group: &Range<usize>,
     ) -> Result<SealedSection, Report<MaterializedSnapshotError>> {
-        self.seal_columns_with(executor, group, &mut EncodingCharges::Pools)
+        let framing = empty_section_length(&self.schema)?;
+        self.seal_columns_with(executor, group, framing, &mut EncodingCharges::Pools)
             .await
     }
 
+    /// Seals the columns of `group`'s records, of a schema whose empty column section takes
+    /// `framing` bytes.
     async fn seal_columns_with(
         &self,
         executor: &Executor,
         group: &Range<usize>,
+        framing: u64,
         charges: &mut EncodingCharges,
     ) -> Result<SealedSection, Report<MaterializedSnapshotError>> {
-        let payload = self.records[group.clone()]
-            .iter()
-            .try_fold(0_u64, |bytes, record| {
-                bytes.checked_add(record.row.one_row_batch().estimated_bytes())
-            })
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
+        let mut layout =
+            RowsLayout::new(&self.schema).change_context(MaterializedSnapshotError::Admission)?;
+        for record in &self.records[group.clone()] {
+            layout
+                .add(&record.row)
+                .change_context(MaterializedSnapshotError::Admission)?;
+        }
+        let charge = column_encoding(&layout, framing)?;
         let limit = executor.limits().snapshot_section_bytes.as_u64();
-        if payload > limit {
+        if charge.encoded > limit {
             return Err(Report::new(MaterializedSnapshotError::SectionTooLarge {
-                size: payload,
+                size: charge.encoded,
                 limit,
             }));
         }
-        let rows = u64::try_from(group.len())
-            .map_err(|_| Report::new(MaterializedSnapshotError::Admission))?;
-        let fields = u64::try_from(self.schema.fields().len())
-            .map_err(|_| Report::new(MaterializedSnapshotError::Admission))?;
-        let charge = ColumnCharge::of(payload, rows, fields)?;
         let schema = StdArc::clone(&self.schema);
         let records = Arc::clone(&self.records);
         let group = group.clone();
         let bytes = charges
             .encode_columns(executor, charge, move || {
-                RuntimeRecordBatch::from_rows(
+                RuntimeRecordBatch::from_rows_in_layout(
                     StdArc::clone(&schema),
                     records[group.clone()].iter().map(|record| &record.row),
+                    &layout,
                 )
             })
             .await?;
@@ -835,6 +851,29 @@ impl MaterializedGeneration {
             bytes,
         })
     }
+}
+
+/// Archives `identities` into `section`, giving rkyv's serializer an arena of `arena` bytes, which
+/// its one block holds when the identities' resolvers fit it, as the seal's charge counts.
+fn archive_identities(
+    identities: SealedRecordIdentities,
+    arena: usize,
+    section: BudgetedBuffer,
+) -> Result<BudgetedBuffer, Report<MaterializedSnapshotError>> {
+    let mut arena = rkyv::ser::allocator::Arena::with_capacity(arena);
+    let capacity = arena.capacity();
+    let writer = rkyv::api::high::to_bytes_in_with_alloc::<_, _, rkyv::rancor::Error>(
+        &identities,
+        rkyv::ser::writer::IoWriter::new(section),
+        arena.acquire(),
+    )
+    .map_err(MaterializedSnapshotError::encoding)?;
+    debug_assert_eq!(
+        arena.capacity(),
+        capacity,
+        "archiving the identities outgrew the arena block their seal was charged"
+    );
+    Ok(writer.into_inner())
 }
 
 /// One sealed container staged group by group on quota-owned disk.
@@ -883,11 +922,14 @@ impl SealedContainerPieces {
         executor: &Executor,
         generation: &MaterializedGeneration,
     ) -> Result<(), Report<MaterializedSnapshotError>> {
-        for group in generation.groups(executor) {
+        let framing = empty_section_length(&generation.schema)?;
+        for group in generation.groups(executor, framing)? {
             nervix_primitives::task::consume_budget().await;
             let identities = generation.seal_identities(executor, &group).await?;
             self.stage_section(executor, identities).await?;
-            let columns = generation.seal_columns(executor, &group).await?;
+            let columns = generation
+                .seal_columns_with(executor, &group, framing, &mut EncodingCharges::Pools)
+                .await?;
             self.stage_section(executor, columns).await?;
             self.count_group(group.len())?;
         }
@@ -939,17 +981,21 @@ impl SealedContainerPieces {
         }
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
-        // A total that does not fit a u64 is past every limit there is.
-        let mut identities = Some(0_u64);
+        // A count that does not fit a u64 is past every limit there is.
+        let mut identities = Some(IdentityTally::default());
         for record in generation.records.iter() {
-            let record_identity = estimated_identity_bytes(record.branch.as_ref());
-            identities = match identities {
-                Some(bytes) => bytes.checked_add(record_identity),
-                None => None,
-            };
+            if let Some(tally) = &mut identities
+                && tally.add(&record.branch).is_err()
+            {
+                identities = None;
+            }
         }
         let columns_bytes: u64 = columns.len().arch_into();
-        let fits = match identities {
+        let identity_bytes = match identities {
+            Some(tally) => tally.section().ok(),
+            None => None,
+        };
+        let fits = match identity_bytes {
             Some(bytes) => bytes <= identity_limit && columns_bytes <= section_limit,
             None => false,
         };
@@ -1192,9 +1238,6 @@ impl RestoredMaterializedSnapshot {
             RelayContainerSource::Sealed(source) => {
                 Self::open_sealed_relay(executor, schema, source).await?
             }
-            RelayContainerSource::Transferred(container) => {
-                Self::open_transferred_relay(executor, schema, container).await?
-            }
             RelayContainerSource::Received {
                 sealed,
                 layout,
@@ -1244,52 +1287,12 @@ impl RestoredMaterializedSnapshot {
         layout: &SealedContainerLayout,
         memory: Reservation,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let length: u64 = sealed.len().arch_into();
-        let opening = layout.relay_opening(executor, length)?;
+        let opening = layout.relay_opening(executor, schema)?;
         let (scratch, share) = memory
             .split(opening.scratch)
             .change_context(MaterializedSnapshotError::Admission)?;
         let container = AdmittedContainer {
             sealed,
-            scratch,
-            share,
-            sections: opening.sections,
-        };
-        Self::open_admitted_relay(executor, schema, container).await
-    }
-
-    /// Opens a relay container another node transferred here, whole in memory and charged to no
-    /// class yet.
-    ///
-    /// The container declares in place exactly what its opened rows keep. The opening takes that
-    /// as one state-read share while it holds nothing, and then the container with its decoders'
-    /// scratch as one bulk charge, so it holds nothing of the bulk class while it waits for
-    /// state-read room, and no decoder waits for bulk room behind the container it reads. Both waits
-    /// end once their room frees. A container whose frames are not a sealed snapshot's is refused
-    /// before it charges anything.
-    async fn open_transferred_relay(
-        executor: &Executor,
-        schema: &StdArc<ArrowSchema>,
-        container: Vec<u8>,
-    ) -> Result<Self, Report<MaterializedSnapshotError>> {
-        let opening = ContainerOpening::of_container(executor, &container, RestoredRows::Relay)?;
-        let length: u64 = container.len().arch_into();
-        let working = length
-            .checked_add(opening.scratch)
-            .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-        let share = executor
-            .reserve(MemoryClass::StateRead, opening.kept()?)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let working = executor
-            .reserve(MemoryClass::Bulk, working)
-            .await
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let (charge, scratch) = working
-            .split(length)
-            .change_context(MaterializedSnapshotError::Admission)?;
-        let container = AdmittedContainer {
-            sealed: ChargedBytes::from_owned(container, charge),
             scratch,
             share,
             sections: opening.sections,
@@ -1438,6 +1441,7 @@ impl RestoredMaterializedSnapshot {
         rows: RestoredRows,
         share: ShareSource,
     ) -> Result<OpenAttempt, Report<MaterializedSnapshotError>> {
+        let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
         let header = cursor.take_header(executor).await?;
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
@@ -1445,12 +1449,12 @@ impl RestoredMaterializedSnapshot {
         let layout = header.metadata_layout(rows, relay_capacity)?;
         let metadata_bytes = layout.metadata_bytes.max(1);
         let mut retained = share
-            .retained(executor, cursor, &header, metadata_bytes, section_limit)
+            .retained(executor, cursor, &header, metadata_bytes, schema)
             .await?;
         // Admit the row views and uniqueness table before either grows. The columns become
         // materialized runtime state; these arrays are transient until installation consumes them.
         let Some(mut metadata_charge) = retained.draw(metadata_bytes)? else {
-            return Ok(retained.short(metadata_bytes, cursor.remaining(), header.groups));
+            return retained.short(metadata_bytes, cursor.remaining(), header.groups, schema);
         };
         let mut records = Vec::with_capacity(layout.records);
         let mut column_charges = Vec::with_capacity(layout.groups);
@@ -1461,47 +1465,55 @@ impl RestoredMaterializedSnapshot {
                     executor,
                     SealedSectionKind::RecordIdentities,
                     identity_limit,
-                    |_| identity_limit,
+                    identity_decode_scratch,
                 )
                 .await?;
-            let identity_length = u64::try_from(identities.len())
-                .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-            let identity_growth = identity_metadata_bytes(identity_length)?;
+            let identity_length = u64::try_from(identities.len()).map_err(|_| too_large())?;
+            let (identities, scratch) =
+                decode_rkyv_within::<SealedRecordIdentities>(executor, identities, scratch).await?;
+            // What the group's branch keys keep, counted from the keys it decoded, within the bound
+            // a reader admits for the section before it holds it.
+            let kept = identity_kept_bytes(&identities)?;
+            debug_assert!(
+                kept <= identity_kept_bound(identity_length)?,
+                "the branch keys of a {identity_length}-byte identity section keep {kept} bytes, \
+                 past the bound its reader admits"
+            );
             let identity_bytes = metadata_charge
                 .bytes()
-                .checked_add(identity_growth)
-                .ok_or_else(|| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
+                .checked_add(kept)
+                .ok_or_else(too_large)?;
             if rows.exceeds_ceiling(identity_bytes, relay_capacity) {
-                return Err(Report::new(MaterializedSnapshotError::MetadataTooLarge));
+                return Err(too_large());
             }
-            let Some(growth) = retained.draw(identity_growth)? else {
+            let Some(growth) = retained.draw(kept)? else {
                 // The decoder's scratch goes back to the container before the next attempt
                 // reads it again.
                 cursor.give_back(scratch)?;
-                return Ok(retained.short(identity_growth, cursor.remaining(), header.groups));
+                return retained.short(kept, cursor.remaining(), header.groups, schema);
             };
             metadata_charge = metadata_charge
                 .merge(growth)
                 .change_context(MaterializedSnapshotError::Admission)?;
-            let (identities, scratch) =
-                decode_rkyv_within::<SealedRecordIdentities>(executor, identities, scratch).await?;
+            // The remote identities become branch keys while the scratch they decoded into is
+            // still held, and go with it.
+            let keys = Self::convert_identities(identities, kept)?;
             cursor.give_back(scratch)?;
             let (columns, scratch) = cursor
                 .take_section_with_scratch(
                     executor,
                     SealedSectionKind::RecordColumns,
                     section_limit,
-                    |length| RuntimeRecordBatch::snapshot_section_scratch(executor, length),
+                    |length| Ok(column_decoding(schema, length)?.scratch),
                 )
                 .await?;
             // Decoded carrier columns remain retained until installation consumes this snapshot,
             // charged apart from one section's bulk scratch.
-            let column_length = u64::try_from(columns.len())
-                .map_err(|_| Report::new(MaterializedSnapshotError::MetadataTooLarge))?;
-            let retained_bytes = retained_column_bytes(column_length, section_limit)?;
+            let column_length = u64::try_from(columns.len()).map_err(|_| too_large())?;
+            let retained_bytes = column_decoding(schema, column_length)?.kept;
             let Some(column_charge) = retained.draw(retained_bytes)? else {
                 cursor.give_back(scratch)?;
-                return Ok(retained.short(retained_bytes, cursor.remaining(), header.groups));
+                return retained.short(retained_bytes, cursor.remaining(), header.groups, schema);
             };
             column_charges.push(column_charge);
             let (batch, scratch) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
@@ -1520,7 +1532,7 @@ impl RestoredMaterializedSnapshot {
                 )
             })?;
             cursor.give_back(scratch)?;
-            Self::append_group_records(&mut records, identities, Arc::new(batch), layout.records)?;
+            Self::append_group_records(&mut records, keys, Arc::new(batch), layout.records)?;
         }
         let restored: u64 = records.len().arch_into();
         if restored != header.records {
@@ -1542,81 +1554,115 @@ impl RestoredMaterializedSnapshot {
         }))
     }
 
-    /// The share a first attempt takes: exactly what a container in memory declares its sections
-    /// keep, or what the size of a container read from storage suggests, within the class.
+    /// The share a first attempt takes, within the class. For a container in memory its section
+    /// lengths give a bound. For a container read from storage its size gives a first estimate.
     fn first_share(
         executor: &Executor,
         cursor: &SealedSource<'_>,
         header: &SealedSnapshotHeader,
         metadata_bytes: u64,
-        section_limit: u64,
-    ) -> u64 {
+        schema: &ArrowSchema,
+    ) -> Result<u64, Report<MaterializedSnapshotError>> {
         let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
-        match cursor.scanned_retained_bytes(header.groups, section_limit) {
-            // A container in memory declares exactly what its sections keep, so its open takes
-            // exactly that share and never runs again. A total past `u64` is past the class too, so
-            // it takes the whole class.
+        let share = match cursor.scanned_retained_bytes(header.groups, schema)? {
+            // A container in memory gives a bound from its sections' lengths, so its open can
+            // take that share at once. A total past `u64` is past the class too, so it takes the
+            // whole class.
             Some(sections) => match metadata_bytes.checked_add(sections) {
                 Some(total) => total.min(capacity),
                 None => capacity,
             },
-            None => {
-                RetainedShare::first(metadata_bytes, cursor.remaining(), header.groups, capacity)
-            }
+            None => RetainedShare::first(
+                metadata_bytes,
+                cursor.remaining(),
+                header.groups,
+                schema,
+                capacity,
+            )?,
+        };
+        Ok(share)
+    }
+
+    /// Converts one group's decoded identities into the branch keys and watermarks its rows take,
+    /// whose keys keep `kept` bytes as [`identity_kept_bytes`] counted them.
+    fn convert_identities(
+        identities: SealedRecordIdentities,
+        kept: u64,
+    ) -> Result<Vec<DecodedIdentity>, Report<MaterializedSnapshotError>> {
+        let mut keys = Vec::with_capacity(identities.identities.len());
+        for identity in identities.identities {
+            let branch = BranchKey::from_remote_key(identity.branch).change_context(
+                MaterializedSnapshotError::Decode {
+                    reason: "a record identity carries an invalid branch key".to_string(),
+                },
+            )?;
+            keys.push(DecodedIdentity {
+                branch,
+                metadata: RuntimeRecordMetadata::from_remote(identity.watermarks),
+            });
         }
+        if cfg!(debug_assertions) {
+            let retained = Self::retained_key_bytes(&keys);
+            debug_assert!(
+                retained.is_some_and(|retained| retained <= kept),
+                "a group's branch keys keep {retained:?} bytes, past the {kept} they were charged"
+            );
+        }
+        Ok(keys)
+    }
+
+    /// What `keys`' branch keys hold, by their representation, or nothing when that does not fit a
+    /// `u64`.
+    fn retained_key_bytes(keys: &[DecodedIdentity]) -> Option<u64> {
+        let mut retained = 0_u64;
+        for key in keys {
+            let Some(branch) = &key.branch else {
+                continue;
+            };
+            retained = retained.checked_add(branch.retained_bytes()?)?;
+        }
+        Some(retained)
     }
 
     /// Append one group's records, each a row of `batch` under its identity's branch, refusing a
     /// group whose identities and rows disagree or that passes the `declared` record count.
     fn append_group_records(
         records: &mut Vec<RestoredMaterializedRecord>,
-        identities: SealedRecordIdentities,
+        keys: Vec<DecodedIdentity>,
         batch: Arc<RuntimeRecordBatch>,
         declared: usize,
     ) -> Result<(), Report<MaterializedSnapshotError>> {
-        if identities.identities.len() != batch.batch().num_rows() {
+        if keys.len() != batch.batch().num_rows() {
             return Err(Report::new(MaterializedSnapshotError::LengthMismatch {
-                declared: identities.identities.len(),
+                declared: keys.len(),
                 actual: batch.batch().num_rows(),
             }));
         }
-        let record_count = records
-            .len()
-            .checked_add(identities.identities.len())
-            .ok_or_else(|| {
-                MaterializedSnapshotError::decoding("materialized record count is unaddressable")
-            })?;
+        let record_count = records.len().checked_add(keys.len()).ok_or_else(|| {
+            MaterializedSnapshotError::decoding("materialized record count is unaddressable")
+        })?;
         if record_count > declared {
             return Err(MaterializedSnapshotError::decoding(
                 "materialized records exceed their declared count",
             ));
         }
-        for (row, identity) in identities.identities.into_iter().enumerate() {
-            let branch = BranchKey::from_remote_key(identity.branch).change_context(
-                MaterializedSnapshotError::Decode {
-                    reason: "a record identity carries an invalid branch key".to_string(),
-                },
-            )?;
-            let metadata = RuntimeRecordMetadata::from_remote(identity.watermarks);
-            let row = RuntimeRow::new(batch.clone(), row, metadata)
+        for (row, key) in keys.into_iter().enumerate() {
+            let row = RuntimeRow::new(batch.clone(), row, key.metadata)
                 .map_err(MaterializedSnapshotError::decoding)?;
-            records.push(RestoredMaterializedRecord { branch, row });
+            records.push(RestoredMaterializedRecord {
+                branch: key.branch,
+                row,
+            });
         }
         Ok(())
     }
+}
 
-    /// The most bulk scratch a decoder of a container of `length` bytes takes for one section:
-    /// its header's, one record section's or one column section's.
-    fn decode_scratch_bound(executor: &Executor, length: u64) -> u64 {
-        let limits = executor.limits();
-        limits
-            .snapshot_header_bytes
-            .as_u64()
-            .max(limits.snapshot_record_bytes.as_u64())
-            .max(RuntimeRecordBatch::snapshot_section_scratch(
-                executor, length,
-            ))
-    }
+/// One record's branch key and watermarks, decoded from its group's identity section before the
+/// group's rows are.
+pub(super) struct DecodedIdentity {
+    branch: Option<BranchKey>,
+    metadata: RuntimeRecordMetadata,
 }
 
 /// How one attempt to open a sealed snapshot ended.
@@ -1637,8 +1683,8 @@ enum ShareSource {
     Provided(ProvidedShare),
 }
 
-/// A state-read share admitted for a container whose sections keep exactly `sections` bytes once
-/// decoded.
+/// A state-read share admitted for a container whose section lengths give a bound of `sections`
+/// bytes for the keys and columns it keeps once decoded.
 struct ProvidedShare {
     share: Reservation,
     sections: u64,
@@ -1655,7 +1701,7 @@ impl ShareSource {
         cursor: &SealedSource<'_>,
         header: &SealedSnapshotHeader,
         metadata_bytes: u64,
-        section_limit: u64,
+        schema: &ArrowSchema,
     ) -> Result<RetainedShare, Report<MaterializedSnapshotError>> {
         match self {
             Self::Reserve(share) => {
@@ -1666,15 +1712,15 @@ impl ShareSource {
                         cursor,
                         header,
                         metadata_bytes,
-                        section_limit,
-                    ),
+                        schema,
+                    )?,
                 };
                 RetainedShare::reserve(executor, share.max(metadata_bytes)).await
             }
             Self::Provided(ProvidedShare { share, sections }) => {
-                // A container opened within memory admitted for its declared layout has exactly
-                // that layout: what its sections keep is what the admission counted for them.
-                if cursor.scanned_retained_bytes(header.groups, section_limit) != Some(sections) {
+                // The charge from the actual section lengths must match the charge admitted for
+                // those sections.
+                if cursor.scanned_retained_bytes(header.groups, schema)? != Some(sections) {
                     return Err(MaterializedSnapshotError::decoding(
                         "the container differs from its declared layout",
                     ));
@@ -1696,26 +1742,40 @@ struct RetainedShare {
 }
 
 impl RetainedShare {
-    /// The share a first attempt on a container read from storage takes: the row metadata its
-    /// header declares, and twice the bytes still to read, which covers the decoded columns that
-    /// make up most containers, within the whole class.
-    fn first(metadata_bytes: u64, remaining: u64, groups: u32, capacity: u64) -> u64 {
+    /// The share a first attempt on a container of `schema`'s records read from storage takes,
+    /// within the whole class `capacity`: the row metadata its header declares, and what the bytes
+    /// still to read keep were they all column sections, the sections that make up most
+    /// containers: each section's bytes and each group's decoded structures.
+    fn first(
+        metadata_bytes: u64,
+        remaining: u64,
+        groups: u32,
+        schema: &ArrowSchema,
+        capacity: u64,
+    ) -> Result<u64, Report<MaterializedSnapshotError>> {
+        let structures = column_decoding(schema, 0)?.kept;
         // The estimate is clamped to the class, and a total past `u64` is past the class too: an
         // attempt that needs more finds out, and asks for the whole class before it reports that
         // even that is too little.
-        match Self::first_estimate(metadata_bytes, remaining, groups) {
+        let share = match Self::first_estimate(metadata_bytes, remaining, groups, structures) {
             Some(estimate) => estimate.min(capacity),
             None => capacity,
-        }
+        };
+        Ok(share)
     }
 
-    /// The row metadata, twice the bytes still to read and one byte per group, or nothing when
-    /// that sum passes `u64`.
-    fn first_estimate(metadata_bytes: u64, remaining: u64, groups: u32) -> Option<u64> {
-        remaining
-            .checked_mul(2)?
-            .checked_add(metadata_bytes)?
-            .checked_add(u64::from(groups))
+    /// The row metadata, the bytes still to read and each group's decoded structures of
+    /// `structures` bytes, or nothing when that sum passes `u64`.
+    fn first_estimate(
+        metadata_bytes: u64,
+        remaining: u64,
+        groups: u32,
+        structures: u64,
+    ) -> Option<u64> {
+        u64::from(groups)
+            .checked_mul(structures)?
+            .checked_add(remaining)?
+            .checked_add(metadata_bytes)
     }
 
     /// A share its caller already holds, `spare`.
@@ -1768,35 +1828,51 @@ impl RetainedShare {
     }
 
     /// The end of an attempt whose share had no room for a charge of `bytes`, with `remaining`
-    /// bytes of the container still unread in `groups` groups at most. The next attempt needs
-    /// everything this one drew, the charge it missed, and the most the rest can keep: eight bytes
-    /// of row metadata per byte of record identities, more than any column keeps, and one byte
-    /// per group. So an open runs at most twice, and at least twice its last share.
-    fn short(self, bytes: u64, remaining: u64, groups: u32) -> OpenAttempt {
+    /// bytes of a container of `schema`'s records still unread in `groups` groups at most. The next
+    /// attempt needs everything this one drew, the charge it missed, and the most the rest can
+    /// keep: what the rest keeps were it all identity sections, which keep more of each byte than
+    /// column sections do, beside each group's decoded structures. So an open runs at most twice,
+    /// and at least twice its last share.
+    fn short(
+        self,
+        bytes: u64,
+        remaining: u64,
+        groups: u32,
+        schema: &ArrowSchema,
+    ) -> Result<OpenAttempt, Report<MaterializedSnapshotError>> {
+        let structures = column_decoding(schema, 0)?.kept;
         // The class bounds every share, and a share larger than the class is refused as one. A
         // bound past `u64` is past every class, so the next attempt then asks for the most a share
         // can be and is refused.
-        let needed = match (
-            Self::rerun_estimate(self.drawn, bytes, remaining, groups),
-            self.share.checked_mul(2),
-        ) {
+        let rest = match identity_kept_bound(remaining) {
+            Ok(kept) => Self::rerun_estimate(self.drawn, bytes, kept, groups, structures),
+            Err(_past_every_class) => None,
+        };
+        let needed = match (rest, self.share.checked_mul(2)) {
             (Some(estimate), Some(twice)) => estimate.max(twice),
             _ => u64::MAX,
         };
-        OpenAttempt::Short {
+        Ok(OpenAttempt::Short {
             share: self.share,
             needed,
-        }
+        })
     }
 
-    /// Everything an attempt drew, the charge it missed, eight bytes per byte still unread and one
-    /// byte per group, or nothing when that sum passes `u64`.
-    fn rerun_estimate(drawn: u64, missed: u64, remaining: u64, groups: u32) -> Option<u64> {
-        remaining
-            .checked_mul(8)?
+    /// Everything an attempt drew, the charge it missed, the `kept` bytes the rest can keep at most
+    /// and each group's decoded structures of `structures` bytes, or nothing when that sum passes
+    /// `u64`.
+    fn rerun_estimate(
+        drawn: u64,
+        missed: u64,
+        kept: u64,
+        groups: u32,
+        structures: u64,
+    ) -> Option<u64> {
+        u64::from(groups)
+            .checked_mul(structures)?
+            .checked_add(kept)?
             .checked_add(drawn)?
-            .checked_add(missed)?
-            .checked_add(u64::from(groups))
+            .checked_add(missed)
     }
 }
 
@@ -1805,8 +1881,8 @@ struct AdmittedContainer {
     sealed: ChargedBytes,
     /// The bulk memory its decoders draw from, one section at a time.
     scratch: Reservation,
-    /// What the opened rows draw the charges they keep from, admitted for sections that keep
-    /// exactly `sections` bytes once decoded.
+    /// What the opened rows draw their charges from, admitted with `sections` as the bound on the
+    /// decoded keys and columns.
     share: Reservation,
     sections: u64,
 }
@@ -1815,9 +1891,6 @@ struct AdmittedContainer {
 pub(in crate::runtime) enum RelayContainerSource<'a> {
     /// A sealed container this node holds, opened under a state-read share the opening waits for.
     Sealed(SealedSource<'a>),
-    /// A container another node transferred, whole in memory and charged to no class yet: the
-    /// opening charges it.
-    Transferred(Vec<u8>),
     /// A container another node sent, opened within `memory`, which its reader admitted by the
     /// container's declared `layout` before receiving it.
     Received {
@@ -1871,16 +1944,23 @@ impl<'a> SealedSource<'a> {
             return Err(Report::new(MaterializedSnapshotError::NotASnapshot));
         }
         drop(magic);
-        let header_bytes = u64::from(self.take_u32("header length").await?);
+        let header_length = u64::from(self.take_u32("header length").await?);
         let header_limit = executor.limits().snapshot_header_bytes.as_u64();
-        if header_bytes > header_limit {
+        if header_length > header_limit {
             return Err(Report::new(MaterializedSnapshotError::HeaderTooLarge {
-                size: header_bytes,
+                size: header_length,
                 limit: header_limit,
             }));
         }
+        // A header is exactly its archive, which its decoder copies to an aligned buffer and
+        // reads in place.
+        if header_length != header_bytes() {
+            return Err(MaterializedSnapshotError::decoding(
+                "the container header is not one header's archive",
+            ));
+        }
         let (header, scratch) = self
-            .take_with_scratch(executor, header_bytes, header_limit, "header")
+            .take_with_scratch(executor, header_length, header_length, "header")
             .await?;
         let (header, scratch) =
             decode_rkyv_within::<SealedSnapshotHeader>(executor, header, scratch).await?;
@@ -1908,7 +1988,7 @@ impl<'a> SealedSource<'a> {
     }
 
     /// A container held under a bulk charge, with `working`, the bulk scratch its decoders draw
-    /// from, at least [`RestoredMaterializedSnapshot::decode_scratch_bound`]. An opening that holds
+    /// from, at least the [`ContainerOpening::scratch`] of its opening. An opening that holds
     /// both waits for no memory, so only an opening whose whole need was admitted reads one.
     fn memory_with_working(sealed: ChargedBytes, working: Reservation) -> Self {
         Self::Memory {
@@ -1921,7 +2001,7 @@ impl<'a> SealedSource<'a> {
     /// Open an already resident snapshot one bounded section at a time, charging each copied
     /// section only while its decoder reads it. A persisted window container can exceed the bulk
     /// budget without holding the whole container under that budget during restore.
-    fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
+    pub(in crate::runtime) fn borrowed(executor: &'a Executor, bytes: &'a [u8]) -> Self {
         Self::Borrowed {
             bytes,
             offset: 0,
@@ -2043,28 +2123,36 @@ impl<'a> SealedSource<'a> {
         result.1
     }
 
-    /// What the `groups` record groups still to be read keep charged to the state-read class once
-    /// decoded, when the container is in memory: eight bytes of row metadata per byte of record
-    /// identities, and twice each column section's bytes up to `section_limit`. Nothing for a
-    /// container read from storage, or one whose framing ends early, which its open reports.
-    fn scanned_retained_bytes(&self, groups: u32, section_limit: u64) -> Option<u64> {
+    /// What the `groups` record groups of `schema`'s records still to be read keep charged to the
+    /// state-read class once decoded, at most, when the container is in memory: what
+    /// [`GroupOpening`] names for each group's section lengths. Nothing for a container read from
+    /// storage, or one whose framing ends early, which its open reports.
+    fn scanned_retained_bytes(
+        &self,
+        groups: u32,
+        schema: &ArrowSchema,
+    ) -> Result<Option<u64>, Report<MaterializedSnapshotError>> {
+        let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
         let (bytes, offset) = match self {
             Self::Memory { sealed, offset, .. } => (sealed.as_ref(), *offset),
             Self::Borrowed { bytes, offset, .. } => (*bytes, *offset),
-            Self::Staged(_) | Self::Stored { .. } => return None,
+            Self::Staged(_) | Self::Stored { .. } => return Ok(None),
             #[cfg(test)]
-            Self::Artifact { .. } => return None,
+            Self::Artifact { .. } => return Ok(None),
         };
         let mut position = offset;
         let mut retained: u64 = 0;
         for _ in 0..groups {
-            let identities = framed_section_length(bytes, &mut position)?;
-            let columns = framed_section_length(bytes, &mut position)?;
-            let identities = identity_metadata_bytes(identities).ok()?;
-            let columns = retained_column_bytes(columns, section_limit).ok()?;
-            retained = retained.checked_add(identities)?.checked_add(columns)?;
+            let Some(identities) = framed_section_length(bytes, &mut position) else {
+                return Ok(None);
+            };
+            let Some(columns) = framed_section_length(bytes, &mut position) else {
+                return Ok(None);
+            };
+            let opening = GroupOpening::of(schema, identities, columns)?;
+            retained = retained.checked_add(opening.kept).ok_or_else(too_large)?;
         }
-        Some(retained)
+        Ok(Some(retained))
     }
 
     /// How many bytes of the container are still to be read.
@@ -2264,10 +2352,11 @@ impl<'a> SealedSource<'a> {
         executor: &Executor,
         expected: SealedSectionKind,
         limit: u64,
-        scratch: impl FnOnce(u64) -> u64,
+        scratch: impl FnOnce(u64) -> Result<u64, Report<MaterializedSnapshotError>>,
     ) -> Result<(ChargedBytes, Reservation), Report<MaterializedSnapshotError>> {
         let length = self.take_section_length(expected, limit).await?;
-        self.take_with_scratch(executor, length, scratch(length), "section body")
+        let scratch = scratch(length)?;
+        self.take_with_scratch(executor, length, scratch, "section body")
             .await
     }
 
@@ -2326,9 +2415,8 @@ async fn encode_resident_container(
     sections: Vec<SealedSection>,
     charges: &mut EncodingCharges,
 ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
-    let header_limit = executor.limits().snapshot_header_bytes.as_u64();
-    let header_charge = charges.header(executor, header_limit).await?;
-    let header = encode_rkyv_within(executor, header, header_limit, header_charge).await?;
+    let header_charge = charges.header(executor).await?;
+    let header = encode_header_within(executor, header, header_charge).await?;
     let unaddressable =
         || MaterializedSnapshotError::encoding("the sealed snapshot exceeds an addressable size");
     let header_length = u32::try_from(header.len()).map_err(|_| unaddressable())?;
@@ -2387,67 +2475,56 @@ async fn encode_resident_container(
     Ok(bytes)
 }
 
-/// Encodes `value` as one bounded rkyv record of at most `limit` bytes on `charge`, memory its
-/// caller already holds for the encoding; the encoded bytes keep their share of it.
-async fn encode_rkyv_within<T>(
+/// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
+/// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
+/// takes no scratch.
+async fn encode_header_within(
     executor: &Executor,
-    value: T,
-    limit: u64,
+    header: SealedSnapshotHeader,
     charge: Reservation,
-) -> Result<ChargedBytes, Report<MaterializedSnapshotError>>
-where
-    T: for<'a> RkyvSerialize<
-            rkyv::api::high::HighSerializer<
-                rkyv::util::AlignedVec,
-                rkyv::ser::allocator::ArenaHandle<'a>,
-                rkyv::rancor::Error,
-            >,
-        > + Send
-        + 'static,
-{
+) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
     executor
         .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
             cancellation
                 .check()
                 .change_context(MaterializedSnapshotError::Execution)?;
-            let encoded = rkyv::to_bytes::<rkyv::rancor::Error>(&value)
-                .map_err(MaterializedSnapshotError::encoding)?;
-            let encoded_bytes: u64 = encoded.len().arch_into();
-            if encoded_bytes > limit {
-                return Err(Report::new(MaterializedSnapshotError::RecordTooLarge {
-                    size: encoded_bytes,
-                    limit,
-                }));
-            }
-            let mut buffer = BudgetedBuffer::with_limit(charge, limit);
-            buffer
-                .write_all(&encoded)
-                .map_err(MaterializedSnapshotError::encoding)?;
+            let length = header_bytes();
+            let writer = rkyv::api::low::to_bytes_in_with_alloc::<_, _, rkyv::rancor::Error>(
+                &header,
+                rkyv::ser::writer::IoWriter::new(BudgetedBuffer::with_limit(charge, length)),
+                rkyv::ser::allocator::SubAllocator::empty(),
+            )
+            .map_err(MaterializedSnapshotError::encoding)?;
+            let buffer = writer.into_inner();
+            let written: u64 = buffer.len().arch_into();
+            debug_assert_eq!(
+                written, length,
+                "a container header archived to other than its archive's size"
+            );
             Ok(ChargedBytes::from_buffer(buffer))
         })
         .await
         .change_context(MaterializedSnapshotError::Execution)?
 }
 
-/// Decode an archived value of `bytes` on the bulk workers, drawing its scratch of `limit` bytes
-/// from the bulk share its caller's operation holds. A share without room reports the shortfall
-/// its operation gives everything back for and waits on, never a wait behind the input it holds.
+/// Decode an archived value of `bytes` on the bulk workers, drawing `scratch` bytes of room for it
+/// from the bulk share its caller's operation holds, which come back with the value. A share
+/// without room reports the shortfall its operation gives everything back for and waits on, never a
+/// wait behind the input it holds.
 pub(in crate::runtime) async fn decode_rkyv<T>(
     executor: &Executor,
     bytes: ChargedBytes,
-    limit: u64,
-) -> Result<T, Report<MaterializedSnapshotError>>
+    scratch: u64,
+) -> Result<(T, Reservation), Report<MaterializedSnapshotError>>
 where
     T: Archive + Send + 'static,
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let scratch = executor
-        .try_reserve(MemoryClass::Bulk, limit)
+        .try_reserve(MemoryClass::Bulk, scratch)
         .change_context(MaterializedSnapshotError::Admission)?;
-    let (decoded, scratch) = decode_rkyv_within(executor, bytes, scratch).await?;
-    drop(scratch);
-    Ok(decoded)
+    decode_rkyv_within(executor, bytes, scratch).await
 }
 
 /// Decode an archived value of `bytes` on the bulk workers under `scratch`, a bulk charge of the
@@ -2508,32 +2585,24 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
-    let decode = || {
-        let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
-        aligned.extend_from_slice(bytes);
-        rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
-            .map_err(MaterializedSnapshotError::decoding)
-    };
     #[cfg(test)]
-    crate::archive_allocation_tests::assert_decode_frees_allocations(decode);
-    decode()
+    crate::archive_allocation_tests::assert_decode_frees_allocations(|| {
+        decode_aligned_rkyv_once::<T>(bytes)
+    });
+    decode_aligned_rkyv_once(bytes)
 }
 
-/// What one record's identity costs in its group's identity record. A branch key's rendered form
-/// bounds the field names and scalar values rkyv writes for it, so the estimate follows the key
-/// rather than assuming a fixed size per branch. The encoder still enforces the record limit, so
-/// an underestimate fails the seal rather than producing an oversized record.
-fn estimated_identity_bytes(branch: Option<&BranchKey>) -> u64 {
-    let Some(branch) = branch else {
-        return IDENTITY_OVERHEAD_BYTES;
-    };
-    let rendered: u64 = branch.as_str().len().arch_into();
-    let fields = rendered
-        .checked_mul(2)
-        .assured("a branch key renders from a bounded batch, far below half of u64::MAX");
-    fields
-        .checked_add(IDENTITY_OVERHEAD_BYTES)
-        .assured("a branch key renders from a bounded batch, far below u64::MAX")
+/// Reads an archived value out of `bytes` once: the aligned copy rkyv reads from, then the value.
+fn decode_aligned_rkyv_once<T>(bytes: &[u8]) -> Result<T, Report<MaterializedSnapshotError>>
+where
+    T: Archive,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rkyv::rancor::Error>>
+        + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+{
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<T, rkyv::rancor::Error>(&aligned)
+        .map_err(MaterializedSnapshotError::decoding)
 }
 
 #[cfg(test)]

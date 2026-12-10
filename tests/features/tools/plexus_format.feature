@@ -133,19 +133,19 @@ Feature: Plexus file formatting
         };
       """
 
-  Scenario: HTTP REQUEST emitters keep their attachment, request expressions and explicit body selection when formatted
+  Scenario: HTTP REQUEST emitters keep their attachment, request head and explicit body selection when formatted
     Given a Plexus file "http_emitters.plexus" containing
       """
-      create HTTP REQUEST EMITTER deliver_event from outgoing ATTACHED to api method input.request_method
-        path input.request_path mode ack retry policy backoff 250ms max 30s
+      create HTTP REQUEST EMITTER deliver_event from outgoing ATTACHED to api method 'PATCH'
+        path '/v1/events?notify=true'
+        headers { 'content-type' = 'application/json', 'authorization' = client secret 'secret.api_token' }
+        mode ack retry policy backoff 250ms max 30s
         encode using event_body_codec inherit event_id, payload
-        invoke write_header('Content-Type', 'application/json'), write_header('X-Tenant', input.tenant)
         flush each 100ms max batch size 1MiB on general error log;
       create HTTP REQUEST EMITTER delete_event from outgoing where input.request_method = 'DELETE'
         DETACHED
-        to api method 'DELETE' path concat('/v1/events/', input.event_id)
+        to api method 'DELETE' path '/v1/events'
         mode ack retry policy backoff 250ms max 30s without body
-        invoke write_header('Idempotency-Key', input.event_id)
         flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "http_emitters.plexus"
@@ -155,20 +155,18 @@ Feature: Plexus file formatting
       CREATE HTTP REQUEST EMITTER deliver_event
         FROM outgoing
         ATTACHED
-        TO api METHOD input.request_method PATH input.request_path
+        TO api METHOD 'PATCH' PATH '/v1/events?notify=true' HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        INVOKE write_header('Content-Type', 'application/json'), write_header('X-Tenant', input.tenant)
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
         DETACHED
-        TO api METHOD 'DELETE' PATH concat('/v1/events/', input.event_id)
+        TO api METHOD 'DELETE' PATH '/v1/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
-        INVOKE write_header('Idempotency-Key', input.event_id)
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       """
@@ -414,7 +412,8 @@ Feature: Plexus file formatting
       """
       create CLICKHOUSE TABLE EMITTER to_ch from notifications
         to clickhouse_client table 'my_table'
-        mode ack retry policy backoff 250ms max 30s values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
+        mode ack retry policy backoff 250ms max 30s on lost in flight resend
+        values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
         flush immediate on general error log;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
@@ -526,10 +525,6 @@ Feature: Plexus file formatting
         correlate where left.to = right.match match earliest max time 5s
         on correlation timeout drop, drop unparametrized to matched set to = left.to
         flush immediate;
-      create HTTP REQUEST EMITTER trip_requests from routed ATTACHED to api method mode path path
-        mode ack retry policy backoff 250ms max 30s without body
-        invoke write_header('X-Trip-Mode', mode)
-        flush immediate on general error log;
       alter junction route_trips set filter where input.to > on,
         add route to archive set to = input.to flush immediate,
         set detached;
@@ -579,15 +574,6 @@ Feature: Plexus file formatting
         TO matched
           SET to = left.to
           FLUSH IMMEDIATE;
-      CREATE HTTP REQUEST EMITTER trip_requests
-        FROM routed
-        ATTACHED
-        TO api METHOD mode PATH path
-          MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-          WITHOUT BODY
-        INVOKE write_header('X-Trip-Mode', mode)
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
       ALTER JUNCTION route_trips SET FILTER WHERE input.to > on, ADD ROUTE TO archive SET to = input.to FLUSH IMMEDIATE, SET DETACHED;
       """
     When nervix-plexus-format checks the Plexus file "trips.plexus"

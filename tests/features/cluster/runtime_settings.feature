@@ -77,7 +77,7 @@ Feature: Declared data-plane runtime settings
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE SCHEMA event_key (id I64);
-      CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h;
+      CREATE PARAMETRIZER by_id SCHEMA event_key TTL 1h MAX BRANCHES 98304 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_id
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE VHOST edge runtime-materialized-{{test_id}}.example.com;

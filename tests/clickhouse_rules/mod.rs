@@ -1,10 +1,10 @@
-//! Outside the layer order: the steps of the ClickHouse answer and table verification scenarios.
+//! Outside the layer order: the steps that exercise ClickHouse table answers and interruptions.
 //!
 //! - **Owns.** A user a ClickHouse client connects as and the privileges it holds on the
-//!   scenario's table, and the changes an operator makes to that table while an emitter writes to
-//!   it.
-//! - **Depends on.** The scenario's prepared ClickHouse table and public ClickHouse SQL through the
-//!   observer's client.
+//!   scenario's table, the changes an operator makes while an emitter writes, and the observed
+//!   rows and routed errors after an interruption.
+//! - **Depends on.** The scenario's prepared ClickHouse table, public ClickHouse SQL through the
+//!   observer's client, and the Nervix subscription carrying routed errors.
 //! - **Must not know.** How an emitter verifies its table or what an answer of ClickHouse means to
 //!   it.
 
@@ -32,6 +32,65 @@ fn prepared_table(world: &ScenarioWorld) -> String {
         .as_ref()
         .expect("a ClickHouse table is prepared before it is changed")
         .clone()
+}
+
+#[then(expr = "the ClickHouse table contains exactly the records {string}")]
+async fn clickhouse_table_contains_exact_records(world: &mut ScenarioWorld, records: String) {
+    let table = prepared_table(world);
+    let query =
+        format!("SELECT clickhouse_action FROM {table} ORDER BY clickhouse_action FORMAT TSVRaw");
+    let observed = clickhouse_post_for_world(world, &query)
+        .await
+        .assured("the table remains readable after all requests completed");
+    let expected = records.split_whitespace().collect::<Vec<_>>();
+    assert_eq!(observed.lines().collect::<Vec<_>>(), expected);
+}
+
+#[then(expr = "the ClickHouse interruption routes exactly {int} errors for {string}")]
+async fn clickhouse_routes_interrupted_records(
+    world: &mut ScenarioWorld,
+    count: usize,
+    record: String,
+) {
+    let session = world
+        .active_session
+        .as_mut()
+        .assured("the scenario created the failure subscription");
+    for _ in 0..count {
+        nervix_primitives::task::consume_budget().await;
+        let event = session
+            .try_next_subscription(Duration::from_secs(30))
+            .await
+            .assured("the failure subscription stays readable")
+            .assured("the interrupted record reaches the failure subscription");
+        assert_eq!(event.subscription.as_str(), "failed_subscription");
+        let (key, payload) = event
+            .payload
+            .split_once(" payload=")
+            .assured("the failed record carries its branch key and payload");
+        assert_eq!(key, r#"key={"branch":"alpha"}"#);
+        let mut actual: serde_json::Value =
+            serde_json::from_str(payload).assured("the error relay sends a JSON record");
+        let external_code = actual
+            .as_object_mut()
+            .assured("the error relay sends a JSON object")
+            .remove("external_code");
+        assert!(
+            external_code
+                .as_ref()
+                .is_none_or(serde_json::Value::is_null),
+            "the interrupted insert has no external code: {external_code:?}"
+        );
+        assert_eq!(
+            actual,
+            serde_json::json!({"record": record, "error_class": "unavailable", "operation": "publish"})
+        );
+    }
+    let extra = session
+        .try_next_subscription(Duration::from_millis(500))
+        .await
+        .assured("the failure subscription stays readable");
+    assert!(extra.is_none(), "an extra failure was routed: {extra:?}");
 }
 
 /// Runs `statement` as the scenario's observer, the server's administrator.

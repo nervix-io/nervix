@@ -1,8 +1,9 @@
 # Capacity Planning For Parametrized Graphs
 
 Nervix bounds work; the operator sizes it. The runtime provides backpressure for message-batch
-processing through bounded [relay capacity](relay.md#capacity), and it bounds branch population
-through branch `TTL` and optional `MAX BRANCHES <n> EVICT LRU`. The capacity-planning contract
+processing through bounded [relay capacity](relay.md#capacity). The required `MAX BRANCHES <n>
+EVICT LRU` clause limits the live branch population of each parametrizer partition, and `TTL`
+determines when an idle branch expires. The capacity-planning contract
 also requires observable eviction and resource consumption. Current signals cover process memory,
 traffic, latency, relay-buffer occupancy, branch population, eviction counts, and branch-local
 relay inspection, but not per-node state size. Remaining signals are stated in
@@ -262,7 +263,9 @@ The claim does not itself resize executor pools or memory budgets.
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   A partitioned relay applies the ceiling in each partition owner, so its relay keeps up to `n`
-  branches per partition.
+  branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
+  they start empty. Use the declared maximum to plan placement and the live branch metric to see
+  how much of that population is present.
 - Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
@@ -316,12 +319,28 @@ The claim does not itself resize executor pools or memory budgets.
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
   reduce the cost of any branch that becomes live.
+- Connector driver buffers sit outside the node's held memory and are bounded by their client's
+  configuration. Each entity's manual lists them with the key that sets each one, and most bounds
+  apply per consumer, producer, connection or stream, so a node's worst case multiplies the bound by
+  how many of them it runs. For example, each Kafka consumer reads ahead up to its client's
+  `queued.max.messages.kbytes` (65,536 units of 1,000 bytes by default, about 62.5 MiB) and each
+  producer queues up to `queue.buffering.max.kbytes` (1,048,576 KiB by default, 1 GiB). Each HTTP/2 connection admits up to
+  `http2_connection_window_bytes` of response data (5 MiB by default), and each of its streams up to
+  `http2_stream_window_bytes` (2 MiB). A TCP or TLS Syslog listener holds at most
+  `max_connections` connections of two `max_message_size` frames each. Lower these keys on a node
+  that runs many such entities.
 
 See the existing [FLUSH tuning guidance](plexus-overview.md) instead of treating example values as
 defaults.
 
 ## What To Watch
 
+- `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
+  number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
+  by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
+  The lines overlap where holders share a batch and need not add up to the total.
+  `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
+  command asks that node.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

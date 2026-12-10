@@ -25,7 +25,7 @@ shuttle = [
 async-rs = { workspace = true }
 async-trait = { workspace = true }
 error-stack = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["io"] }
 lapin = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }

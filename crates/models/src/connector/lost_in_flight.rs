@@ -99,6 +99,11 @@ pub enum TransferUnit {
     /// The records one Core NATS write handed to its client before the connection was replaced
     /// ahead of its flush, or before the write ran out of its configured deadline.
     CoreNatsWriteRecords,
+    /// The rows of one ClickHouse insert whose upload began before its connection or reply was lost.
+    ClickHouseInsertRows,
+    /// The messages written before the broker's round-trip answer, including a partly written
+    /// message whose disposition remains unknown.
+    RoundTripMessages,
 }
 
 impl TransferUnit {
@@ -112,6 +117,14 @@ impl TransferUnit {
             Self::CoreNatsWriteRecords => {
                 "the records one Core NATS write handed to its client before its connection \
                  changed or its timeout_ms expired, with no completed flush"
+            }
+            Self::ClickHouseInsertRows => {
+                "the rows of one insert whose upload began before its connection broke or its \
+                 timeout_ms expired without an answer"
+            }
+            Self::RoundTripMessages => {
+                "the messages of one write whose channel was lost or whose round-trip answer \
+                 missed its deadline, including a partly written message"
             }
         }
     }
@@ -158,6 +171,18 @@ impl LostInFlightDeclaration {
         match self {
             Self::Refused => false,
             Self::Partial(partial) => partial.modes.contains(&mode),
+        }
+    }
+
+    /// Whether `mode` requires an action for every client transport the entity can use.
+    pub fn requires_in_every_transport(self, mode: EmitterPublishingModeKind) -> bool {
+        match self {
+            Self::Partial(PartialTransfers {
+                modes,
+                transports: LostInFlightTransports::Any,
+                ..
+            }) => modes.contains(&mode),
+            _ => false,
         }
     }
 

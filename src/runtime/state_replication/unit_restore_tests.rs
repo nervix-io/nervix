@@ -114,20 +114,19 @@ impl PartitionedRelay {
             .to_vec()
     }
 
-    /// What one opened unit keeps of the state-read class.
+    /// What one opened unit keeps of the state-read class, as its container declares it.
     async fn kept_by_one_unit(&self) -> u64 {
         let executor = Executor::default();
         let payload = self.container(Unit::partition(0), 1).await;
-        let opened = RestoredMaterializedSnapshot::open_relay(
+        crate::runtime::materialized_snapshot::ContainerOpening::of_container(
             &executor,
             &self.rows,
-            RelayContainerSource::Transferred(payload),
+            &payload,
+            crate::runtime::materialized_snapshot::RestoredRows::Relay,
         )
-        .await
-        .assured("a stored unit opens");
-        let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
-        drop(opened);
-        kept
+        .assured("a sealed container declares what its opening takes")
+        .kept()
+        .assured("a bounded container's rows fit u64")
     }
 
     /// The relay's schedule with each unit on the node `owners` names for it.
@@ -192,7 +191,7 @@ impl PartitionedRelay {
                     schema: key.name,
                     ttl: "5m".to_string(),
                     partitions: ParametrizerPartitions::Direct(partitions.count()),
-                    eviction: None,
+                    max_branches: nonzero_ext::nonzero!(1024u64),
                 }),
                 other,
             ),
@@ -238,16 +237,37 @@ impl PartitionedRelay {
             .assured("the unit's checkpoint is stored");
     }
 
+    /// Leaves the rows of `placement`'s unit at `revision` as a transfer to this node does: the copy
+    /// becomes the placement's stored checkpoint, and the transfer records it.
+    async fn transfer(
+        &self,
+        runtime: &Runtime,
+        placement: &RuntimeStatePlacement,
+        revision: u64,
+    ) -> CheckpointMetadata {
+        let payload = self.container(placement.unit, revision).await;
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the runtime has a state store")
+            .persist_latest_snapshot(placement, revision, &payload)
+            .assured("the transferred copy is stored");
+        CheckpointMetadata {
+            lsm: revision,
+            length: u64::try_from(payload.len()).assured("a test payload length fits u64"),
+            digest: *blake3::hash(&payload).as_bytes(),
+        }
+    }
+
     /// Prepares the rows a snapshot moved to this node holds for `placement`, as a unit's start
     /// does.
     async fn prepare(&self, runtime: &Runtime, placement: &RuntimeStatePlacement) {
-        runtime.inner.passive_runtime_state_snapshots.insert(
-            placement.clone(),
-            PersistedRuntimeStateEntry {
-                lsm: 7,
-                payload: self.container(placement.unit, 7).await,
-            },
-        );
+        let copy = self.transfer(runtime, placement, 7).await;
+        runtime
+            .inner
+            .passive_runtime_state_snapshots
+            .insert(placement.clone(), copy);
         runtime
             .prepare_materialized_stream_restore(placement, &self.rows)
             .await
@@ -417,6 +437,7 @@ async fn a_unit_that_moves_back_starts_from_the_rows_it_was_moved_with() {
         .await
         .assured("the relay starts without the unit");
 
+    let copy = relay.transfer(&runtime, &relay.placement(unit), 11).await;
     runtime.inner.prepared_runtime_state_snapshots.insert(
         relay.placement(unit),
         PreparedRuntimeStateSnapshot {
@@ -424,10 +445,7 @@ async fn a_unit_that_moves_back_starts_from_the_rows_it_was_moved_with() {
                 coordination: nervix_models::CoordinationIdentity::new(remote.clone(), 1, 1),
                 operation_id: "move-back".to_string(),
             },
-            snapshot: PersistedRuntimeStateEntry {
-                lsm: 11,
-                payload: relay.container(unit, 11).await,
-            },
+            copy,
         },
     );
     relay
@@ -462,13 +480,11 @@ async fn a_moved_snapshot_replaces_what_was_prepared_for_its_unit_before() {
         "a prepared unit keeps no room it was opened in"
     );
 
-    runtime.inner.passive_runtime_state_snapshots.insert(
-        placement.clone(),
-        PersistedRuntimeStateEntry {
-            lsm: 11,
-            payload: relay.container(unit, 11).await,
-        },
-    );
+    let copy = relay.transfer(&runtime, &relay.placement(unit), 11).await;
+    runtime
+        .inner
+        .passive_runtime_state_snapshots
+        .insert(placement.clone(), copy);
     runtime
         .prepare_materialized_stream_restore(&placement, &relay.rows)
         .await
@@ -542,7 +558,8 @@ async fn a_relay_whose_later_unit_fails_holds_no_room_and_starts_on_the_next_att
 async fn prepared_units_that_never_started_go_with_their_relay_their_domain_or_the_next_application()
  {
     let relay = PartitionedRelay::new();
-    let runtime = Runtime::with_executor(Executor::default());
+    let directory = tempdir().assured("the test can create a state directory");
+    let runtime = relay.runtime(Executor::default(), &directory);
     let first = relay.placement(Unit::partition(0));
     let second = relay.placement(Unit::partition(1));
     let other_domain = RuntimeStatePlacement {
@@ -606,31 +623,54 @@ mod shuttle_checks {
     use nervix_model_harness::shuttle::check_random_and_pct;
 
     use super::*;
+    use crate::runtime::materialized_snapshot::{ContainerOpening, RestoredRows};
 
-    /// Two relays of two units each are prepared beside each other in a class that holds one unit.
-    /// Each unit is prepared, whichever relay takes room first, and the class is free again before
-    /// any of them runs.
+    impl PartitionedRelay {
+        /// What opening one of `units`' sealed containers at `revision` admits of the state-read
+        /// class before it decodes anything: the largest such share. The opening reserves this
+        /// share up front, which can be more than it keeps once open.
+        async fn admitted_by_one_unit(&self, units: &[Unit], revision: u64) -> u64 {
+            let executor = Executor::default();
+            let mut largest = 0;
+            for unit in units {
+                let container = self.container(*unit, revision).await;
+                let opening = ContainerOpening::of_container(
+                    &executor,
+                    &self.rows,
+                    &container,
+                    RestoredRows::Relay,
+                )
+                .assured("a container the fixture seals opens");
+                let admitted = opening
+                    .kept()
+                    .assured("a fixture container's share is a few kibibytes");
+                largest = largest.max(admitted);
+            }
+            largest
+        }
+    }
+
+    /// Two relays of two units each are prepared beside each other in a class that holds one unit,
+    /// each unit from its sealed rows, as a unit's start opens them from its store. Each unit is
+    /// prepared, whichever relay takes room first, and the class is free again before any of them
+    /// runs.
     fn relays_prepared_beside_each_other() {
         shuttle::future::block_on(async {
             let relay = PartitionedRelay::new();
-            let executor = executor_with_state_read(relay.kept_by_one_unit().await);
+            let revision = 7;
+            let relay_units = [Unit::partition(0), Unit::partition(1)];
+            let executor =
+                executor_with_state_read(relay.admitted_by_one_unit(&relay_units, revision).await);
             let runtime = Runtime::with_executor(executor.clone());
             let mut placements = Vec::new();
             for domain in ["first", "second"] {
                 let mut units = Vec::new();
-                for unit in [Unit::partition(0), Unit::partition(1)] {
+                for unit in relay_units {
                     let placement = RuntimeStatePlacement {
                         domain: crate::runtime::domain(domain),
                         ..relay.placement(unit)
                     };
-                    runtime.inner.passive_runtime_state_snapshots.insert(
-                        placement.clone(),
-                        PersistedRuntimeStateEntry {
-                            lsm: 7,
-                            payload: relay.container(unit, 7).await,
-                        },
-                    );
-                    units.push(placement);
+                    units.push((placement, relay.container(unit, revision).await));
                 }
                 placements.push(units);
             }
@@ -640,10 +680,17 @@ mod shuttle_checks {
                 let runtime = runtime.clone();
                 let rows = relay.rows.clone();
                 starts.push(nervix_primitives::task::spawn(async move {
-                    for unit in &units {
+                    let executor = runtime.inner.executor.clone();
+                    for (unit, container) in &units {
                         nervix_primitives::task::consume_budget().await;
                         runtime
-                            .prepare_materialized_stream_restore(unit, &rows)
+                            .install_materialized_stream_restore(
+                                unit,
+                                &rows,
+                                RelayContainerSource::Sealed(SealedSource::borrowed(
+                                    &executor, container,
+                                )),
+                            )
                             .await
                             .assured("a unit the class holds is prepared");
                     }
@@ -656,7 +703,7 @@ mod shuttle_checks {
             }
             assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
             assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
-            for placement in placements.into_iter().flatten() {
+            for (placement, _container) in placements.into_iter().flatten() {
                 let mut assignment = runtime.replicated_materialized_stream_state(
                     placement,
                     relay.rows.clone(),

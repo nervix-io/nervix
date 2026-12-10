@@ -109,22 +109,22 @@ Feature: Nervix refuses connector declarations that cannot execute
       """
       CREATE <connector> <entity> EMITTER outgoing FROM events
         TO destination <entity> 'events'
-        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
+        MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s <lost_in_flight>
         VALUES { 'seq' = input.seq, 'seq' = input.seq }
         BATCH MAX MESSAGES 2 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
-      | nodes | connector  | entity     | pool                  | address                                     | config                  |
-      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' |
-      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' |
-      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |
-      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |
-      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |
-      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |
-      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |
-      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |
+      | nodes | connector  | entity     | pool                  | address                                     | config                  | lost_in_flight           |
+      | 1     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
+      | 3     | CLICKHOUSE | TABLE      |                       | http://127.0.0.1:8123                       | , 'timeout_ms' = '5000' | ON LOST IN FLIGHT RESEND |
+      | 1     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
+      | 3     | POSTGRES   | TABLE      | POOL SIZE MIN 1 MAX 2 | postgres://127.0.0.1/events?sslmode=disable |                         |                          |
+      | 1     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
+      | 3     | MYSQL      | TABLE      | POOL SIZE MIN 1 MAX 2 | mysql://127.0.0.1/events                    |                         |                          |
+      | 1     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
+      | 3     | MONGODB    | COLLECTION | POOL SIZE MIN 1 MAX 2 | mongodb://127.0.0.1:27017                   | , 'database' = 'events' |                          |
 
   Scenario Outline: OTEL mapped values require the declared exact type on <nodes> nodes
     Given a <nodes> node nervix cluster is started

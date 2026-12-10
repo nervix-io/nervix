@@ -273,7 +273,7 @@ async fn connections_dial_the_first_answer_that_accepts_and_hand_lapin_the_trans
 
     let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}:{port}/%2f"));
     let Err(report) = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await
     else {
         panic!("a listener that does not speak AMQP cannot complete the handshake");
@@ -304,7 +304,7 @@ async fn an_address_that_never_answers_leaves_time_for_the_next() {
 
     let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}:{port}/%2f"));
     let Err(report) = broker
-        .connect_within(connect_deadline(Duration::from_secs(4)))
+        .connect_within(connect_deadline(Duration::from_secs(4)), None)
         .await
     else {
         panic!("a listener that does not speak AMQP cannot complete the handshake");
@@ -335,7 +335,7 @@ async fn no_answer_that_accepts_ends_within_the_budget() {
     let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}:{port}/%2f"));
     let budget = Duration::from_secs(1);
     let started = Instant::now();
-    let Err(report) = broker.connect_within(connect_deadline(budget)).await else {
+    let Err(report) = broker.connect_within(connect_deadline(budget), None).await else {
         panic!("neither answer accepts a connection");
     };
 
@@ -458,7 +458,7 @@ async fn a_connection_its_caller_stops_waiting_for_closes_its_socket() {
     );
 
     let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}:{port}/%2f"));
-    let connecting = broker.connect_within(connect_deadline(GENEROUS_BUDGET));
+    let connecting = broker.connect_within(connect_deadline(GENEROUS_BUDGET), None);
     nervix_primitives::select! {
         _ = connecting => panic!("a broker that never answers cannot complete the handshake"),
         read = header_was_read => read.assured("the silent broker reads the header it is sent"),
@@ -692,7 +692,7 @@ async fn names_that_do_not_resolve_keep_their_dns_failure() {
         fixture.authority.set(BROKER, answer);
         let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}.:5672/%2f"));
         let Err(report) = broker
-            .connect_within(connect_deadline(GENEROUS_BUDGET))
+            .connect_within(connect_deadline(GENEROUS_BUDGET), None)
             .await
         else {
             panic!("a name that does not resolve cannot be dialled");
@@ -722,7 +722,7 @@ async fn ipv6_literals_are_dialled_as_written() {
 
     let broker = fixture.broker(&format!("amqp://guest:guest@[::1]:{port}/%2f"));
     let Err(report) = broker
-        .connect_within(connect_deadline(GENEROUS_BUDGET))
+        .connect_within(connect_deadline(GENEROUS_BUDGET), None)
         .await
     else {
         panic!("a listener that does not speak AMQP cannot complete the handshake");
@@ -779,7 +779,7 @@ async fn amqps_handshakes_that_fail_or_stall_are_tls_failures() {
     ] {
         fixture.answer_name(name, vec![address]);
         let broker = fixture.broker(&format!("amqps://guest:guest@{name}:{port}/%2f"));
-        let Err(report) = broker.connect_within(connect_deadline(budget)).await else {
+        let Err(report) = broker.connect_within(connect_deadline(budget), None).await else {
             panic!("a listener that does not speak TLS cannot complete the handshake");
         };
         assert!(
@@ -823,7 +823,7 @@ fn every_runtime_connects_through_the_resolver_it_was_given() {
             let broker_side = stand_in_broker(listener);
             let broker = fixture.broker(&format!("amqp://guest:guest@{BROKER}:{port}/%2f"));
             let Err(report) = broker
-                .connect_within(connect_deadline(GENEROUS_BUDGET))
+                .connect_within(connect_deadline(GENEROUS_BUDGET), None)
                 .await
             else {
                 panic!("a listener that does not speak AMQP cannot complete the handshake");

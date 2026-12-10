@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_6869a3521c9387c9_logs`, `raft_6869a3521c9387c9_meta`, `raft_6869a3521c9387c9_state` and
-`raft_6869a3521c9387c9_snapshots`, named by the stored-shape marker `6869a3521c9387c9` ([Keyspace
+`raft_ff4bdcb4b5eb78d8_logs`, `raft_ff4bdcb4b5eb78d8_meta`, `raft_ff4bdcb4b5eb78d8_state` and
+`raft_ff4bdcb4b5eb78d8_snapshots`, named by the stored-shape marker `ff4bdcb4b5eb78d8` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -622,8 +622,8 @@ validates their complete pair before returning the record. The parameters also c
 group, payload unfold policy and UDF compile budget. Their durations use validated, lossless seconds
 and nanoseconds projections so ordinary Raft records keep their inline footprint bound. Admitted node
 capabilities carry runtime capacities, the local relay and replica cadences and the threshold at
-which a stop still under way is reported. They also carry
-the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
+which a stop still under way is reported. They also carry the control-plane cadences, among
+them the domain clock's authority retry, the UDF watchdog among the engine capabilities, local shutdown budgets, listener bounds and the
 size of the volume that holds the node's database directory.
 This namespace also includes durable cluster identity rotation and activation release operations.
 It identifies the current Model and stored transaction statement layouts, including
@@ -661,7 +661,7 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 78. The state carries the outcome a `CANCEL` or
+requires the current `ClusterState` encoding, 81. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
 command's stored result keeps, the endpoint pause response

@@ -274,7 +274,7 @@ Feature: Stalled peers
       };
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
-        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
@@ -644,7 +644,7 @@ Feature: Stalled peers
       };
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_main TABLE 'stalled_{{test_id}}'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;
@@ -834,7 +834,8 @@ Feature: Stalled peers
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'tcp://{{zeromq_peer}}',
-        'connect_timeout_ms' = '1000'
+        'connect_timeout_ms' = '1000',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
@@ -881,7 +882,8 @@ Feature: Stalled peers
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_peer}}',
-        'timeout_ms' = '1000'
+        'timeout_ms' = '1000',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s

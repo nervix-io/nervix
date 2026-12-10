@@ -320,6 +320,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -344,6 +345,7 @@ test: tests-deps build-client-jvm-tests build-client-ruby build-client-c-suites
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     cargo test --all-targets --features native --package nervix-primitives
@@ -465,6 +467,13 @@ test-entity-labels *args: build-deps build-plexus-format build-test-cli build-de
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/runtime/entity_labels.feature" {{ quote(args) }}
+
+# Exercise the storage key document on one and three nodes: derivation, replacement and reporting.
+test-storage-keys-scenarios *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input "{{ justfile_directory() }}/tests/features/cluster/storage_keys.feature" {{ quote(args) }}
 
 # Exercise authenticated producer metadata without preparing unrelated host-language drivers.
 test-client-producer-metadata *args: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -648,6 +657,20 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/outward_tls_policy.feature {{ quote(args) }}
+
+# Sign Kafka ingestors and emitters in over TLS with the certificate authority alone, a SCRAM-SHA-512
+# password and an OIDC token, without preparing unrelated paced client drivers.
+test-kafka-sign-in *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- \
+        --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
+        {{ quote(args) }}
+
+# Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
+test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
+    python3 scripts/test_kafka_sign_in_high_fd.py
 
 # Exercise the WASM engine settings and guest limits through their server owners: the command
 # line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
@@ -872,6 +895,14 @@ test-inferencer-admission *args: build-deps build-plexus-format build-test-cli b
 # Run the inferencer owner tests: the session and its model runs, tensor columns, carried state and
 # its publication, and admission through one branch.
 test-inferencer-owners filter="runtime::inferencer" *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-server --features testing --lib {{ quote(filter) }} -- {{ quote(args) }}
+
+# Run the processor unit owner tests: its supervisor loop and the heavy steps beside it, its branch
+# tasks and restores, its partition moves and its part in a WASM reset.
+test-processor-unit-owners filter="runtime::processor_" *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
@@ -1713,6 +1744,11 @@ test-inspection-pages filter="application::observation::inspection_pages" *args:
 test-listener-owners *args: build-deps
     cargo test --package nervix-server --features testing --lib {{ args }}
 
+# Measure the same focused listener owners, for a patch confined to the public listeners, through
+# the configured compiler cache.
+coverage-listener-owners output *args: build-deps
+    cargo llvm-cov --no-clean --package nervix-server --features testing --lib --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- {{ args }}
+
 # Type-check one workspace package and all of its targets without building binaries. Extra
 # arguments are forwarded to Cargo, so a server check can add `--features testing`.
 check-package package *args:
@@ -1973,7 +2009,7 @@ test-deadlock-probes features="deloxide" *args:
 # The packages whose `shuttle_` checks `test-shuttle` explores, as the Shuttle inventory lists them,
 # and whose test builds `shuttle-clippy-targets` lints. scripts/tests/test_shuttle_checks.py holds
 # this list to the inventory.
-shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+shuttle_test_packages := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-connector", "nervix-connector-kafka", "nervix-connector-mqtt", "nervix-connector-rabbitmq", "nervix-connector-redis", "nervix-connector-sqs", "nervix-connector-syslog", "nervix-connector-websockets", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Explore every registered Shuttle check of a production owner, each in its own process: under the
 # exploration it declares, then under the uncontrolled-nondeterminism detector. The inventory in
@@ -2335,6 +2371,11 @@ test-models-arrow *args:
 test-otel-declarations:
     cargo test --package nervix-models --lib --features arrow connector::otel::
     cargo test --package nervix-plexus --lib emitter::
+
+# Run the storage key provider's owner tests: documents, replacement rules, derivation and the
+# metadata authority.
+test-storage-keys *args:
+    cargo test --package nervix-storage-keys --lib -- {{ args }}
 
 # Run the cryptography boundary's provider, signing, digest and randomness unit tests.
 test-crypto *args:
@@ -3002,6 +3043,7 @@ test-coverage-binaries: tests-deps
         nervix-primitives
         nervix-rate-limit
         nervix-relay-channel
+        nervix-storage-keys
         nervix-tls
         nervix-scenarios
         nervix-server
@@ -3050,6 +3092,7 @@ test-coverage-binaries: tests-deps
         --package nervix-paced-simulation \
         --package nervix-rate-limit \
         --package nervix-relay-channel \
+        --package nervix-storage-keys \
         --package nervix-tls \
         --package nervix-wasm
     coverage --all-targets --features native --package nervix-primitives
@@ -3343,6 +3386,35 @@ coverage-release-evidence:
     coverage=(uvx --from coverage==7.11.0 coverage)
     "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" --branch --source=scripts.release_evidence,scripts.tests.test_release_evidence -m unittest scripts.tests.test_release_evidence
     "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/release-evidence-coverage/python.coverage" -o "{{ cargo_target_dir }}/release-evidence-coverage/python.lcov"
+
+# Hold tests/fips-module.toml to the repository: Cargo.lock selects exactly the pinned
+# aws-lc-fips-sys version and checksum, the symbol prefix follows that version, every target names
+# a stage its Dockerfile defines, and the crate's source, when Cargo has downloaded it, bundles the
+# pinned AWS-LC commit. The check's own tests run first, so a rule that stopped refusing its
+# negative fixture fails here too.
+validate-fips-module:
+    python3 -m unittest --quiet scripts.tests.test_fips_module
+    python3 -m scripts.fips_module check
+
+# Decide which FIPS image targets a release on a date may claim the validated AWS-LC module for,
+# with every reason one may not. Pass `--image FILE` for each image's evidence, `--target ID` to
+# judge fewer targets and `--json` for a machine-readable verdict; exits 1 when a target may not.
+fips-module-release as_of *args:
+    python3 -m scripts.fips_module release --as-of {{ quote(as_of) }} {{ args }}
+
+# Classify one deployment of a FIPS image, from the image's and the host's evidence, as tested,
+# ported or ported with written confirmation; exits 1 with every reason when it has no claim.
+fips-module-deployment as_of image host *args:
+    python3 -m scripts.fips_module deployment --as-of {{ quote(as_of) }} --image {{ quote(image) }} --host {{ quote(host) }} {{ args }}
+
+# Retain the FIPS module check's own measured line coverage beside the other Python tooling.
+coverage-fips-module:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p "{{ cargo_target_dir }}/fips-module-coverage"
+    coverage=(uvx --from coverage==7.11.0 coverage)
+    "${coverage[@]}" run --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" --branch --source=scripts.fips_module,scripts.tests.test_fips_module -m unittest scripts.tests.test_fips_module
+    "${coverage[@]}" lcov --data-file "{{ cargo_target_dir }}/fips-module-coverage/python.coverage" -o "{{ cargo_target_dir }}/fips-module-coverage/python.lcov"
 
 # Exercise line accounting, Git source changes and advisory comment publication.
 test-patch-coverage:
@@ -4476,11 +4548,11 @@ clippy_shuttle_connector_packages_3 := [
     "nervix-connector-websockets",
 ]
 
-clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_runtime_packages := ["nervix-tls", "nervix-client-core", "nervix-execution", "nervix-interconnect", "nervix-wasm", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 # Every package `test-shuttle` explores, in two lanes: the runtime and server, and the connectors.
 # scripts/tests/test_shuttle_checks.py holds the two to an exact partition of shuttle_test_packages.
-clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel"]
+clippy_shuttle_test_packages_1 := ["nervix-tls", "nervix-execution", "nervix-interconnect", "nervix-client-core", "nervix-consensus", "nervix-server", "nervix-deadlock", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys"]
 
 clippy_shuttle_test_packages_2 := [
     "nervix-connector",
@@ -4531,7 +4603,7 @@ clippy-lane-ordinary-foundation-2: *(clippy-target "ordinary-foundation-2" *clip
 [private]
 clippy-lane-ordinary-foundation-3: \
     *(clippy-target "ordinary-foundation-3" *clippy_foundation_packages_3 ["--all-features", "--all-targets"]) \
-    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
+    *(clippy-target "ordinary-foundation-3" *["nervix-execution", "nervix-model-harness", "nervix-rate-limit", "nervix-relay-channel", "nervix-storage-keys", "nervix-tls", "nervix-wasm"] ["--all-targets"]) \
     (clippy-target "ordinary-foundation-3" "nervix-deadlock" ["--all-targets", "--features", "report-tool"])
 
 [private]
@@ -4927,7 +4999,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5055,7 +5127,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap

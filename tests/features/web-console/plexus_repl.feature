@@ -81,13 +81,9 @@ Feature: Web console Plexus REPL
       | cluster_size | prefix                                                                                                                                                                             | function    |
       | 1            | CREATE HTTP ENDPOINT INGESTOR i FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING codec FILTER WHERE read_                                   | read_header |
       | 1            | CREATE KAFKA TOPIC EMITTER e FROM incoming WHERE co                                                                                                                                | coalesce    |
-      | 1            | CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD co                                                                                                                    | coalesce    |
-      | 1            | CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'POST' PATH co                                                                                                        | coalesce    |
       | 1            | ALTER HTTP ENDPOINT INGESTOR i ADD ROUTE TO outgoing SET value = read_                                                                                                             | read_header |
       | 3            | CREATE HTTP ENDPOINT INGESTOR i FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING codec FILTER WHERE read_                                   | read_header |
       | 3            | CREATE KAFKA TOPIC EMITTER e FROM incoming WHERE co                                                                                                                                | coalesce    |
-      | 3            | CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD co                                                                                                                    | coalesce    |
-      | 3            | CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'POST' PATH co                                                                                                        | coalesce    |
       | 3            | ALTER HTTP ENDPOINT INGESTOR i ADD ROUTE TO outgoing SET value = read_                                                                                                             | read_header |
       | 1            | CREATE KAFKA TOPIC INGESTOR i FROM broker TOPIC 'events' OFFSET BY CONSUMER GROUP 'g' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND DECODE USING codec FILTER WHERE metadata.to | topic       |
       | 1            | CREATE HTTP ENDPOINT INGESTOR i FROM ingress MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING codec FILTER WHERE coalesce(read_                          | read_header |
@@ -1097,7 +1093,7 @@ Feature: Web console Plexus REPL
       CREATE WIRE JSON CODEC left_profile_codec FROM WIRE SCHEMA left_profile_wire TO SCHEMA left_profile;
       CREATE WIRE JSON CODEC right_profile_codec FROM WIRE SCHEMA right_profile_wire TO SCHEMA right_profile;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_left_profile_ingestor SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_left_profile_ingestor SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY left_profiles SCHEMA left_profile PARAMETRIZED BY by_left_profile_ingestor;
       CREATE RELAY right_profiles SCHEMA right_profile PARAMETRIZED BY by_left_profile_ingestor;
       CREATE RELAY correlated_profiles SCHEMA correlated_profile PARAMETRIZED BY by_left_profile_ingestor;
@@ -1275,7 +1271,7 @@ Feature: Web console Plexus REPL
       CREATE SCHEMA notification ( tenant STRING, user_id I64 );
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( tenant string, user_id integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
-      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_http_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_http_notifications;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest'; CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL PARAMETRIZED BY by_http_notifications SET tenant = message.tenant FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
@@ -1973,7 +1969,7 @@ Feature: Web console Plexus REPL
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT http_notifications_endpoint ON edge PATH '/ingest';
       CREATE HTTP ENDPOINT INGESTOR http_notifications FROM http_notifications_endpoint MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TO notifications INHERIT ALL UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
-      CREATE ZEROMQ CLIENT zeromq_main CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false' };
+      CREATE ZEROMQ CLIENT zeromq_main CONFIG { 'addr' = '{{zeromq_emit_addr}}', 'bind' = 'false', 'max_message_size' = '16777216' };
       CREATE ZEROMQ PUSH EMITTER zeromq_notifications FROM notifications TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
@@ -2063,7 +2059,7 @@ Feature: Web console Plexus REPL
       );
       CREATE WIRE JSON CODEC activity_codec FROM WIRE SCHEMA activity_wire TO SCHEMA activity;
       CREATE IF NOT EXISTS SCHEMA device_branch ( tenant_id STRING, device_id STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_iot_device_activity SCHEMA device_branch TTL 30m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_iot_device_activity SCHEMA device_branch TTL 30m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY device_activity_landing SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
       CREATE RELAY edge_activity_landing SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
       CREATE RELAY auth_activity_landing SCHEMA activity PARAMETRIZED BY by_iot_device_activity;
@@ -2216,7 +2212,7 @@ Feature: Web console Plexus REPL
       CREATE WIRE JSON SCHEMA telemetry_wire MODE STRICT ( site string, value string );
       CREATE WIRE JSON CODEC telemetry_codec FROM WIRE SCHEMA telemetry_wire TO SCHEMA telemetry;
       CREATE IF NOT EXISTS SCHEMA site_branch ( site STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_primary_telemetry SCHEMA site_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_primary_telemetry SCHEMA site_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY telemetry_by_site SCHEMA telemetry PARAMETRIZED BY by_primary_telemetry;
       CREATE VHOST edge api.example.com;
       CREATE HTTP ENDPOINT primary_telemetry_endpoint ON edge PATH '/primary';
@@ -2259,7 +2255,7 @@ Feature: Web console Plexus REPL
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE IF NOT EXISTS SCHEMA value_branch ( value STRING );
       CREATE IF NOT EXISTS SCHEMA value_branch ( value STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_ingest_events SCHEMA value_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_ingest_events SCHEMA value_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_events SCHEMA event PARAMETRIZED BY by_ingest_events;
       CREATE RELAY deduped_events SCHEMA event PARAMETRIZED BY by_ingest_events;
       CREATE VHOST edge api.example.com;
@@ -2326,11 +2322,11 @@ Feature: Web console Plexus REPL
       CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
       CREATE IF NOT EXISTS SCHEMA tenant_user_id_branch ( tenant STRING, user_id I64 );
-      CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_source SCHEMA tenant_user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_source SCHEMA tenant_user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_reingestor_metrics_source;
       CREATE RELAY validated_notifications SCHEMA notification PARAMETRIZED BY by_reingestor_metrics_source;
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_node SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_reingestor_metrics_node SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY tenant_notifications SCHEMA notification PARAMETRIZED BY by_reingestor_metrics_node;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT reingestor_metrics_ingress ON edge PATH '/reingestor-metrics';
@@ -2392,11 +2388,11 @@ Feature: Web console Plexus REPL
       CREATE WIRE JSON CODEC telemetry_codec FROM WIRE SCHEMA telemetry_wire TO SCHEMA telemetry;
       CREATE IF NOT EXISTS SCHEMA site_branch ( site STRING );
       CREATE IF NOT EXISTS SCHEMA device_branch ( device_id STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_http_telemetry SCHEMA site_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_http_telemetry SCHEMA site_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY telemetry_by_site SCHEMA telemetry PARAMETRIZED BY by_http_telemetry;
       CREATE RELAY battery_alerts SCHEMA telemetry PARAMETRIZED BY by_http_telemetry;
       CREATE RELAY telemetry_clean SCHEMA telemetry PARAMETRIZED BY by_http_telemetry;
-      CREATE IF NOT EXISTS PARAMETRIZER by_device_repartition SCHEMA device_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_device_repartition SCHEMA device_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY telemetry_by_device SCHEMA telemetry PARAMETRIZED BY by_device_repartition;
       CREATE RELAY maintenance_alerts SCHEMA telemetry PARAMETRIZED BY by_device_repartition;
       CREATE RELAY normal_telemetry SCHEMA telemetry PARAMETRIZED BY by_device_repartition;
@@ -2477,7 +2473,7 @@ Feature: Web console Plexus REPL
       );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-      CREATE IF NOT EXISTS PARAMETRIZER by_relay_buffer_source SCHEMA user_id_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_relay_buffer_source SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source CAPACITY 3;
       CREATE RELAY forwarded_notifications SCHEMA notification PARAMETRIZED BY by_relay_buffer_source;
       CREATE VHOST edge http-{{test_id}}-buffer.example.com;
@@ -2551,7 +2547,7 @@ Feature: Web console Plexus REPL
       CREATE WIRE JSON CODEC txn_codec FROM WIRE SCHEMA txn_wire TO SCHEMA txn;
       CREATE IF NOT EXISTS SCHEMA value_branch ( value STRING );
       CREATE IF NOT EXISTS SCHEMA value_branch ( value STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA value_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA value_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY ss1 SCHEMA txn PARAMETRIZED BY by_source_txns;
       CREATE RELAY ss2 SCHEMA txn PARAMETRIZED BY by_source_txns;
       CREATE VHOST edge api.example.com;
@@ -2564,7 +2560,7 @@ Feature: Web console Plexus REPL
     When these Plexus commands are executed on the leader node
       """
       CREATE IF NOT EXISTS SCHEMA value_branch ( value STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_state_txns_ingestor SCHEMA value_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_state_txns_ingestor SCHEMA value_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY state_txns SCHEMA txn PARAMETRIZED BY by_state_txns_ingestor WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY rr1 SCHEMA txn PARAMETRIZED BY by_state_txns_ingestor;
       CREATE HTTP ENDPOINT state_txns_endpoint ON edge PATH '/state';

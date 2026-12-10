@@ -926,13 +926,10 @@ impl ModelCandidate {
     }
 
     fn parametrizer(parametrizer: &CreateParametrizer) -> Result<Self, ChoiceStatus> {
-        let mut detail = format!(
-            "key schema {} · TTL {}",
-            parametrizer.schema, parametrizer.ttl
+        let detail = format!(
+            "key schema {} · TTL {} · at most {} branches per partition",
+            parametrizer.schema, parametrizer.ttl, parametrizer.max_branches
         );
-        if let Some(eviction) = &parametrizer.eviction {
-            detail.push_str(&format!(" · at most {} instances", eviction.max_branches()));
-        }
         let node = NodeRef::new(ModelKind::Parametrizer, &parametrizer.name);
         Self::new(
             node,
@@ -992,13 +989,13 @@ mod tests {
         AvroType, CodecDirection, CodecName, CodecWireFormat, CreateCodec, CreateParametrizer,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateVhost, CreateWireSchema,
         DomainName, FieldName, HttpIngestorEntity, JsonType, KafkaIngestorEntity,
-        MaterializedRelayState, Model, ModelKind, ModelName, NodeRef, ParametrizerEviction,
-        ParametrizerName, ParseAsType, RelayName, RelayParametrization, RelayQuestion,
-        RequestedResourceVersion, ResourceName, ResourceUpload, ResourceUploadIdentity,
-        ResourceUploadKey, ResourceUploadState, ResourceUploads, ResourceVersionCounter,
-        ResourceVersionStatus, SchemaField, SchemaName, SignalingProtocolName,
-        SignalingProtocolOnConnect, SignalingStep, SignalingWireFormat, UserName, VhostName,
-        WebsocketsIngestorEntity, WireSchemaField, WireSchemaName, WireSchemaStrictness,
+        MaterializedRelayState, Model, ModelKind, ModelName, NodeRef, ParametrizerName,
+        ParseAsType, RelayName, RelayParametrization, RelayQuestion, RequestedResourceVersion,
+        ResourceName, ResourceUpload, ResourceUploadIdentity, ResourceUploadKey,
+        ResourceUploadState, ResourceUploads, ResourceVersionCounter, ResourceVersionStatus,
+        SchemaField, SchemaName, SignalingProtocolName, SignalingProtocolOnConnect, SignalingStep,
+        SignalingWireFormat, UserName, VhostName, WebsocketsIngestorEntity, WireSchemaField,
+        WireSchemaName, WireSchemaStrictness,
     };
     use sorted_vec::SortedVec;
 
@@ -1037,17 +1034,14 @@ mod tests {
         })
     }
 
-    fn branch(
-        name: &str,
-        eviction: Option<ParametrizerEviction>,
-    ) -> Model<RequestedResourceVersion> {
+    fn branch(name: &str, max_branches: NonZeroU64) -> Model<RequestedResourceVersion> {
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
             name: ParametrizerName::parse(name).assured("the test branch names are valid"),
             schema: SchemaName::parse("tenant_key").assured("the test schema name is valid"),
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::ONE,
-            eviction,
+            max_branches,
         })
     }
 
@@ -1068,13 +1062,8 @@ mod tests {
                         field("placed_at", ParseAsType::Datetime, false, false),
                     ],
                 ),
-                branch("by_tenant", None),
-                branch(
-                    "bounded_tenants",
-                    Some(ParametrizerEviction::Lru {
-                        max_branches: NonZeroU64::new(3).assured("three is nonzero"),
-                    }),
-                ),
+                branch("by_tenant", nonzero_ext::nonzero!(1024u64)),
+                branch("bounded_tenants", nonzero_ext::nonzero!(3u64)),
                 relay(
                     "orders",
                     "order_record",
@@ -1216,7 +1205,7 @@ mod tests {
                 "other_record",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
+            branch("by_tenant", nonzero_ext::nonzero!(1024u64)),
             relay(
                 "input",
                 "order_record",
@@ -1328,8 +1317,8 @@ mod tests {
                 "notification",
                 vec![field("tenant", ParseAsType::String, false, false)],
             ),
-            branch("by_tenant", None),
-            branch("by_region", None),
+            branch("by_tenant", nonzero_ext::nonzero!(1024u64)),
+            branch("by_region", nonzero_ext::nonzero!(1024u64)),
             relay(
                 "tenant_state",
                 "notification",
@@ -1664,7 +1653,7 @@ mod tests {
             .assured("branches resolve");
         assert_eq!(
             branches.choices[0].presentation.detail.as_deref(),
-            Some("key schema tenant_key · TTL 5m · at most 3 instances")
+            Some("key schema tenant_key · TTL 5m · at most 3 branches per partition")
         );
         let schemas = configuration()
             .resolve(&ConfiguredQuestion::Schemas, "")

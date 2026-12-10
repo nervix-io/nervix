@@ -1,12 +1,9 @@
-//! The admission of one transport direction's requests: the general queue's places and the
-//! requests in flight of every kind.
+//! The count of one transport direction's admitted requests of every kind.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The general queue's places, held by requests without a reserved kind, and the count
-//!   of admitted, unresolved requests of each kind in one direction.
-//! - **Depends on.** The transport's declared incoming queue and the primitive boundary's semaphore
-//!   and atomics.
+//! - **Owns.** The count of admitted, unresolved requests of each kind in one direction.
+//! - **Depends on.** The primitive boundary's atomics.
 //! - **Must not know.** What an admitted request carries, which peer it concerns, or which stream
 //!   carries it.
 
@@ -20,64 +17,40 @@
 
 use meticulous::OptionExt as _;
 use nervix_primitives::sync::{
-    Arc, OwnedSemaphorePermit, Semaphore, StdArc,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use strum::EnumCount as _;
 
 use super::RequestSubquota;
 
-/// The requests one direction admitted. A request of a reserved kind is always admitted: the
-/// connection to its peer reserves stream slots for its kind, and it waits for one of them until
-/// its own deadline, so no count of its own stands beside them. Requests without a reserved kind
-/// share the incoming queue's places, and one finding them all held is refused.
+/// The requests one direction admitted. Every request is admitted: the connection to its peer
+/// bounds what is in flight with the stream slots of the request's class and kind, and a request
+/// waits for one of them until its own deadline, so no count of this direction stands beside them.
 pub(crate) struct RequestAdmissions {
-    /// The places requests without a reserved kind share: the declared incoming queue.
-    shared: StdArc<Semaphore>,
     /// Requests admitted into each kind and not yet resolved, by subquota index, for observation.
     in_flight: [AtomicUsize; RequestSubquota::COUNT],
 }
 
 impl RequestAdmissions {
-    pub(crate) fn new(options: &crate::TransportOptions) -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            shared: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
             in_flight: std::array::from_fn(|_| AtomicUsize::new(0)),
         }
     }
 
-    /// Admits one `subquota` request into `admissions`, or refuses a request without a reserved
-    /// kind while every place of the incoming queue is held.
-    pub(crate) fn try_admit(
-        admissions: &Arc<Self>,
-        subquota: RequestSubquota,
-    ) -> Option<RequestAdmission> {
-        let place = match subquota {
-            RequestSubquota::Shared => {
-                let place = StdArc::clone(&admissions.shared).try_acquire_owned().ok()?;
-                Some(place)
-            }
-            RequestSubquota::Append
-            | RequestSubquota::Resource
-            | RequestSubquota::Snapshot
-            | RequestSubquota::Discovery
-            | RequestSubquota::Liveness
-            | RequestSubquota::Progress
-            | RequestSubquota::Admission
-            | RequestSubquota::Cancellation
-            | RequestSubquota::Terminal => None,
-        };
+    /// Admits one `subquota` request into `admissions`, counted in flight until it resolves.
+    pub(crate) fn admit(admissions: &Arc<Self>, subquota: RequestSubquota) -> RequestAdmission {
         update(&admissions.in_flight[subquota.index()], |count| {
             count.checked_add(1)
         })
         .verified(
             "every request in flight holds a task and its charged bytes, far fewer than usize",
         );
-        Some(RequestAdmission {
+        RequestAdmission {
             admissions: Arc::clone(admissions),
             subquota,
-            place,
-        })
+        }
     }
 
     /// Requests admitted into each subquota and not yet resolved, by subquota index.
@@ -90,17 +63,6 @@ impl RequestAdmissions {
 pub(crate) struct RequestAdmission {
     admissions: Arc<RequestAdmissions>,
     subquota: RequestSubquota,
-    /// The incoming queue's place a request without a reserved kind holds until it resolves.
-    place: Option<OwnedSemaphorePermit>,
-}
-
-impl RequestAdmission {
-    /// Whether this admission holds a place of the incoming queue. The place bounds what its
-    /// request holds uncharged while an encoding or decoding waits for room. A request of a
-    /// reserved kind holds no place, so the stream it leases bounds that instead.
-    pub(crate) fn holds_a_place(&self) -> bool {
-        self.place.is_some()
-    }
 }
 
 impl Drop for RequestAdmission {

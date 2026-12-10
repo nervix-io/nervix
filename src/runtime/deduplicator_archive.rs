@@ -37,7 +37,7 @@ use super::{
     reorder_key_part,
     snapshot_staging::MappedArtifact,
 };
-use crate::runtime_schema::RuntimeRecordBatch;
+use crate::runtime_schema::{RuntimeRecordBatch, SectionEncoding};
 
 /// Why a keyspace could not become archive columns, or archive columns a keyspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -225,16 +225,17 @@ impl PublishedKeyspace {
             .ok_or_else(|| Report::new(DeduplicatorArchiveError::Admission))?;
         let keyspace = self.clone();
         let schema = StdArc::clone(schema);
-        RuntimeRecordBatch::encode_arrow_snapshot_projection(
-            executor,
-            projection_bytes,
-            encoded_estimate,
-            move || {
-                let batch = keyspace.key_batch(&schema, group.clone())?;
-                RuntimeRecordBatch::from_record_batch(StdArc::clone(&schema), batch)
-                    .change_context(DeduplicatorArchiveError::Columns)
-            },
-        )
+        // The archive's own estimate charges no writer apart from its projection's.
+        let charge = SectionEncoding {
+            projection: projection_bytes,
+            writer: 0,
+            encoded: encoded_estimate,
+        };
+        RuntimeRecordBatch::encode_arrow_snapshot_projection(executor, charge, move || {
+            let batch = keyspace.key_batch(&schema, group.clone())?;
+            RuntimeRecordBatch::from_record_batch(StdArc::clone(&schema), batch)
+                .change_context(DeduplicatorArchiveError::Columns)
+        })
         .await
         .change_context(DeduplicatorArchiveError::Columns)
     }

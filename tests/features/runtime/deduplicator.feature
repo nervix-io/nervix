@@ -20,7 +20,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -90,7 +90,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -171,7 +171,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -249,7 +249,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE RELAY ss2 SCHEMA transaction PARAMETRIZED BY by_source_txns;
         CREATE VHOST edge http-{{test_id}}.example.com;
@@ -330,7 +330,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_source_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY state_txns
         SCHEMA transaction PARAMETRIZED BY by_source_txns
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -410,7 +410,7 @@ Feature: Relay deduplication
         source STRING
       );
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_txns SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_txns SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY ss1 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE RELAY ss2 SCHEMA notification PARAMETRIZED BY by_dedup_txns;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
@@ -458,7 +458,7 @@ Feature: Relay deduplication
         FROM WIRE SCHEMA transaction_wire
         TO SCHEMA transaction;
         CREATE IF NOT EXISTS SCHEMA transaction_id_branch ( transaction_id STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_default SCHEMA transaction_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_dedup_default SCHEMA transaction_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY default_preferences
         SCHEMA preference PARAMETRIZED BY by_dedup_default
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -528,7 +528,7 @@ Feature: Relay deduplication
         TO SCHEMA order_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE RELAY unique_orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge key-failures-{{test_id}}.example.com;

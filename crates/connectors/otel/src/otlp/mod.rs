@@ -45,6 +45,7 @@ use arrow_array::{
 use arrow_schema::{DataType, TimeUnit};
 use error_stack::{Report, ResultExt as _};
 use flate2::{Compression as GzipLevel, write::GzEncoder};
+use grpc_response::{CollectorStatus, ExportChannel};
 use hyper_util::client::legacy::connect::HttpConnector;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
@@ -53,12 +54,12 @@ use nervix_connector::{
     EmitterHost, EmitterOpenError, EmitterRecordPosition, EmitterRowRequest, EmitterStartResult,
     EmitterWriteError, EmitterWriteResult, Http2Windows, HttpClientConfig, MappedEmitterCarrier,
     MappedEmitterRows, MeasuredRequest, PreparedRowRequest, RejectedEmitterMember, RowRequest,
-    RowRequestLimits, RowRequestOutcome, RowRequestPreparation, client_config_value,
-    client_tls_paths, optional_client_config_value, read_tls_file,
+    RowRequestLimits, RowRequestOutcome, RowRequestPreparation, UnavailableRowRequest,
+    client_config_value, client_tls_paths, optional_client_config_value, read_tls_file,
 };
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, FieldPath, HeaderPair, OtelValueRule,
-    PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
+    ClientConfigEntry, ConnectorKind, EmitterBatchPolicy, FieldPath, HeaderPair,
+    OTEL_GRPC_RESPONSE_BYTES, OtelValueRule, PayloadSizeLimit, PercentEncodedHeaders, Timestamp,
 };
 use nervix_primitives::{sync::StdArc, time::Instant};
 use opentelemetry_proto::tonic::{
@@ -81,7 +82,7 @@ use otel_prost::{
     bytes::{Buf, BufMut as _, Bytes},
 };
 use otel_tonic::{
-    Request as GrpcRequest, Status as GrpcStatus,
+    Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus,
     client::Grpc as GrpcClient,
     codec::{Codec, CompressionEncoding, DecodeBuf, Decoder, EncodeBuf, Encoder},
     codegen::http::uri::PathAndQuery,
@@ -96,6 +97,8 @@ use reqwest::{
 };
 use thiserror::Error;
 use tracing::{debug, warn};
+
+mod grpc_response;
 
 const OTEL: &str = "otel";
 
@@ -403,6 +406,8 @@ enum OtelTransportOutcome {
     Accepted(Option<OtelPartialSuccess>),
     /// The receiver answered the request with a status other than success.
     Answered(OtlpAnswer),
+    /// The receiver may have accepted the export, but its gRPC reply exceeded our receive bound.
+    OversizedGrpcResponse,
     /// Nothing says whether the receiver took the request: it timed out, the connection was lost,
     /// or the answer could not be read.
     Failed(Report<EmitterWriteError>),
@@ -982,6 +987,16 @@ impl OtlpEncoder {
                     outcome.fail(error);
                     return outcome;
                 }
+                OtelTransportOutcome::OversizedGrpcResponse => {
+                    outcome.unavailable(UnavailableRowRequest::new(
+                        id,
+                        occurred_at,
+                        "OTEL gRPC export response exceeded Nervix's 4 MiB receive limit; the \
+                         collector may have accepted the export"
+                            .to_string(),
+                    ));
+                    return outcome;
+                }
                 OtelTransportOutcome::Answered(answer) => answer,
             };
             let refused = RefusedExport {
@@ -1183,7 +1198,10 @@ impl OtelTransport {
         service: OtelExportService,
         body: Bytes,
     ) -> OtelTransportOutcome {
-        let mut client = GrpcClient::new(channel.clone());
+        let limit = usize::try_from(OTEL_GRPC_RESPONSE_BYTES)
+            .assured("the 4 MiB OTLP response bound fits a supported platform's usize");
+        let mut client =
+            GrpcClient::new(ExportChannel(channel.clone())).max_decoding_message_size(limit);
         if compression == OtelCompression::Gzip {
             client = client.send_compressed(CompressionEncoding::Gzip);
         }
@@ -1207,13 +1225,24 @@ impl OtelTransport {
 
     /// Classifies a gRPC export that did not succeed.
     ///
-    /// tonic keeps the local or transport failure it reports a status for as that status's source,
-    /// and a status the receiver answered with carries none. Without an answer — the request timed
-    /// out, the connection was lost, or the response could not be read — nothing says whether the
-    /// receiver accepted the export, so it is retried. An answer keeps its code, which the OTEL
-    /// emitters' declared outcomes classify, and the wait its `RetryInfo` asks for.
+    /// The response adapter marks collector statuses whose codes collide with tonic's local
+    /// receive-size failures. Only a local size failure ends the export without an automatic
+    /// resend. A transport failure remains retryable, and a collector answer retains its status
+    /// code and `RetryInfo` for the declared outcome policy.
     fn grpc_failure(status: GrpcStatus) -> OtelTransportOutcome {
-        if std::error::Error::source(&status).is_some() {
+        let source = std::error::Error::source(&status);
+        let from_collector = source
+            .and_then(|source| source.downcast_ref::<CollectorStatus>())
+            .is_some();
+        if source.is_none()
+            && matches!(
+                status.code(),
+                GrpcCode::OutOfRange | GrpcCode::ResourceExhausted
+            )
+        {
+            return OtelTransportOutcome::OversizedGrpcResponse;
+        }
+        if source.is_some() && !from_collector {
             return OtelTransportOutcome::Failed(publish_failure(format!(
                 "OTEL gRPC export ended without an answer from the receiver: {} ({})",
                 status.code(),
@@ -2889,12 +2918,13 @@ mod tests {
             retried.hint.is_none(),
             "a status without RetryInfo states no hint"
         );
+        let collector_status = GrpcStatus::with_error_details(
+            GrpcCode::ResourceExhausted,
+            "slow down",
+            otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
+        );
         let OtelTransportOutcome::Answered(hinted) =
-            OtelTransport::grpc_failure(GrpcStatus::with_error_details(
-                GrpcCode::ResourceExhausted,
-                "slow down",
-                otel_tonic_types::ErrorDetails::with_retry_info(Some(Duration::from_secs(2))),
-            ))
+            OtelTransport::grpc_failure(CollectorStatus::marked(collector_status))
         else {
             panic!("RESOURCE_EXHAUSTED is the receiver's answer");
         };

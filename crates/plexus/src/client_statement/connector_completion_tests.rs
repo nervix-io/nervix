@@ -148,14 +148,6 @@ fn connector_expression_positions_keep_their_declared_function_scope() {
             BuiltinFunctionScope::Ordinary,
         ),
         (
-            "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD co",
-            BuiltinFunctionScope::Ordinary,
-        ),
-        (
-            "CREATE HTTP REQUEST EMITTER e FROM incoming TO client METHOD 'POST' PATH co",
-            BuiltinFunctionScope::Ordinary,
-        ),
-        (
             "ALTER KAFKA TOPIC EMITTER e SET TO client TOPIC 'events' MODE NO ACK RETRY POLICY \
              BACKOFF 1s MAX 2s ENCODE USING codec INVOKE write_",
             kafka,

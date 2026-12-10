@@ -652,6 +652,13 @@ macro_rules! connector_emitters {
                 }
             }
 
+            fn store_encodings(&self) -> Option<&'static $crate::StoreEncodings> {
+                match self {
+                    $(Self::$Variant =>
+                        <$Model as $crate::EmitterDeclaration>::STORE_ENCODINGS,)+
+                }
+            }
+
             fn external_outcomes(&self) -> &'static [$crate::ExternalOutcomeDeclaration] {
                 match self {
                     $(Self::$Variant =>

@@ -56,14 +56,11 @@
 //! return arrives ahead of the message's publisher confirm, but the driver can attach it to any
 //! confirm. The confirmation owner attributes all returns across the bounded window before
 //! reporting mandatory delivery or refilling it. Under `NO ACK` a return arrives ahead of the
-//! broker's answer to the round trip that ends the write, so once that answer
-//! arrives every return of the write is on the channel, and the emitter takes them all before the
-//! write ends: a return never outlives the write that published its message. A return names the
-//! message's exchange, routing key, properties and body, not which record it was, and the broker
-//! returns messages in the order it took them, so the emitter attributes each return to the first
-//! message in the window or write, in written order, that carries the same four; of
-//! messages identical in all four, the earlier one is rejected. A return the emitter cannot
-//! attribute fails the write instead.
+//! broker's answer to the round trip that ends the write. The emitter drains the returns already
+//! received even if that answer does not arrive. A return identifies a message by its exchange,
+//! routing key, properties and body. The emitter assigns each return to the first matching
+//! mandatory message in the window or write, in written order. An unmatched return fails the
+//! write.
 
 #![cfg_attr(
     nervix_lint,
@@ -111,7 +108,7 @@ use crate::{
     RabbitMqExchangeEmitter, RabbitMqQueueEmitter,
     answer::BrokerAnswer,
     channel_closure::{ChannelClosure, ChannelClosures},
-    connection::{RabbitMqBroker, RabbitMqConnectError},
+    connection::{PublishProgress, RabbitMqBroker, RabbitMqConnectError},
 };
 
 mod properties;
@@ -320,13 +317,14 @@ impl RabbitMqPublisher {
                 connection,
                 closures,
                 channel,
+                mode,
             } = unverified.verify(&self.destination).await?;
             self.transport = PublisherTransport::Verified(RabbitMqChannel {
                 connection,
                 closures,
                 channel,
                 destination: self.destination.clone(),
-                mode: self.mode,
+                mode,
                 round_trip: self.round_trip,
             });
             Ok(())
@@ -395,10 +393,25 @@ pub(crate) struct RabbitMqChannel {
     closures: ChannelClosures,
     channel: lapin::Channel,
     destination: RabbitMqDestination,
-    mode: BrokerPublishingMode,
+    mode: ChannelMode,
     /// The client's `timeout_ms`, which bounds the round trip that ends a `NO ACK` write when the
     /// client sets it.
     round_trip: Option<ConfiguredDeadline>,
+}
+
+#[derive(Clone)]
+enum ChannelMode {
+    NoAck(PublishProgress),
+    Ack(AckConfirmation),
+}
+
+impl ChannelMode {
+    fn broker_mode(&self) -> BrokerPublishingMode {
+        match self {
+            Self::NoAck(_) => BrokerPublishingMode::NoAck,
+            Self::Ack(confirmation) => BrokerPublishingMode::Ack(*confirmation),
+        }
+    }
 }
 
 /// Why one record cannot reach its destination.
@@ -559,9 +572,21 @@ enum UnconfirmedStop {
     /// The channel is gone, as the failure the emitter saw shows. The messages written on it stay
     /// unresolved until the loss is settled.
     ChannelLost(lapin::Error),
-    /// The broker did not answer the round trip within the client's `timeout_ms`. The messages the
-    /// write put on the channel stay unresolved, for the host's retry.
+    /// The broker did not answer the round trip within the client's `timeout_ms`.
     RoundTripElapsed(DeadlineElapsed),
+}
+
+/// What a NO ACK write knows about its messages after reading the broker's returns.
+enum UnconfirmedCompletion {
+    Taken,
+    Lost(Report<EmitterWriteError>),
+    Refused(Report<EmitterWriteError>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum UnconfirmedRecovery {
+    ReplaceChannel,
+    Finished,
 }
 
 /// Why a confirmed write stopped writing on its channel.
@@ -599,7 +624,7 @@ impl RabbitMqChannel {
 
     /// Replaces the channel the broker closed with a new one on the same connection.
     async fn replace_channel(&mut self) -> EmitterWriteResult<()> {
-        match Self::open_channel(&self.connection, self.mode).await {
+        match Self::open_channel(&self.connection, self.mode.broker_mode()).await {
             Ok(channel) => {
                 self.channel = channel;
                 Ok(())
@@ -653,87 +678,106 @@ impl RabbitMqChannel {
     /// own. Once the messages are written, the emitter asks the channel for one round trip, which the
     /// broker answers only after it has taken every message written before the request, and that
     /// answer delivers them. A write therefore costs one round trip, however many messages it
-    /// carries. The answer follows every message the broker returned of the write, which the emitter
-    /// then reads and rejects. A channel lost on the way is settled by
-    /// [`Self::settle_unconfirmed_loss`], and a round trip that runs out of the client's
-    /// `timeout_ms` fails the write, leaving what it wrote to the host's retry, which reopens the
-    /// emitter and so drops the channel with whatever it returned meanwhile.
+    /// carries. If that answer is lost or late, the host receives the messages whose write started
+    /// and whose outcomes are still unknown. The broker's attributed returns keep their answers.
     async fn publish_unconfirmed(
         &mut self,
         mut unsent: VecDeque<RabbitMqMessage>,
+        progress: &PublishProgress,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) {
         loop {
             nervix_primitives::task::consume_budget().await;
             let mut written = Vec::with_capacity(unsent.len());
-            let observed = match self.write_unconfirmed(&mut unsent, &mut written).await {
-                Ok(()) => {
-                    let settled = match self.returned_messages().await {
-                        Ok(returned) => Self::settle_taken(
-                            self.destination.exchange(),
-                            written,
-                            returned,
-                            outcome,
-                        ),
-                        Err(error) => Err(Self::closed_channel_error(&self.destination, error)),
-                    };
-                    if let Err(error) = settled {
-                        outcome.fail(error);
-                    }
-                    return;
-                }
+            let completion = match self
+                .write_unconfirmed(&mut unsent, &mut written, progress)
+                .await
+            {
+                Ok(()) => UnconfirmedCompletion::Taken,
                 Err(UnconfirmedStop::RoundTripElapsed(elapsed)) => {
-                    outcome.fail(Self::round_trip_error(elapsed));
-                    return;
+                    UnconfirmedCompletion::Lost(Self::round_trip_error(elapsed))
                 }
-                Err(UnconfirmedStop::ChannelLost(observed)) => observed,
-            };
-            let closure = self
-                .closures
-                .next(&self.connection, &self.channel, observed)
-                .await;
-            // The channel is gone, but what the broker returned on it before closing it is still
-            // held, and only the messages it took ahead of a refusal can be among those returns.
-            let returned = match self.returned_messages().await {
-                Ok(returned) => returned,
-                Err(error) => {
-                    outcome.fail(Self::closed_channel_error(&self.destination, error));
-                    return;
+                Err(UnconfirmedStop::ChannelLost(observed)) => {
+                    match self
+                        .recover_unconfirmed_channel(observed, written, &mut unsent, outcome)
+                        .await
+                    {
+                        Ok(UnconfirmedRecovery::ReplaceChannel) => continue,
+                        Ok(UnconfirmedRecovery::Finished) => return,
+                        Err(error) => {
+                            outcome.fail(error);
+                            return;
+                        }
+                    }
                 }
             };
-            if let Err(error) = Self::settle_unconfirmed_loss(
-                &self.destination,
-                closure,
-                written,
-                returned,
-                &mut unsent,
-                outcome,
-            ) {
+            let settled = match self.returned_messages().await {
+                Ok(returned) => Self::settle_unconfirmed_messages(
+                    self.destination.exchange(),
+                    written,
+                    returned,
+                    completion,
+                    outcome,
+                ),
+                Err(error) => Err(Self::closed_channel_error(&self.destination, error)),
+            };
+            if let Err(error) = settled {
                 outcome.fail(error);
-                return;
             }
-            if let Err(error) = self.replace_channel().await {
-                outcome.fail(error);
-                return;
-            }
+            return;
         }
     }
 
-    /// Writes `unsent` on the channel in order, moving each message it writes into `written`, and
-    /// then completes the channel's round trip. A publish that fails leaves its message at the
-    /// front of `unsent`; the failure is the channel's.
+    async fn recover_unconfirmed_channel(
+        &mut self,
+        observed: lapin::Error,
+        written: Vec<RabbitMqMessage>,
+        unsent: &mut VecDeque<RabbitMqMessage>,
+        outcome: &mut PerRecordOutcome<EmitterRecordId>,
+    ) -> EmitterWriteResult<UnconfirmedRecovery> {
+        let closure = self
+            .closures
+            .next(&self.connection, &self.channel, observed)
+            .await;
+        // Returns the broker sent before closing the channel remain available.
+        let returned = self
+            .returned_messages()
+            .await
+            .map_err(|error| Self::closed_channel_error(&self.destination, error))?;
+        let recovery = Self::settle_unconfirmed_loss(
+            &self.destination,
+            closure,
+            written,
+            returned,
+            unsent,
+            outcome,
+        )?;
+        if recovery == UnconfirmedRecovery::ReplaceChannel {
+            self.replace_channel().await?;
+        }
+        Ok(recovery)
+    }
+
+    /// Writes the messages in order, then asks for the channel's round trip. A failed publish
+    /// belongs to the interrupted write if its first frame reached the stream.
     async fn write_unconfirmed(
         &mut self,
         unsent: &mut VecDeque<RabbitMqMessage>,
         written: &mut Vec<RabbitMqMessage>,
+        progress: &PublishProgress,
     ) -> Result<(), UnconfirmedStop> {
         while let Some(message) = unsent.pop_front() {
             nervix_primitives::task::consume_budget().await;
+            let before = progress.started();
             match self.publish_message(&message).await {
                 // Outside confirm mode Lapin resolves the confirm at once, and it carries nothing.
                 Ok(_not_requested) => written.push(message),
                 Err(error) => {
-                    unsent.push_front(message);
+                    if progress.started() != before {
+                        written.push(message);
+                    } else {
+                        unsent.push_front(message);
+                    }
                     return Err(UnconfirmedStop::ChannelLost(error));
                 }
             }
@@ -773,8 +817,8 @@ impl RabbitMqChannel {
     /// When the broker refused a message for its size, the first message of `written` whose body
     /// exceeds the limit is that message; the broker took every message before it, which delivers
     /// them but for those it `returned`, and discarded every message after it, which return to the
-    /// front of `unsent` to be written on a new channel. Any other loss leaves `written` unresolved
-    /// for the host's retry, because the round trip that would have delivered them never completed.
+    /// front of `unsent` to be written on a new channel. A loss with no broker answer reports every
+    /// unresolved written message to the host. An explicit refusal retains its retry outcome.
     fn settle_unconfirmed_loss(
         destination: &RabbitMqDestination,
         closure: ChannelClosure,
@@ -782,11 +826,25 @@ impl RabbitMqChannel {
         returned: Vec<BasicReturnMessage>,
         unsent: &mut VecDeque<RabbitMqMessage>,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
-    ) -> EmitterWriteResult<()> {
+    ) -> EmitterWriteResult<UnconfirmedRecovery> {
         let (limit, reason) = match closure {
             ChannelClosure::MessageTooLarge { limit, reason } => (limit, reason),
             ChannelClosure::Unattributed(reason) => {
-                return Err(Self::closed_channel_error(destination, reason));
+                let failure = Self::closed_channel_error(destination, reason);
+                let completion =
+                    if failure.current_context().outcome() == ConnectorOutcome::Misconfiguration {
+                        UnconfirmedCompletion::Refused(failure)
+                    } else {
+                        UnconfirmedCompletion::Lost(failure)
+                    };
+                Self::settle_unconfirmed_messages(
+                    destination.exchange(),
+                    written,
+                    returned,
+                    completion,
+                    outcome,
+                )?;
+                return Ok(UnconfirmedRecovery::Finished);
             }
         };
         let code = closure_code(&reason);
@@ -809,7 +867,7 @@ impl RabbitMqChannel {
         for message in discarded.rev() {
             unsent.push_front(message);
         }
-        Ok(())
+        Ok(UnconfirmedRecovery::ReplaceChannel)
     }
 
     /// Settles the messages the broker took of a `NO ACK` write, in written order, together with
@@ -825,11 +883,29 @@ impl RabbitMqChannel {
         returned: Vec<BasicReturnMessage>,
         outcome: &mut PerRecordOutcome<EmitterRecordId>,
     ) -> EmitterWriteResult<()> {
+        Self::settle_unconfirmed_messages(
+            exchange,
+            taken,
+            returned,
+            UnconfirmedCompletion::Taken,
+            outcome,
+        )
+    }
+
+    fn settle_unconfirmed_messages(
+        exchange: &str,
+        written: Vec<RabbitMqMessage>,
+        returned: Vec<BasicReturnMessage>,
+        completion: UnconfirmedCompletion,
+        outcome: &mut PerRecordOutcome<EmitterRecordId>,
+    ) -> EmitterWriteResult<()> {
         let mut returns = returned.into_iter().peekable();
-        let mut answers = Vec::with_capacity(taken.len());
-        for message in &taken {
+        let mut answers = Vec::with_capacity(written.len());
+        for message in &written {
             let returned_here = match returns.peek() {
-                Some(next) => message.is_returned_by(exchange, next),
+                Some(next) => {
+                    message.record.envelope.mandatory && message.is_returned_by(exchange, next)
+                }
                 None => false,
             };
             if returned_here {
@@ -841,14 +917,24 @@ impl RabbitMqChannel {
         if let Some(stray) = returns.next() {
             return Err(RabbitMqWriteError::unattributed(&stray));
         }
-        for (message, answer) in taken.into_iter().zip(answers) {
+        let mut lost = Vec::new();
+        for (message, answer) in written.into_iter().zip(answers) {
             match answer {
                 Some(returned) => outcome.reject(message.record.rejected(
                     Self::returned_message_reason(&returned),
                     reply_code(returned.reply_code),
                 )),
-                None => outcome.deliver(message.record.id),
+                None => match &completion {
+                    UnconfirmedCompletion::Taken => outcome.deliver(message.record.id),
+                    UnconfirmedCompletion::Lost(_) => lost.push(message.record.id),
+                    UnconfirmedCompletion::Refused(_) => {}
+                },
             }
+        }
+        match completion {
+            UnconfirmedCompletion::Taken => {}
+            UnconfirmedCompletion::Lost(failure) => outcome.fail_in_flight(failure, lost),
+            UnconfirmedCompletion::Refused(failure) => outcome.fail(failure),
         }
         Ok(())
     }
@@ -1073,8 +1159,7 @@ impl RabbitMqChannel {
             .attach_printable(message)
     }
 
-    /// A round trip that ran out of the client's `timeout_ms` as the write's failure, which the
-    /// host retries: the deadline stays its typed cause, and its text leads the report.
+    /// A round trip that ran out of the client's `timeout_ms`. The deadline stays its typed cause.
     fn round_trip_error(elapsed: DeadlineElapsed) -> Report<EmitterWriteError> {
         let message = elapsed.to_string();
         Report::new(elapsed)
@@ -1137,11 +1222,12 @@ impl RabbitMqChannel {
                 }
             }
         }
-        match self.mode {
-            BrokerPublishingMode::NoAck => {
-                self.publish_unconfirmed(unsent, &mut outcome).await;
+        match self.mode.clone() {
+            ChannelMode::NoAck(progress) => {
+                self.publish_unconfirmed(unsent, &progress, &mut outcome)
+                    .await;
             }
-            BrokerPublishingMode::Ack(confirmation) => {
+            ChannelMode::Ack(confirmation) => {
                 self.publish_confirmed(unsent, confirmation, &mut outcome)
                     .await;
             }
@@ -1418,30 +1504,46 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfirmed_loss_no_refusal_explains_leaves_the_write_unresolved() {
-        for closure in [
+    fn a_lost_channel_reports_only_the_messages_the_write_started() {
+        let written = vec![message(0, 10), message(1, LIMIT)];
+        let mut unsent = VecDeque::from([message(2, 10)]);
+        let mut outcome = PerRecordOutcome::empty();
+        let recovery = RabbitMqChannel::settle_unconfirmed_loss(
+            &queue(),
             ChannelClosure::Unattributed(lost_channel()),
-            // Every written body fits the limit the refusal names, so none of them is the one the
-            // broker refused.
+            written,
+            Vec::new(),
+            &mut unsent,
+            &mut outcome,
+        )
+        .assured("an unambiguous loss can report which messages started");
+
+        assert_eq!(recovery, UnconfirmedRecovery::Finished);
+        assert_eq!(ids(&unsent), vec![2]);
+        let parts = outcome.into_parts();
+        let lost: Vec<_> = parts.lost_in_flight.iter().map(|id| id.index()).collect();
+        assert_eq!(lost, vec![0, 1]);
+        assert!(parts.infrastructure_error.is_some());
+        assert!(parts.delivered.is_empty());
+        assert!(parts.rejected.is_empty());
+    }
+
+    #[test]
+    fn a_size_refusal_that_matches_no_message_leaves_the_write_unsettled() {
+        let written = vec![message(0, 10), message(1, LIMIT)];
+        let mut unsent = VecDeque::from([message(2, 10)]);
+        let mut outcome = PerRecordOutcome::empty();
+        let settled_loss = RabbitMqChannel::settle_unconfirmed_loss(
+            &queue(),
             size_refusal(),
-        ] {
-            let written = vec![message(0, 10), message(1, LIMIT)];
-            let mut unsent = VecDeque::from([message(2, 10)]);
-            let mut outcome = PerRecordOutcome::empty();
-
-            let settled_loss = RabbitMqChannel::settle_unconfirmed_loss(
-                &queue(),
-                closure,
-                written,
-                Vec::new(),
-                &mut unsent,
-                &mut outcome,
-            );
-
-            assert!(settled_loss.is_err());
-            assert_eq!(ids(&unsent), vec![2]);
-            assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
-        }
+            written,
+            Vec::new(),
+            &mut unsent,
+            &mut outcome,
+        );
+        assert!(settled_loss.is_err());
+        assert_eq!(ids(&unsent), vec![2]);
+        assert_eq!(settled(outcome), (Vec::new(), Vec::new()));
     }
 
     #[test]
@@ -1615,6 +1717,23 @@ mod tests {
     }
 
     #[test]
+    fn an_identical_nonmandatory_message_cannot_take_a_mandatory_return() {
+        let mut nonmandatory = keyed(0, "order.created", b"same");
+        nonmandatory.record.envelope.mandatory = false;
+        let mandatory = keyed(1, "order.created", b"same");
+        let returns = vec![returned("events", &mandatory)];
+        let mut outcome = PerRecordOutcome::empty();
+        RabbitMqChannel::settle_taken(
+            "events",
+            vec![nonmandatory, mandatory],
+            returns,
+            &mut outcome,
+        )
+        .assured("the return belongs to the only mandatory record");
+        assert_eq!(settled(outcome), (vec![0], vec![(1, no_route())]));
+    }
+
+    #[test]
     fn a_return_matches_the_complete_prepared_properties() {
         let first = keyed(0, "order.created", b"same");
         let mut second = keyed(1, "order.created", b"same");
@@ -1680,7 +1799,8 @@ mod tests {
     /// the broker refused for its size carries the code the broker closed the channel with.
     #[test]
     fn a_refused_message_carries_the_reply_code_the_broker_answered_with() {
-        let written = vec![message(0, 20), message(1, 2000)];
+        let mut written = vec![message(0, 20), message(1, 2000)];
+        written[0].record.envelope.mandatory = true;
         let returns = vec![returned("", &written[0])];
         let mut unsent = VecDeque::new();
         let mut outcome = PerRecordOutcome::empty();
@@ -1723,12 +1843,13 @@ mod tests {
 
     #[test]
     fn a_return_ahead_of_a_size_refusal_rejects_its_message_with_the_refused_one() {
-        let written = vec![
+        let mut written = vec![
             message(0, 10),
             message(1, 20),
             message(2, 2000),
             message(3, 10),
         ];
+        written[1].record.envelope.mandatory = true;
         let returns = vec![returned("", &written[1])];
         let mut unsent = VecDeque::new();
         let mut outcome = PerRecordOutcome::empty();

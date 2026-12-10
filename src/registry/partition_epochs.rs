@@ -218,7 +218,7 @@ mod tests {
             partitions: nervix_models::ParametrizerPartitions::Direct(
                 NonZeroU16::new(count).assured("positive test count"),
             ),
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         };
         let node = NodeSchedule::new(
             Model::Parametrizer(declaration),

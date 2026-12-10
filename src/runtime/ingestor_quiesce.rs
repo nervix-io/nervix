@@ -570,6 +570,10 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
     Rejected,
 }
 
+#[path = "ingestor_quiesce_arriving.rs"]
+mod arriving;
+pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
+
 pub(super) enum EndpointPauseIntake<'a> {
     Live,
     Buffered,
@@ -637,10 +641,23 @@ pub(in crate::runtime) enum LiveDeliveryEnd<T> {
 }
 
 impl IngestorQuiesceControl {
+    /// A control whose pause buffer reports to no node's held memory, for a test.
+    #[cfg(test)]
     pub(super) fn new(
         mode: IngestQuiesceMode,
         metrics: RuntimeMetrics,
         metric_labels: IngestorQuiesceMetrics,
+    ) -> Self {
+        Self::held(mode, metrics, metric_labels, None)
+    }
+
+    /// A control whose pause buffer shows what it retains in `held`, the node's line for ingest:
+    /// payloads the ingestor holds before decoding.
+    pub(super) fn held(
+        mode: IngestQuiesceMode,
+        metrics: RuntimeMetrics,
+        metric_labels: IngestorQuiesceMetrics,
+        held: Option<&nervix_execution::HeldLine>,
     ) -> Self {
         let endpoint = matches!(
             mode,
@@ -652,11 +669,13 @@ impl IngestorQuiesceControl {
             active_supported_by_connector: true,
         };
         let publication = IngestorQuiescePublication::new(IngestorQuiesceReasons::default(), modes);
+        let mut buffer = IngestorQuiesceBuffer::new(endpoint);
+        if let Some(held) = held {
+            buffer.held_in(held);
+        }
         Self {
             published: ArcSwap::from_pointee(publication),
-            buffer: nervix_primitives::sync::blocking::Mutex::new(IngestorQuiesceBuffer::new(
-                endpoint,
-            )),
+            buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
             changed: Notify::new(),
             buffered_records: AtomicUsize::new(0),
             buffered_bytes: AtomicUsize::new(0),
@@ -1319,10 +1338,17 @@ impl Runtime {
             dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
             ingestor.declared_input.entity_kind(),
         );
-        let control = Arc::new(IngestorQuiesceControl::new(
+        // What the ingestor retains while it is paused is a payload held before decoding.
+        let control = Arc::new(IngestorQuiesceControl::held(
             ingestor.declared_input.quiesce_mode().clone(),
             self.inner.metrics.clone(),
             metric_labels,
+            Some(
+                &self
+                    .executor()
+                    .held_memory()
+                    .line(nervix_models::HeldMemoryHolder::Ingest),
+            ),
         ));
         self.inner.ingestor_quiescence.insert(key, control.clone());
         // Read after the control is visible, and under the lock a pause marks itself under, so a

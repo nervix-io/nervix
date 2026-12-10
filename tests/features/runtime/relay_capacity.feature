@@ -104,7 +104,7 @@ Feature: Relay capacity
         tenant STRING
       );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_relay_capacity_source SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_relay_capacity_source SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_relay_capacity_source CAPACITY 2;
 
@@ -203,7 +203,8 @@ Feature: Relay capacity
       CREATE ZEROMQ CLIENT zeromq_capacity_shrink
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
 
       CREATE VHOST edge http-{{test_id}}-shrink.example.com;

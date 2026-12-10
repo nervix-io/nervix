@@ -12,8 +12,8 @@ Feature: Delivery latency metrics
       CREATE PACED DOMAIN {{domain}} WITH PERIOD 1m SKEW 1m;
       CREATE SCHEMA reading ( tenant STRING, sequence I64, occurred_at DATETIME );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h;
-      CREATE PARAMETRIZER reingested_tenants SCHEMA tenant_key TTL 1h;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER reingested_tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE JAQ JSON CODEC reading_batch_codec TO SCHEMA reading
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
       CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( tenant string, sequence integer, occurred_at string );
@@ -43,7 +43,8 @@ Feature: Delivery latency metrics
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
           'addr' = '{{zeromq_emit_addr}}',
-          'bind' = 'false'
+          'bind' = 'false',
+          'max_message_size' = '16777216'
         };
       CREATE ZEROMQ PUSH EMITTER publish FROM emitted_readings TO zeromq_main MODE NO ACK
         RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING reading_wire_codec

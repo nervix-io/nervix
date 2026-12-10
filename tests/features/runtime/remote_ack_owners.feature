@@ -19,7 +19,7 @@ Feature: Attached record outcomes across independent branch deliveries
       );
       CREATE WIRE JSON CODEC ack_owner_codec FROM WIRE SCHEMA ack_owner_wire TO SCHEMA ack_owner_event;
       CREATE SCHEMA ack_owner_key ( branch_name STRING );
-      CREATE PARAMETRIZER ack_owner_branch SCHEMA ack_owner_key TTL 5m;
+      CREATE PARAMETRIZER ack_owner_branch SCHEMA ack_owner_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY ack_owner_records SCHEMA ack_owner_event PARAMETRIZED BY ack_owner_branch;
       CREATE KAFKA CLIENT ack_owner_kafka CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'

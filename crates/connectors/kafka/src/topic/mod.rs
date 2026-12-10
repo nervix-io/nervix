@@ -100,8 +100,6 @@ use tracing::warn;
 
 const KAFKA: &str = "kafka";
 
-const ALLOW_TOPIC_CREATION: &str = "allow.auto.create.topics";
-
 /// The librdkafka property that bounds how long the producer keeps trying to deliver a record it
 /// took, its own retries included, under the one name a Kafka client accepts for it.
 const DELIVERY_TIMEOUT_PROPERTY: &str = "delivery.timeout.ms";
@@ -805,7 +803,6 @@ impl KafkaTopicEmitter {
         }
         set_defaulted_bounds(&mut config, entries, KAFKA_PRODUCER_DEFAULTED_KEYS);
         config.set(ONLY_ERROR_REPORTS_PROPERTY, "false");
-        config.set(ALLOW_TOPIC_CREATION, "false");
         let BrokerPublishingMode::Ack(settings) = mode else {
             return Ok(config);
         };
@@ -1704,6 +1701,26 @@ mod tests {
         let (capacity, _) = KafkaTopicEmitter::producer_limits(&configured)
             .unwrap_or_else(|error| panic!("librdkafka accepts the queue bound: {error:?}"));
         assert_eq!(capacity.get(), 4096 * 1024);
+    }
+
+    #[test]
+    fn a_producer_leaves_topic_creation_to_librdkafka_and_the_client() {
+        for mode in [
+            BrokerPublishingMode::NoAck,
+            confirmed(Duration::from_secs(5)),
+        ] {
+            let default = KafkaTopicEmitter::producer_config(&[], mode)
+                .assured("the producer accepts its default configuration");
+            assert_eq!(default.get("allow.auto.create.topics"), None);
+            for value in ["true", "false"] {
+                let config = KafkaTopicEmitter::producer_config(
+                    &[entry("allow.auto.create.topics", value)],
+                    mode,
+                )
+                .assured("the producer accepts the client's setting");
+                assert_eq!(config.get("allow.auto.create.topics"), Some(value));
+            }
+        }
     }
 
     #[test]

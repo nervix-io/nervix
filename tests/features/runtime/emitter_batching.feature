@@ -39,7 +39,8 @@ Feature: Emitter batching configuration
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = 'tcp://127.0.0.1:63002',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = 'http://127.0.0.1:9324',
@@ -110,7 +111,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE RABBITMQ QUEUE EMITTER rabbit_batched FROM outgoing
         TO rabbit_main QUEUE 'rabbit_batched'
-          MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s
+          MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
         INHERIT ALL
         BATCH MAX MESSAGES 65536 MAX SIZE 16MiB
@@ -170,7 +171,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE CLICKHOUSE TABLE EMITTER clickhouse_rows FROM outgoing
         TO clickhouse_main TABLE 'clickhouse_events'
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s ON LOST IN FLIGHT RESEND VALUES { 'seq' = input.seq } BATCH MAX MESSAGES 500 MAX SIZE 8MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE POSTGRES TABLE EMITTER postgres_rows FROM outgoing
         TO postgres_main TABLE 'postgres_events'
@@ -285,7 +286,8 @@ Feature: Emitter batching configuration
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms

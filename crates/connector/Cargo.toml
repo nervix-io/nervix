@@ -23,6 +23,7 @@ arch-into = { workspace = true }
 arrow-array = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
+bytes = { workspace = true }
 error-stack = { workspace = true }
 httpdate = { workspace = true }
 humantime = { workspace = true }

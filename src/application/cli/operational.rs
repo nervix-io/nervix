@@ -49,6 +49,8 @@ pub struct OperationalArgs {
     pub control_plane_transaction_application_retry_interval: Option<HumanDuration>,
     #[arg(long = DomainClockProgressRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_PROGRESS_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_progress_retry_interval()).to_string(), DomainClockProgressRetryInterval::DERIVATION))]
     pub control_plane_domain_clock_progress_retry_interval: Option<HumanDuration>,
+    #[arg(long = DomainClockAuthorityRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_DOMAIN_CLOCK_AUTHORITY_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.domain_clock_authority_retry_interval()).to_string(), DomainClockAuthorityRetryInterval::DERIVATION))]
+    pub control_plane_domain_clock_authority_retry_interval: Option<HumanDuration>,
     #[arg(long = BackupRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_BACKUP_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.backup_retry_interval()).to_string(), BackupRetryInterval::DERIVATION))]
     pub control_plane_backup_retry_interval: Option<HumanDuration>,
     #[arg(long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
@@ -61,6 +63,12 @@ pub struct OperationalArgs {
     pub control_plane_kafka_partition_watch_interval: Option<HumanDuration>,
     #[arg(long = InterconnectTlsReloadInterval::NAME, env = "NERVIX_INTERCONNECT_TLS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.tls_reload_interval()).to_string(), InterconnectTlsReloadInterval::DERIVATION))]
     pub control_plane_tls_reload_interval: Option<HumanDuration>,
+    #[arg(long = StorageKeysReloadInterval::NAME, env = "NERVIX_STORAGE_KEYS_RELOAD_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.storage_keys_reload_interval()).to_string(), StorageKeysReloadInterval::DERIVATION))]
+    pub storage_keys_reload_interval: Option<HumanDuration>,
+    #[arg(long = StorageKeysMaxDocumentBytes::NAME, env = "NERVIX_STORAGE_KEYS_MAX_DOCUMENT_BYTES", help = capability_help(HumanBytes(ubyte::ByteUnit::Byte(NodeOperationalCapabilities::default().control_plane.storage_keys_max_document_bytes().get())).to_string(), StorageKeysMaxDocumentBytes::DERIVATION))]
+    pub storage_keys_max_document_bytes: Option<HumanBytes>,
+    #[arg(long = StorageKeysMaxEntries::NAME, env = "NERVIX_STORAGE_KEYS_MAX_ENTRIES", help = capability_help(NodeOperationalCapabilities::default().control_plane.storage_keys_max_entries().to_string(), StorageKeysMaxEntries::DERIVATION))]
+    pub storage_keys_max_entries: Option<NonZeroU64>,
     #[arg(long = AuthenticationAttemptsPerSecond::NAME, env = "NERVIX_AUTHENTICATION_ATTEMPTS_PER_SECOND", help = capability_help(NodeOperationalCapabilities::default().control_plane.authentication_attempts_per_second().to_string(), AuthenticationAttemptsPerSecond::DERIVATION))]
     pub control_plane_authentication_attempts_per_second: Option<NonZeroU64>,
     #[arg(long = SessionFrameBytes::NAME, env = "NERVIX_SESSION_FRAME_BYTES", help = capability_help(HumanBytes(ubyte::ByteUnit::Byte(NodeOperationalCapabilities::default().session.bounds().frame_bytes().get())).to_string(), SessionFrameBytes::DERIVATION))]
@@ -166,6 +174,9 @@ impl OperationalArgs {
                 domain_clock_progress_retry_interval: self
                     .control_plane_domain_clock_progress_retry_interval
                     .map(|value| value.0),
+                domain_clock_authority_retry_interval: self
+                    .control_plane_domain_clock_authority_retry_interval
+                    .map(|value| value.0),
                 backup_retry_interval: self
                     .control_plane_backup_retry_interval
                     .map(|value| value.0),
@@ -182,6 +193,13 @@ impl OperationalArgs {
                     .control_plane_kafka_partition_watch_interval
                     .map(|value| value.0),
                 tls_reload_interval: self.control_plane_tls_reload_interval.map(|value| value.0),
+                storage_keys_reload_interval: self
+                    .storage_keys_reload_interval
+                    .map(|value| value.0),
+                storage_keys_max_document_bytes: positive_bytes::<StorageKeysMaxDocumentBytes>(
+                    self.storage_keys_max_document_bytes,
+                )?,
+                storage_keys_max_entries: self.storage_keys_max_entries,
                 authentication_attempts_per_second: self
                     .control_plane_authentication_attempts_per_second,
             })?,
@@ -268,6 +286,11 @@ impl OperationalArgs {
                     .control_plane
                     .domain_clock_progress_retry_interval(),
             )),
+            control_plane_domain_clock_authority_retry_interval: Some(HumanDuration(
+                settings
+                    .control_plane
+                    .domain_clock_authority_retry_interval(),
+            )),
             control_plane_backup_retry_interval: Some(HumanDuration(
                 settings.control_plane.backup_retry_interval(),
             )),
@@ -286,6 +309,16 @@ impl OperationalArgs {
             control_plane_tls_reload_interval: Some(HumanDuration(
                 settings.control_plane.tls_reload_interval(),
             )),
+            storage_keys_reload_interval: Some(HumanDuration(
+                settings.control_plane.storage_keys_reload_interval(),
+            )),
+            storage_keys_max_document_bytes: Some(HumanBytes(ubyte::ByteUnit::Byte(
+                settings
+                    .control_plane
+                    .storage_keys_max_document_bytes()
+                    .get(),
+            ))),
+            storage_keys_max_entries: Some(settings.control_plane.storage_keys_max_entries()),
             control_plane_authentication_attempts_per_second: Some(
                 settings.control_plane.authentication_attempts_per_second(),
             ),
@@ -382,6 +415,10 @@ impl OperationalArgs {
             self.control_plane_domain_clock_progress_retry_interval,
         );
         command_line.optional(
+            DomainClockAuthorityRetryInterval::NAME,
+            self.control_plane_domain_clock_authority_retry_interval,
+        );
+        command_line.optional(
             BackupRetryInterval::NAME,
             self.control_plane_backup_retry_interval,
         );
@@ -405,6 +442,15 @@ impl OperationalArgs {
             InterconnectTlsReloadInterval::NAME,
             self.control_plane_tls_reload_interval,
         );
+        command_line.optional(
+            StorageKeysReloadInterval::NAME,
+            self.storage_keys_reload_interval,
+        );
+        command_line.optional(
+            StorageKeysMaxDocumentBytes::NAME,
+            self.storage_keys_max_document_bytes,
+        );
+        command_line.optional(StorageKeysMaxEntries::NAME, self.storage_keys_max_entries);
         command_line.optional(
             AuthenticationAttemptsPerSecond::NAME,
             self.control_plane_authentication_attempts_per_second,

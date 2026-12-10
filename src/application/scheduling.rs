@@ -1432,8 +1432,8 @@ impl SessionServiceImpl {
         );
         let release_grace = nervix_primitives::expect_lint!(
             nervix::hidden_tunable,
-            "the cordon release keeps four heartbeats until its repair task declares that \
-             grace https://app.clickup.com/t/86bd7cnba",
+            "the cordon release keeps four heartbeats until Desired Placement 06 deletes the \
+             shutdown cordon and its release https://app.clickup.com/t/86bd72dnh",
             self.inner.raft_timings.heartbeat_interval() * 4
         );
         let budget = ShutdownMoveBudget::new(deadline, release_grace);
@@ -1572,8 +1572,8 @@ impl SessionServiceImpl {
             }
             let rejudge = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,
-                "the leader re-judges a stopping node's moves every tenth of a heartbeat until its \
-                 repair task declares that cadence https://app.clickup.com/t/86bd7cnba",
+                "a stopping node re-judges its cordon release every tenth of a heartbeat until \
+                 Desired Placement 06 deletes the release https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
             sleep(left.min(rejudge)).await;
@@ -1663,8 +1663,8 @@ impl SessionServiceImpl {
             }
             let ask_again = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,
-                "a stopping node asks again every tenth of a heartbeat until its repair task \
-                 declares that cadence https://app.clickup.com/t/86bd7cnba",
+                "a stopping node asks again every tenth of a heartbeat until Desired Placement 06 \
+                 deletes its request https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
             sleep(ask_again).await;
@@ -1747,8 +1747,8 @@ impl SessionServiceImpl {
                 Ok(StoppingNodeDrainResponse::NotLeader) => {
                     let ask_again = nervix_primitives::expect_lint!(
                         nervix::hidden_tunable,
-                        "a stopping node asks again every tenth of a heartbeat until its repair task \
-                         declares that cadence https://app.clickup.com/t/86bd7cnba",
+                        "a stopping node asks again every tenth of a heartbeat until Desired Placement \
+                         06 deletes its request https://app.clickup.com/t/86bd72dnh",
                         self.inner.raft_timings.heartbeat_interval() / 10
                     );
                     sleep(ask_again).await;
@@ -1832,8 +1832,8 @@ impl SessionServiceImpl {
                 Ok(StoppingNodeDrainResponse::NotLeader) => {
                     let ask_again = nervix_primitives::expect_lint!(
                         nervix::hidden_tunable,
-                        "a stopping node asks again every tenth of a heartbeat until its repair task \
-                         declares that cadence https://app.clickup.com/t/86bd7cnba",
+                        "a stopping node asks again every tenth of a heartbeat until Desired Placement \
+                         06 deletes its request https://app.clickup.com/t/86bd72dnh",
                         self.inner.raft_timings.heartbeat_interval() / 10
                     );
                     sleep(ask_again).await;
@@ -1879,8 +1879,8 @@ impl SessionServiceImpl {
             }
             let ask_again = nervix_primitives::expect_lint!(
                 nervix::hidden_tunable,
-                "a stopping node asks again every tenth of a heartbeat until its repair task \
-                 declares that cadence https://app.clickup.com/t/86bd7cnba",
+                "a stopping node asks again every tenth of a heartbeat until Desired Placement 06 \
+                 deletes its request https://app.clickup.com/t/86bd72dnh",
                 self.inner.raft_timings.heartbeat_interval() / 10
             );
             sleep(ask_again).await;

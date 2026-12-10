@@ -499,6 +499,13 @@ pub struct RabbitMqQueueEmitter {
 }
 
 /// AMQP Basic properties shared by queue and exchange publication.
+const RABBITMQ_LOST_IN_FLIGHT: crate::LostInFlightDeclaration =
+    crate::LostInFlightDeclaration::Partial(crate::PartialTransfers {
+        unit: crate::TransferUnit::RoundTripMessages,
+        modes: &[crate::EmitterPublishingModeKind::NoAck],
+        transports: crate::LostInFlightTransports::Any,
+    });
+
 const RABBITMQ_EMITTER_PROPERTIES: &[crate::PropertyDeclaration] = &[
     crate::PropertyDeclaration {
         name: "content_type",
@@ -560,7 +567,7 @@ impl EmitterDeclaration for RabbitMqQueueEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RabbitMqQueuePublishingMode::KINDS,
-        lost_in_flight: crate::LostInFlightDeclaration::Refused,
+        lost_in_flight: RABBITMQ_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "QUEUE",
             name: LocatorName::External(RabbitMqQueueName::DECLARATION),
@@ -611,7 +618,7 @@ impl EmitterDeclaration for RabbitMqExchangeEmitter {
         batch: EmitterBatchLegality::Optional { maximum: None },
         requires_batch_transformation: false,
         publishing_modes: RabbitMqExchangePublishingMode::KINDS,
-        lost_in_flight: crate::LostInFlightDeclaration::Refused,
+        lost_in_flight: RABBITMQ_LOST_IN_FLIGHT,
         locator: Some(LocatorDeclaration {
             keywords: "EXCHANGE",
             name: LocatorName::External(RabbitMqExchangeName::DECLARATION),

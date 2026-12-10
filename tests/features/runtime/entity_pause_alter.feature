@@ -15,7 +15,7 @@ Feature: Entity-pause model alterations
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_branch_schema ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY outgoing SCHEMA routed_event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge http-{{test_id}}-entity-swap.example.com;
@@ -133,7 +133,8 @@ Feature: Entity-pause model alterations
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER blocked_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -314,7 +315,7 @@ Feature: Entity-pause model alterations
         FROM WIRE SCHEMA parked_event_wire
         TO SCHEMA parked_event;
       CREATE SCHEMA parked_tenant ( tenant STRING );
-      CREATE PARAMETRIZER by_parked_tenant SCHEMA parked_tenant TTL 5m;
+      CREATE PARAMETRIZER by_parked_tenant SCHEMA parked_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY parked_state
         SCHEMA parked_event
         PARAMETRIZED BY by_parked_tenant

@@ -97,6 +97,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::$quiesced,
                     flushes_each: $flushes_each,
+                    value_limit: None,
                 },
                 "{}",
                 $entity::KIND
@@ -132,6 +133,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::Decided,
                     flushes_each: false,
+                    value_limit: None,
                 },
                 "{}",
                 $entity::KIND
@@ -314,6 +316,10 @@ async fn a_node_without_its_resolver_refuses_exactly_the_entities_that_declare_t
 
 /// An entity declares whether its first poll is due when its cadence binds or one period later, and
 /// the composed unit's first poll is due exactly then.
+///
+/// The check holds its domain's clock, so the cadence binds at the instant the check holds it at,
+/// and the clock reaches a later beat only when the check moves it there, once the loop waits for
+/// that beat. A busy host can delay the loop, but never the instant one of its polls falls due.
 #[nervix_primitives::test]
 async fn the_first_poll_is_due_when_the_entity_declares_it() {
     let every: DomainClockPeriod = "200ms".parse().assured("a positive fixture cadence");
@@ -326,19 +332,10 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
             let (shutdown, shutdown_rx) = watch::channel(false);
             let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
 
-            let now = |node: &ComposingNode| {
-                node.runtime
-                    .bind_domain_clock(&node.domain)
-                    .expect("the fixture installs its domain's clock")
-                    .snapshot()
-                    .expect("the fixture's domain runs")
-                    .now()
-            };
-            let before = now(&node);
+            let bound = node.hold_clock();
             let start = node
                 .compose(Plan::opening(ingestor).polled_every(every))
                 .await;
-            let after = now(&node);
             let HostedUnit { instance, host } =
                 node.host::<Plan>(start, quiesce, shutdown_rx.clone());
             messages
@@ -346,6 +343,13 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
                 .await
                 .expect("the unit's connector keeps its transport");
             let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx));
+            // The loop waits for a beat the held clock has not reached: the one after its first
+            // poll when that poll was due at once, and its first one otherwise.
+            node.clock_waiter().await;
+            let due = bound
+                .checked_add($after)
+                .assured("the fixture's instants fit a timestamp");
+            node.hold_clock_at(due);
             assert_eq!(
                 nervix_primitives::time::timeout(Duration::from_secs(10), node.delivered(1))
                     .await
@@ -353,21 +357,18 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
                 [7]
             );
             shutdown.send_replace(true);
-            drop(messages);
             running.await.expect("the loop ends when its unit stops");
+            // The input ends only now: a poll the loop started before it saw the shutdown reads
+            // the sender until the loop ends.
+            drop(messages);
 
-            let (first_due, _) = observations.lock().paced_polls[0];
-            let earliest = before
-                .checked_add($after)
-                .assured("the fixture's instants fit a timestamp");
-            let latest = after
-                .checked_add($after)
-                .assured("the fixture's instants fit a timestamp");
-            assert!(
-                earliest <= first_due && first_due <= latest,
-                "{}: the first poll was due at {first_due}, not between {earliest} and {latest}",
-                $entity::KIND
-            );
+            let polled: Vec<Timestamp> = observations
+                .lock()
+                .paced_polls
+                .iter()
+                .map(|(due_at, _)| *due_at)
+                .collect();
+            assert_eq!(polled, [due], "{}", $entity::KIND);
         }};
     }
     assert_first_poll_due!(FakeHttpRequest, Duration::ZERO);

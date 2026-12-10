@@ -23,8 +23,7 @@ use crate::{
 };
 
 /// The keys Nervix sets on every Kafka consumer or producer it runs.
-const NERVIX_OWNED: [&str; 6] = [
-    "allow.auto.create.topics",
+const NERVIX_OWNED: [&str; 5] = [
     "auto.offset.reset",
     "delivery.report.only.error",
     "enable.auto.commit",
@@ -270,6 +269,19 @@ fn client_schema_refuses_every_key_nervix_sets() {
             }
             refusal => panic!("'{key}' is refused for the wrong reason: {refusal}"),
         }
+    }
+}
+
+#[test]
+fn client_schema_accepts_the_drivers_topic_creation_setting() {
+    for value in ["true", "false"] {
+        CreateClientKafka::<u64>::DECLARATION
+            .config
+            .validate(&[
+                config_entry("bootstrap.servers", "127.0.0.1:9092"),
+                config_entry("allow.auto.create.topics", value),
+            ])
+            .assured("the Kafka client passes topic creation policy to librdkafka");
     }
 }
 

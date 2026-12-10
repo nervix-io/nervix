@@ -103,14 +103,14 @@ CREATE IF NOT EXISTS SCHEMA asset_signal_branch (
   sensor STRING
 );
 
-CREATE PARAMETRIZER by_site SCHEMA site_branch TTL 5m;
+CREATE PARAMETRIZER by_site SCHEMA site_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY signals_by_site SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 256;
 CREATE RELAY rejected_signals SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 64;
 CREATE RELAY battery_alerts SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 64;
 CREATE RELAY clean_signals SCHEMA machine_signal PARAMETRIZED BY by_site CAPACITY 256;
 
-CREATE PARAMETRIZER by_asset_signal SCHEMA asset_signal_branch TTL 5m;
+CREATE PARAMETRIZER by_asset_signal SCHEMA asset_signal_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 CREATE RELAY signals_by_asset SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 256;
 CREATE RELAY signals_ordered SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 256;
 CREATE RELAY critical_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 64;
@@ -118,7 +118,7 @@ CREATE RELAY drift_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal
 CREATE RELAY normal_signals SCHEMA machine_signal PARAMETRIZED BY by_asset_signal CAPACITY 128;
 CREATE RELAY signal_windows SCHEMA signal_window PARAMETRIZED BY by_asset_signal CAPACITY 64;
 
-CREATE PARAMETRIZER by_site_critical SCHEMA site_branch TTL 5m;
+CREATE PARAMETRIZER by_site_critical SCHEMA site_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
 CREATE RELAY site_critical_signals SCHEMA machine_signal PARAMETRIZED BY by_site_critical CAPACITY 64;
 
 CREATE NATS CLIENT nats_edge

@@ -25,7 +25,7 @@ CREATE SCHEMA user_id_branch (
   user_id U32
 );
 
-CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m;
+CREATE PARAMETRIZER by_user SCHEMA user_id_branch TTL 5m MAX BRANCHES 100 EVICT LRU;
 
 CREATE SCHEMA notification (
   user_id U32,

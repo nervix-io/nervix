@@ -7,10 +7,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     CreateEndpoint, CreateLookup, CreateParametrizer, CreatePlacement, CreateRelay,
     CreateSignalingProtocol, CreateVhost, EndpointKind, MaterializedRelayState, ModelName,
-    NodeRuleScope, ParametrizerEviction, ParametrizerPartitions, PlacementPolicy,
-    RelayParametrization, RequestedResourceVersion, SignalingProtobufConfig,
-    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat,
-    VhostTlsResource,
+    NodeRuleScope, ParametrizerPartitions, PlacementPolicy, RelayParametrization,
+    RequestedResourceVersion, SignalingProtobufConfig, SignalingProtocolOnConnect, SignalingStep,
+    SignalingWaitStep, SignalingWireFormat, VhostTlsResource,
 };
 
 use crate::Arbitrary;
@@ -58,20 +57,14 @@ impl Arbitrary<'_> {
         let schema = self.name();
         let ttl = self.duration();
         let partitions = self.branch_partitions();
-        let eviction = if self.entropy.flag() {
-            Some(ParametrizerEviction::Lru {
-                max_branches: self.positive_u64(),
-            })
-        } else {
-            None
-        };
+        let max_branches = self.positive_u64();
         CreateParametrizer {
             labels: Default::default(),
             name,
             schema,
             ttl,
             partitions,
-            eviction,
+            max_branches,
         }
     }
 

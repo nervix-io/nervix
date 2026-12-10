@@ -1,7 +1,7 @@
 //! Unit evidence for the Postgres table emitter.
 //!
 //! Layer: test harness.
-//! - **Owns.** The table emitter's tests: its pool keys and checkouts, the text each mapped type
+//! - **Owns.** The table emitter's tests: its pool keys and checkouts, the native parameters each mapped type
 //!   binds, the verification of its table, its inserts, their measure and their outcomes, and its
 //!   writes.
 //! - **Depends on.** The parent table module, connector host fixtures, SQLx's encoders and selected
@@ -10,8 +10,11 @@
 
 use std::num::NonZeroU32;
 
-use arrow_array::builder::{BinaryBuilder, ListBuilder};
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_array::{
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray,
+    builder::{BinaryBuilder, ListBuilder},
+};
+use arrow_schema::{DataType, Field, Schema};
 use error_stack::{AttachmentKind, FrameKind};
 use nervix_connector::{DeadlineElapsed, MappedEmitterCarrier};
 use nervix_models::DeadlineKey;
@@ -355,249 +358,92 @@ fn a_failure_the_server_answered_keeps_its_sqlstate() {
     assert_eq!(unanswered.downcast_ref::<ExternalErrorCode>(), None);
 }
 
-#[test]
-fn binds_one_text_array_per_mapped_column() {
-    let schema = StdArc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new("score", DataType::Float64, true),
-        Field::new("at", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            StdArc::new(Int64Array::from(vec![Some(7), Some(8), None])),
-            StdArc::new(Float64Array::from(vec![Some(1.5), None, Some(2.0)])),
-            StdArc::new(TimestampNanosecondArray::from(vec![
-                Some(1_700_000_000_123_456_789),
-                None,
-                None,
-            ])),
-        ],
-    )
-    .expect("the mapped batch should build");
-    let names = ["id".to_string(), "score".to_string(), "at".to_string()];
-
-    let columns = MappedTextColumns::new(&batch, &names).expect("columns should be mapped");
-    let inserts = UnnestInserts::bind(
-        InsertStatement::new(
-            String::new(),
-            r#""events""#.to_string(),
-            &names,
-            vec!["bigint".to_string(); names.len()],
-        ),
-        &[columns],
-        &[
-            MappedEmitterMember { carrier: 0, row: 0 },
-            MappedEmitterMember { carrier: 0, row: 2 },
-        ],
-        names.len(),
-    );
-
-    assert_eq!(
-        inserts.columns,
-        vec![
-            vec![Some("7".to_string()), None],
-            vec![Some("1.5".to_string()), Some("2.0".to_string())],
-            vec![
-                Some("2023-11-14T22:13:20.123456789+00:00".to_string()),
-                None
-            ],
-        ]
-    );
-}
-
-#[test]
-fn binds_bytes_as_bytea_hex_and_arrays_as_json_text() {
-    let pairs = FixedSizeListArray::try_new(
-        StdArc::new(Field::new("item", DataType::Int64, false)),
-        2,
-        StdArc::new(Int64Array::from(vec![1, 10])),
-        None,
-    )
-    .expect("one row of two elements builds");
-    let mut blobs = ListBuilder::new(BinaryBuilder::new());
-    blobs.values().append_value(b"\x00\xff");
-    blobs.values().append_value(b"");
-    blobs.append(true);
-    let blobs = blobs.finish();
-    let raw = BinaryArray::from(vec![b"\x00\xff\\".as_slice()]);
-    let schema = StdArc::new(Schema::new(vec![
-        Field::new("pair", pairs.data_type().clone(), true),
-        Field::new("blobs", blobs.data_type().clone(), true),
-        Field::new("raw", DataType::Binary, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![StdArc::new(pairs), StdArc::new(blobs), StdArc::new(raw)],
-    )
-    .expect("the mapped batch should build");
-    let names = ["pair".to_string(), "blobs".to_string(), "raw".to_string()];
-
-    let columns = MappedTextColumns::new(&batch, &names).expect("columns should be mapped");
-
-    let texts = columns
-        .values
+fn mapped_types(names: &[&str]) -> Vec<ColumnType> {
+    names
         .iter()
-        .map(|column| column.text(0))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        texts,
+        .map(|name| ColumnType {
+            name: (*name).to_string(),
+            is_array: name.ends_with("[]"),
+        })
+        .collect()
+}
+
+fn catalog(names: &[Option<&str>]) -> CatalogColumns {
+    CatalogColumns {
+        types: names.iter().map(|name| name.map(str::to_string)).collect(),
+        arrays: names
+            .iter()
+            .map(|name| name.is_some_and(|name| name.ends_with("[]")))
+            .collect(),
+    }
+}
+
+fn bind_batch<'a>(
+    batch: &'a RecordBatch,
+    names: &'a [String],
+    selected: &'a [usize],
+) -> Bindings<'a> {
+    let rows = MappedEmitterRows {
+        target_columns: names,
+        carriers: vec![MappedEmitterCarrier {
+            batch_index: 0,
+            batch,
+            selected_rows: selected,
+            occurred_at: Timestamp::from_unix_nanos(0),
+            acknowledgements: None,
+        }],
+    };
+    let mut outcome = PerRecordOutcome::with_capacity(selected.len());
+    let bindings = Bindings::new(&rows, &mut outcome).expect("the mapped types are supported");
+    assert!(outcome.into_parts().rejected.is_empty());
+    bindings
+}
+
+#[test]
+fn an_insert_quotes_the_table_and_checks_the_live_types_before_writing() {
+    let names = ["id".to_string(), "Note".to_string()];
+    let types = mapped_types(&["bigint", "text"]);
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("Note", DataType::Utf8, false),
+        ])),
         vec![
-            Some("[1,10]".to_string()),
-            Some(r#"["AP8=",""]"#.to_string()),
-            Some(r"\x00ff5c".to_string()),
-        ]
-    );
-}
-
-#[test]
-fn every_mapped_type_binds_the_text_its_declared_encoding_names() {
-    use nervix_models::{ParseAsType, PostgresValueEncoding};
-
-    struct BindingCase {
-        ty: ParseAsType,
-        array: ArrayRef,
-        text: Option<&'static str>,
-        encoding: PostgresValueEncoding,
-    }
-    macro_rules! binding {
-        ($ty:ident, $array:ident, $value:expr, $text:expr, $encoding:ident) => {
-            BindingCase {
-                ty: ParseAsType::$ty,
-                array: StdArc::new($array::from(vec![$value])),
-                text: $text,
-                encoding: PostgresValueEncoding::$encoding,
-            }
-        };
-    }
-    let cases = [
-        binding!(Bool, BooleanArray, true, Some("true"), BooleanText),
-        binding!(U8, UInt8Array, u8::MAX, Some("255"), DecimalInteger),
-        binding!(I8, Int8Array, i8::MIN, Some("-128"), DecimalInteger),
-        binding!(U16, UInt16Array, u16::MAX, Some("65535"), DecimalInteger),
-        binding!(I16, Int16Array, i16::MIN, Some("-32768"), DecimalInteger),
-        binding!(
-            U32,
-            UInt32Array,
-            u32::MAX,
-            Some("4294967295"),
-            DecimalInteger
-        ),
-        binding!(
-            I32,
-            Int32Array,
-            i32::MIN,
-            Some("-2147483648"),
-            DecimalInteger
-        ),
-        binding!(
-            U64,
-            UInt64Array,
-            u64::MAX,
-            Some("18446744073709551615"),
-            DecimalInteger
-        ),
-        binding!(
-            I64,
-            Int64Array,
-            i64::MIN,
-            Some("-9223372036854775808"),
-            DecimalInteger
-        ),
-        binding!(
-            F32,
-            Float32Array,
-            0.1_f32,
-            Some("0.10000000149011612"),
-            DecimalFloat
-        ),
-        binding!(F64, Float64Array, f64::NAN, None, DecimalFloat),
-        binding!(F64, Float64Array, f64::NEG_INFINITY, None, DecimalFloat),
-        binding!(String, StringArray, "é", Some("é"), Text),
-        binding!(
-            Bytes,
-            BinaryArray,
-            b"\x00\xff".as_slice(),
-            Some(r"\x00ff"),
-            ByteaHex
-        ),
-        binding!(
-            Datetime,
-            TimestampNanosecondArray,
-            0_i64,
-            Some("1970-01-01T00:00:00+00:00"),
-            TimestampText
-        ),
-    ];
-    for case in cases {
-        assert_eq!(
-            PostgresValueEncoding::for_type(&case.ty),
-            case.encoding,
-            "{}",
-            case.ty
-        );
-        let column = MappedTextColumn::new(&case.array).expect("the declared type binds");
-        assert_eq!(column.text(0).as_deref(), case.text, "{}", case.ty);
-    }
-}
-
-#[test]
-fn an_insert_and_its_check_quote_each_declared_table_part() {
-    let mut connector = emitter_without_connections();
-    for (table, quoted) in [
-        ("events", r#""events""#),
-        ("Sales.Orders", r#""Sales"."Orders""#),
-    ] {
-        connector.table = PostgresTableName::parse(table).expect("a current table path");
-        assert_eq!(connector.table_sql(), quoted);
-        let sql = connector
-            .insert_sql(&["id".to_string()], &["bigint".to_string()])
-            .expect("an insert without a conflict action renders");
-        assert!(
-            sql.contains(&format!("), written AS (INSERT INTO {quoted} (")),
-            "{sql}"
-        );
-    }
-}
-
-/// The insert binds the table, its mapped columns and the types it assumes before its arrays,
-/// casts each array's text to the type its column had, inserts only while the types it reads in
-/// the same statement are the ones it assumes, and answers with the types it read.
-#[test]
-fn an_insert_checks_the_types_it_casts_to_within_its_own_statement() {
-    let mut connector = emitter_without_connections();
-    let columns = ["id".to_string(), "Note".to_string()];
-    let types = ["bigint".to_string(), "text".to_string()];
+            StdArc::new(Int64Array::from(vec![7])),
+            StdArc::new(StringArray::from(vec!["note"])),
+        ],
+    )
+    .expect("both mapped columns each have one row");
+    let bindings = bind_batch(&batch, &names, &[0]);
     let types_sql = column_types_sql!();
-    let unconflicted = connector
-        .insert_sql(&columns, &types)
-        .expect("an insert without a conflict action renders");
+    let mut connector = emitter_mapping("Sales.Orders", &names, &types);
+    let statement = connector
+        .insert_statement(types.clone(), &bindings)
+        .expect("the insert renders");
     assert_eq!(
-        unconflicted,
+        statement.sql,
         format!(
-            r#"WITH "column types"(types) AS ({types_sql}), written AS (INSERT INTO "events" ("id", "Note") SELECT t."id"::bigint, t."Note"::text FROM unnest($4::text[], $5::text[]) AS t("id", "Note") WHERE (SELECT types FROM "column types") IS NOT DISTINCT FROM $3::text[]) SELECT types FROM "column types""#
+            r#"WITH "column types"(types, arrays) AS ({types_sql}), written AS (INSERT INTO "Sales"."Orders" ("id", "Note") SELECT (t.value_0)::bigint, (t.value_1)::text FROM unnest($5, $6) AS t(value_0, value_1) WHERE (SELECT types FROM "column types") IS NOT DISTINCT FROM $3::text[] AND (SELECT arrays FROM "column types") IS NOT DISTINCT FROM $4::boolean[]) SELECT types, arrays FROM "column types""#
         )
     );
+
     connector.conflict_action = PostgresConflictAction::DoUpdate {
         target: vec!["id".to_string()],
     };
     let updating = connector
-        .insert_sql(&columns, &types)
-        .expect("an insert with a conflict target renders");
+        .insert_statement(types, &bindings)
+        .expect("the conflict action renders");
     assert!(
-            updating.ends_with(r#"IS NOT DISTINCT FROM $3::text[] ON CONFLICT ("id") DO UPDATE SET "Note" = EXCLUDED."Note") SELECT types FROM "column types""#),
-            "{updating}"
-        );
-    assert!(TABLE_LOOKUP_SQL.starts_with("SELECT to_regclass($1) IS NOT NULL, (SELECT array_agg("));
-    assert!(TABLE_LOOKUP_SQL.ends_with(&format!("({types_sql})")));
+        updating.sql.ends_with(r#"IS NOT DISTINCT FROM $4::boolean[] ON CONFLICT ("id") DO UPDATE SET "Note" = EXCLUDED."Note") SELECT types, arrays FROM "column types""#),
+        "{}", updating.sql,
+    );
+    assert!(TABLE_LOOKUP_SQL.contains(types_sql));
 }
 
-/// The lookup names the table, then the first mapped column it does not have, and otherwise
-/// keeps every type in the order the emitter maps its columns.
 #[test]
 fn the_table_lookup_names_what_is_missing_or_keeps_every_type_in_order() {
     let table = PostgresTableName::parse("sales.Orders").expect("a valid table path");
-    let columns = ["id".to_string(), "note".to_string(), "at".to_string()];
+    let columns = ["id".to_string(), "note".to_string(), "times".to_string()];
     let missing = |lookup: TableLookup| match lookup.column_types(&table, &columns) {
         Ok(types) => panic!("the lookup found every column: {types:?}"),
         Err(report) => report.current_context().clone(),
@@ -605,7 +451,7 @@ fn the_table_lookup_names_what_is_missing_or_keeps_every_type_in_order() {
     assert_eq!(
         missing(TableLookup {
             exists: false,
-            types: Some(vec![None, None, None]),
+            catalog: catalog(&[None, None, None])
         }),
         EntityVerificationError::Missing(MissingExternalEntity {
             kind: TABLE,
@@ -615,7 +461,7 @@ fn the_table_lookup_names_what_is_missing_or_keeps_every_type_in_order() {
     assert_eq!(
         missing(TableLookup {
             exists: true,
-            types: Some(vec![Some("bigint".to_string()), None, None,]),
+            catalog: catalog(&[Some("bigint"), None, None])
         }),
         EntityVerificationError::Missing(MissingExternalEntity {
             kind: COLUMN,
@@ -624,68 +470,52 @@ fn the_table_lookup_names_what_is_missing_or_keeps_every_type_in_order() {
     );
     let shapeless = TableLookup {
         exists: true,
-        types: Some(vec![Some("bigint".to_string())]),
+        catalog: catalog(&[Some("bigint")]),
     }
     .column_types(&table, &columns)
     .expect_err("one type answers three columns");
-    assert_eq!(
-        shapeless.current_context(),
-        &EntityVerificationError::Unavailable {
-            kind: TABLE,
-            name: "sales.Orders".to_string(),
-        }
-    );
     assert!(shapeless.contains::<PostgresLookupError>());
     let found = TableLookup {
         exists: true,
-        types: Some(vec![
-            Some("bigint".to_string()),
-            Some("text".to_string()),
-            Some("timestamp with time zone".to_string()),
+        catalog: catalog(&[
+            Some("bigint"),
+            Some("text"),
+            Some("timestamp with time zone[]"),
         ]),
     }
     .column_types(&table, &columns)
     .expect("the table has every mapped column");
-    assert_eq!(found, ["bigint", "text", "timestamp with time zone"]);
+    assert_eq!(
+        found,
+        mapped_types(&["bigint", "text", "timestamp with time zone[]"])
+    );
 }
 
-/// An insert ran when the types it read are the ones it assumed, found the table retyped when
-/// they differ, and lost a column when one has no type or the answer has another shape.
 #[test]
 fn an_insert_answer_tells_a_run_from_a_retyped_table_and_a_lost_column() {
-    let assumed = ["bigint".to_string(), "real".to_string()];
+    let assumed = mapped_types(&["bigint", "real"]);
     assert_eq!(
-        InsertAnswer::of(
-            Some(vec![Some("bigint".to_string()), Some("real".to_string())]),
-            &assumed
-        )
-        .expect("the answer names every type"),
+        InsertAnswer::of(catalog(&[Some("bigint"), Some("real")]), &assumed)
+            .expect("the answer names every type"),
         InsertAnswer::Ran
     );
     assert_eq!(
         InsertAnswer::of(
-            Some(vec![
-                Some("bigint".to_string()),
-                Some("double precision".to_string()),
-            ]),
+            catalog(&[Some("bigint"), Some("double precision")]),
             &assumed
         )
         .expect("the answer names every type"),
         InsertAnswer::Retyped {
-            column_types: vec!["bigint".to_string(), "double precision".to_string()],
+            column_types: mapped_types(&["bigint", "double precision"])
         }
     );
-    for lost in [
-        None,
-        Some(vec![Some("bigint".to_string()), None]),
-        Some(vec![Some("bigint".to_string())]),
-    ] {
-        let error = InsertAnswer::of(lost.clone(), &assumed)
+    for lost in [&[][..], &[Some("bigint"), None], &[Some("bigint")]] {
+        let error = InsertAnswer::of(catalog(lost), &assumed)
             .expect_err("an answer without every type lost a column");
-        assert!(
-            matches!(error.current_context(), PostgresWriteError::ColumnGone),
-            "{lost:?}"
-        );
+        assert!(matches!(
+            error.current_context(),
+            PostgresWriteError::ColumnGone
+        ));
         assert!(error.current_context().changes_the_table());
     }
 }
@@ -715,89 +545,38 @@ fn encoded_parameter<'q, T: sqlx::Encode<'q, Postgres>>(value: &T) -> usize {
     buffer.len()
 }
 
-/// The bytes the driver encodes the three parameters of an insert's check as: the table, its
-/// mapped columns and the types the insert assumes.
-fn encoded_check(statement: &InsertStatement, columns: &[String]) -> usize {
-    encoded_parameter(&statement.table.as_str())
-        + encoded_parameter(&columns)
-        + encoded_parameter(&statement.column_types.as_slice())
+fn encoded_check(statement: &InsertStatement, columns: &[String]) -> [usize; 4] {
+    let types: Vec<_> = statement
+        .column_types
+        .iter()
+        .map(|ty| ty.name.as_str())
+        .collect();
+    let arrays: Vec<_> = statement
+        .column_types
+        .iter()
+        .map(|ty| ty.is_array)
+        .collect();
+    [
+        encoded_parameter(&statement.table.as_str()),
+        encoded_parameter(&columns),
+        encoded_parameter(&types.as_slice()),
+        encoded_parameter(&arrays.as_slice()),
+    ]
 }
 
-/// The emitter the measure tests write to `table` with, mapping `columns` whose declared types
-/// are `types`.
-fn emitter_mapping(table: &str, columns: &[String], types: &[String]) -> PostgresTableEmitter {
-    PostgresTableEmitter {
-        host: nervix_connector_fake::FakeEmitterHost::default().host(),
-        connections: Box::new(NoConnections),
-        table: PostgresTableName::parse(table).expect("the test table name is valid"),
-        columns: columns.to_vec(),
-        column_types: Some(types.to_vec()),
-        conflict_action: PostgresConflictAction::None,
-        limits: RowRequestLimits::from(EmitterBatchPolicy {
-            max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)
-                .expect("three is a valid message limit"),
-            max_size: "1KiB".parse().expect("1KiB is a valid size"),
-        }),
-    }
+fn emitter_mapping(table: &str, columns: &[String], types: &[ColumnType]) -> PostgresTableEmitter {
+    let mut emitter = emitter_without_connections();
+    emitter.table = PostgresTableName::parse(table).expect("the test table name is valid");
+    emitter.columns = columns.to_vec();
+    emitter.column_types = Some(types.to_vec());
+    emitter
 }
 
-/// The measured size is the statement text, the parameters of its check and every array
-/// exactly as the driver encodes them, so a scenario's `MAX SIZE` can be written to the byte.
-#[test]
-fn measures_the_statement_its_check_and_the_arrays_the_driver_encodes() {
-    let names = ["seq".to_string(), "note".to_string()];
-    let types = ["bigint".to_string(), "text".to_string()];
-    let connector = emitter_mapping("limit_a_t0192a1b2c3d4e5f60718293a4b5c6d7e", &names, &types);
-    let statement = connector
-        .insert_statement(types.to_vec())
-        .expect("the insert statement builds");
-    let schema = StdArc::new(Schema::new(vec![
-        Field::new("seq", DataType::Int64, true),
-        Field::new("note", DataType::Utf8, true),
-    ]));
-    let batch = RecordBatch::try_new(
-        schema,
-        vec![
-            StdArc::new(Int64Array::from(vec![Some(1), Some(2), Some(3)])),
-            StdArc::new(StringArray::from(vec![Some("abc"), None, Some("abc")])),
-        ],
-    )
-    .expect("the mapped batch should build");
-    let columns = MappedTextColumns::new(&batch, &names).expect("columns should be mapped");
-    let members = [0, 1, 2].map(|row| MappedEmitterMember { carrier: 0, row });
-
-    let inserts = UnnestInserts::bind(statement, &[columns], &members, names.len());
-
-    let check = encoded_check(&inserts.statement, &names);
-    assert_eq!(
-        u64::try_from(check).expect("a test check fits u64"),
-        inserts.statement.guard_bytes
-    );
-    for range in [0..1, 0..3, 1..3, 2..3] {
-        let mut encoded = 0;
-        for column in &inserts.columns {
-            let texts = &column[range.clone()];
-            encoded += encoded_parameter(&texts);
-        }
-        let expected = u64::try_from(inserts.statement.sql.len() + check + encoded)
-            .expect("a test insert fits u64");
-        assert_eq!(inserts.measure(range), expected);
-    }
-}
-
-/// The insert `MAX SIZE bounds the exact bytes of every Postgres write` sends: a table named
-/// as its scenario names it, `seq` and `note` mapped to `bigint` and `text`, and three rows of
-/// `abc` measure exactly the limit its first emitter declares, `762B`.
 #[test]
 fn the_size_scenarios_three_rows_measure_the_limit_it_declares() {
     let names = ["seq".to_string(), "note".to_string()];
-    let types = ["bigint".to_string(), "text".to_string()];
+    let types = mapped_types(&["bigint", "text"]);
     let connector = emitter_mapping("limit_a_t0192a1b2c3d4e5f60718293a4b5c6d7e", &names, &types);
-    let statement = connector
-        .insert_statement(types.to_vec())
-        .expect("the insert statement builds");
-    assert_eq!(statement.sql.len(), 570);
-    assert_eq!(statement.guard_bytes, 116);
     let batch = RecordBatch::try_new(
         StdArc::new(Schema::new(vec![
             Field::new("seq", DataType::Int64, false),
@@ -808,64 +587,106 @@ fn the_size_scenarios_three_rows_measure_the_limit_it_declares() {
             StdArc::new(StringArray::from(vec!["abc", "abc", "abc"])),
         ],
     )
-    .expect("the mapped batch should build");
-    let columns = MappedTextColumns::new(&batch, &names).expect("columns should be mapped");
-    let members = [0, 1, 2].map(|row| MappedEmitterMember { carrier: 0, row });
-    let inserts = UnnestInserts::bind(statement, &[columns], &members, names.len());
-    assert_eq!(inserts.measure(0..3), 762);
+    .expect("both mapped columns have three rows");
+    let bindings = bind_batch(&batch, &names, &[0, 1, 2]);
+    let statement = connector
+        .insert_statement(types, &bindings)
+        .expect("the insert renders");
+    let expected = statement.sql.len()
+        + encoded_check(&statement, &names).into_iter().sum::<usize>()
+        + encoded_parameter(&[1_i64, 2, 3].as_slice())
+        + encoded_parameter(&["abc", "abc", "abc"].as_slice());
+    let inserts = UnnestInserts {
+        statement,
+        bindings: &bindings,
+    };
+    assert_eq!(inserts.measure(0..3), count(expected));
+    assert_eq!(inserts.measure(0..3), 1036);
 }
 
-/// The characters a generated text is drawn from: ASCII, quotes and backslashes the SQL text
-/// never carries, and characters of two, three and four UTF-8 bytes.
 const TEXT_PIECES: [&str; 8] = ["a", "Z", "'", "\"", "\\", "é", "日", "😀"];
 
-/// A generated mapped column: its name and the texts of its rows, NULL among them.
-#[derive(Debug, bolero::TypeGenerator)]
-struct GeneratedColumn {
-    #[generator(bolero::generator::produce_with::<Vec<u8>>().len(1_usize..=12))]
-    name: Vec<u8>,
-    #[generator(bolero::generator::produce_with::<Vec<Option<Vec<u8>>>>().len(1_usize..=8))]
-    cells: Vec<Option<Vec<u8>>>,
-}
-
-/// A generated insert: one to four mapped columns and the number of rows the write holds.
 #[derive(Debug, bolero::TypeGenerator)]
 struct InsertCase {
-    #[generator(bolero::generator::produce_with::<Vec<GeneratedColumn>>().len(1_usize..=4))]
-    columns: Vec<GeneratedColumn>,
-    rows: u8,
+    #[generator(bolero::generator::produce_with::<Vec<InsertRow>>().len(1_usize..=8))]
+    rows: Vec<InsertRow>,
 }
 
-impl InsertCase {
-    /// One to eight rows.
-    fn rows(&self) -> usize {
-        usize::from(self.rows % 8) + 1
-    }
+#[derive(Debug, bolero::TypeGenerator)]
+struct InsertRow {
+    number: Option<i64>,
+    name: Option<Vec<u8>>,
+    blobs: Option<Vec<Option<Vec<u8>>>>,
 }
 
-impl GeneratedColumn {
-    fn name(&self) -> String {
-        let mut name = String::new();
-        for byte in &self.name {
-            name.push(char::from(b"abcxyz_\"0"[usize::from(*byte) % 9]));
-        }
-        name
-    }
-
-    fn text(&self, row: usize) -> Option<String> {
-        let cell = self.cells[row % self.cells.len()].as_ref()?;
+impl InsertRow {
+    fn text(&self) -> Option<String> {
+        let name = self.name.as_ref()?;
         let mut text = String::new();
-        for byte in cell {
+        for byte in name {
             text.push_str(TEXT_PIECES[usize::from(*byte) % TEXT_PIECES.len()]);
         }
         Some(text)
     }
 }
 
-/// The bytes of the Bind message the driver sends for an insert binding `parameters`, by the
-/// extended-query protocol: the message type and length, an unnamed portal, a statement name
-/// of at most `sqlx_s_` and ten digits, one format code per parameter, the parameter count,
-/// each parameter's length word and bytes, and one result format code.
+impl InsertCase {
+    fn batch(&self, names: &[String]) -> RecordBatch {
+        let mut blobs = ListBuilder::new(BinaryBuilder::new());
+        for row in &self.rows {
+            if let Some(elements) = &row.blobs {
+                for element in elements {
+                    blobs.values().append_option(element.as_deref());
+                }
+            }
+            blobs.append(row.blobs.is_some());
+        }
+        let blobs = blobs.finish();
+        let schema = Schema::new(vec![
+            Field::new(&names[0], DataType::Int64, true),
+            Field::new(&names[1], DataType::Utf8, true),
+            Field::new(&names[2], blobs.data_type().clone(), true),
+        ]);
+        let numbers: Vec<_> = self.rows.iter().map(|row| row.number).collect();
+        let texts: Vec<_> = self.rows.iter().map(InsertRow::text).collect();
+        let columns: Vec<ArrayRef> = vec![
+            StdArc::new(Int64Array::from(numbers)),
+            StdArc::new(StringArray::from(texts)),
+            StdArc::new(blobs),
+        ];
+        RecordBatch::try_new(StdArc::new(schema), columns).expect("the fixture columns agree")
+    }
+
+    /// The argument bytes as SQLx would encode the logical values of this run of rows.
+    fn encoded_parameters(&self, rows: Range<usize>) -> Vec<usize> {
+        let rows = &self.rows[rows];
+        let numbers: Vec<_> = rows.iter().map(|row| row.number).collect();
+        let texts: Vec<_> = rows.iter().map(InsertRow::text).collect();
+        let mut blobs = Vec::new();
+        let mut first = Vec::new();
+        let mut last = Vec::new();
+        for row in rows {
+            if let Some(elements) = &row.blobs {
+                first.push(Some(i32::try_from(blobs.len() + 1).expect("bounded case")));
+                blobs.extend(elements.iter().map(|element| element.as_deref()));
+                last.push(Some(i32::try_from(blobs.len()).expect("bounded case")));
+            } else {
+                first.push(None);
+                last.push(None);
+            }
+        }
+        vec![
+            encoded_parameter(&numbers.as_slice()),
+            encoded_parameter(&texts.as_slice()),
+            encoded_parameter(&blobs.as_slice()),
+            encoded_parameter(&first.as_slice()),
+            encoded_parameter(&last.as_slice()),
+        ]
+    }
+}
+
+/// The PostgreSQL Bind framing is outside the configured payload measure. Check that the
+/// measured statement and arguments still bound the whole Bind message.
 fn bind_message_bytes(parameters: &[usize]) -> usize {
     let statement_name = "sqlx_s_".len() + 10 + 1;
     let count = parameters.len();
@@ -876,13 +697,6 @@ fn bind_message_bytes(parameters: &[usize]) -> usize {
     bytes
 }
 
-/// The declared types a generated column can have, as the table's lookup spells them.
-const COLUMN_TYPES: [&str; 4] = ["text", "bigint", "timestamp with time zone", "\"Quoted\""];
-
-/// An insert of any run of a write's rows is measured at exactly its statement text, the
-/// parameters of its check and the text arrays the driver encodes for that run, NULLs, quotes
-/// and multi-byte characters included, and that size is never smaller than the Bind message
-/// carrying those parameters and arrays.
 #[test]
 fn bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes() {
     bolero::check!()
@@ -890,61 +704,32 @@ fn bolero_measured_inserts_are_the_statement_and_arrays_the_driver_encodes() {
         .with_max_len(1024)
         .with_type::<InsertCase>()
         .for_each(|case| {
-            let generated = &case.columns;
-            let rows = case.rows();
-            let names = generated
-                .iter()
-                .map(GeneratedColumn::name)
-                .collect::<Vec<_>>();
-            let mut types = Vec::with_capacity(names.len());
-            for name in &names {
-                types.push(COLUMN_TYPES[name.len() % COLUMN_TYPES.len()].to_string());
-            }
-            let mut connector = emitter_mapping("Sales.Orders", &names, &types);
-            connector.limits = RowRequestLimits::from(EmitterBatchPolicy {
-                max_messages: nervix_models::BatchMessageLimit::try_from(8_u32)
-                    .assured("eight is a valid message limit"),
-                max_size: "1MiB".parse().assured("1MiB is a valid size"),
-            });
-            let statement = connector
-                .insert_statement(types)
-                .assured("the insert statement builds");
-            let mut fields = Vec::with_capacity(generated.len());
-            let mut arrays: Vec<arrow_array::ArrayRef> = Vec::with_capacity(generated.len());
-            for (index, column) in generated.iter().enumerate() {
-                fields.push(Field::new(format!("column_{index}"), DataType::Utf8, true));
-                let texts = (0..rows).map(|row| column.text(row)).collect::<Vec<_>>();
-                arrays.push(StdArc::new(StringArray::from(texts)));
-            }
-            let batch = RecordBatch::try_new(StdArc::new(Schema::new(fields)), arrays)
-                .assured("every generated column has one text per row");
-            let columns = MappedTextColumns::new(&batch, &names).assured("text columns are mapped");
-            let members = (0..rows)
-                .map(|row| MappedEmitterMember { carrier: 0, row })
-                .collect::<Vec<_>>();
-            let inserts = UnnestInserts::bind(statement, &[columns], &members, names.len());
-            let check = [
-                encoded_parameter(&inserts.statement.table.as_str()),
-                encoded_parameter(&names.as_slice()),
-                encoded_parameter(&inserts.statement.column_types.as_slice()),
+            let names = [
+                "id".to_string(),
+                "note".to_string(),
+                "byte chunks".to_string(),
             ];
-            for start in 0..rows {
-                for end in start + 1..=rows {
+            let types = mapped_types(&["bigint", "text", "bytea[]"]);
+            let connector = emitter_mapping("Sales.Orders", &names, &types);
+            let batch = case.batch(&names);
+            let selected: Vec<_> = (0..batch.num_rows()).collect();
+            let bindings = bind_batch(&batch, &names, &selected);
+            let statement = connector
+                .insert_statement(types, &bindings)
+                .expect("the insert renders");
+            let check = encoded_check(&statement, &names);
+            let inserts = UnnestInserts {
+                statement,
+                bindings: &bindings,
+            };
+            for start in 0..case.rows.len() {
+                for end in start + 1..=case.rows.len() {
                     let mut parameters = check.to_vec();
-                    for column in &inserts.columns {
-                        let texts = &column[start..end];
-                        parameters.push(encoded_parameter(&texts));
-                    }
+                    parameters.extend(case.encoded_parameters(start..end));
                     let encoded = inserts.statement.sql.len() + parameters.iter().sum::<usize>();
                     let measured = inserts.measure(start..end);
-                    assert_eq!(
-                        measured,
-                        u64::try_from(encoded).assured("an encoded insert fits u64"),
-                        "rows {start}..{end}"
-                    );
-                    let bind = u64::try_from(bind_message_bytes(&parameters))
-                        .assured("a Bind message fits u64");
-                    assert!(measured >= bind, "rows {start}..{end}: {measured} < {bind}");
+                    assert_eq!(measured, count(encoded), "rows {start}..{end}");
+                    assert!(measured >= count(bind_message_bytes(&parameters)));
                 }
             }
         });
@@ -1079,7 +864,7 @@ fn emitter_without_connections() -> PostgresTableEmitter {
         connections: Box::new(NoConnections),
         table: events(),
         columns: vec!["seq".to_string()],
-        column_types: Some(vec!["bigint".to_string()]),
+        column_types: Some(mapped_types(&["bigint"])),
         conflict_action: PostgresConflictAction::None,
         limits: RowRequestLimits::from(EmitterBatchPolicy {
             max_messages: nervix_models::BatchMessageLimit::try_from(1_u32)

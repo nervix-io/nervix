@@ -21,6 +21,45 @@ Feature: Configuration backup into a public archive
       | 1            |
       | 3            |
 
+  Scenario Outline: A configuration archive restores the exact branch maximum
+    Given a <cluster_size> node nervix cluster is started
+    And the active domain is "{{domain}}"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA item ( id I64 );
+      CREATE PARAMETRIZER by_item SCHEMA item TTL 5m PARTITIONS 2 MAX BRANCHES 18446744073709551615 EVICT LRU;
+      CREATE RELAY items SCHEMA item PARAMETRIZED BY by_item;
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    When the CLI backs up "domain {{domain}} --without-state" from node "{{leader}}" into "parametrizer.nvxb" reporting JSON
+    Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    When the CLI restores "domain {{domain}} --as {{domain}}_copy" from "parametrizer.nvxb" on node "{{leader}}" reporting JSON
+    Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 3 models
+    Given the active domain is "{{domain}}_copy"
+    When these Plexus commands are executed on the leader node
+      """
+      SHOW CREATE PARAMETRIZER by_item;
+      """
+    Then the last command output contains
+      """
+      CREATE PARAMETRIZER by_item SCHEMA item TTL 5m PARTITIONS 2 MAX BRANCHES 18446744073709551615 EVICT LRU;
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE PARAMETRIZER by_item;
+      """
+    Then the last command output contains
+      """
+      max branches: 18446744073709551615
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A stopped domain backup records a stopped cut without a freeze
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
@@ -411,7 +450,7 @@ Feature: Configuration backup into a public archive
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH concat('/events/', input.event_id)
+        TO api_client METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -471,7 +510,7 @@ Feature: Configuration backup into a public archive
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api_client METHOD 'POST' PATH concat('/events/', input.event_id)
+        TO api_client METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
@@ -617,7 +656,7 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -749,7 +788,7 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5s;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5s MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
@@ -851,7 +890,7 @@ Feature: Configuration backup into a public archive
       CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
       CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE RELAY filtered_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {

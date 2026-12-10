@@ -1778,6 +1778,76 @@ async fn an_enforced_route_stop_ends_its_deliveries_at_once_and_refuses_what_it_
         .expect("relay owner should stop");
 }
 
+/// A checkpoint of the branch record waits for every hand-over the entry point accepted before the
+/// request, however long the relay keeps it waiting, and for nothing accepted after it: input that
+/// keeps arriving behind a full relay never holds the answer back.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_checkpoint_waits_only_for_the_hand_overs_accepted_before_it() {
+    let mut entrypoint = UnreadEntrypoint::start();
+    let before = entrypoint.send(1..=ROWS_PAST_THE_RELAY_BUFFERS).await;
+    let parametrized = entrypoint.parametrized.clone();
+    let checkpoint =
+        nervix_primitives::task::spawn(async move { parametrized.checkpoint().await.is_ok() });
+    // Every task is idle before the paused clock advances, so the supervisor has taken the
+    // request before the rows below reach it.
+    nervix_primitives::time::sleep(Duration::from_secs(1)).await;
+    let after = entrypoint
+        .send(ROWS_PAST_THE_RELAY_BUFFERS + 1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .await;
+
+    nervix_primitives::time::sleep(Duration::from_secs(60)).await;
+    assert!(
+        !checkpoint.is_finished(),
+        "the checkpoint waits for the hand-overs accepted before it while the relay is full"
+    );
+
+    let mut delivered = entrypoint.receive(before.len()).await;
+    timeout(Duration::from_secs(60), checkpoint)
+        .await
+        .expect(
+            "the checkpoint is answered once the hand-overs before it are in, while later ones \
+             still wait",
+        )
+        .expect("the checkpoint requester does not panic");
+
+    delivered.extend(entrypoint.receive(after.len()).await);
+    let expected = (1..=2 * ROWS_PAST_THE_RELAY_BUFFERS)
+        .map(RuntimeValue::U32)
+        .collect::<Vec<_>>();
+    assert_eq!(delivered, expected, "every row arrives once, in order");
+    for completion in before.into_iter().chain(after) {
+        assert_eq!(
+            timeout(Duration::from_secs(60), completion.wait())
+                .await
+                .expect("each acknowledgement resolves"),
+            AckOutcome::Ack
+        );
+    }
+    // Nothing is in hand or queued any more, so the next request is answered at once. The fixture
+    // places no runtime state, so the answer is the capture's placement refusal.
+    let answer = timeout(Duration::from_secs(1), entrypoint.parametrized.checkpoint())
+        .await
+        .expect("a checkpoint with nothing admitted before it is answered at once");
+    match answer {
+        Err(error) => assert!(
+            matches!(
+                error.current_context(),
+                OwnershipHandoffError::StatePlacement { .. }
+            ),
+            "the answer is the capture's own outcome, got {error:#}"
+        ),
+        Ok(_) => panic!("the fixture places no runtime state for the branch record"),
+    }
+    entrypoint.parametrized.stop(RouteStop::Finish).await;
+    entrypoint
+        .owner_task
+        .stop(TaskStopWait::Finish {
+            report_after: Duration::from_secs(1),
+        })
+        .await
+        .expect("relay owner should stop");
+}
+
 /// An enforced stop refuses, with its reason, both what an ingestor's route still buffers for its
 /// flush and what it had not taken yet, and none of it reaches the relay.
 #[nervix_primitives::test(start_paused = true)]
@@ -2273,4 +2343,54 @@ async fn a_message_whose_read_metadata_value_its_type_cannot_hold_is_refused_bef
         .await
         .expect("a group without refusals comes back whole");
     assert_eq!(untouched.len(), 2);
+}
+
+/// An open group reports exactly what its record builder holds in the node's line for ingest, as
+/// the node's own bytes, and gives them back when it closes into rows; the finished rows count
+/// through their claim instead.
+#[nervix_primitives::test]
+async fn an_open_ingest_group_reports_what_its_builder_holds_until_it_closes() {
+    let runtime = Runtime::default();
+    let memory = runtime.executor().held_memory().clone();
+    let ingest = || {
+        let report = memory.report();
+        (
+            report
+                .bytes_of(nervix_models::HeldMemoryHolder::Ingest)
+                .assured("a report lists every kind of holder"),
+            report.total_bytes,
+        )
+    };
+    let codec = grouped_event_codec();
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    )
+    .held_in(runtime.executor());
+    assert_eq!(ingest(), (0, 0));
+    for user_id in 0..3i64 {
+        let payload = format!(r#"{{"user_id":{user_id}}}"#);
+        decode_batch(&runtime, &mut collector, &codec, &[payload.as_bytes()]).await;
+        accept_runs(&mut collector, vec![(1, AckSet::empty())])
+            .expect("each decoded payload should be accepted");
+    }
+    let (open, total) = ingest();
+    assert!(open > 0, "the open group's builder holds three rows");
+    assert_eq!(open, total, "the builder is the group's own memory");
+    let (_, rows) = collector
+        .take_pending()
+        .expect("the group must close")
+        .expect("the group holds rows");
+    assert_eq!(
+        ingest().0,
+        0,
+        "the closed group gives its builder's bytes back; its rows count where they are held"
+    );
+    assert_eq!(
+        open,
+        rows.batch.held_bytes(),
+        "the builder reported exactly what its batch carries"
+    );
 }

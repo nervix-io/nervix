@@ -28,7 +28,7 @@ CREATE SCHEMA chaos_keys_branch_key (
   branch_name STRING
 );
 
-CREATE PARAMETRIZER chaos_keys_branch SCHEMA chaos_keys_branch_key TTL 1h;
+CREATE PARAMETRIZER chaos_keys_branch SCHEMA chaos_keys_branch_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY chaos_keys_incoming SCHEMA chaos_keys_record PARAMETRIZED BY chaos_keys_branch CAPACITY 64;
 CREATE RELAY chaos_keys_unique SCHEMA chaos_keys_record PARAMETRIZED BY chaos_keys_branch CAPACITY 64;

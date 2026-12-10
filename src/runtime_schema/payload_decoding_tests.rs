@@ -919,3 +919,520 @@ fn a_codec_without_an_ingestion_program_decodes_no_payload_here() {
     .assured("a JAQ codec with only an emitting program compiles");
     assert!(PayloadDecoding::new(&codec, 2, PieceHistory::default()).is_err());
 }
+
+/// The most bytes one value may take, as a polled request's `MAX BODY SIZE` of `size` declares it.
+fn value_limit(size: &str) -> ValueLimit {
+    ValueLimit {
+        clause: "MAX BODY SIZE",
+        size: size.parse().expect("the test limit is a valid size"),
+    }
+}
+
+/// A payload under test that arrives as it is read: the bytes that arrived and were not read yet,
+/// which the decoding reads, and the decoding itself.
+struct ArrivingPayload {
+    decoding: Option<PayloadDecoding>,
+    held: Vec<u8>,
+}
+
+/// What decoding the bytes that arrived did: the messages appended, and how the payload ended, once
+/// it did.
+#[derive(Debug)]
+struct ArrivedRun {
+    appended: usize,
+    end: Option<Result<(), Report<CodecError>>>,
+}
+
+impl ArrivingPayload {
+    fn new(codec: &Arc<CompiledCodec>, limit: ValueLimit) -> Self {
+        Self {
+            decoding: Some(
+                PayloadDecoding::arriving(codec, PieceHistory::default(), limit)
+                    .expect("the codec reads its payloads value by value"),
+            ),
+            held: Vec::new(),
+        }
+    }
+
+    fn decoding(&mut self) -> &mut PayloadDecoding {
+        self.decoding
+            .as_mut()
+            .expect("the payload is decoded until it ended")
+    }
+
+    fn receive(&mut self, bytes: &[u8]) {
+        self.held.extend_from_slice(bytes);
+        self.decoding().received(bytes.len());
+    }
+
+    fn end(&mut self) {
+        self.decoding().input_ended();
+    }
+
+    fn awaits_input(&self) -> bool {
+        self.decoding
+            .as_ref()
+            .is_some_and(PayloadDecoding::awaits_input)
+    }
+
+    /// Decodes what arrived into `builder` until the decoding needs bytes that have not arrived,
+    /// or the payload ended, dropping every byte read as an arriving payload's holder does.
+    async fn decode_arrived(
+        &mut self,
+        codec: &Arc<CompiledCodec>,
+        builder: &mut RuntimeRecordBatchBuilder,
+    ) -> ArrivedRun {
+        let executor = Executor::default();
+        let mut run = ArrivedRun {
+            appended: 0,
+            end: None,
+        };
+        while !self.awaits_input() {
+            let ChargedSet { mut set, charge } = PayloadDecoding::next_set(
+                &executor,
+                &mut self.decoding,
+                &self.held,
+                SetLimit {
+                    messages: usize::MAX,
+                    before_position: None,
+                },
+            )
+            .await
+            .unwrap_or_else(|stopped| panic!("the test executor runs every job: {stopped:?}"));
+            let appended = set.append_to(codec, builder);
+            run.appended += appended.messages;
+            drop(charge);
+            if let Some(failed) = appended.failed {
+                run.end = Some(Err(failed));
+                return run;
+            }
+            match set.into_end() {
+                SetEnd::More => {
+                    let read = self.decoding().discard_read();
+                    self.held.drain(..read);
+                }
+                SetEnd::Ended => {
+                    run.end = Some(Ok(()));
+                    return run;
+                }
+                SetEnd::Failed(failed) => {
+                    run.end = Some(Err(failed));
+                    return run;
+                }
+            }
+        }
+        run
+    }
+}
+
+#[nervix_primitives::test]
+async fn an_arriving_payload_moves_each_value_on_once_it_arrived_whole() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(3);
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("64B"));
+
+    arriving.receive(b"{\"user_id\":1}\n{\"user_");
+    let first = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(first.appended, 1, "{first:?}");
+    assert!(first.end.is_none(), "the payload goes on: {first:?}");
+    assert!(arriving.awaits_input());
+    assert_eq!(
+        arriving.held,
+        b"{\"user_".to_vec(),
+        "only the value that has not ended stays held"
+    );
+
+    arriving.receive(b"id\":2}\n{\"user_id\":3");
+    let second = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(second.appended, 1, "{second:?}");
+    assert!(second.end.is_none(), "{second:?}");
+
+    arriving.receive(b"}");
+    arriving.end();
+    let last = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(last.appended, 1, "{last:?}");
+    assert!(matches!(last.end, Some(Ok(()))), "{last:?}");
+    assert_eq!(
+        user_ids(&builder.finish().expect("the batch should build")),
+        vec![1, 2, 3]
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_arriving_number_waits_for_its_last_digit() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, "{user_id: .}");
+    let mut builder = codec.schema().batch_builder(2);
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("64B"));
+
+    arriving.receive(b"12");
+    let cut_off = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(cut_off.appended, 0, "more digits may follow: {cut_off:?}");
+    assert!(arriving.awaits_input());
+
+    arriving.receive(b"3 4");
+    arriving.end();
+    let ended = arriving.decode_arrived(&codec, &mut builder).await;
+    assert!(matches!(ended.end, Some(Ok(()))), "{ended:?}");
+    assert_eq!(
+        user_ids(&builder.finish().expect("the batch should build")),
+        vec![123, 4]
+    );
+}
+
+#[nervix_primitives::test]
+async fn space_between_arriving_values_is_neither_held_nor_counted() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(2);
+    // `{"user_id":1}` takes 13 bytes, exactly the limit.
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("13B"));
+
+    for _ in 0..100 {
+        arriving.receive(b"\r\n \t");
+        let space = arriving.decode_arrived(&codec, &mut builder).await;
+        assert_eq!(space.appended, 0, "{space:?}");
+        assert!(arriving.held.is_empty(), "space before a value is not held");
+    }
+    arriving.receive(b"{\"user_id\":1}\n\n{\"user_id\":2}");
+    arriving.end();
+    let values = arriving.decode_arrived(&codec, &mut builder).await;
+    assert!(matches!(values.end, Some(Ok(()))), "{values:?}");
+    assert_eq!(
+        user_ids(&builder.finish().expect("the batch should build")),
+        vec![1, 2]
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_arriving_value_larger_than_its_limit_fails_before_the_rest_of_it_arrives() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(2);
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("16B"));
+
+    // The second value already took more than 16 bytes, and has not ended.
+    arriving.receive(b"{\"user_id\":1}\n{\"user_id\":22222222222");
+    let run = arriving.decode_arrived(&codec, &mut builder).await;
+
+    assert_eq!(run.appended, 1, "the value before it moved on: {run:?}");
+    let Some(Err(error)) = run.end else {
+        panic!("the value larger than its limit fails the payload: {run:?}");
+    };
+    let CodecError::Unfold { position, cause } = error.current_context() else {
+        panic!("the refusal names its position: {error:?}");
+    };
+    assert_eq!(*position, UnfoldPosition::Input { input: 1 });
+    assert!(
+        matches!(
+            cause.current_context(),
+            CodecError::ValueExceedsLimit { limit, .. } if *limit == value_limit("16B")
+        ),
+        "{cause:?}"
+    );
+    let message = format!("{error:#}");
+    assert!(
+        message.ends_with(
+            "codec 'unfolding_codec' read a value larger than MAX BODY SIZE 16B (input value 1)"
+        ),
+        "{message}"
+    );
+    assert_eq!(
+        user_ids(&builder.finish().expect("the batch should build")),
+        vec![1]
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_value_larger_than_its_limit_fails_a_payload_held_whole_at_that_value() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(3);
+    let payload = b"{\"user_id\":1}\n{\"user_id\":1234567890123}\n{\"user_id\":3}\n";
+    let mut decoding = Some(
+        PayloadDecoding::new(&codec, payload.len(), PieceHistory::default())
+            .expect("the codec transforms on ingestion")
+            .with_value_limit(Some(value_limit("20B"))),
+    );
+
+    let ChargedSet { mut set, charge } = PayloadDecoding::next_set(
+        &Executor::default(),
+        &mut decoding,
+        payload,
+        SetLimit {
+            messages: usize::MAX,
+            before_position: None,
+        },
+    )
+    .await
+    .unwrap_or_else(|stopped| panic!("the test executor runs every job: {stopped:?}"));
+    let appended = set.append_to(&codec, &mut builder);
+    drop(charge);
+
+    assert_eq!(appended.messages, 1);
+    let SetEnd::Failed(error) = set.into_end() else {
+        panic!("the second value fails the payload");
+    };
+    assert!(
+        format!("{error:#}").ends_with("MAX BODY SIZE 20B (input value 1)"),
+        "{error:#}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn a_cut_off_value_is_read_when_its_sender_pauses() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(1);
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("1KiB"));
+
+    arriving.receive(b"{\"user_id\":");
+    let cut_off = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(cut_off.appended, 0, "{cut_off:?}");
+    // Fewer bytes than the next piece waits for complete the value.
+    arriving.receive(b"7}");
+    assert!(
+        arriving.awaits_input(),
+        "a piece that held no complete value waits for twice its bytes"
+    );
+    assert!(arriving.decoding().sender_paused());
+    let paused = arriving.decode_arrived(&codec, &mut builder).await;
+    assert_eq!(paused.appended, 1, "{paused:?}");
+    assert!(
+        !arriving.decoding().sender_paused(),
+        "nothing new arrived since the last job"
+    );
+    assert_eq!(
+        user_ids(&builder.finish().expect("the batch should build")),
+        vec![7]
+    );
+}
+
+#[nervix_primitives::test]
+async fn an_arriving_payload_that_ends_inside_a_value_fails_there() {
+    let codec = unfolding_codec(CodecJaqFormat::Json, ".");
+    let mut builder = codec.schema().batch_builder(1);
+    let mut arriving = ArrivingPayload::new(&codec, value_limit("64B"));
+
+    arriving.receive(b"{\"user_id\":1}\n{\"user_");
+    arriving.decode_arrived(&codec, &mut builder).await;
+    arriving.end();
+    let ended = arriving.decode_arrived(&codec, &mut builder).await;
+
+    let Some(Err(error)) = ended.end else {
+        panic!("a value the payload's end cuts off is malformed: {ended:?}");
+    };
+    assert!(
+        format!("{error:#}").ends_with("(input value 1)"),
+        "{error:#}"
+    );
+}
+
+#[test]
+fn a_codec_that_reads_its_payloads_whole_reads_none_as_it_arrives() {
+    let codec = unfolding_codec(CodecJaqFormat::Yaml, ".");
+    let refused = PayloadDecoding::arriving(&codec, PieceHistory::default(), value_limit("1KiB"))
+        .expect_err("a YAML payload needs its whole text");
+    assert!(
+        matches!(
+            refused.downcast_ref::<CodecContractError>(),
+            Some(CodecContractError::ArrivingReadWhole)
+        ),
+        "{refused:?}"
+    );
+}
+
+/// The most values one generated payload of the arriving-chunks property holds.
+const ARRIVING_VALUES: usize = 16;
+
+/// A generated payload of `{"user_id":<n>}` objects of the given format. `drawn` gives each value
+/// its id, the space before it and how much padding it carries, so some values are larger than a
+/// small limit, and, for JSON, whether it is malformed.
+fn generated_payload(cbor: bool, drawn: &[(u16, u8, u8)]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    for (index, &(user_id, space, padding)) in drawn.iter().take(ARRIVING_VALUES).enumerate() {
+        let pad = "p".repeat(usize::from(padding % 48));
+        if cbor {
+            let value = serde_json::json!({"user_id": user_id, "pad": pad});
+            ciborium::into_writer(&value, &mut payload).expect("a JSON value has a CBOR encoding");
+            continue;
+        }
+        if index > 0 || space % 3 == 0 {
+            let separator: &[u8] = match space % 4 {
+                0 => b"\n",
+                1 => b" ",
+                2 => b"\r\n\t ",
+                _ => b"",
+            };
+            payload.extend_from_slice(separator);
+        }
+        let value = if space % 29 == 7 {
+            format!("{{\"user_id\":{user_id},]")
+        } else {
+            format!("{{\"user_id\":{user_id},\"pad\":\"{pad}\"}}")
+        };
+        payload.extend_from_slice(value.as_bytes());
+    }
+    payload
+}
+
+/// How decoding a payload ended: the messages appended, and the position and kind of the failure
+/// that ended it, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct DecodedOutcome {
+    appended: usize,
+    failure: Option<(UnfoldPosition, std::mem::Discriminant<CodecError>)>,
+}
+
+impl DecodedOutcome {
+    fn of(appended: usize, failure: Option<Report<CodecError>>) -> Self {
+        let failure = failure.map(|failure| match failure.current_context() {
+            CodecError::Unfold { position, cause } => {
+                (*position, std::mem::discriminant(cause.current_context()))
+            }
+            other => panic!("a decoding failure names its position: {other:?}"),
+        });
+        Self { appended, failure }
+    }
+}
+
+/// Runs the next job of `decoding` over `held` in this thread, as a job behind the semaphore
+/// would, from no charge, and answers its set, or nothing when the decoding chose another piece.
+fn next_job(
+    executor: &Executor,
+    decoding: &mut PayloadDecoding,
+    held: &[u8],
+) -> Option<UnfoldedSet> {
+    let span = match decoding.choose_piece(executor, usize::MAX, None) {
+        PieceChoice::Read(span) => span,
+        PieceChoice::Done(set) => return Some(set),
+    };
+    let piece = Bytes::copy_from_slice(&held[span.start..span.start + span.bytes]);
+    let mut charge = executor.charge_nothing(MemoryClass::Relay);
+    let limit = SetLimit {
+        messages: usize::MAX,
+        before_position: None,
+    };
+    match decoding.unfold_piece(&piece, limit, &mut charge, None) {
+        UnfoldStep::Unfolded(set) => Some(set),
+        UnfoldStep::Again => None,
+        step => panic!("the test executor's relay class holds every test payload: {step:?}"),
+    }
+}
+
+/// Decodes all of `payload`, held whole, with each value bounded by `limit`, into `builder`.
+fn decode_whole_bounded(
+    codec: &Arc<CompiledCodec>,
+    payload: &[u8],
+    limit: ValueLimit,
+    builder: &mut RuntimeRecordBatchBuilder,
+) -> DecodedOutcome {
+    let executor = Executor::default();
+    let mut decoding = PayloadDecoding::new(codec, payload.len(), PieceHistory::default())
+        .expect("the codec transforms on ingestion")
+        .with_value_limit(Some(limit));
+    let mut appended = 0;
+    loop {
+        let Some(mut set) = next_job(&executor, &mut decoding, payload) else {
+            continue;
+        };
+        let outcome = set.append_to(codec, builder);
+        appended += outcome.messages;
+        if outcome.failed.is_some() {
+            return DecodedOutcome::of(appended, outcome.failed);
+        }
+        match set.into_end() {
+            SetEnd::More => {}
+            SetEnd::Ended => return DecodedOutcome::of(appended, None),
+            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed)),
+        }
+    }
+}
+
+/// Decodes `payload` as it arrives, in the chunks `cuts` sizes, each value bounded by `limit`,
+/// into `builder`, dropping what was read as an arriving payload's holder does. After a chunk
+/// whose cut says so, the sender pauses before the next one.
+fn decode_arriving_in_chunks(
+    codec: &Arc<CompiledCodec>,
+    payload: &[u8],
+    cuts: &[(u16, bool)],
+    limit: ValueLimit,
+    builder: &mut RuntimeRecordBatchBuilder,
+) -> DecodedOutcome {
+    let executor = Executor::default();
+    let mut decoding = PayloadDecoding::arriving(codec, PieceHistory::default(), limit)
+        .expect("the codec reads its payloads value by value");
+    let mut chunks = Vec::new();
+    let mut rest = payload;
+    for &(size, pause) in cuts {
+        if rest.is_empty() {
+            break;
+        }
+        let (chunk, after) = rest.split_at(usize::from(size % 24 + 1).min(rest.len()));
+        chunks.push((chunk, pause));
+        rest = after;
+    }
+    if !rest.is_empty() {
+        chunks.push((rest, false));
+    }
+    let mut chunks = chunks.into_iter();
+    let mut held = Vec::new();
+    let mut paused = false;
+    let mut ended = false;
+    let mut appended = 0;
+    loop {
+        if decoding.awaits_input() {
+            if paused && decoding.sender_paused() {
+                paused = false;
+            } else if let Some((chunk, pause)) = chunks.next() {
+                held.extend_from_slice(chunk);
+                decoding.received(chunk.len());
+                paused = pause;
+                continue;
+            } else {
+                assert!(!ended, "a payload that ended awaits no input");
+                decoding.input_ended();
+                ended = true;
+                continue;
+            }
+        }
+        let Some(mut set) = next_job(&executor, &mut decoding, &held) else {
+            continue;
+        };
+        let outcome = set.append_to(codec, builder);
+        appended += outcome.messages;
+        if outcome.failed.is_some() {
+            return DecodedOutcome::of(appended, outcome.failed);
+        }
+        match set.into_end() {
+            SetEnd::More => {
+                let read = decoding.discard_read();
+                held.drain(..read);
+            }
+            SetEnd::Ended => return DecodedOutcome::of(appended, None),
+            SetEnd::Failed(failed) => return DecodedOutcome::of(appended, Some(failed)),
+        }
+    }
+}
+
+#[test]
+fn bolero_an_arriving_payload_decodes_as_it_would_whole() {
+    let json = unfolding_codec(CodecJaqFormat::Json, "{user_id: .user_id}");
+    let cbor = unfolding_codec(CodecJaqFormat::Cbor, "{user_id: .user_id}");
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(1024)
+        .with_type::<(bool, Vec<(u16, u8, u8)>, Vec<(u16, bool)>, u8)>()
+        .for_each(|(is_cbor, drawn, cuts, drawn_limit)| {
+            let codec = if *is_cbor { &cbor } else { &json };
+            let payload = generated_payload(*is_cbor, drawn);
+            // Between 24 and 87 bytes: some generated values fit, and some do not.
+            let size = format!("{}B", 24 + u16::from(*drawn_limit % 64));
+            let limit = value_limit(&size);
+            let mut whole = codec.schema().batch_builder(ARRIVING_VALUES);
+            let expected = decode_whole_bounded(codec, &payload, limit, &mut whole);
+            let mut arriving = codec.schema().batch_builder(ARRIVING_VALUES);
+            let decoded = decode_arriving_in_chunks(codec, &payload, cuts, limit, &mut arriving);
+            assert_eq!(decoded, expected, "payload {payload:?} cut at {cuts:?}");
+            assert_eq!(
+                user_ids(&arriving.finish().expect("the batch should build")),
+                user_ids(&whole.finish().expect("the batch should build")),
+                "payload {payload:?} cut at {cuts:?}"
+            );
+        });
+}

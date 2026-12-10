@@ -59,6 +59,7 @@ checks = [
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer",
+  "connection::relay_owner::tests::shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return",
   "connection::relay_owner::tests::shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict",
   "connection::relay_owner::tests::shuttle_another_peer_progresses_while_one_peer_holds_its_protocol_guard",
   "connection::relay_owner::tests::shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position",
@@ -455,3 +456,9 @@ checks = [
   "shuttle_tests::shuttle_capture_racing_publication_keeps_one_complete_pair_and_the_retained_snapshot",
 ]
 name = "nervix-tls"
+
+[[package]]
+checks = [
+  "shuttle_tests::shuttle_a_use_racing_a_replacement_sees_one_whole_set_and_later_uses_see_the_removal",
+]
+name = "nervix-storage-keys"

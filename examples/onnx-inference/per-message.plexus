@@ -10,7 +10,7 @@ CREATE SCHEMA output_schema (
 CREATE SCHEMA tenant_schema (
   tenant STRING
 );
-CREATE PARAMETRIZER tenant SCHEMA tenant_schema TTL 5m;
+CREATE PARAMETRIZER tenant SCHEMA tenant_schema TTL 5m MAX BRANCHES 1024 EVICT LRU;
 CREATE RELAY input SCHEMA input_schema PARAMETRIZED BY tenant CAPACITY 1;
 CREATE RELAY output SCHEMA output_schema PARAMETRIZED BY tenant CAPACITY 1;
 

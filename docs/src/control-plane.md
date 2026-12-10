@@ -829,7 +829,11 @@ runs on every node counts on each node it is assigned to. Only those nodes can a
 moved unit, hold work it must drain, or run the unit once the handoff activates. The coordinator
 asks no other node to hold anything and waits for none of them, so a live node that runs none of
 the unit cannot spend the preparation deadline, however slowly the coordinator reaches it. A
-participant the coordinator cannot reach still fails the unit when that deadline passes.
+participant that leaves the cluster while the hold drains, as when every node stops at once, is no
+longer one: it admits nothing more and has nothing in motion for the hold to wait for, so once the
+cluster's membership finds that it left, the coordinator stops asking whether it drained, as it
+never asks a node that had left before the hold engaged. A participant the coordinator cannot reach
+while it stays a member still fails the unit when that deadline passes.
 
 Before publishing the ownership freeze, each participant requests a force flush and drains its
 local affected work with the intake and boundary gates already closed. Routes and processors can

@@ -27,6 +27,11 @@ use super::{
 #[component]
 pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView {
     let pending = move || signals.progress.get().is_pending();
+    let lost_in_flight_required = move || {
+        signals
+            .emitter
+            .with(|draft| draft.destination.lost_in_flight_required())
+    };
     view! {
         <fieldset class="create-field create-emitter-publishing"><legend>"Publishing mode"</legend>
             <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
@@ -51,9 +56,16 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
         <EmitterText label="Maximum retry backoff" class_name="create-emitter-retry-max" signals=signals read=|draft| draft.destination.publication.retry_max.clone() write=|draft, value| draft.destination.publication.retry_max = value />
         <EmitterText label="Give up after (empty: retry without a limit)" class_name="create-emitter-give-up-after" signals=signals read=|draft| draft.destination.publication.give_up_after.clone() write=|draft, value| draft.destination.publication.give_up_after = value />
         <Show when=move || signals.emitter.get().destination.lost_in_flight_offered() fallback=|| ()>
-            <fieldset class="create-field create-emitter-lost-in-flight"><legend>"ON LOST IN FLIGHT (required over a stream transport, refused over UDP)"</legend>
-                <button type="button" data-lost-in-flight="none" class:active=move || signals.emitter.get().destination.publication.lost_in_flight.is_none() disabled=pending
-                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = None); signals.edit(); }>"Not written"</button>
+            <fieldset class="create-field create-emitter-lost-in-flight">
+                <legend>{move || if lost_in_flight_required() {
+                    "ON LOST IN FLIGHT (choose an action)"
+                } else {
+                    "ON LOST IN FLIGHT (required over a stream transport, refused over UDP)"
+                }}</legend>
+                <Show when=move || !lost_in_flight_required() fallback=|| ()>
+                    <button type="button" data-lost-in-flight="none" class:active=move || signals.emitter.get().destination.publication.lost_in_flight.is_none() disabled=pending
+                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = None); signals.edit(); }>"Not written"</button>
+                </Show>
                 <For each=|| LostInFlightAction::ALL.to_vec() key=|action| *action children=move |action| view! {
                     <button type="button" data-lost-in-flight=action.label() class:active=move || signals.emitter.get().destination.publication.lost_in_flight == Some(action) disabled=pending
                         on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = Some(action)); signals.edit(); }>{action.keywords()}</button>

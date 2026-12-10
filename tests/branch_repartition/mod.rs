@@ -24,6 +24,28 @@ fn output_has_line(output: &str, expected: &str) -> bool {
     false
 }
 
+/// `line` without the `owner=<node>` word a unit's move line names its owner with, which the
+/// random three-node scheduler chooses.
+fn without_owner(line: &str) -> String {
+    let mut words = Vec::new();
+    for word in line.split_whitespace() {
+        if !word.starts_with("owner=") {
+            words.push(word);
+        }
+    }
+    words.join(" ")
+}
+
+/// Whether `output` holds `expected` as one of its lines once each line's owner is left out.
+fn output_has_line_whatever_its_owner(output: &str, expected: &str) -> bool {
+    for line in output.lines() {
+        if without_owner(line) == without_owner(expected) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether `output` holds a line that starts with `prefix`, compared without leading spaces.
 fn output_has_line_starting_with(output: &str, prefix: &str) -> bool {
     for line in output.lines() {
@@ -38,6 +60,8 @@ fn output_has_line_starting_with(output: &str, prefix: &str) -> bool {
 enum DescribeParametrizerExpectation {
     /// The output holds each of these lines.
     Lines(Vec<String>),
+    /// The output holds each of these lines, whatever owner a unit's move line names.
+    LinesWhateverTheirOwners(Vec<String>),
     /// The output names the parametrizer's partition epoch and no transition from a previous count.
     NoTransition,
 }
@@ -48,6 +72,14 @@ impl DescribeParametrizerExpectation {
             Self::Lines(lines) => {
                 for line in lines {
                     if !output_has_line(output, line) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Self::LinesWhateverTheirOwners(lines) => {
+                for line in lines {
+                    if !output_has_line_whatever_its_owner(output, line) {
                         return false;
                     }
                 }
@@ -123,6 +155,40 @@ async fn then_within_duration_describe_parametrizer_contains(
         &parametrizer,
         &node_id,
         DescribeParametrizerExpectation::Lines(lines),
+    )
+    .await;
+}
+
+/// The moves of a parametrizer's units, one line for each unit, compared without the owner a line
+/// names, since a three-node cluster places units at random.
+#[then(
+    expr = "within {string} DESCRIBE PARAMETRIZER {string} on node {string} reports these moves, \
+            whatever their owners"
+)]
+async fn then_within_duration_describe_parametrizer_reports_moves(
+    world: &mut ScenarioWorld,
+    duration: String,
+    parametrizer: String,
+    node_id: String,
+    #[step] step: &Step,
+) {
+    let mut lines = Vec::new();
+    for line in docstring(step).lines() {
+        let line = line.trim();
+        if !line.is_empty() {
+            lines.push(expand_placeholders(world, line));
+        }
+    }
+    assert!(
+        !lines.is_empty(),
+        "step docstring must list at least one expected DESCRIBE PARAMETRIZER line"
+    );
+    wait_for_describe_parametrizer(
+        world,
+        &duration,
+        &parametrizer,
+        &node_id,
+        DescribeParametrizerExpectation::LinesWhateverTheirOwners(lines),
     )
     .await;
 }

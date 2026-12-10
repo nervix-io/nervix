@@ -12,7 +12,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer, secret string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge reorderer-state-{{test_id}}.example.com;
@@ -150,7 +150,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_event;
       CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment_event;
       CREATE SCHEMA tenant_key ( tenant STRING SENSITIVE );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order_event PARAMETRIZED BY by_tenant;
       CREATE RELAY payments SCHEMA payment_event PARAMETRIZED BY by_tenant;
       CREATE RELAY paid SCHEMA paid_order PARAMETRIZED BY by_tenant;
@@ -270,7 +270,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer, secret string );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
       CREATE VHOST edge steady-state-{{test_id}}.example.com;
@@ -341,7 +341,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT ( region string, sequence integer );
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE SCHEMA region_key ( region STRING );
-      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m;
+      CREATE PARAMETRIZER by_region SCHEMA region_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY settlements SCHEMA notification PARAMETRIZED BY by_region;
       CREATE RELAY ordered SCHEMA notification PARAMETRIZED BY by_region;
@@ -463,7 +463,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, message string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge first-row-reorderer-{{test_id}}.example.com;
@@ -518,7 +518,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, value integer, message string );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE RELAY ordered SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE VHOST edge paged-reorderer-{{test_id}}.example.com;

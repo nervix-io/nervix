@@ -15,11 +15,13 @@ Feature: Altering emitters
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = 'tcp://127.0.0.1:63001',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
         'addr' = 'tcp://127.0.0.1:63002',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -74,7 +76,8 @@ Feature: Altering emitters
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -118,7 +121,7 @@ Feature: Altering emitters
       """
       CREATE SCHEMA event (id STRING);
       CREATE JAQ JSON CODEC event_codec TO SCHEMA event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA event UNPARAMETRIZED;
       CREATE VHOST edge flush-change-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -129,8 +132,9 @@ Feature: Altering emitters
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
+        INHERIT ALL
         FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START;
       """
@@ -156,7 +160,9 @@ Feature: Altering emitters
     Then HTTP receiver "api" eventually receives at least 1 request
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"id": "1"}
       """
     When within "15s" these Plexus commands complete on the leader node
       """
@@ -174,7 +180,9 @@ Feature: Altering emitters
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"id": "2"}
       """
     And HTTP receiver "api" has captured exactly 2 requests
 
@@ -208,11 +216,13 @@ Feature: Altering emitters
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
@@ -276,11 +286,13 @@ Feature: Altering emitters
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ CLIENT emitter_b CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL

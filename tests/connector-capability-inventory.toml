@@ -71,6 +71,27 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "CLICKHOUSE TABLE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/clickhouse_lost_in_flight.feature", scenario = "A broken ClickHouse insert applies ON LOST IN FLIGHT <action> to its rows" },
+]
+
+[[capability]]
 capability = "STALLED PEER timeout_ms"
 entity = "CLICKHOUSE TABLE EMITTER"
 scenarios = [
@@ -163,21 +184,31 @@ scenarios = [
 capability = "METHOD"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
 ]
 
 [[capability]]
 capability = "MODE ACK"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
 ]
 
 [[capability]]
 capability = "PATH"
 entity = "HTTP REQUEST EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with its own method, path, headers, and codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
+]
+
+[[capability]]
+capability = "HEADERS"
+entity = "HTTP REQUEST EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "An HTTP REQUEST emitter sends each record with the method, path and headers its statement fixes and the record as its codec body" },
+  { feature = "tests/features/runtime/http_emitter.feature", scenario = "ALTER changes the request head every later request sends" },
 ]
 
 [[capability]]
@@ -214,6 +245,7 @@ capability = "MAX BODY SIZE"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/http_client_ingestion.feature", scenario = "A response above MAX BODY SIZE fails its poll until ALTER raises the bound on <cluster_size> nodes" },
+  { feature = "tests/features/runtime/http_poll_streaming.feature", scenario = "A value larger than MAX BODY SIZE ends the answer there as a decode rejection and keeps the messages before it on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -242,6 +274,13 @@ capability = "STALLED PEER timeout_ms"
 entity = "HTTP REQUEST INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/stalled_peers.feature", scenario = "An HTTP polling ingestor whose server never answers is reported within timeout_ms" },
+]
+
+[[capability]]
+capability = "STALLED PEER idle_timeout_ms"
+entity = "HTTP REQUEST INGESTOR"
+scenarios = [
+  { feature = "tests/features/runtime/http_poll_streaming.feature", scenario = "A silent answer is ended by idle_timeout_ms and keeps the messages before the silence on <cluster_size> nodes" },
 ]
 
 [[capability]]
@@ -1688,6 +1727,48 @@ scenarios = [
 
 [[capability]]
 capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ QUEUE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT ASSUME DELIVERED"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT FAIL"
+entity = "RABBITMQ EXCHANGE EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/rabbitmq_lost_in_flight.feature", scenario = "RabbitMQ <entity> NO ACK applies <action> to messages written before the connection broke" },
+]
+
+[[capability]]
+capability = "ON LOST IN FLIGHT RESEND"
 entity = "SYSLOG COLLECTOR EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/lost_in_flight.feature", scenario = "ON LOST IN FLIGHT RESEND writes the frames of a broken transfer again and loses none" },
@@ -2617,6 +2698,7 @@ capability = "error.external_code"
 entity = "OTEL LOGS EMITTER"
 scenarios = [
   { feature = "tests/features/runtime/otel_export_retries.feature", scenario = "An OTEL Export request whose answer was lost is sent again byte for byte" },
+  { feature = "tests/features/runtime/otel_export_retries.feature", scenario = "An oversized OTEL gRPC response reports uncertain delivery without repeating the export" },
 ]
 
 [[capability]]

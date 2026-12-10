@@ -934,6 +934,40 @@ limit = "The binding runs in no model."
         )
         self.assertEqual(status, 0, report)
 
+    def test_a_permitted_unmodeled_thread_local_passes(self) -> None:
+        status, report = self.check(
+            {
+                "crates/engine/src/allocator.rs": (
+                    "nervix_primitives::unmodeled::thread_local! {\n"
+                    "    static LIVE: core::cell::Cell<i128> = const { core::cell::Cell::new(0) };\n"
+                    "}\n"
+                )
+            },
+            permissions=PERMISSION
+            + """
+[[permission]]
+path = "crates/engine/src/allocator.rs"
+items = ["thread_local"]
+owner = "The engine's test allocator."
+reason = "A global allocator runs on every thread."
+limit = "No model reads it."
+""",
+        )
+        self.assertEqual(status, 0, report)
+
+    def test_an_unmodeled_thread_local_without_a_permission_fails(self) -> None:
+        status, report = self.check(
+            {
+                "crates/engine/src/allocator.rs": (
+                    "nervix_primitives::unmodeled::thread_local! {\n"
+                    "    static LIVE: core::cell::Cell<i128> = const { core::cell::Cell::new(0) };\n"
+                    "}\n"
+                )
+            }
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("unmodeled items need a permission", report)
+
     def test_an_unmodeled_module_import_fails(self) -> None:
         status, report = self.check(
             {"crates/engine/src/lib.rs": "use nervix_primitives::unmodeled::runtime;\n"}

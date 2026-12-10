@@ -591,7 +591,7 @@ fn partitioned_wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
             schema: schema.name,
             ttl: "5m".to_string(),
             partitions: nervix_models::ParametrizerPartitions::Direct(partitions.count()),
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         },
     )));
     nodes

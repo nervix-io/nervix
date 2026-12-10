@@ -176,19 +176,22 @@ fn completion_offers_the_clause_and_its_actions_as_whole_phrases() {
 
 #[test]
 fn set_on_lost_in_flight_names_the_action_of_the_current_mode() {
-    for action in LostInFlightAction::ALL {
-        let source = format!(
-            "ALTER SYSLOG COLLECTOR EMITTER forward SET ON LOST IN FLIGHT {};",
-            action.keywords()
-        );
-        let parsed = parse_alter_emitter(&source)
-            .unwrap_or_else(|error| panic!("{source} must parse: {error:?}"));
-        assert_eq!(
-            parsed.operations,
-            vec![AlterEmitterOperation::SetLostInFlight { action }]
-        );
-        let statement = crate::statement::parse_statement(&source).assured("the alteration parses");
-        crate::conformance_support::assert_reads_back_canonically(&statement);
+    for kind in ["SYSLOG COLLECTOR", "CLICKHOUSE TABLE"] {
+        for action in LostInFlightAction::ALL {
+            let source = format!(
+                "ALTER {kind} EMITTER forward SET ON LOST IN FLIGHT {};",
+                action.keywords()
+            );
+            let parsed = parse_alter_emitter(&source)
+                .unwrap_or_else(|error| panic!("{source} must parse: {error:?}"));
+            assert_eq!(
+                parsed.operations,
+                vec![AlterEmitterOperation::SetLostInFlight { action }]
+            );
+            let statement =
+                crate::statement::parse_statement(&source).assured("the alteration parses");
+            crate::conformance_support::assert_reads_back_canonically(&statement);
+        }
     }
     let prefix = "ALTER SYSLOG COLLECTOR EMITTER forward SET ";
     let suggestions = suggest_alter_emitter(prefix, prefix.len());
@@ -212,6 +215,25 @@ fn set_on_lost_in_flight_names_the_action_of_the_current_mode() {
         "ALTER SYSLOG COLLECTOR EMITTER forward SET ON LOST FLIGHT RESEND;",
     ] {
         assert!(parse_alter_emitter(partial).is_err(), "{partial}");
+    }
+}
+
+#[test]
+fn clickhouse_completes_and_renders_each_action_in_ack_mode() {
+    let prefix = "CREATE CLICKHOUSE TABLE EMITTER emit FROM events TO db TABLE 'events' MODE ACK \
+                  RETRY POLICY BACKOFF 250ms MAX 30s ";
+    let tail = "VALUES { 'value' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH \
+                IMMEDIATE ON GENERAL ERROR LOG;";
+    let suggestions = suggest_create_emitter(prefix, prefix.len());
+    assert!(
+        suggestions.contains(&"ON LOST IN FLIGHT".to_string()),
+        "{suggestions:?}"
+    );
+    for action in LostInFlightAction::ALL {
+        let source = format!("{prefix}ON LOST IN FLIGHT {} {tail}", action.keywords());
+        assert_eq!(declared_action(&source), Some(action));
+        let statement = crate::statement::parse_statement(&source).assured("the emitter parses");
+        crate::conformance_support::assert_reads_back_canonically(&statement);
     }
 }
 

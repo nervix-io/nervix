@@ -39,7 +39,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY settings SCHEMA tenant_setting PARAMETRIZED BY tenants
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
@@ -63,7 +63,8 @@ Feature: An emitter's error route reads the source row its route built the recor
         ON GENERAL ERROR LOG;
       CREATE ZEROMQ CLIENT push_out CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
-        'bind' = 'false'
+        'bind' = 'false',
+        'max_message_size' = '16777216'
       };
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
@@ -88,7 +89,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         USING MATERIALIZED STATE settings REQUIRED WAIT
         TO api
           METHOD 'POST'
-          PATH concat('/invoices/', input.order_id)
+          PATH '/invoices'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms
           ENCODE USING invoice_codec
         SET reference = concat('inv-', input.order_id), cents = input.amount * 100
@@ -158,7 +159,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-give-up-{{test_id}}.example.com;
@@ -238,7 +239,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         error_message STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA order PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE VHOST edge error-route-refusal-{{test_id}}.example.com;
@@ -315,7 +316,7 @@ Feature: An emitter's error route reads the source row its route built the recor
         operation STRING
       );
       CREATE SCHEMA tenant_key (tenant STRING);
-      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY orders SCHEMA incoming PARAMETRIZED BY tenants;
       CREATE RELAY failed_orders SCHEMA failed_order PARAMETRIZED BY tenants;
       CREATE CLIENT PRODUCER INGESTOR orders_in

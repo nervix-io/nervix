@@ -227,6 +227,9 @@ pub(super) struct PendingIngestorRouteBatch {
     pub(super) batches: Vec<RelayRecordBatch>,
     pub(super) estimated_bytes: u64,
     pub(super) flush_timer: BranchBufferTimer,
+    /// What `batches` carry, in the node's line for route and collect buffers, until the route
+    /// flushes them or drops them.
+    pub(super) held: super::held_batches::HeldBatches,
 }
 
 pub(super) struct IngestorRouteTask {
@@ -249,6 +252,8 @@ pub(super) struct IngestorRouteTask {
     /// The node's installed remote acknowledgement timing, kept from the route task's start. Input
     /// the route prepares for its branches reads its committed alive interval here once it waits.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
+    /// The node's line for route and collect buffers, resolved when the route task started.
+    pub(super) held: super::held_batches::HeldBatchLine,
 }
 
 #[derive(Clone, Copy)]
@@ -262,17 +267,39 @@ pub(super) struct BranchExecutionDispatchContext<'a> {
 
 struct BranchDispatchCompletion {
     key: Option<BranchKey>,
+    admission: BranchAdmission,
     acks: Vec<AckSet>,
     result: Result<Option<Timestamp>, nervix_primitives::task::JoinError>,
 }
 
 type PendingBranchDispatch = BoxFuture<'static, BranchDispatchCompletion>;
 
-struct QueuedBranchDispatch {
+/// The place of an accepted hand-over in the entry point's order of admissions, against the
+/// checkpoint requests the supervisor holds back for the hand-overs admitted before them.
+///
+/// Every hand-over admitted before a held request carries an admission no later than the
+/// request's, and every later one a later admission. The counter advances once per held request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct BranchAdmission(u64);
+
+/// A hand-over the entry point accepted, with its place in the order of admissions.
+struct AdmittedBranchDispatch {
+    admission: BranchAdmission,
     batch: EntrypointInput,
+    /// While the hand-over queues behind its branch's dispatch in hand, which waits for the relay
+    /// to take its batch: what it carries, in the node's line for what waits for room.
+    waiting: Option<nervix_execution::HeldBytes>,
 }
 
-#[derive(Default)]
+/// A checkpoint request the supervisor holds until the hand-overs admitted before it have left.
+struct HeldBranchCheckpoint {
+    reply: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
+    /// The latest admission the request waits for.
+    admitted_by: BranchAdmission,
+    /// How many hand-overs admitted no later than `admitted_by` are still in hand or queued.
+    outstanding: usize,
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -297,8 +324,34 @@ struct BranchDispatchLanes {
             reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
         )
     )]
-    queued: HashMap<Option<BranchKey>, VecDeque<QueuedBranchDispatch>>,
+    queued: HashMap<Option<BranchKey>, VecDeque<AdmittedBranchDispatch>>,
     pending: FuturesUnordered<PendingBranchDispatch>,
+    /// The admission the next accepted hand-over takes.
+    admission: BranchAdmission,
+    /// The one checkpoint request held for the hand-overs admitted before it.
+    held_checkpoint: Option<HeldBranchCheckpoint>,
+    /// The node's line for batches that wait for room in a relay, resolved when the lanes were
+    /// opened.
+    waiting: nervix_execution::HeldLine,
+}
+
+/// Lanes whose queued hand-overs count in a line no node shows, for a test that opens them alone.
+#[cfg(test)]
+impl Default for BranchDispatchLanes {
+    fn default() -> Self {
+        Self::new(
+            nervix_execution::HeldMemory::new()
+                .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+        )
+    }
+}
+
+/// What the supervisor does with a checkpoint request it takes.
+enum BranchCheckpointRequest {
+    /// Nothing admitted before the request is still in hand or queued, so it is answered now.
+    AnswerNow(oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>),
+    /// The request waits for the hand-overs admitted before it.
+    Held,
 }
 
 impl BranchDispatchLanes {
@@ -306,14 +359,109 @@ impl BranchDispatchLanes {
         self.pending.is_empty()
     }
 
-    fn queue(&mut self, key: Option<BranchKey>, batch: RelayRecordBatch) {
-        self.queued
-            .entry(key)
-            .or_default()
-            .push_back(QueuedBranchDispatch { batch });
+    /// Lanes whose queued hand-overs count in `waiting`, the node's line for what waits for room.
+    fn new(waiting: nervix_execution::HeldLine) -> Self {
+        Self {
+            active: HashSet::default(),
+            queued: HashMap::default(),
+            pending: FuturesUnordered::new(),
+            admission: BranchAdmission::default(),
+            held_checkpoint: None,
+            waiting,
+        }
     }
 
-    fn take_next(&mut self, key: &Option<BranchKey>) -> Option<QueuedBranchDispatch> {
+    /// Gives an accepted hand-over its place in the order of admissions.
+    fn admit(&self, batch: EntrypointInput) -> AdmittedBranchDispatch {
+        AdmittedBranchDispatch {
+            admission: self.admission,
+            batch,
+            waiting: None,
+        }
+    }
+
+    /// Whether a checkpoint request is held, so the supervisor takes no other one yet.
+    fn holds_checkpoint(&self) -> bool {
+        self.held_checkpoint.is_some()
+    }
+
+    /// Takes a checkpoint request. It is answered now when nothing is in hand or queued, and held
+    /// otherwise until every hand-over admitted before it has left, while later admissions take
+    /// a later place that the request does not wait for.
+    fn request_checkpoint(
+        &mut self,
+        reply: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
+    ) -> BranchCheckpointRequest {
+        debug_assert!(
+            self.held_checkpoint.is_none(),
+            "the supervisor takes a checkpoint request only while it holds none"
+        );
+        let mut outstanding = self.pending.len();
+        for queued in self.queued.values() {
+            outstanding = outstanding
+                .checked_add(queued.len())
+                .assured("hand-overs in hand and queued are counted in memory that holds them");
+        }
+        if outstanding == 0 {
+            return BranchCheckpointRequest::AnswerNow(reply);
+        }
+        self.held_checkpoint = Some(HeldBranchCheckpoint {
+            reply,
+            admitted_by: self.admission,
+            outstanding,
+        });
+        let next = self
+            .admission
+            .0
+            .checked_add(1)
+            .assured("the admission advances once per held checkpoint request");
+        self.admission = BranchAdmission(next);
+        BranchCheckpointRequest::Held
+    }
+
+    /// Records that a hand-over left the supervisor: its dispatch completed, or it was refused
+    /// before its dispatch started.
+    fn release(&mut self, admission: BranchAdmission) {
+        Self::release_held(&mut self.held_checkpoint, admission);
+    }
+
+    fn release_held(
+        held_checkpoint: &mut Option<HeldBranchCheckpoint>,
+        admission: BranchAdmission,
+    ) {
+        let Some(held) = held_checkpoint.as_mut() else {
+            return;
+        };
+        if admission > held.admitted_by {
+            return;
+        }
+        held.outstanding = held
+            .outstanding
+            .checked_sub(1)
+            .verified("the held request counted every hand-over admitted no later than it");
+    }
+
+    /// Takes the held checkpoint request once every hand-over admitted before it has left.
+    fn take_released_checkpoint(
+        &mut self,
+    ) -> Option<oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>> {
+        let released = self
+            .held_checkpoint
+            .as_ref()
+            .is_some_and(|held| held.outstanding == 0);
+        if !released {
+            return None;
+        }
+        let held = self.held_checkpoint.take()?;
+        Some(held.reply)
+    }
+
+    fn queue(&mut self, key: Option<BranchKey>, mut dispatch: AdmittedBranchDispatch) {
+        dispatch.waiting = Some(self.waiting.hold_shared(dispatch.batch.held_bytes()));
+        self.queued.entry(key).or_default().push_back(dispatch);
+    }
+
+    fn take_next(&mut self, key: &Option<BranchKey>) -> Option<AdmittedBranchDispatch> {
         let queue = self.queued.get_mut(key)?;
         let next = queue.pop_front();
         let empty = queue.is_empty();
@@ -328,9 +476,7 @@ impl BranchDispatchLanes {
             return;
         };
         for dispatch in queued {
-            for ack in dispatch.batch.acks.iter() {
-                ack.no_ack(reason.to_string());
-            }
+            Self::refuse(&mut self.held_checkpoint, dispatch, reason);
         }
     }
 
@@ -338,11 +484,21 @@ impl BranchDispatchLanes {
     fn reject_all_queued(&mut self, reason: &str) {
         for (_, queued) in self.queued.drain() {
             for dispatch in queued {
-                for ack in dispatch.batch.acks.iter() {
-                    ack.no_ack(reason.to_string());
-                }
+                Self::refuse(&mut self.held_checkpoint, dispatch, reason);
             }
         }
+    }
+
+    /// Refuses a queued hand-over with `reason`, which releases it from a held checkpoint.
+    fn refuse(
+        held_checkpoint: &mut Option<HeldBranchCheckpoint>,
+        dispatch: AdmittedBranchDispatch,
+        reason: &str,
+    ) {
+        for ack in dispatch.batch.acks.iter() {
+            ack.no_ack(reason.to_string());
+        }
+        Self::release_held(held_checkpoint, dispatch.admission);
     }
 }
 
@@ -1030,7 +1186,7 @@ impl IngestorRouteTask {
     }
 
     pub(super) async fn accept(&mut self, input: EntrypointInput, domain_clock: &DomainClock) {
-        for batch in self.prepare_input(input).await {
+        for mut batch in self.prepare_input(input).await {
             nervix_primitives::task::consume_budget().await;
             let key = batch.key.clone();
             let estimated_bytes = batch.estimated_bytes();
@@ -1072,6 +1228,7 @@ impl IngestorRouteTask {
                         batches: Vec::new(),
                         estimated_bytes: 0,
                         flush_timer,
+                        held: self.held.buffer(),
                     },
                 );
             }
@@ -1083,6 +1240,7 @@ impl IngestorRouteTask {
                 .estimated_bytes
                 .checked_add(estimated_bytes)
                 .assured("both counts estimate bytes of batches this node already holds");
+            pending.held.take(&mut batch);
             pending.batches.push(batch);
             let buffered_bytes = pending.estimated_bytes;
             self.quiesce.add_batch();
@@ -1367,6 +1525,10 @@ impl IngestorRouteRuntime {
         let task = nervix_primitives::task::spawn(
             IngestorRouteTask {
                 remote_ack_timing: runtime_handle.remote_ack_timing().clone(),
+                held: super::held_batches::HeldBatchLine::of(
+                    runtime_handle.executor(),
+                    nervix_models::HeldMemoryHolder::Buffers,
+                ),
                 runtime_handle,
                 domain,
                 ingestor,
@@ -1418,7 +1580,7 @@ impl BranchExecutionRuntime {
     async fn enqueue_prepared_inputs(
         context: BranchExecutionDispatchContext<'_>,
         instances: &mut EntrypointBranches,
-        inputs: Vec<EntrypointInput>,
+        inputs: Vec<AdmittedBranchDispatch>,
         lanes: &mut BranchDispatchLanes,
     ) {
         let BranchExecutionDispatchContext {
@@ -1443,16 +1605,19 @@ impl BranchExecutionRuntime {
                     domain,
                     ingestor,
                     template,
-                    inputs.iter().flat_map(|message| message.acks.iter()),
+                    inputs.iter().flat_map(|message| message.batch.acks.iter()),
                     &error.change_context(BranchEntrypointError::AcceptedInputClock),
                 );
+                for message in inputs {
+                    lanes.release(message.admission);
+                }
                 return;
             }
         };
 
         for message in inputs {
             nervix_primitives::task::consume_budget().await;
-            let key = message.key.clone();
+            let key = message.batch.key.clone();
             if (key
                 .as_ref()
                 .is_some_and(|key| key.external_partition().is_some())
@@ -1494,11 +1659,12 @@ impl BranchExecutionRuntime {
                             domain,
                             ingestor,
                             template,
-                            message.acks.iter(),
+                            message.batch.acks.iter(),
                             &error.change_context(BranchEntrypointError::Instantiate {
                                 branch: BranchScope::from(&key),
                             }),
                         );
+                        lanes.release(message.admission);
                         continue;
                     }
                 };
@@ -1548,14 +1714,16 @@ impl BranchExecutionRuntime {
             }
             let state = instance.state.clone();
             let dispatch_key = key.clone();
-            let dispatch_acks = message.acks.clone();
+            let admission = message.admission;
+            let batch = message.batch;
+            let dispatch_acks = batch.acks.clone();
             let (started, started_rx) = oneshot::channel();
             let handle = AbortOnDropHandle::new(nervix_primitives::task::spawn(async move {
                 let mut branch = state.lock().await;
                 started
                     .send(())
                     .means_shutdown("branch lifecycle dispatch scheduler");
-                branch.dispatch(message).await;
+                branch.dispatch(batch).await;
                 branch.next_deadline()
             }));
             started_rx
@@ -1564,6 +1732,7 @@ impl BranchExecutionRuntime {
             lanes.pending.push(Box::pin(async move {
                 BranchDispatchCompletion {
                     key: dispatch_key,
+                    admission,
                     acks: dispatch_acks,
                     result: handle.await,
                 }
@@ -1586,6 +1755,7 @@ impl BranchExecutionRuntime {
             domain_clock,
         } = context;
         let key = completion.key.clone();
+        let admission = completion.admission;
         Self::handle_dispatch_completion(
             runtime_handle,
             domain,
@@ -1594,6 +1764,7 @@ impl BranchExecutionRuntime {
             next_deadline,
             completion,
         );
+        lanes.release(admission);
         let was_active = lanes.active.remove(&key);
         debug_assert!(was_active, "completed branch dispatch must own its lane");
         let Some(next) = lanes.take_next(&key) else {
@@ -1608,7 +1779,7 @@ impl BranchExecutionRuntime {
                 domain_clock,
             },
             instances,
-            vec![next.batch],
+            vec![next],
             lanes,
         )
         .await;
@@ -1634,7 +1805,8 @@ impl BranchExecutionRuntime {
             RouteStop::Finish => {
                 while let Some(message) = input.recv().await {
                     nervix_primitives::task::consume_budget().await;
-                    Self::enqueue_prepared_inputs(context, instances, vec![message], lanes).await;
+                    let admitted = lanes.admit(message);
+                    Self::enqueue_prepared_inputs(context, instances, vec![admitted], lanes).await;
                 }
             }
             RouteStop::Now => {
@@ -1732,7 +1904,13 @@ impl BranchExecutionRuntime {
             template,
             domain_clock,
         } = context;
-        let mut lanes = BranchDispatchLanes::default();
+        let mut lanes = BranchDispatchLanes::new(
+            runtime_handle
+                .executor()
+                .held_memory()
+                .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+        );
+        let admitted = inputs.into_iter().map(|batch| lanes.admit(batch)).collect();
         Self::enqueue_prepared_inputs(
             BranchExecutionDispatchContext {
                 runtime_handle,
@@ -1742,7 +1920,7 @@ impl BranchExecutionRuntime {
                 domain_clock,
             },
             instances,
-            inputs,
+            admitted,
             &mut lanes,
         )
         .await;
@@ -1886,7 +2064,12 @@ impl BranchExecutionRuntime {
                 ModelName::from(&template.owner.node.identifier),
             );
             let mut checkpoint_requests_open = true;
-            let mut lanes = BranchDispatchLanes::default();
+            let mut lanes = BranchDispatchLanes::new(
+                runtime_handle
+                    .executor()
+                    .held_memory()
+                    .line(nervix_models::HeldMemoryHolder::WaitingForRoom),
+            );
 
             let ownership_freeze = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -1899,6 +2082,16 @@ impl BranchExecutionRuntime {
             );
             loop {
                 nervix_primitives::task::consume_budget().await;
+                if let Some(checkpoint) = lanes.take_released_checkpoint() {
+                    Self::answer_checkpoint(
+                        &runtime_handle,
+                        &domain,
+                        &template,
+                        &instances,
+                        &mut last_persisted_lru_lsm,
+                        checkpoint,
+                    );
+                }
                 let freeze = ownership_freeze.observe();
                 let ownership_frozen = freeze.is_frozen();
                 let snapshot = match domain_clock.snapshot() {
@@ -1994,23 +2187,25 @@ impl BranchExecutionRuntime {
                 };
                 nervix_primitives::select! {
                     biased;
-                    checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && lanes.is_empty() => {
+                    checkpoint = checkpoint_requests.recv(), if checkpoint_requests_open && !lanes.holds_checkpoint() => {
                         let Some(checkpoint) = checkpoint else {
                             checkpoint_requests_open = false;
                             continue;
                         };
-                        let result = nervix_primitives::expect_lint!(nervix::lifecycle_call, "the admitted checkpoint command captures one branch lifecycle generation", checkpoint_branch_lru_snapshot(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                            &instances,
-                        ));
-                        if let Ok(snapshot) = &result {
-                            last_persisted_lru_lsm = snapshot.lsm;
+                        // A checkpoint waits for the hand-overs admitted before it, never for
+                        // input admitted while it waits.
+                        if let BranchCheckpointRequest::AnswerNow(checkpoint) =
+                            lanes.request_checkpoint(checkpoint)
+                        {
+                            Self::answer_checkpoint(
+                                &runtime_handle,
+                                &domain,
+                                &template,
+                                &instances,
+                                &mut last_persisted_lru_lsm,
+                                checkpoint,
+                            );
                         }
-                        checkpoint
-                            .send(result)
-                            .means_peer_left("branch lifecycle checkpoint requester");
                     }
                     completion = lanes.pending.next(), if !lanes.is_empty() => {
                         let Some(completion) = completion else {
@@ -2052,6 +2247,7 @@ impl BranchExecutionRuntime {
                             }
                             break;
                         };
+                        let admitted = lanes.admit(message);
                         Self::enqueue_prepared_inputs(
                             BranchExecutionDispatchContext {
                                 runtime_handle: &runtime_handle,
@@ -2061,7 +2257,7 @@ impl BranchExecutionRuntime {
                                 domain_clock: &domain_clock,
                             },
                             &mut instances,
-                            vec![message],
+                            vec![admitted],
                             &mut lanes,
                         )
                         .await;
@@ -2148,6 +2344,32 @@ impl BranchExecutionRuntime {
         runtime
     }
 
+    /// Answers one checkpoint request with the branch record as it stands, and remembers the
+    /// persisted generation.
+    fn answer_checkpoint(
+        runtime_handle: &Runtime,
+        domain: &DomainName,
+        template: &BranchTemplate,
+        instances: &EntrypointBranches,
+        last_persisted_lru_lsm: &mut u64,
+        checkpoint: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
+    ) {
+        let result = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "the admitted checkpoint command captures one branch lifecycle generation",
+            checkpoint_branch_lru_snapshot(runtime_handle, domain, template, instances)
+        );
+        if let Ok(snapshot) = &result {
+            *last_persisted_lru_lsm = snapshot.lsm;
+        }
+        checkpoint
+            .send(result)
+            .means_peer_left("branch lifecycle checkpoint requester");
+    }
+
+    /// Asks the supervisor for a checkpoint of the branch record. It is answered once every
+    /// hand-over the entry point accepted before the request has been handed on; hand-overs it
+    /// accepts while the request waits do not delay the answer.
     pub(super) async fn checkpoint(&self) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let (response, receiver) = oneshot::channel();
         self.checkpoints.send(response).await.map_err(|_| {

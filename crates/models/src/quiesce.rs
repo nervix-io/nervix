@@ -1160,8 +1160,8 @@ fn branch_change_aspects(
         // The branch schema types every branch key in the domain, exactly like a relay schema.
         changes.push(ModelChangeAspect::ParametrizerSchema);
     }
-    if base.ttl != candidate.ttl || base.eviction != candidate.eviction {
-        // TTL and eviction are baked into branch node specs when a branch task spawns, so they
+    if base.ttl != candidate.ttl || base.max_branches != candidate.max_branches {
+        // TTL and the branch maximum are baked into branch node specs when a branch task spawns, so they
         // only take effect once the domain rebuilds around the new models.
         changes.push(ModelChangeAspect::ParametrizerLifecycle);
     }
@@ -2647,13 +2647,22 @@ mod catch_all_kind_tests {
             schema: named("tenant_branch"),
             ttl: "5m".to_string(),
             partitions: crate::ParametrizerPartitions::ONE,
-            eviction: None,
+            max_branches: nonzero_ext::nonzero!(1024u64),
         };
         let mut retimed = base_branch.clone();
         retimed.ttl = "10m".to_string();
         assert_single_aspect(
             Model::Parametrizer(base_branch.clone()),
             Model::Parametrizer(retimed),
+            ModelChangeAspect::ParametrizerLifecycle,
+            QuiesceLevel::DomainPause,
+        );
+
+        let mut bounded = base_branch.clone();
+        bounded.max_branches = nonzero_ext::nonzero!(512u64);
+        assert_single_aspect(
+            Model::Parametrizer(base_branch.clone()),
+            Model::Parametrizer(bounded),
             ModelChangeAspect::ParametrizerLifecycle,
             QuiesceLevel::DomainPause,
         );

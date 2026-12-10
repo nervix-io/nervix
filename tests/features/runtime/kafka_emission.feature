@@ -1,6 +1,6 @@
 Feature: Kafka emission
   @kafka_emitter_topic_verification
-  Scenario Outline: Kafka emitter reports a missing topic and sends the waiting record after the operator creates it
+  Scenario Outline: Kafka emitter lets its broker create a missing topic before delivering a record
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -31,23 +31,130 @@ Feature: Kafka emission
         ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
-    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
-      """
-      misconfigured: topic 'missing_output_{{test_id}}' does not exist
-      """
-    And Kafka topic "missing_output_{{test_id}}" does not exist
     When http payload is posted to host "kafka-missing-{{test_id}}.example.com" path "/events"
       """
       {"seq":42}
       """
-    Then Kafka topic "missing_output_{{test_id}}" does not exist
-    When the operator provisions Kafka topic "missing_output_{{test_id}}" with 1 partitions
+    Then within "30s" Kafka topic "missing_output_{{test_id}}" exists
     Given Kafka topic "missing_output_{{test_id}}" is observed
     Then within "30s" the observed broker receives exactly these payloads
       """
       {"seq":42}
       """
     And within "30s" DESCRIBE EMITTER "publishing" on the leader node reports "messages_total" "sent" relay "events" totalling "1"
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a missing topic when its broker refuses to create it
+    Given a scenario-owned Kafka broker with topic auto-creation disabled is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-no-create-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{owned_kafka_addr}}',
+        'socket.timeout.ms' = '2000',
+        'allow.auto.create.topics' = 'true'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'missing_output_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'missing_output_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "missing_output_{{test_id}}" does not exist
+    When http payload is posted to host "kafka-no-create-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":42}
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'missing_output_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "missing_output_{{test_id}}" does not exist
+
+    Examples:
+      | cluster_size | mode                           |
+      | 1            | NO ACK                         |
+      | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
+
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka client setting controls whether an emitter asks its broker to create a topic
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-config-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'allow.auto.create.topics' = 'false'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'configured_output_{{test_id}}'
+          MODE <mode> RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then within "30s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'configured_output_{{test_id}}' does not exist
+      """
+    And Kafka topic "configured_output_{{test_id}}" does not exist
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLIENT kafka_main SET CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}',
+        'allow.auto.create.topics' = 'true'
+      };
+      """
+    And http payload is posted to host "kafka-config-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":42}
+      """
+    Then within "30s" Kafka topic "configured_output_{{test_id}}" exists
+    Given Kafka topic "configured_output_{{test_id}}" is observed
+    Then within "30s" the observed broker receives exactly these payloads
+      """
+      {"seq":42}
+      """
 
     Examples:
       | cluster_size | mode                           |
@@ -103,12 +210,12 @@ Feature: Kafka emission
       """
       {"seq":42}
       """
-    And these Plexus commands fail with "client config key 'allow.auto.create.topics' is reserved for Nervix"
+    And these Plexus commands fail with "client config key 'delivery.report.only.error' is reserved for Nervix"
       """
       ALTER CLIENT kafka_main SET CONFIG {
         'sasl.password' = 'kafka-fixture-password',
         'client.id' = 'rejected-edit',
-        'allow.auto.create.topics' = 'true'
+        'delivery.report.only.error' = 'true'
       };
       """
     And these Plexus commands are executed on the leader node
@@ -346,7 +453,7 @@ Feature: Kafka emission
 
       CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
 
-      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m;
+      CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
 
       CREATE MQTT CLIENT mqtt_ingress
@@ -427,7 +534,7 @@ Feature: Kafka emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
         CREATE IF NOT EXISTS SCHEMA user_id_branch ( user_id I64 );
-        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m;
+        CREATE IF NOT EXISTS PARAMETRIZER by_mqtt_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_mqtt_notifications;
         CREATE MQTT CLIENT mqtt_ingress
         CONFIG {
@@ -499,7 +606,7 @@ Feature: Kafka emission
         FROM WIRE SCHEMA notification_wire
         TO SCHEMA notification;
       CREATE SCHEMA user_id_branch ( user_id I64 );
-      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m;
+      CREATE PARAMETRIZER by_kafka_notifications SCHEMA user_id_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_kafka_notifications;
       CREATE KAFKA CLIENT kafka_ingress CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'

@@ -47,7 +47,9 @@ use nervix_connector_kafka::testing_rdkafka::{
     config::ClientConfig,
     consumer::{BaseConsumer, Consumer, StreamConsumer},
     error::{KafkaError, RDKafkaErrorCode},
-    message::{Header as KafkaHeader, Headers, Message, OwnedHeaders, Timestamp as KafkaTimestamp},
+    message::{
+        Headers, Message, OwnedHeaders, RawHeader as KafkaRawHeader, Timestamp as KafkaTimestamp,
+    },
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
@@ -88,7 +90,7 @@ use nervix_server::{
     application::{
         Application, CommandExecutionPolicy, GrpcTransport, InternalTransportMode, NodeDetection,
         NodeIdentity, NodeSettings, SchedulingSettings, SettingOverride, ShutdownCoordinator,
-        ShutdownOutcome, ShutdownSettings, TransactionBounds, TransactionLimits,
+        ShutdownOutcome, ShutdownSettings, StorageKeySource, TransactionBounds, TransactionLimits,
         init_tracing_to_file,
     },
     cluster::{MembershipSettings, MembershipValues},
@@ -1165,6 +1167,8 @@ pub(crate) struct TestClusterConfig {
     /// second cluster names its nodes apart from the first one's.
     pub node_name_prefix: String,
     pub default_user_password: DefaultUserPasswordSeed,
+    /// The key document every node reads its storage keys from, if the scenario wrote one.
+    pub storage_keys_file: Option<PathBuf>,
 }
 
 impl Default for TestClusterConfig {
@@ -1196,6 +1200,7 @@ impl Default for TestClusterConfig {
             node_setting_overrides: BTreeMap::new(),
             node_tags: BTreeMap::new(),
             node_reports: BTreeMap::new(),
+            storage_keys_file: None,
             dependencies: DependencyEndpoints::default(),
             peer_addressing: PeerAddressing::default(),
             node_name_prefix: "node".to_string(),
@@ -3090,6 +3095,11 @@ impl Cluster {
         )))
     }
 
+    /// The complete text a node's observability endpoint serves.
+    pub(crate) async fn observability_metrics_text(&self, node_id: &str) -> io::Result<String> {
+        self.observability_metric_text(node_id).await
+    }
+
     async fn observability_metric_text(&self, node_id: &str) -> io::Result<String> {
         let url = self.observability_metrics_url(node_id)?;
         let client = reqwest::Client::new();
@@ -3364,12 +3374,14 @@ impl Cluster {
         publish_kafka_with_headers(&self.dependencies, topic, payload, headers).await
     }
 
+    /// Publishes one record with `headers`, each a name, as bytes that need not be UTF-8, and its
+    /// value, in the order written.
     pub(crate) async fn publish_kafka_partition_with_headers(
         &self,
         topic: &str,
         partition: i32,
         payload: &str,
-        headers: &[(&str, &str)],
+        headers: &[(&[u8], &str)],
     ) -> io::Result<()> {
         publish_kafka_record(&self.dependencies, topic, Some(partition), payload, headers).await
     }
@@ -5271,6 +5283,10 @@ impl NodeHandle {
                     .unwrap_or_else(DnsConfiguration::system),
             )
             .db_path(db_path)
+            .storage_keys(match &self.config.storage_keys_file {
+                Some(path) => StorageKeySource::File(path.clone()),
+                None => StorageKeySource::None,
+            })
             .temp_dir(
                 self.config
                     .temp_dir
@@ -7528,7 +7544,11 @@ async fn publish_kafka_with_headers(
     payload: &str,
     headers: &[(&str, &str)],
 ) -> io::Result<()> {
-    publish_kafka_record(dependencies, topic, None, payload, headers).await
+    let headers: Vec<(&[u8], &str)> = headers
+        .iter()
+        .map(|(name, value)| (name.as_bytes(), *value))
+        .collect();
+    publish_kafka_record(dependencies, topic, None, payload, &headers).await
 }
 
 /// Publishes every payload through one producer, so the ingestor polls them as one group.
@@ -7582,7 +7602,7 @@ async fn publish_kafka_record(
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     publish_kafka_record_through(
         kafka_client_config(dependencies)?,
@@ -7595,13 +7615,14 @@ async fn publish_kafka_record(
 }
 
 /// Publishes one record to `topic` through a producer that `client_config` connects to its broker,
-/// such as the mock broker a scenario owns.
+/// such as the mock broker a scenario owns. Each header is a name, as bytes that need not be UTF-8,
+/// and its value.
 pub(crate) async fn publish_kafka_record_through(
     mut client_config: ClientConfig,
     topic: &str,
     partition: Option<i32>,
     payload: &str,
-    headers: &[(&str, &str)],
+    headers: &[(&[u8], &str)],
 ) -> io::Result<()> {
     let producer: FutureProducer = client_config
         .set("delivery.timeout.ms", "5000")
@@ -7620,9 +7641,9 @@ pub(crate) async fn publish_kafka_record_through(
                         let owned_headers = headers.iter().fold(
                             OwnedHeaders::new_with_capacity(headers.len()),
                             |owned_headers, (key, value)| {
-                                owned_headers.insert(KafkaHeader {
+                                owned_headers.insert_raw(KafkaRawHeader {
                                     key,
-                                    value: Some(*value),
+                                    value: Some(value.as_bytes()),
                                 })
                             },
                         );

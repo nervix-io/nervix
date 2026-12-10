@@ -47,11 +47,10 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER published FROM first_events, later_events
         TO api
           METHOD 'POST'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 3s
           ENCODE USING event_body_codec
         INHERIT ALL
-        INVOKE write_header('X-Attempt-Key', uuid_v4())
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
@@ -70,13 +69,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 5 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
 
       {"event_id":"1","payload":"one"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
 
       {"event_id":"2","payload":"two"}
       """
@@ -84,13 +83,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" request 3 arrived at least "3s" after request 2
     And HTTP receiver "api" request 4 is
       """
-      POST /events/3
+      POST /events
 
       {"event_id":"3","payload":"three"}
       """
     And HTTP receiver "api" request 5 is
       """
-      POST /events/4
+      POST /events
 
       {"event_id":"4","payload":"four"}
       """
@@ -119,7 +118,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -131,8 +130,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 30s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 30s ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -143,14 +143,18 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "<minimum_gap>" after request 1
     And HTTP receiver "api" request 2 has no header "Idempotency-Key"
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 
@@ -181,7 +185,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -193,8 +197,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -206,12 +211,16 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 3 requests
 
@@ -244,7 +253,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -256,8 +265,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 15s ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -281,7 +291,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" request 2 arrived at least "15s" after request 1
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And within "10s" DESCRIBE EMITTER "published" on the leader node contains
       """
@@ -316,7 +328,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -328,8 +340,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 300ms MAX 600ms WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 300ms MAX 600ms ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
@@ -344,7 +357,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" request 6 repeats request 1
     And HTTP receiver "api" request 7 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And HTTP receiver "api" has captured exactly 7 requests
 
@@ -374,7 +389,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}'
@@ -394,9 +409,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         <attachment>
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s WITHOUT BODY
-        INVOKE write_header('X-Attempt-Key', uuid_v4())
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 2s ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
@@ -412,7 +427,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id": "1"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "2s" after request 1
@@ -423,7 +440,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 3 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id": "2"}
       """
     And within "30s" Kafka consumer group "http_leases_group_{{test_id}}" next offset for topic "http_leases_in_{{test_id}}" partition 0 is "at least 1"
     And HTTP receiver "api" has captured exactly 3 requests
@@ -492,12 +511,11 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         USING MATERIALIZED STATE routes REQUIRED WAIT
         TO api
           METHOD 'POST'
-          PATH concat(relay_state.routes.prefix, '/events/', event_id)
+          PATH '/tenants/north/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING event_body_codec
         INHERIT event_id
         SET payload = upper(input.payload)
-        INVOKE write_header('X-Tenant', input.tenant)
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -529,15 +547,13 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" eventually receives at least 3 requests
     And HTTP receiver "api" request 2 is
       """
-      POST /tenants/north/events/2
-      X-Tenant: south
+      POST /tenants/north/events
 
       {"event_id":"2","payload":"SECOND"}
       """
     And HTTP receiver "api" request 3 is
       """
-      POST /tenants/north/events/3
-      X-Tenant: west
+      POST /tenants/north/events
 
       {"event_id":"3","payload":"THIRD"}
       """
@@ -560,8 +576,8 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
   @http_emitter_retries
   Scenario Outline: Terminal responses in interleaved branches route each error in its own branch while the other records are delivered
     Given HTTP receiver "api" is running
-    And HTTP receiver "api" answers requests for "/tenants/north/events/n1" with "respond 404"
-    And HTTP receiver "api" answers requests for "/tenants/south/events/s2" with "respond 409"
+    And HTTP receiver "api" answers requests whose body contains '"event_id": "n1"' with "respond 404"
+    And HTTP receiver "api" answers requests whose body contains '"event_id": "s2"' with "respond 409"
     And HTTP receiver "api" answers unscripted requests with "respond 204"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -573,9 +589,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       """
       CREATE SCHEMA outbound_event (event_id STRING, tenant STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
-        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.[]' ON EMITTING '.';
       CREATE SCHEMA tenant_branch (tenant STRING);
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE SCHEMA rejected_request (event_id STRING, error_message STRING);
       CREATE RELAY outgoing SCHEMA outbound_event PARAMETRIZED BY by_tenant;
       CREATE RELAY rejected_requests SCHEMA rejected_request PARAMETRIZED BY by_tenant;
@@ -596,9 +612,10 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER tenant_events FROM outgoing
         TO api
           METHOD 'POST'
-          PATH concat('/tenants/', input.tenant, '/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
-          WITHOUT BODY
+          ENCODE USING outbound_events_codec
+        INHERIT ALL
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
@@ -607,7 +624,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
-    # The branches have no order between them, so the receiver answers each request by its target.
+    # The branches have no order between them, so the receiver answers each request by its record.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
       [{"event_id":"n1","tenant":"north"},{"event_id":"s1","tenant":"south"},{"event_id":"n2","tenant":"north"},{"event_id":"s2","tenant":"south"},{"event_id":"n3","tenant":"north"}]
@@ -620,23 +637,33 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     And HTTP receiver "api" eventually receives at least 5 requests
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/events/n1
+      POST /events
+
+      {"event_id": "n1", "tenant": "north"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/events/s1
+      POST /events
+
+      {"event_id": "s1", "tenant": "south"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/events/n2
+      POST /events
+
+      {"event_id": "n2", "tenant": "north"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/south/events/s2
+      POST /events
+
+      {"event_id": "s2", "tenant": "south"}
       """
     And HTTP receiver "api" captured one request that is
       """
-      POST /tenants/north/events/n3
+      POST /events
+
+      {"event_id": "n3", "tenant": "north"}
       """
     And HTTP receiver "api" has captured exactly 5 requests
 
@@ -664,6 +691,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE SCHEMA outbound_event (event_id STRING);
       CREATE JAQ JSON CODEC outbound_events_codec TO SCHEMA outbound_event
         WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA stamped_event (event_id STRING, domain_year STRING);
+      CREATE JAQ JSON CODEC stamped_codec TO SCHEMA stamped_event
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
       CREATE RELAY outgoing SCHEMA outbound_event UNPARAMETRIZED;
       CREATE VHOST edge http-emitter-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT outgoing_ingress ON edge PATH '/events';
@@ -676,9 +706,10 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = <timeout_ms>
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF <backoff> MAX <max> WITHOUT BODY
-        INVOKE write_header('X-Domain-Year', format_datetime('%Y', now()))
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF <backoff> MAX <max> ENCODE USING stamped_codec
+        INHERIT event_id
+        SET domain_year = format_datetime('%Y', now())
         FLUSH EACH 300s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
       START AT '2000-01-01T00:00:00Z' TIME RATE 100.0;
       """
@@ -691,8 +722,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
-      X-Domain-Year: 2000
+      POST /events
+
+      {"event_id": "1", "domain_year": "2000"}
       """
     And HTTP receiver "api" request 2 repeats request 1
     And HTTP receiver "api" request 2 arrived at least "2s" after request 1
@@ -741,18 +773,18 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         TO api
           METHOD 'PUT'
-          PATH concat('/events/', input.event_id)
+          PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 100ms
           ENCODE USING event_body_codec
         INHERIT ALL
-        INVOKE write_header('Idempotency-Key', input.event_id)
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       START;
       """
     # The receiver reads the whole request, as an endpoint that applies it does, and closes the
     # connection before answering. Nervix cannot tell that from a request that never arrived, so it
-    # sends the same request again; only the endpoint's own key can recognize the duplicate.
+    # sends the same request again; only the endpoint can recognize the duplicate, by a key the
+    # body carries such as the event_id.
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
       """
       [{"event_id":"evt-1","payload":"once"}]
@@ -760,8 +792,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      PUT /events/evt-1
-      Idempotency-Key: evt-1
+      PUT /events
 
       {"event_id":"evt-1","payload":"once"}
       """
@@ -778,7 +809,7 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Given Kafka is running
     And HTTP receiver "api" is running
     And HTTP receiver "api" answers unscripted requests with "hold response until released"
-    And HTTP receiver "api" answers requests for "/events/1" with "respond 200"
+    And HTTP receiver "api" answers requests whose body contains '"event_id":"1"' with "respond 200"
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -813,8 +844,9 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
       };
       CREATE HTTP REQUEST EMITTER published FROM outgoing
         ATTACHED
-        TO api METHOD 'POST' PATH concat('/events/', input.event_id)
-          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
+        TO api METHOD 'POST' PATH '/events'
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING outbound_event_codec
+        INHERIT ALL
         FLUSH EACH 10s MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;
@@ -834,11 +866,15 @@ Feature: HTTP REQUEST emitter retries, acknowledgements and backpressure
     Then HTTP receiver "api" eventually receives at least 2 requests
     And HTTP receiver "api" request 1 is
       """
-      POST /events/1
+      POST /events
+
+      {"event_id":"1"}
       """
     And HTTP receiver "api" request 2 is
       """
-      POST /events/2
+      POST /events
+
+      {"event_id":"2"}
       """
     # The receiver holds the second response until it is released, so the flush is not finished
     # while these steps observe the committed offsets.

@@ -193,6 +193,7 @@ UNMODELED_ITEMS = frozenset(
         ("futures", "Abortable"),
         ("select",),
         ("task_local",),
+        ("thread_local",),
     }
 )
 

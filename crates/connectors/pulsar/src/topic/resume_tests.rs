@@ -24,8 +24,8 @@ use futures_util::{SinkExt as _, StreamExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     AckConfirmation, BrokerPublishingMode, EmitterConnector as _, EmitterLifecycle as _,
-    EmitterLifecycleError, EmitterRecord, EmitterRecordId, EmitterResume, PerRecordOutcomeParts,
-    RecordEmitter as _,
+    EmitterLifecycleError, EmitterRecord, EmitterRecordId, EmitterResume, EntityVerificationError,
+    PerRecordOutcomeParts, RecordEmitter as _,
 };
 use nervix_connector_fake::FakeEmitterHost;
 use nervix_models::{ClientConfigEntry, ExternalErrorCode, PulsarTopicName, Timestamp};
@@ -48,7 +48,7 @@ use pulsar::message::{
 };
 use tokio_util::codec::Framed;
 
-use super::{PulsarTopicEmitter, PulsarTopicEmitterConfig};
+use super::{PULSAR, PulsarTopicEmitter, PulsarTopicEmitterConfig};
 
 /// How long a test waits for what must happen. Nothing a test asserts on takes a part of it.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -56,6 +56,9 @@ const PATIENCE: Duration = Duration::from_secs(20);
 const ACK_TIMEOUT: Duration = Duration::from_secs(600);
 /// The name the broker gives a producer that asks for none.
 const ASSIGNED_NAME: &str = "assigned-by-the-broker";
+/// The receipt timeout of an emitter whose connection stalls, after which its driver stops using
+/// that connection.
+const STALLED_RECEIPT_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// What reached the broker, in the order it reached it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +74,16 @@ enum Event {
     Ignored {
         payload: Vec<u8>,
     },
+    /// A message the broker leaves unanswered, after which its connection answers nothing more.
+    Stalled {
+        payload: Vec<u8>,
+    },
+    /// A request to close a producer that reached a connection which answers nothing any more.
+    CloseUnanswered {
+        producer_id: u64,
+    },
+    /// The client closed a connection that answers nothing any more.
+    Ended,
 }
 
 /// A producer as it asks to be registered: its id, and the name it has if a broker gave it one.
@@ -87,6 +100,9 @@ struct Script {
     refusals: VecDeque<PulsarServerError>,
     /// Whether the broker closes the producer of the next message instead of answering it.
     closes_next_sender: bool,
+    /// Whether the connection that carries the next message stops answering from then on, as a
+    /// connection that stalls without ending does.
+    stalls_next_sender: bool,
 }
 
 struct ProducerBroker {
@@ -135,6 +151,7 @@ impl ProducerBroker {
                     closes,
                     holds_handshakes: holds_rx.clone(),
                     registered: BTreeSet::new(),
+                    stalled: false,
                 };
                 task::spawn(async move {
                     nervix_primitives::select! {
@@ -168,6 +185,10 @@ impl ProducerBroker {
 
     fn close_the_producer_of_the_next_message(&self) {
         self.script.lock().closes_next_sender = true;
+    }
+
+    fn stall_the_connection_of_the_next_message(&self) {
+        self.script.lock().stalls_next_sender = true;
     }
 
     async fn next_event(&mut self) -> Event {
@@ -228,6 +249,9 @@ struct ServedConnection {
     closes: watch::Receiver<u64>,
     holds_handshakes: watch::Receiver<bool>,
     registered: BTreeSet<u64>,
+    /// Whether the connection stopped answering: it still reads what the client sends, and answers
+    /// none of it.
+    stalled: bool,
 }
 
 impl ServedConnection {
@@ -250,8 +274,19 @@ impl ServedConnection {
                 frame = self.frames.next() => frame,
             };
             let Some(Ok(frame)) = frame else {
+                if self.stalled {
+                    self.report(Event::Ended);
+                }
                 return;
             };
+            if self.stalled {
+                if let Some(request) = frame.command.close_producer {
+                    self.report(Event::CloseUnanswered {
+                        producer_id: request.producer_id,
+                    });
+                }
+                continue;
+            }
             if frame.command.connect.is_some()
                 && self
                     .holds_handshakes
@@ -400,6 +435,11 @@ impl ServedConnection {
     fn store(&mut self, request: CommandSend, payload: Vec<u8>) -> Option<BaseCommand> {
         if !self.registered.contains(&request.producer_id) {
             self.report(Event::Ignored { payload });
+            return None;
+        }
+        if std::mem::take(&mut self.script.lock().stalls_next_sender) {
+            self.stalled = true;
+            self.report(Event::Stalled { payload });
             return None;
         }
         if std::mem::take(&mut self.script.lock().closes_next_sender) {
@@ -577,6 +617,89 @@ async fn a_refused_emitter_publishes_nothing_until_its_broker_takes_its_producer
         let (payload, ..) = broker.stored().await;
         assert_eq!(payload, b"kept", "{mode:?}");
     }
+}
+
+/// A connection whose broker stopped answering a message is ended when the emitter registers its
+/// producer again: nothing more is asked of it, so no close of the producer waits there for an
+/// answer that never comes, and the broker takes the producer on a new connection.
+#[nervix_primitives::test]
+async fn a_stalled_connection_is_ended_rather_than_asked_to_close_its_producer() {
+    let mut broker = ProducerBroker::start().await;
+    let mut emitter = broker
+        .emitter(BrokerPublishingMode::Ack(AckConfirmation {
+            max_in_flight: NonZeroUsize::MIN,
+            timeout: STALLED_RECEIPT_TIMEOUT,
+        }))
+        .await;
+    resume(&mut emitter)
+        .await
+        .assured("the broker takes the producer");
+    let opened = broker.registered().await;
+
+    broker.stall_the_connection_of_the_next_message();
+    let unanswered = publish_outcome(&mut emitter, "unanswered").await;
+    assert!(
+        unanswered.delivered.is_empty(),
+        "the broker never answered the message"
+    );
+    assert_eq!(
+        broker.next_event().await,
+        Event::Stalled {
+            payload: b"unanswered".to_vec()
+        }
+    );
+    lost(&mut emitter).await;
+
+    resume(&mut emitter)
+        .await
+        .assured("the broker takes the producer on a new connection");
+    let mut ended = false;
+    let mut registered = None;
+    while !ended || registered.is_none() {
+        match broker.next_event().await {
+            Event::Ended => ended = true,
+            Event::Registered(producer) => registered = Some(producer),
+            event => panic!("the stalled connection is ended without a request first: {event:?}"),
+        }
+    }
+    assert_eq!(registered.map(|producer| producer.id), Some(opened.id));
+    publish(&mut emitter, "after").await;
+    let (payload, ..) = broker.stored().await;
+    assert_eq!(payload, b"after");
+}
+
+/// A broker that does not have the topic, and creates none in its namespace, refuses the first
+/// registration of the producer: the resume names the missing topic as the emitter's setup, and a
+/// later one registers the producer once an operator has created the topic.
+#[nervix_primitives::test]
+async fn a_first_registration_refused_for_a_missing_topic_names_it_until_the_topic_exists() {
+    let mut broker = ProducerBroker::start().await;
+    let mut emitter = broker.emitter(BrokerPublishingMode::NoAck).await;
+    broker.refuse_next_registration(PulsarServerError::TopicNotFound);
+
+    let Err(missing) = resume(&mut emitter).await else {
+        panic!("the broker refused the producer with TopicNotFound");
+    };
+    assert_eq!(
+        missing.current_context(),
+        &EmitterLifecycleError::ResumeMisconfigured {
+            connector: PULSAR.keyword()
+        }
+    );
+    assert_eq!(
+        EntityVerificationError::description(&missing).as_deref(),
+        Some("topic 'persistent://public/default/kept' does not exist")
+    );
+    assert!(emitter.needs_resume());
+    broker.refused().await;
+
+    resume(&mut emitter)
+        .await
+        .assured("the broker takes the producer once the topic exists");
+    broker.registered().await;
+    publish(&mut emitter, "kept").await;
+    let (payload, ..) = broker.stored().await;
+    assert_eq!(payload, b"kept");
 }
 
 #[nervix_primitives::test]

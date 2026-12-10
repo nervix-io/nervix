@@ -53,7 +53,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found DELIVER"
       """
       CREATE RABBITMQ QUEUE EMITTER generated FROM events TO destination_client QUEUE 'orders'
-        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ENCODE USING events_codec
+        MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING events_codec
         DELIVER AFTER 5s
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
@@ -131,7 +131,7 @@ Feature: Emitters write envelope clauses only where their entity declares them
     And these Plexus commands fail with "found DELAY"
       """
       CREATE CLICKHOUSE TABLE EMITTER generated FROM events TO destination_client TABLE 'sales.Orders'
-        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s VALUES {'id' = id, 'name' = name}
+        MODE ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND VALUES {'id' = id, 'name' = name}
         DELAY 5s
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """

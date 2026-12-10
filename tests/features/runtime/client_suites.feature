@@ -53,7 +53,7 @@ Feature: Language-level client suites
         echo U32
       );
       CREATE SCHEMA tenant_key ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY typed_rows SCHEMA suite_row PARAMETRIZED BY by_tenant;
       CREATE RELAY watched_rows SCHEMA suite_row PARAMETRIZED BY by_tenant;
       CREATE CLIENT PRODUCER INGESTOR typed_in

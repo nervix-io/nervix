@@ -48,7 +48,7 @@ CREATE SCHEMA sensor_branch (
   sensor STRING
 );
 
-CREATE PARAMETRIZER by_sensor SCHEMA sensor_branch TTL 10m;
+CREATE PARAMETRIZER by_sensor SCHEMA sensor_branch TTL 10m MAX BRANCHES 1024 EVICT LRU;
 
 CREATE RELAY readings SCHEMA observed_reading PARAMETRIZED BY by_sensor CAPACITY 1;
 

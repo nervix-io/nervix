@@ -101,6 +101,15 @@ pub enum HttpClientConfigError {
     Build { label: &'static str },
 }
 
+/// What a built client bounds of each request it sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestDeadline {
+    /// The client's `timeout_ms` bounds the whole exchange, the response body included.
+    WholeExchange,
+    /// The connector bounds each wait of the exchange itself.
+    CallerBound,
+}
+
 pub struct HttpClientConfig<'a> {
     entries: &'a [nervix_models::ClientConfigEntry],
     label: &'static str,
@@ -209,8 +218,23 @@ impl<'a> HttpClientConfig<'a> {
     /// connection it chose closed before any of the request was written; that request never
     /// reached the server, and Reqwest offers no way to turn the pool's choice off.
     pub fn build(&self) -> Result<HttpClient, Report<HttpClientConfigError>> {
+        self.build_bounded_by(RequestDeadline::WholeExchange)
+    }
+
+    /// The client [`Self::build`] builds, except that no request has a deadline for its whole
+    /// exchange: a connector that reads a response body as it arrives, which may go on for as long
+    /// as its peer keeps sending, bounds the wait for each final response head by the client's
+    /// `timeout_ms` itself, and each wait for the body's next bytes by its `idle_timeout_ms`.
+    pub fn build_for_arriving_bodies(&self) -> Result<HttpClient, Report<HttpClientConfigError>> {
+        self.build_bounded_by(RequestDeadline::CallerBound)
+    }
+
+    fn build_bounded_by(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<HttpClient, Report<HttpClientConfigError>> {
         let mut builder = self
-            .builder()?
+            .builder(deadline)?
             .no_proxy()
             .redirect(redirect::Policy::none());
         if let Some(proxy) = self.proxy()? {
@@ -235,7 +259,10 @@ impl<'a> HttpClientConfig<'a> {
         Ok(Some(proxy))
     }
 
-    fn builder(&self) -> Result<reqwest::ClientBuilder, Report<HttpClientConfigError>> {
+    fn builder(
+        &self,
+        deadline: RequestDeadline,
+    ) -> Result<reqwest::ClientBuilder, Report<HttpClientConfigError>> {
         // Reqwest's default policy sends a request again after an HTTP/2 refusal, `REFUSED_STREAM`
         // or a graceful `GOAWAY`, on a schedule the connector never sees. The refusal is the
         // attempt's failure instead, which the connector's own retry policy paces.
@@ -247,8 +274,11 @@ impl<'a> HttpClientConfig<'a> {
             .http2_initial_connection_window_size(windows.connection);
         let timeout = ConfiguredDeadline::timeout(self.entries)
             .change_context(HttpClientConfigError::InvalidTimeout { label: self.label })?;
-        if let Some(timeout) = timeout {
-            builder = builder.timeout(timeout.bound());
+        match (deadline, timeout) {
+            (RequestDeadline::WholeExchange, Some(timeout)) => {
+                builder = builder.timeout(timeout.bound());
+            }
+            (RequestDeadline::WholeExchange, None) | (RequestDeadline::CallerBound, _) => {}
         }
 
         let tls = RustlsClientConfigProvider::new(self.entries, self.policy)

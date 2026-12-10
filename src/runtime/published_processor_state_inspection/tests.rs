@@ -23,6 +23,7 @@ use crate::{
         DeduplicatorKey, WindowProcessorState, test_schema, window_plan,
         window_state::{
             WindowEntrySnapshot, WindowSnapshotError, encode_window_processor_snapshot,
+            window_restore_share,
         },
     },
     runtime_schema::{
@@ -396,20 +397,23 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
     let sealed = encode_window_processor_snapshot(&snapshot, 9, &Executor::default())
         .await
         .expect("current native window encodes");
+    let executor = Executor::default();
     let generation = StdArc::new(Generation {
         revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+        value: Some(WindowPublishedSnapshot::Sealed(sealed.clone())),
     });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
     let schemas = WindowSnapshotSchemas {
         input: &input,
         arguments: &arguments,
     };
-    let executor = Executor::default();
+    // The window's restore admits what its sections' openings declare at once, and its opened
+    // rows keep no more than that.
+    let kept = window_restore_share(&sealed, &executor, &schemas);
     let opened = open_sealed_window(&executor, generation.clone(), schemas)
         .await
         .expect("the default class holds the window");
-    let kept = executor.memory(MemoryClass::StateRead).reserved_bytes;
+    assert!(executor.memory(MemoryClass::StateRead).reserved_bytes <= kept);
     drop(opened);
 
     for (capacity, too_large) in [(kept, false), (kept - 1, true)] {

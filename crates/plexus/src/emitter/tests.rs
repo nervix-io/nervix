@@ -13,10 +13,11 @@
 use meticulous::ResultExt as _;
 use nervix_models::{
     ClickHouseEmitter, ClickHouseTableEmitter, FlushPolicy, HttpEmitter, HttpRequestEmitter,
-    IcebergEmitter, IcebergTableEmitter, KafkaEmitter, MongoDbCollectionEmitter, MongoDbEmitter,
-    MqttEmitter, MySqlEmitter, MySqlTableEmitter, NatsEmitter, OtelEmitter, OtelLogsEmitter,
-    OtelMetricsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter,
-    RedisEmitter, SqsEmitter, SqsQueueEmitter, SyslogEmitter, ZeroMqEmitter,
+    HttpRequestHeader, HttpRequestHeaderValue, IcebergEmitter, IcebergTableEmitter, KafkaEmitter,
+    MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MySqlEmitter, MySqlTableEmitter,
+    NatsEmitter, OtelEmitter, OtelLogsEmitter, OtelMetricsEmitter, PostgresEmitter,
+    PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter, RedisEmitter, SqsEmitter,
+    SqsQueueEmitter, SyslogEmitter, ZeroMqEmitter,
 };
 
 use super::*;
@@ -117,54 +118,64 @@ fn input_acknowledgement_clause() {
 }
 
 #[test]
-fn http_emitter_body_modes_roundtrip_with_qualified_request_fields() {
-    for body in [
-        "ENCODE USING body_codec INHERIT ALL",
-        "WITHOUT BODY INVOKE write_header('X-Request', input.method)",
-    ] {
+fn http_emitter_body_modes_roundtrip_with_the_fixed_request_head() {
+    for body in ["ENCODE USING body_codec INHERIT ALL", "WITHOUT BODY"] {
         let source = format!(
-            "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.method PATH \
-             input.path MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body} FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+            "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH \
+             '/v1/events?tag=a' HEADERS {{ 'content-type' = 'application/json', 'authorization' = \
+             CLIENT SECRET 'secret.api_token' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
+             {body} FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
         );
         let parsed = parse_create_emitter(&source).expect("HTTP emitter should parse");
         let canonical = parsed
             .to_canonical_plexus()
             .expect("HTTP emitter should format");
+        assert!(
+            canonical.contains(
+                "METHOD 'POST' PATH '/v1/events?tag=a' HEADERS { 'content-type' = \
+                 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }"
+            ),
+            "{canonical}"
+        );
         let reparsed = parse_create_emitter(&canonical).expect("canonical HTTP should parse");
         assert_eq!(parsed, reparsed);
     }
 }
 
 #[test]
-fn fields_named_like_the_request_clauses_stay_in_the_http_request() {
+fn the_request_head_is_the_written_method_path_and_headers_in_written_order() {
     let parsed = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method PATH path MODE ACK \
-         RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY INVOKE write_header('X-Mode', mode) \
-         FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'patch' PATH '/a/../events' \
+         HEADERS { 'X-Tenant' = 'north', 'accept' = 'application/json' } MODE ACK RETRY POLICY \
+         BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
     )
-    .expect("bare method and path fields complete their expressions");
+    .expect("a fixed request head parses");
 
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        parsed.connector.as_ref()
+    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter {
+        method,
+        path,
+        headers,
+        ..
+    })) = parsed.connector.as_ref()
     else {
         panic!("the emitter must be HTTP, got {:?}", parsed.connector);
     };
+    // The statement keeps what it wrote; the registry checks the method and normalizes the path.
+    assert_eq!(method, "patch");
+    assert_eq!(path, "/a/../events");
     assert_eq!(
-        method,
-        &crate::parse_expression("method").expect("valid expression")
+        headers,
+        &[
+            HttpRequestHeader {
+                name: "X-Tenant".to_string(),
+                value: HttpRequestHeaderValue::Literal("north".to_string()),
+            },
+            HttpRequestHeader {
+                name: "accept".to_string(),
+                value: HttpRequestHeaderValue::Literal("application/json".to_string()),
+            },
+        ]
     );
-    assert_eq!(
-        path,
-        &crate::parse_expression("path").expect("valid expression")
-    );
-
-    let input = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method ";
-    let suggestions = suggest_create_emitter(input, input.len());
-    assert!(suggestions.contains(&"PATH".to_string()), "{suggestions:?}");
-    let input = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD method PATH path ";
-    let suggestions = suggest_create_emitter(input, input.len());
-    assert!(suggestions.contains(&"MODE".to_string()), "{suggestions:?}");
 }
 
 #[test]
@@ -191,8 +202,9 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
 
     let parsed = parse_create_emitter(
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'to' = to, 'end' = input.end, 'from' = `from` } BATCH MAX \
-         MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'to' = to, 'end' = input.end, \
+         'from' = `from` } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR \
+         LOG;",
     )
     .expect("values named like keywords stay in their entries");
     let EmitterEntity::ClickHouse(ClickHouseEmitter::Table(ClickHouseTableEmitter {
@@ -208,31 +220,6 @@ fn fields_named_like_keywords_stay_in_a_fifo_group_and_values() {
     assert_eq!(
         expressions,
         crate::parse_expression_list("to, input.end, `from`").expect("valid expressions")
-    );
-}
-
-#[test]
-fn a_path_opening_with_a_parenthesis_still_begins_after_the_method() {
-    let parsed = parse_create_emitter(
-        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.method PATH \
-         (input.prefix + input.tenant) + input.path MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
-         WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
-    )
-    .expect("PATH takes an expression, so the parenthesis after it opens that expression");
-
-    let EmitterEntity::Http(HttpEmitter::Request(HttpRequestEmitter { method, path, .. })) =
-        parsed.connector.as_ref()
-    else {
-        panic!("the emitter must be HTTP, got {:?}", parsed.connector);
-    };
-    assert_eq!(
-        method,
-        &crate::parse_expression("input.method").expect("valid expression")
-    );
-    assert_eq!(
-        path,
-        &crate::parse_expression("(input.prefix + input.tenant) + input.path")
-            .expect("valid expression")
     );
 }
 
@@ -259,6 +246,12 @@ fn http_emitter_requires_ordered_request_and_body_clauses() {
          BACKOFF 250ms MAX 30s ENCODE USING body_codec WITHOUT BODY",
         "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
          BACKOFF 250ms MAX 30s WITHOUT BODY BATCH MAX MESSAGES 2 MAX SIZE 1MiB",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api HEADERS { 'accept' = 'text/plain' } METHOD \
+         'GET' PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' HEADERS { 'accept' = 'text/plain' \
+         } PATH '/' MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY",
+        "HTTP REQUEST EMITTER emit FROM p99 TO api METHOD 'GET' PATH '/' MODE ACK RETRY POLICY \
+         BACKOFF 250ms MAX 30s HEADERS { 'accept' = 'text/plain' } WITHOUT BODY",
     ] {
         let source = format!("CREATE {connector} FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
         assert!(parse_create_emitter(&source).is_err(), "{source}");
@@ -269,7 +262,12 @@ fn http_emitter_requires_ordered_request_and_body_clauses() {
 fn http_emitter_completion_follows_clause_order() {
     let prefix = "CREATE HTTP REQUEST EMITTER send FROM source TO api ";
     assert_eq!(suggest_create_emitter(prefix, prefix.len()), vec!["METHOD"]);
-    let mode = format!("{prefix}METHOD 'POST' PATH input.path MODE ");
+    let head = format!("{prefix}METHOD 'POST' PATH '/events' ");
+    assert_eq!(
+        suggest_create_emitter(&head, head.len()),
+        vec!["HEADERS", "MODE"]
+    );
+    let mode = format!("{head}MODE ");
     assert_eq!(suggest_create_emitter(&mode, mode.len()), vec!["ACK"]);
     let body = format!("{mode}ACK RETRY POLICY BACKOFF 250ms MAX 30s ");
     let suggestions = suggest_create_emitter(&body, body.len());
@@ -282,8 +280,8 @@ fn http_emitter_completion_follows_clause_order() {
 fn http_alter_emitter_roundtrips_both_explicit_body_selections() {
     for body in ["ENCODE USING body_codec", "WITHOUT BODY"] {
         let source = format!(
-            "ALTER HTTP REQUEST EMITTER send SET TO api METHOD input.method PATH input.path MODE \
-             ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
+            "ALTER HTTP REQUEST EMITTER send SET TO api METHOD 'PUT' PATH '/events' HEADERS {{ \
+             'x-tenant' = 'north' }} MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s {body};"
         );
         let parsed = parse_alter_emitter(&source).expect("HTTP replacement should parse");
         let canonical = parsed
@@ -318,16 +316,52 @@ fn an_http_emitter_moves_to_without_body_and_drops_its_inheritance_in_one_alter(
 }
 
 #[test]
-fn http_request_expressions_keep_clause_words_inside_qualified_fields_and_groups() {
-    let source = "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD input.path PATH \
-                  coalesce(input.mode, 'MODE ACK') MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s \
-                  WITHOUT BODY WHERE input.path = '/ready' INVOKE write_header('X-Method', \
-                  input.method) FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
-    let parsed = parse_create_emitter(source).expect("qualified clause words should parse");
-    let canonical = parsed
-        .to_canonical_plexus()
-        .expect("request expressions should format");
-    assert_eq!(parse_create_emitter(&canonical).expect("roundtrip"), parsed);
+fn an_http_emitter_changes_its_request_head_part_by_part() {
+    let mut emitter = parse_create_emitter(
+        "CREATE HTTP REQUEST EMITTER send FROM source TO api METHOD 'POST' PATH '/events' MODE \
+         ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+    )
+    .expect("a bodyless HTTP request emitter parses");
+    let alter = parse_alter_emitter(
+        "ALTER HTTP REQUEST EMITTER send SET METHOD 'PUT', SET PATH '/v2/events', SET HEADERS { \
+         'accept' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' };",
+    )
+    .expect("the request head changes part by part");
+    let canonical = alter.to_canonical_plexus().expect("the alteration formats");
+    assert_eq!(
+        parse_alter_emitter(&canonical).expect("the canonical alteration parses"),
+        alter
+    );
+
+    emitter
+        .apply_alter(&alter)
+        .expect("every change applies to the stored emitter");
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
+        panic!("the emitter stays HTTP, got {:?}", emitter.connector);
+    };
+    assert_eq!(request.method, "PUT");
+    assert_eq!(request.path, "/v2/events");
+    assert_eq!(request.headers.len(), 2);
+
+    let drop = parse_alter_emitter("ALTER HTTP REQUEST EMITTER send DROP HEADERS;")
+        .expect("DROP HEADERS parses");
+    emitter
+        .apply_alter(&drop)
+        .expect("the written headers are dropped");
+    let EmitterEntity::Http(HttpEmitter::Request(request)) = emitter.connector.as_ref() else {
+        panic!("the emitter stays HTTP, got {:?}", emitter.connector);
+    };
+    assert!(request.headers.is_empty());
+    let error = emitter
+        .apply_alter(&drop)
+        .expect_err("an emitter that writes no HEADERS has none to drop");
+    assert!(matches!(
+        error.current_context(),
+        nervix_models::AlterEmitterError::OptionNotWritten {
+            option: "HEADERS",
+            ..
+        }
+    ));
 }
 
 fn to_tokens(input: &str) -> Vec<Token> {
@@ -816,7 +850,8 @@ fn rejects_missing_incomplete_or_foreign_publishing_modes() {
              ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 30s",
         ),
         "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK RETRY POLICY \
-         BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+         BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = input.id } FLUSH \
+         IMMEDIATE ON GENERAL ERROR LOG;"
             .to_string(),
     ] {
         assert!(
@@ -1026,7 +1061,8 @@ fn sqs_quoted_fifo_queue_completes_its_group_and_policy() {
 #[test]
 fn direct_emitter_completion_only_offers_where_construction() {
     let input = "CREATE CLICKHOUSE TABLE EMITTER emit FROM p99 TO db TABLE 'events' MODE ACK \
-                 RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ";
+                 RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { 'id' = \
+                 input.id } ";
     let suggestions = suggest_create_emitter(input, input.len());
 
     assert!(suggestions.contains(&"WHERE".to_string()));
@@ -1281,7 +1317,7 @@ fn parses_create_emitter_clickhouse() {
         CREATE CLICKHOUSE TABLE EMITTER to_ch
             FROM notifications
             TO clickhouse_client TABLE 'sales.Orders'
-            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {
+            MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES {
                 "clickhouse_user_id" = input.user_id,
                 "clickhouse_now" = NOW(),
                 "clickhouse_action" = LOWER(input.action)
@@ -1342,7 +1378,7 @@ fn rejects_clickhouse_emitter_without_flush_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB ON GENERAL ERROR LOG;
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB ON GENERAL ERROR LOG;
         "#,
     );
 
@@ -1359,7 +1395,7 @@ fn clickhouse_values_keep_an_array_value_whole() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag], "id" = input.id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         "#,
     );
@@ -1393,7 +1429,7 @@ fn rejects_clickhouse_values_with_an_unclosed_array() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "tags" = [input.first_tag, input.second_tag } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
         "#,
     );
@@ -1684,7 +1720,7 @@ fn rejects_non_iceberg_emitter_with_commit_policy() {
         r#"
         CREATE CLICKHOUSE TABLE EMITTER to_ch FROM notifications
         TO clickhouse_client TABLE 'my_table'
-        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
+        MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 100 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB COMMIT EACH 1m MAX SIZE 512MiB ON GENERAL ERROR LOG;
         "#,
     );
@@ -2548,6 +2584,7 @@ fn parses_create_emitter_rabbitmq() {
             FROM p99
             ATTACHED
             TO broker1 QUEUE 'queue1' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+            ON LOST IN FLIGHT RESEND
             ENCODE USING my_codec FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
     "#;
 
