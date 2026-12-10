@@ -180,6 +180,12 @@ id, which calls the operation off, and the CLI then prints the statement's own o
 Ctrl-C stops waiting for that outcome. Both commands can also be typed in another session; see
 [Ending A Waiting Operation By Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand).
 
+A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
+relay waits for every unit's owner with no time limit and prints the description at once, then each
+unit's lines as soon as its owner answers, in the order the answers arrive. Ctrl-C stops it at once:
+the lines already printed stay, the server stops asking the owners, and the CLI reports
+`cancelled: the command was not admitted, so it changed nothing`.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 
