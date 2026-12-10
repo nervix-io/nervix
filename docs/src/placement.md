@@ -54,10 +54,10 @@ it does not randomize placement or disable the scheduler's normal heuristics.
 
 ## Execution Units And Hop Classes
 
-A runtime node has one or more execution units. Unparametrized work and a branch with one partition
-have one unit. A branch with several partitions has one unit per partition index. An instanced
-ingestor has one unit per instance index. Each unit has its own primary owner, replicas and
-ownership transition. Branch keys within one partition share that partition's owner.
+A runtime node has one or more execution units. Unparametrized work and a parametrizer with one
+partition have one unit. A parametrizer with several partitions has one unit per partition index. An
+instanced ingestor has one unit per instance index. Each unit has its own primary owner, replicas
+and ownership transition. Branch keys within one partition share that partition's owner.
 
 Nervix classifies each directed hop before applying its effective policy:
 
@@ -75,8 +75,8 @@ partitions with that emitter. That is the declared correspondence, and inspectio
 
 Validation uses the winning policy after rank resolution. A stronger `NEUTRAL` rule can therefore
 carve an inapplicable hop out of a broader requirement. A refusal names the hop and its class.
-Every candidate graph is checked, including changes to instancing, branch partitions, branch
-selection and routes. An alteration cannot silently invalidate an existing placement rule.
+Every candidate graph is checked, including changes to instancing, parametrizer partitions,
+parametrization and routes. An alteration cannot silently invalidate an existing placement rule.
 
 ## Defining A Domain-Wide Rule
 
@@ -140,8 +140,9 @@ eligible entity kind is ambiguous and must be changed before it can be used in a
 
 Duplicate names on one side collapse. Both sides must contain at least one member after duplicate
 removal. The same runtime node may appear in `FROM` and `TO`, but that pair covers nothing: a
-domain's graph has no loops ([Runtime Nodes](processors.md#shared-input-and-branch-contracts)), so
-no path leads from a runtime node back to itself.
+domain's graph has no loops ([Runtime
+Nodes](processors.md#shared-input-and-parametrization-contracts)), so no path leads from a runtime
+node back to itself.
 
 ## Understanding Path-Gated Coverage
 
@@ -846,7 +847,7 @@ counts across eligible nodes before comparing ordinary assignment load, so repli
 make one primary appear to be several active consumers. Existing live assignments remain sticky.
 
 An ingestor's `INSTANCES PER TRANSPORT PARTITION` introduces an exact colocation component for each
-index: ingestor instance `p` and partition `p` of every relay whose branch it constructs. These
+index: ingestor instance `p` and partition `p` of every relay whose branch keys it constructs. These
 components move independently. Named rules add bonds only through each hop's validated
 correspondence. Placement groups store exact `NodeUnitRef` members, including different unit kinds
 within one component. Shared group drain, failover and explicit relocation update only those

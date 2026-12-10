@@ -2,8 +2,8 @@
 //!
 //! Layer: decisions.
 //! - **Owns.** Checking an emitter's `INSTANCES` declaration against its entity's capability and
-//!   the branch its input relays share, and the resulting unit set and corresponding relays.
-//! - **Depends on.** Semantic Models, shared branch resolution and registry errors.
+//!   the parametrizer its input relays share, and the resulting unit set and corresponding relays.
+//! - **Depends on.** Semantic Models, shared parametrization resolution and registry errors.
 //! - **Must not know.** Tasks, locks, connector drivers or node-local execution.
 
 #![cfg_attr(
@@ -29,13 +29,13 @@ pub(crate) enum EmitterInstancingError {
     SingleInstance(SingleInstanceRefusal),
     #[error("INSTANCES {count} cannot be represented as execution units on this target")]
     UnaddressableCount { count: NonZeroU64 },
-    #[error("INSTANCES PER PARTITION requires input relays parametrized by one branch")]
+    #[error("INSTANCES PER PARTITION requires input relays parametrized by one parametrizer")]
     MissingPartitions,
     #[error(
-        "INSTANCES requires every input relay to share one branch or all to be unparametrized; \
-         input relay '{relay}' differs"
+        "INSTANCES requires every input relay to share one parametrizer or all to be \
+         unparametrized; input relay '{relay}' differs"
     )]
-    DifferentBranch { relay: RelayName },
+    DifferentParametrizer { relay: RelayName },
 }
 
 /// The complete unit declaration of an emitter after capability and input validation.
@@ -47,7 +47,7 @@ pub(in crate::registry) enum EmitterUnits {
     /// `p mod n = i`.
     Instances(NonZeroU64),
     /// `INSTANCES PER PARTITION`: instance `p` serves partition `p` of every input relay, which
-    /// share one branch of `count` partitions.
+    /// share one parametrizer of `count` partitions.
     PerPartition {
         count: Option<NonZeroU16>,
         relays: Vec<RelayName>,
@@ -131,7 +131,7 @@ impl EmitterUnits {
                 None => shared = Some(resolved),
                 Some(expected) => {
                     if expected.parametrizer() != resolved.parametrizer() {
-                        return Err(Report::new(EmitterInstancingError::DifferentBranch {
+                        return Err(Report::new(EmitterInstancingError::DifferentParametrizer {
                             relay: relay.clone(),
                         })
                         .change_context(

@@ -2197,7 +2197,7 @@ impl BranchExecutionRuntime {
             if template.parametrizer.is_none()
                 && let Some(max_branches) = template.branch_max_branches
             {
-                let evicted = evict_branch_instance_instances_to_capacity(
+                let evicted = evict_branches_to_capacity(
                     runtime_handle,
                     domain,
                     ingestor,
@@ -2545,7 +2545,7 @@ impl BranchExecutionRuntime {
                 && let Some(max_branches) = template.branch_max_branches
             {
                 drop(
-                    evict_branch_instance_instances_to_capacity(
+                    evict_branches_to_capacity(
                         &runtime_handle,
                         &domain,
                         &ingestor,
@@ -2634,7 +2634,7 @@ impl BranchExecutionRuntime {
                     if template.parametrizer.is_none()
                         && let Some(branch_ttl) = template.branch_ttl
                     {
-                        let expired = expire_branch_instance_instances(
+                        let expired = expire_branches(
                             &runtime_handle,
                             &domain,
                             &ingestor,
@@ -3005,7 +3005,7 @@ type EntrypointBranches = BranchRegistry<Option<BranchKey>, BranchLaneRuntime>;
                  owner"
     )
 )]
-pub(super) async fn expire_branch_instance_instances(
+pub(super) async fn expire_branches(
     runtime: &Runtime,
     domain: &DomainName,
     ingestor: &IngestorName,
@@ -3057,7 +3057,7 @@ pub(super) async fn expire_branch_instance_instances(
                  owner"
     )
 )]
-pub(super) async fn evict_branch_instance_instances_to_capacity(
+pub(super) async fn evict_branches_to_capacity(
     runtime: &Runtime,
     domain: &DomainName,
     ingestor: &IngestorName,

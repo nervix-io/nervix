@@ -214,8 +214,8 @@ pub(super) enum ProcessorNodeCommand {
     PartitionKey(HolderKeyRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
-    /// The partition transition of the unit's branch retired: every key lies in its partition, so
-    /// the unit stops claiming keys and runs the input it parked.
+    /// The partition transition of the unit's parametrizer retired: every key lies in its
+    /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
 }
 
@@ -278,8 +278,8 @@ pub(super) struct ProcessorNodeChannels {
     pub(super) commands: mpsc::Receiver<ProcessorNodeCommand>,
     /// The unit's reads, which it answers beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Receiver<ProcessorUnitRead>,
-    /// A sender into `commands` the supervisor hands its claim tasks, present while its branch's
-    /// keys move between units.
+    /// A sender into `commands` the supervisor hands its claim tasks, present while its
+    /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
 }
 
@@ -327,8 +327,8 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
-    // While its branch's keys move between units, the supervisor's claim tasks report through its
-    // own command channel. It stops on shutdown or handoff, never on its commands closing.
+    // While its parametrizer's keys move between units, the supervisor's claim tasks report through
+    // its own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
         Some(commands.clone())
     } else {
@@ -2309,11 +2309,11 @@ async fn deliver_processor_node_input(
         ..
     } = *context;
     let Some(task) = state.live() else {
-        // The key was released to the unit its branch's partition count places it in, which
+        // The key was released to the unit its parametrizer's partition count places it in, which
         // receives its input from here on; input that still reaches this unit is refused, and
         // its source sends it again.
         for ack in batch.acks.iter() {
-            ack.no_ack("the key moved to the partition its branch's count places it in");
+            ack.no_ack("the key moved to the partition its parametrizer's count places it in");
         }
         drop(dequeued_work);
         return;
@@ -2372,7 +2372,7 @@ async fn deliver_processor_node_input(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "one concrete processor branch installs its clock, routing and task handles"
+        reason = "one processor branch installs its clock, routing and task handles"
     )
 )]
 pub(super) async fn spawn_processor_branch_task(
@@ -2398,7 +2398,7 @@ pub(super) async fn spawn_processor_branch_task(
     Ok(branch.start(pending_materialized))
 }
 
-/// A concrete processor branch built from its plan and not started yet.
+/// A processor branch built from its plan and not started yet.
 ///
 /// Building a branch opens its retained state and can fail; starting it cannot. A restore builds
 /// every branch it installs before it starts any, so a failed attempt leaves nothing running.
@@ -2424,7 +2424,7 @@ impl PreparedProcessorBranch {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete processor branch opens its retained state and binds its clock"
+            reason = "one processor branch opens its retained state and binds its clock"
         )
     )]
     pub(super) async fn prepare(
@@ -2492,10 +2492,7 @@ impl PreparedProcessorBranch {
     /// Start the branch's task with the input still pending for it.
     #[cfg_attr(
         nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one concrete processor branch installs its task handles"
-        )
+        nervix::context(lifecycle, reason = "one processor branch installs its task handles")
     )]
     pub(super) fn start(
         self,

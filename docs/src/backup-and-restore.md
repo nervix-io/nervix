@@ -844,7 +844,7 @@ arrives.
 | `manifest.rkyv` | The manifest record | Always |
 | `users.rkyv` | The users record | Cluster archives |
 | `domains/<domain>/domain.rkyv` | The domain record | Every domain |
-| `domains/<domain>/partitions.rkyv` | Captured external sets, branch epochs, grouping, retained holding units and installed intake counts | Domains with inherited partitions or a retained inherited transition |
+| `domains/<domain>/partitions.rkyv` | Captured external sets, parametrizer epochs, grouping, retained holding units and installed intake counts | Domains with inherited partitions or a retained inherited transition |
 | `domains/<domain>/models.plexus` | The domain's models as Plexus | Every domain |
 | `domains/<domain>/resources/<resource>/<version>/version.rkyv` | One resource version record | Every resource version |
 | `domains/<domain>/resources/<resource>/<version>/archive.tar` | The version's original upload | Published versions, unless `WITHOUT RESOURCES` |
@@ -882,9 +882,9 @@ The `<unit>` path portion is `single`, `partition/<number>`, or `instance/<numbe
 descriptor carries the same typed unit; sections of separate units of one entity have distinct
 paths and restore destinations. For a direct branch, restore places each key's deduplicator,
 window, WASM, inferencer, lifecycle and materialized state in the partition its field fingerprint
-selects under the restored count, and starts the branch's first partition epoch. An inherited
-branch restores its captured topology and epochs; each key's immutable external origin places its
-state, while a retained key that has no inherited origin stays in its captured holding unit.
+selects under the restored count, and starts the parametrizer's first partition epoch. An inherited
+parametrizer restores its captured topology and epochs; each key's immutable external origin places
+its state, while a retained key that has no inherited origin stays in its captured holding unit.
 Captured intake counts keep Kafka next offsets addressable before a fresh broker observation.
 See [Inherited Partitions](partitioning.md#topology-changes-and-state). Every other section restores
 into its archived unit.
@@ -935,7 +935,7 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Deduplicator keyspace descriptor | 10 | 5 | Domain and deduplicator names, scheduled unit, schema fingerprint, branch fingerprint and typed branch fields, revision, key count and group count |
 | Window state descriptor | 11 | 6 | Domain and window processor names, scheduled unit, schema fingerprint, window model digest, branch fingerprint and typed branch fields, revision, branch incarnation, first and next admission sequence, each retained row's low/high ingestion watermarks, group count, each aggregate's structure: rebuilt from the retained rows, or a linear histogram with its delayed removals as expiry time and bucket, and the copy kind: final, holding every row the window confirmed, or running, with the domain time it was published at |
 | Inferencer state descriptor | 12 | 2 | Domain and inferencer names, scheduled unit, schema and pinned model fingerprints, typed branch key and fingerprint, nonzero branch incarnation, revision, ordered shapes and the exact raw section byte length and BLAKE3 digest |
-| Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited branch's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
+| Partition topology | 13 | 1 | The domain's captured external partition sets, each inherited parametrizer's partition epoch and grouping, the units still holding keys of a previous count, and the installed intake count of each per-partition ingestor |
 
 The archive format major version is `10`. Archives in this format use the current Plexus
 parametrization clauses in `models.plexus` and use `unparametrized` for state section paths without

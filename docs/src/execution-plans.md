@@ -41,7 +41,7 @@ apply anything. The revision holds:
 
 - the domain and one source digest derived from the scheduled domain's execution configuration,
   placement and state contracts;
-- typed nodes with identity, schema fingerprint, resolved branch contract, gate relays, and
+- typed nodes with identity, schema fingerprint, resolved parametrization, gate relays, and
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
   schedule; and
@@ -53,8 +53,8 @@ The placement of each scheduled node maps its `Unit` identities, `Single`, `Part
 inputs, so a plan sees nothing of a unit but where it is now. The unit carries its primary, assigned
 nodes, ownership transition, and WASM guest generations. The revision and planned resource assignments preserve those unit keys, and schedule
 reassignments name the node and unit together. Relays, processors and generators parametrized by a
-branch of several partitions emit one `Partition` unit per partition. An instance-capable ingestor
-emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
+parametrizer of several partitions emit one `Partition` unit per partition. An instance-capable
+ingestor emits one `Instance` unit per resolved intake index; other nodes emit one `Single` unit.
 
 Processor specifications share the logical node's compiled VM, inference and WASM artifacts.
 Published task plans are keyed by `NodeUnitRef` and carry that unit's WASM generations and reset.
@@ -146,21 +146,21 @@ both use the same schedule-to-revision planning boundary.
 | --- | --- | --- |
 | Domain activation | Compiled schemas; wire formats and codecs; relay schema, parametrized branch retention with both its TTL and per-partition maximum, capacity, and materialized-state presence; signaling protocols with their parsed time limits; VHOST, endpoint, and signaling references | Load pinned descriptors, compile codecs and signaling protocols, install the scheduled parametrizer partition registries and their table views, then start relay services and endpoint routes |
 | Entrypoints | Ingestor connector, client, signaling protocol, codec, ACK and quiesce contracts; ordered routes, filters, parametrization, and reingestor input edges | Bind VM programs and connector resources; open ingestors and attach relay consumers only after preparation succeeds |
-| Processor specifications | Node topology, exact branch policy, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
+| Processor specifications | Node topology, exact parametrization, ordered outputs, materialized dependencies, and schedule residue that affects a revision | Bind prepared VM, window, inferencer, and WASM artifacts into a published processor plan; instantiate one task per branch |
 | Resources | Pinned lookup file and codec, UDF program, generator source and ordered routes, WASM module file and scheduled assignment | Load the named local version, build lookup indexes, prepare modules, and start branch-local generator or processor work |
 | Emitters | Typed emitter and optional connector client or codec, ordered source relays and predicates, construction, request, ordering and envelope expressions, flush, batching, ACK, whether its error arms read rows, and general error policy | Resolve local mounts and schemas, bind programs, register local or remote consumers, and open the emitter |
 | Message errors | Every list of error arms in order, with the source and optional partial-output schemas its programs read, each arm's class and lowered `WHERE`, and each `SEND TO`'s target relay and branch, route flush contract and ordered `SET` program | Bind once for the installed revision; offer each failed record to its list, using the record's captured state |
 
 Inherited entrypoint routes carry a typed projection of the source's committed external set,
-branch layout and epoch, together with the declared immutable partition metadata field. Binding
-prepares that projection once. Record admission reads the transport coordinate and constructs its
-origin witness; it never evaluates an expression to choose the inherited partition. Per-partition
-reader assignments use the same committed inverse grouping as placement. An awaiting topology
-has no execution units, and a topology update swaps the affected entities without rebuilding the
-domain.
+parametrizer layout and epoch, together with the declared immutable partition metadata field.
+Binding prepares that projection once. Record admission reads the transport coordinate and
+constructs its origin witness; it never evaluates an expression to choose the inherited partition.
+Per-partition reader assignments use the same committed inverse grouping as placement. An awaiting
+topology has no execution units, and a topology update swaps the affected entities without
+rebuilding the domain.
 
 Emitter key plans retain the admitted `STRING` or `BYTES` expression constraint and the source's
-resolved branch contract. Binding preserves the exact inferred type and branch sensitivity;
+resolved parametrization. Binding preserves the exact inferred type and branch sensitivity;
 execution encodes only a string key's UTF-8 bytes. `PARTITION FROM BRANCH` retains the source
 partition rule separately from the external key, so a connector applies the source ordinal modulo
 the broker topic's partition count without deriving a key from branch identity. SQS FIFO group
@@ -427,7 +427,7 @@ contains only typed runtime instructions:
 | Unchanged | Keep the installed tasks and state when the predecessor, lifecycle, and start version still match. |
 | Entity labels only | Publish the committed metadata while retaining execution, state, allowances, bindings, connections, buffers and ACK obligations. No pause, force flush, rebuild or relocation is required. |
 | Dynamic | Apply the typed capacity, processor, WASM reset, emitter flush, VHOST TLS or retired partition transition update; bind and publish the desired processor and error plans. A retired transition gates nothing and force-flushes nothing: each local unit the schedule keeps ends its claims in its own task, and each holding unit ends with its placement tasks. |
-| Entity swap | Stop the replaced parts upstream first, fence affected input relays, force-flush as required, rebind reassigned placement and selected node tasks, then publish the desired revision and release the gates. A new partition epoch first gives every relay of the branch new boundary services for the new count on the same fan-out. Unaffected nodes and their branch state stay in place. |
+| Entity swap | Stop the replaced parts upstream first, fence affected input relays, force-flush as required, rebind reassigned placement and selected node tasks, then publish the desired revision and release the gates. A new partition epoch first gives every relay of the parametrizer new boundary services for the new count on the same fan-out. Unaffected nodes and their branch state stay in place. |
 | Rebuild | Stop the preceding domain execution and install the complete desired running or passive revision. Domain-wide changes, a domain this node does not run yet, and lifecycle changes can require this path. |
 
 The schedule classifier retains Model-based change-aspect and quiescence decisions in the
@@ -660,7 +660,7 @@ an emitter, and a list that writes no arm has no plan. Each `SEND TO` is keyed b
 node, that place, the position of its arm, the position of the action in the arm, and its
 destination relay, so two routes to one relay never share one. The planner resolves the eligible
 original input, the optional all-nullable partial output, captured materialized-state shape, each
-condition, and each record's destination schema and exact branch, flush policy, and ordered
+condition, and each record's destination schema and exact parametrization, flush policy, and ordered
 assignments. Installation binds the programs against local capabilities once and keeps each node's
 bound lists beside its error counters, so one lookup of a failed record's node finds both. The
 record is offered to its bound list with a structured, non-sensitive error reference, class,
@@ -677,14 +677,14 @@ error taxonomy and public reporting contract.
 
 ## Placement, Resources, And Recovery
 
-Each typed node carries its branch and schema fingerprint and the state components it may own.
-Each unit carries its scheduled primary, assigned nodes, ownership transition, and guest-state
-generations. State placement and restoration use the node and unit together. Each relay unit has
-one execution owner; its optional materialized state has scheduler-selected replicas. A configured listener is
-different: it runs on every live server node even when its graph node is not the local primary.
-Each executing listener installs its own node-local metric checkpoint writer and restores that
-checkpoint on restart. A spread ingestor instead captures the metrics of its exact instance unit,
-including the physical-node contributions retained through ownership handoff.
+Each typed node carries its parametrization and schema fingerprint and the state components it may
+own. Each unit carries its scheduled primary, assigned nodes, ownership transition, and guest-state
+generations. State placement and restoration use the node and unit together. Each relay unit has one
+execution owner; its optional materialized state has scheduler-selected replicas. A configured
+listener is different: it runs on every live server node even when its graph node is not the local
+primary. Each executing listener installs its own node-local metric checkpoint writer and restores
+that checkpoint on restart. A spread ingestor instead captures the metrics of its exact instance
+unit, including the physical-node contributions retained through ownership handoff.
 Remote relay-consumer edges are derived from the same planned nodes and inputs as local tasks.
 
 Planned handoff prepares a unit's state between two fingerprints of that unit's ownership. Its base,
@@ -761,8 +761,8 @@ including sensitive payload values.
 
 The principal guarantees are one current plan shape, one complete typed revision per committed
 domain schedule, no Model interpretation by production data-plane tasks, coherent node-local
-routing publication, exact branch and schema identities, and retries of unsuccessful revision
-applications. These do not make all cluster nodes switch simultaneously, persist in-flight
+routing publication, exact parametrization and schema identities, and retries of unsuccessful
+revision applications. These do not make all cluster nodes switch simultaneously, persist in-flight
 messages, guarantee an ingestor or emitter transport is available, or turn a connector's delivery
 contract into exactly-once end-to-end delivery. Engine-specific resource, batch, expression,
 and concurrency limits remain in their owning chapters.

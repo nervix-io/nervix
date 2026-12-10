@@ -173,9 +173,9 @@ impl NamedRelays {
                     Some(first) => Some(RelayQuestion::ProcessorInput {
                         first: first.clone(),
                     }),
-                    // A correlator's branch covers both sides, so the first right relay keeps the
-                    // parametrization of the first left one.
-                    None => Some(RelayQuestion::ProcessorBranch {
+                    // A correlator's parametrization covers both sides, so the first right relay
+                    // keeps the parametrization of the first left one.
+                    None => Some(RelayQuestion::ProcessorParametrization {
                         source: left.first()?.clone(),
                     }),
                 }
@@ -197,13 +197,13 @@ impl NamedRelays {
             (
                 RelayRole::Output | RelayRole::Error,
                 Self::Processor { inputs } | Self::Correlator { left: inputs, .. },
-            ) => Some(RelayQuestion::ProcessorBranch {
+            ) => Some(RelayQuestion::ProcessorParametrization {
                 source: inputs.first()?.clone(),
             }),
             // The generator's parametrization clause follows its relay, so any parametrization can still match.
             (RelayRole::State, Self::Generator { .. }) => Some(RelayQuestion::GeneratorState),
             (RelayRole::Output | RelayRole::Error, Self::Generator { state }) => {
-                Some(RelayQuestion::ProcessorBranch {
+                Some(RelayQuestion::ProcessorParametrization {
                     source: state.clone()?,
                 })
             }
@@ -212,11 +212,11 @@ impl NamedRelays {
                     inputs: inputs.clone(),
                 })
             }
-            (RelayRole::Error, Self::Ingestor) => Some(RelayQuestion::OnBranch(None)),
+            (RelayRole::Error, Self::Ingestor) => Some(RelayQuestion::OnParametrization(None)),
             // Validation accepts a timeout relay with any schema that provides the fields of its
-            // side's records, which no question decides, so only the correlator's branch narrows it.
+            // side's records, which no question decides, so only the correlator's parametrization narrows it.
             (RelayRole::LeftTimeout, Self::Correlator { left, .. }) => {
-                Some(RelayQuestion::ProcessorBranch {
+                Some(RelayQuestion::ProcessorParametrization {
                     source: left.first()?.clone(),
                 })
             }
@@ -225,7 +225,7 @@ impl NamedRelays {
                 Self::Correlator {
                     right: Some(right), ..
                 },
-            ) => Some(RelayQuestion::ProcessorBranch {
+            ) => Some(RelayQuestion::ProcessorParametrization {
                 source: right.first()?.clone(),
             }),
             _ => None,
@@ -350,28 +350,28 @@ mod tests {
                 first: relay("readings"),
             },
         );
-        let branch = || RelayQuestion::ProcessorBranch {
+        let parametrization = || RelayQuestion::ProcessorParametrization {
             source: relay("readings"),
         };
         assert_relay_question(
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO ",
-            branch(),
+            parametrization(),
         );
         assert_relay_question(
             "CREATE JUNCTION copy FROM readings UNPARAMETRIZED TO more INHERIT ALL FLUSH \
              IMMEDIATE ON ANY ERROR SEND TO ",
-            branch(),
+            parametrization(),
         );
         assert_relay_question(
             "CREATE WASM PROCESSOR guest FROM readings USING RESOURCE guest VERSION 1 FILE \
              'guest.wasm' MAX FUEL 1000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 UNPARAMETRIZED \
              TO ",
-            branch(),
+            parametrization(),
         );
         assert_relay_question(
             "CREATE REINGESTOR again FROM readings TO more INHERIT ALL UNPARAMETRIZED FLUSH \
              IMMEDIATE ON ANY ERROR SEND TO ",
-            branch(),
+            parametrization(),
         );
     }
 
@@ -394,10 +394,11 @@ mod tests {
             "CREATE CORRELATOR pairs LEFT FROM readings, ",
             side("readings"),
         );
-        // A correlator's branch is node-wide, so its first right relay keeps the left one's.
+        // A correlator's parametrization is node-wide, so its first right relay keeps the left
+        // one's.
         assert_relay_question(
             "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM ",
-            RelayQuestion::ProcessorBranch {
+            RelayQuestion::ProcessorParametrization {
                 source: relay("readings"),
             },
         );
@@ -406,15 +407,21 @@ mod tests {
             side("labels"),
         );
         // Validation accepts a timeout relay with any schema the side's records satisfy, so only
-        // the correlator's branch narrows it here.
-        let branch = |name: &str| RelayQuestion::ProcessorBranch {
+        // the correlator's parametrization narrows it here.
+        let parametrization = |name: &str| RelayQuestion::ProcessorParametrization {
             source: relay(name),
         };
-        assert_relay_question(&format!("{CORRELATOR} SEND TO "), branch("readings"));
-        assert_relay_question(&format!("{CORRELATOR} DROP, SEND TO "), branch("labels"));
+        assert_relay_question(
+            &format!("{CORRELATOR} SEND TO "),
+            parametrization("readings"),
+        );
+        assert_relay_question(
+            &format!("{CORRELATOR} DROP, SEND TO "),
+            parametrization("labels"),
+        );
         assert_relay_question(
             &format!("{CORRELATOR} DROP, DROP UNPARAMETRIZED TO "),
-            RelayQuestion::ProcessorBranch {
+            RelayQuestion::ProcessorParametrization {
                 source: relay("readings"),
             },
         );
@@ -436,7 +443,7 @@ mod tests {
     fn a_generator_route_keeps_the_branch_of_its_materialized_relay() {
         assert_relay_question(
             "CREATE GENERATOR synth USING MATERIALIZED STATE state EACH 100ms UNPARAMETRIZED TO ",
-            RelayQuestion::ProcessorBranch {
+            RelayQuestion::ProcessorParametrization {
                 source: relay("state"),
             },
         );
@@ -491,7 +498,7 @@ mod tests {
 
     #[test]
     fn an_ingestor_error_relay_has_no_branch() {
-        let unparametrized = RelayQuestion::OnBranch(None::<ParametrizerName>);
+        let unparametrized = RelayQuestion::OnParametrization(None::<ParametrizerName>);
         assert_relay_question(
             &format!(
                 "{INGESTOR} DECODE USING codec TO readings INHERIT ALL UNPARAMETRIZED FLUSH \

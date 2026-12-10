@@ -2,7 +2,7 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** The relay form's name, schema and branch reference controls, its explicit
+//! - **Owns.** The relay form's name, schema and parametrizer reference controls, its explicit
 //!   parametrization choice, capacity, and materialized-state options.
 //! - **Depends on.** Browser draft signals, the model-owned materialized-state variants, and the
 //!   shared choice UI.
@@ -82,12 +82,12 @@ pub(super) fn RelayEditor(
             <p class="create-selected-parametrizer">{move || {
                 let draft = signals.relay.get();
                 match draft.parametrization.selected_parametrizer() {
-                    Some(branch) => format!("Selected parametrizer: {}", branch.name()),
+                    Some(parametrizer) => format!("Selected parametrizer: {}", parametrizer.name()),
                     None => String::new(),
                 }
             }}</p>
         </Show>
-        <Show when=move || signals.relay.get().parametrization.selected_parametrizer().is_some_and(|branch| !branch.is_current()) fallback=|| ()>
+        <Show when=move || signals.relay.get().parametrization.selected_parametrizer().is_some_and(|parametrizer| !parametrizer.is_current()) fallback=|| ()>
             <p class="create-reference-invalid" role="alert">"The selected parametrizer's domain changed. Select a parametrizer again."</p>
         </Show>
         <label class="create-field">

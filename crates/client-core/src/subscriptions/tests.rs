@@ -23,7 +23,7 @@ fn handle(value: &str, generation: u64) -> SubscriptionHandle {
 fn schema() -> Arc<RowSchema> {
     Arc::new(RowSchema {
         fields: Vec::new(),
-        branch: None,
+        parametrization: None,
     })
 }
 

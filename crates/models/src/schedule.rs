@@ -161,7 +161,7 @@ impl DomainNodeUnitRef {
 }
 
 /// A domain's Models, in the order the registry emitted them, and what belongs to them: the groups
-/// of units that run together, the partition epochs of its branches and its external partition
+/// of units that run together, the partition epochs of its parametrizers and its external partition
 /// topology. Where the units run is its [`DomainPlacement`](crate::DomainPlacement).
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -170,8 +170,8 @@ pub struct DomainSchedule {
     pub domain: DomainName,
     pub nodes: ScheduledNodes,
     pub placement_groups: Vec<PlacementGroup>,
-    /// The partition epoch of every branch whose partition count changed since it was created. A
-    /// branch without an entry keeps the count it was created with, in epoch one.
+    /// The partition epoch of every parametrizer whose partition count changed since it was
+    /// created. A parametrizer without an entry keeps the count it was created with, in epoch one.
     pub partition_epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
     pub partition_topology: crate::PartitionTopology,
 }
@@ -196,7 +196,7 @@ impl DomainSchedule {
         }
     }
 
-    /// This schedule with `epochs` as the partition epochs of its branches.
+    /// This schedule with `epochs` as the partition epochs of its parametrizers.
     #[must_use]
     pub fn with_partition_epochs(
         mut self,
@@ -250,7 +250,7 @@ impl DomainSchedule {
         redefined
     }
 
-    /// The partition epoch `branch` executes in: one until its count first changes.
+    /// The partition epoch `parametrizer` executes in: one until its count first changes.
     pub fn partition_epoch_of(&self, parametrizer: &ParametrizerName) -> PartitionEpochNumber {
         match self.partition_epochs.get(parametrizer) {
             Some(epoch) => epoch.number,
@@ -258,7 +258,7 @@ impl DomainSchedule {
         }
     }
 
-    /// The transition `branch` is in while keys placed under its previous count may still lie
+    /// The transition `parametrizer` is in while keys placed under its previous count may still lie
     /// outside their partition.
     pub fn partition_transition_of(
         &self,
@@ -267,17 +267,17 @@ impl DomainSchedule {
         self.partition_epochs.get(parametrizer)?.transition.as_ref()
     }
 
-    /// The units `node` keeps scheduled in `placement` beyond its branch's current count, because
-    /// they may still hold keys its branch's previous count placed there: none outside a
-    /// transition.
+    /// The units `node` keeps scheduled in `placement` beyond its parametrizer's current count,
+    /// because they may still hold keys its parametrizer's previous count placed there: none
+    /// outside a transition.
     pub fn holding_units_of(&self, node: &ScheduledNode, placement: &NodePlacement) -> Vec<Unit> {
         if !node.keeps_state_per_key() {
             return Vec::new();
         }
-        let Some(branch) = node.partition_parametrizer() else {
+        let Some(parametrizer) = node.partition_parametrizer() else {
             return Vec::new();
         };
-        match self.partition_epochs.get(branch) {
+        match self.partition_epochs.get(parametrizer) {
             Some(epoch) if epoch.transition.is_some() => placement
                 .units
                 .keys()
@@ -388,8 +388,8 @@ impl ScheduledNode {
     }
 
     /// The units this node's declaration schedules it as: one `Partition` unit per partition of the
-    /// branch that divides it, one `Instance` unit per declared instance, and otherwise the one
-    /// single unit. A declaration nothing executes, such as a schema, is scheduled as none. The
+    /// parametrizer that divides it, one `Instance` unit per declared instance, and otherwise the
+    /// one single unit. A declaration nothing executes, such as a schema, is scheduled as none. The
     /// registry resolves the units of an ingestor or emitter that follows transport partitions,
     /// and a partition transition adds the units it keeps beyond the current count.
     pub fn declared_units(&self) -> Vec<Unit> {
@@ -397,7 +397,7 @@ impl ScheduledNode {
         if !config.kind().is_schedulable() {
             return Vec::new();
         }
-        if Self::uses_branch_units(config)
+        if Self::uses_partition_units(config)
             && let Some(parametrization) = &self.resolved_parametrization
         {
             return parametrization.units();
@@ -431,7 +431,7 @@ impl ScheduledNode {
             .collect()
     }
 
-    fn uses_branch_units(config: &Model) -> bool {
+    fn uses_partition_units(config: &Model) -> bool {
         matches!(
             config,
             Model::Parametrizer(_)
@@ -447,20 +447,20 @@ impl ScheduledNode {
         )
     }
 
-    /// Whether this node keeps durable state per branch key, which a change of its branch's
+    /// Whether this node keeps durable state per branch key, which a change of its parametrizer's
     /// partition count moves between its units: a deduplicator, window or WASM processor, an
     /// inferencer that declares state, or a materialized relay.
     pub fn keeps_state_per_key(&self) -> bool {
         Model::keeps_state_per_key(self.config.as_ref())
     }
 
-    /// The branch whose partition count decides this node's units: none for a node a branch's
-    /// partitions do not divide.
+    /// The parametrizer whose partition count decides this node's units: none for a node a
+    /// parametrizer's partitions do not divide.
     pub fn partition_parametrizer(&self) -> Option<&ParametrizerName> {
         if let Model::Parametrizer(parametrizer) = self.config.as_ref() {
             return Some(&parametrizer.name);
         }
-        if !Self::uses_branch_units(self.config.as_ref()) {
+        if !Self::uses_partition_units(self.config.as_ref()) {
             return None;
         }
         self.resolved_parametrization.as_ref()?.parametrizer()

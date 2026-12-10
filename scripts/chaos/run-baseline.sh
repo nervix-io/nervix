@@ -64,7 +64,7 @@ Options:
                          ${fault}). backup-fault requires one of owner-crash, leader-crash,
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
-  --state-partitions N   Stateful fixture branch partitions: 1 or 4 (default: 1).
+  --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
   --fault-node NODE      For a three-node stateful or lifetimes owner fault, place the affected
                          work on node-1, node-2 or node-3 before the fault.
   --inspect-state        Read every state inspection family of the stateful graph, beside a

@@ -1,4 +1,4 @@
-//! A materialized relay unit's part in moving its branch's keys between units while the branch's
+//! A materialized relay unit's part in moving branch keys between units while its parametrizer's
 //! partition count changes.
 //!
 //! Layer: data plane.
@@ -57,15 +57,15 @@ use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRo
 /// The keys a materialized relay unit holds rows for, with the time each was last written.
 pub(super) type MaterializedBranches = BranchRegistry<Option<BranchKey>, ()>;
 
-/// What a materialized relay unit's state task is asked while its branch moves keys.
+/// What a materialized relay unit's state task is asked while its parametrizer moves keys.
 pub(super) enum RelayStateCommand {
     /// A claimant asks this unit, which may hold a key's row outside its partition, to release or
     /// forget it.
     PartitionKey(RowHolderRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(RowClaimProgress),
-    /// The partition transition of the relay's branch retired: every row lies in its partition, so
-    /// the unit stops claiming rows and applies the batches it parked.
+    /// The partition transition of the relay's parametrizer retired: every row lies in its
+    /// partition, so the unit stops claiming rows and applies the batches it parked.
     TransitionRetired,
 }
 
@@ -194,7 +194,7 @@ pub(super) struct MovingRelayUnit {
     pub(super) transition: UnitPartitionTransition,
 }
 
-/// A materialized relay unit's moves while its branch is in a partition transition.
+/// A materialized relay unit's moves while its parametrizer is in a partition transition.
 ///
 /// A unit of the current count claims every row its catalog names, without waiting for a batch of
 /// the row's key: a materialized row is read far more often than it is written, so a row moved
@@ -942,12 +942,12 @@ mod tests {
         )
     }
 
-    /// Unit 1 of a branch growing from four partitions to eight, which keeps `beta` outside its
-    /// partition: eight partitions place it in partition 5.
+    /// Unit 1 of a parametrizer growing from four partitions to eight, which keeps `beta` outside
+    /// its partition: eight partitions place it in partition 5.
     fn transition() -> UnitPartitionTransition {
         UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),
@@ -1011,7 +1011,7 @@ mod tests {
                 .assured("the test relay's assignment stays authoritative");
             let branches = state
                 .read()
-                .restored_branch_instances(Timestamp::from_unix_nanos(1));
+                .restored_branches(Timestamp::from_unix_nanos(1));
             let (commands, _command_rx) = mpsc::channel(1);
             let held = branches.snapshot_entries();
             let moves = MaterializedPartitionMoves::begin(
