@@ -2035,12 +2035,12 @@ Both ingestion and emission write a quoted, case-preserving `TOPIC` name. A loca
 A topic name is 1 to 1,024 UTF-8 bytes, without whitespace or control characters. A local name has
 no slash; a qualified name has exactly three nonempty levels after `persistent://` or
 `non-persistent://`: tenant, namespace and topic. `CREATE` and `ALTER` refuse other shapes.
-Nervix creates no topic. A broker whose namespace creates topics creates one when a producer or a
-consumer first uses it, which is Pulsar's default. On a broker whose namespace creates none, an
-ingestor or emitter whose topic does not exist names it as its setup, as in `misconfigured: PULSAR
-topic 'persistent://public/orders/events' does not exist` on an ingestor, retries at its retry
-policy's maximum delay, and goes on once an operator creates the topic. Choose its subscription
-ownership separately as described below.
+Nervix leaves topic creation to the broker. If the namespace allows automatic topic creation, the
+broker can create the topic when a producer or consumer first uses it. If the broker answers
+`TopicNotFound`, `DESCRIBE INGESTOR` names the missing topic, for example `misconfigured: PULSAR
+topic 'persistent://public/orders/events' does not exist`. The ingestor tries again at the maximum
+delay of its [retry cadence](#retry-cadence) and can begin reading once the topic exists. Topic
+creation and subscription ownership are separate decisions.
 
 #### Received message metadata
 
@@ -2063,7 +2063,10 @@ Combine `topic` and `message_id` when identifying messages across topics. An abs
 renders as Pulsar's `-1`. The acknowledgement retains the complete broker id independently of
 this display. The key is the stored text, including base64 text when the producer marks it encoded;
 `ordering_key` preserves its bytes. Missing keys read as null, while present empty keys stay empty.
-Properties remain available through `read_header` and `read_headers` with their order and repeats.
+The [header model](#header-context) is `ordered_repeats` with exact names. Pulsar carries headers
+as message properties. The ingestor keeps every property in the order it received it, including
+repeated names. For example, `read_headers("trace")` returns both values of a repeated `trace`
+property in their original order. `Trace` is a different name.
 
 For batched messages, a member's sequence id and event time take precedence when present,
 including zero. An omitted member field uses the corresponding batch value. Event time is null
@@ -2227,21 +2230,21 @@ one on connect. A client with neither presents no credential.
 
 #### Acknowledgements and recovery
 
-The Pulsar driver makes one attempt at a connection or an operation, and the host owns every retry.
-An ingestor that loses its broker shows the failure as its transient error and reconnects on its
-[retry cadence](#retry-cadence). A consumer of one partition of a
-partitioned topic that cannot reconnect at once rejoins within 30 seconds instead, while the
-partitions it did not lose keep flowing.
-
 Nervix can start the domain or add an ingestor to a running domain while Pulsar is out of reach.
-The ingestor connects and joins its subscription in the background. `DESCRIBE INGESTOR` shows a
-connection or subscription failure as the ingestor's transient error, and Nervix retries on its
-[retry cadence](#retry-cadence). A broker that rejects a credential reports the ingestor's setup
-instead, as in `misconfigured: the PULSAR broker refused the connection with AuthenticationError:
-…`, and Nervix retries at the retry policy's maximum delay until the credential is repaired. A
-failed connection or TLS handshake reports the driver's cause. When Pulsar accepts the connection
-and subscription, the ingestor begins reading. The [Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest)
-list the broker answers the ingestor takes as its setup's.
+The ingestor connects and joins its subscription in the background. The Pulsar driver makes one
+attempt per connection or operation. Nervix schedules retries using the ingestor's `RETRY POLICY`
+in an `ACK` mode and the node's reconnect policy in `MODE NO ACK`.
+
+`DESCRIBE INGESTOR` shows `misconfigured:` for a refused credential (`AuthenticationError`), a
+role without permission (`AuthorizationError`), a missing topic (`TopicNotFound`), or a missing
+subscription (`SubscriptionNotFound` or a provisioned-subscription check that finds no
+subscription). These failures wait the maximum delay from the first attempt. A lost connection or
+busy consumer is a `transient error:` and follows the normal [retry cadence](#retry-cadence).
+Connection and TLS handshake failures report the driver's cause. A consumer can rejoin its own
+partition while the remaining partitions keep flowing. Each topic lookup or subscribe on the
+rejoin uses the driver's 30-second operation timeout. See the
+[generated Pulsar outcomes](connector-capabilities.md#pulsar-topic-ingest) for the declared broker
+answers.
 
 In an `ACK` mode the ingestor acknowledges the messages a batch read from each topic in one
 acknowledgement and waits for the broker's answer, within the client's 30-second operation
@@ -2272,7 +2275,8 @@ expiry remain in force. If an owned subscription expires, resume creates it agai
 `START AT` position: `EARLIEST` can deliver retained earlier messages again, while `LATEST` skips
 the backlog present at recreation. What the topic no longer retains from the suspension window
 is lost.
-A provisioned subscription that expires is the ingestor's transient error until the operator
+If a `PROVISIONED` subscription expires, the next join checks for it again. A missing subscription
+is reported as `misconfigured:` and checked at the maximum retry delay until the operator
 provisions it again.
 
 ### RabbitMQ
