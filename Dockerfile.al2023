@@ -195,8 +195,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 # checksum and carry a valid signature by the pinned LLVM release key, read from the release keys
 # LLVM publishes. Only the parts the build uses are unpacked, under /usr/lib/llvm-${LLVM_VERSION},
 # with the names the build calls: clang-${LLVM_VERSION}, clang++-${LLVM_VERSION} and
-# llvm-ar-${LLVM_VERSION}, while -fuse-ld=lld finds lld beside clang. The archive needs zstd's 1 GiB
-# window.
+# llvm-ar-${LLVM_VERSION}, while -fuse-ld=lld finds lld beside clang. A link that a build drives
+# itself for aarch64, such as CMake's compiler check, passes no -fuse-ld: clang then looks for
+# aarch64-unknown-linux-gnu-ld, which is lld here, as Debian's cross binutils supplied one. The
+# archive needs zstd's 1 GiB window.
 COPY scripts/vendor/llvm/release-keys.asc /tmp/llvm-release-keys.asc
 RUN case "${BUILDARCH}" in \
         amd64) llvm_platform=X64; llvm_sha256="${LLVM_SHA256_AMD64}" ;; \
@@ -231,6 +233,7 @@ RUN case "${BUILDARCH}" in \
     && ln -s "${llvm_prefix}/bin/clang-${LLVM_VERSION}" "/usr/local/bin/clang-${LLVM_VERSION}" \
     && ln -s "${llvm_prefix}/bin/clang++" "/usr/local/bin/clang++-${LLVM_VERSION}" \
     && ln -s "${llvm_prefix}/bin/llvm-ar" "/usr/local/bin/llvm-ar-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/ld.lld" /usr/local/bin/aarch64-unknown-linux-gnu-ld \
     && clang-${LLVM_VERSION} --version | grep -q "^clang version ${LLVM_RELEASE} " \
     && rm -rf "${GNUPGHOME}" /tmp/llvm.tar.zst /tmp/llvm.tar.zst.sig /tmp/llvm-release-keys.asc
 
