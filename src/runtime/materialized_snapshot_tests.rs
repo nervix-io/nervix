@@ -833,6 +833,7 @@ async fn a_relay_container_opens_within_the_need_its_layout_names() {
                 sealed: container.bytes,
                 layout: &container.layout,
                 memory,
+                semaphore: nervix_execution::CpuSemaphore::Control,
             },
         ),
     )

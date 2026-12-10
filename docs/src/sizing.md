@@ -64,8 +64,9 @@ WASM guest's state), so a graph of such work can keep every CPU busy. The contro
 heavy control-plane work, such as compiling a UDF, a WASM module, a protobuf descriptor or an ONNX
 model for a statement; its one permit keeps compiles from piling up on the CPUs. The password
 semaphore admits password hashing and verification. Nothing has CPU priority: under full load,
-control work shares the CPUs with everything else. Consensus and interconnect traffic never take a
-control permit, so they never queue behind a compile. An explicit permit count is kept as given and
+control work shares the CPUs with everything else. Consensus traffic and every interconnect
+exchange other than a state inspection's page, which answers a statement, never take a control
+permit, so they never queue behind a compile. An explicit permit count is kept as given and
 refused only above what the semaphore can count. Permits bound admission; they do not promise an
 idle core.
 

@@ -16,7 +16,7 @@ use error_stack::{Report, ResultExt as _};
 use futures_util::{StreamExt as _, stream};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    AdmissionError, BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation,
+    AdmissionError, BudgetedBuffer, ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_interconnect::{
     MaterializedStatePageBody, MaterializedStatePageDescriptor, MaterializedStatePageGroup,
@@ -35,6 +35,11 @@ use super::{
     state_inspection_read::{MaterializedInspectionPage, MaterializedReplyMemory},
 };
 use crate::runtime_schema::{ArrowBodyError, RuntimeRecordBatch, batch_payload_bytes};
+
+/// The semaphore every encoding and decoding of a page exchange waits behind once it is larger than
+/// an inline job, on the owner and on the reader. An inspection answers a statement, so its work is
+/// heavy control-plane work: it never waits behind the data work whose state it reads.
+const INSPECTION_SEMAPHORE: CpuSemaphore = CpuSemaphore::Control;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StatePageExchangeError {
@@ -212,7 +217,7 @@ pub(crate) async fn stream_materialized_page(
     } else {
         let container = page
             .generation
-            .encode_resident_container_within(executor, container)
+            .encode_resident_container_within(executor, INSPECTION_SEMAPHORE, container)
             .await
             .map_err(StreamHandlerError::with_cause)?;
         // The container carries the page's rows now, so the views that held them go back.
@@ -250,6 +255,7 @@ pub(crate) async fn stream_materialized_page(
     let (header, charge) = reply
         .encode_rkyv_within(
             executor.clone(),
+            INSPECTION_SEMAPHORE,
             PoolClass::Bulk.payload_limit(executor),
             descriptor_charge,
         )
@@ -314,7 +320,7 @@ pub(crate) async fn stream_processor_page(
     // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
     // encoding back; the caller's reset of the page stream ends the wait.
     let (header, charge) = reply
-        .encode_rkyv_within(executor.clone(), limit, charge)
+        .encode_rkyv_within(executor.clone(), INSPECTION_SEMAPHORE, limit, charge)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     page_stream(executor, header, charge, prefix, bodies)
@@ -340,7 +346,7 @@ async fn stream_refusal<R: RkyvMessage>(
         .split(PageReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
     let (header, charge) = reply
-        .encode_rkyv_within(executor.clone(), limit, charge)
+        .encode_rkyv_within(executor.clone(), INSPECTION_SEMAPHORE, limit, charge)
         .await
         .map_err(StreamHandlerError::with_cause)?;
     page_stream(executor, header, charge, prefix, Vec::new())
@@ -487,7 +493,7 @@ impl BodyCharges {
         // The part holds rows the owner already read, so a full bulk queue holds its encoding
         // back; the caller's reset of the page stream ends the wait.
         let encoded = part
-            .encode_arrow_snapshot_section_within(executor, charge)
+            .encode_arrow_snapshot_section_within(executor, INSPECTION_SEMAPHORE, charge)
             .await;
         match encoded {
             Ok(body) => Ok(PartBody::Encoded(body)),
@@ -861,10 +867,14 @@ async fn read_descriptor<R: RkyvMessage>(
     // The reply is the owner's answer to a read it already served, so a full bulk queue holds its
     // decoding back rather than discarding that answer; the caller's own read deadline bounds the
     // wait.
-    let (reply, decoded_charge) =
-        R::decode_rkyv_charged_within(executor.clone(), header, decoded_charge)
-            .await
-            .change_context(StatePageExchangeError::Descriptor)?;
+    let (reply, decoded_charge) = R::decode_rkyv_charged_within(
+        executor.clone(),
+        INSPECTION_SEMAPHORE,
+        header,
+        decoded_charge,
+    )
+    .await
+    .change_context(StatePageExchangeError::Descriptor)?;
     drop(decoded_charge);
     let bodies = length
         .checked_sub(after_header)
@@ -967,6 +977,7 @@ pub(crate) async fn receive_materialized_page(
             sealed: received,
             layout: &layout,
             memory: opening_charge,
+            semaphore: INSPECTION_SEMAPHORE,
         },
     )
     .await
@@ -1207,6 +1218,7 @@ impl ReceivedBodies<'_> {
             // back; the caller's own read deadline bounds the wait.
             let (decoded, charge) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
+                INSPECTION_SEMAPHORE,
                 StdArc::clone(&schema),
                 body,
                 charge,

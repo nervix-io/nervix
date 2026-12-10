@@ -1252,8 +1252,9 @@ waits gives its place back.
 Once granted a permit it runs on a protected blocking thread. Permits are admission capacities;
 they do not promise an idle physical core. An explicit count is kept exactly and refused only when
 the semaphore cannot represent it. A stuck UDF holds only the data-path permit it took, never a
-control or password permit, and consensus and interconnect traffic never take a control permit, so
-they never queue behind a compile.
+control or password permit, and consensus traffic and every interconnect exchange other than a
+state inspection's page, which answers a statement, never take a control permit, so they never
+queue behind a compile.
 
 Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 

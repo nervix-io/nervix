@@ -22,7 +22,7 @@ use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{ChargedBytes, Executor, Reservation};
+use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
     DomainName,
@@ -217,10 +217,13 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Serialize as [`Self::encode_rkyv`] does, into `charge`, memory of the class the caller
     /// already holds for it, instead of first waiting for room in the class. The message grows past
     /// `charge` only while the class can back it at once, and an output it cannot hold fails rather
-    /// than waiting for room while its caller holds memory.
+    /// than waiting for room while its caller holds memory. An encoding whose `charge` is larger
+    /// than an inline job waits for a permit of `semaphore`, the semaphore of the work the message
+    /// serves.
     fn encode_rkyv_within(
         self,
         executor: Executor,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> impl Future<Output = Result<(Vec<u8>, Reservation), Report<TransportError>>> + Send;
@@ -228,9 +231,11 @@ pub trait RkyvMessage: Archive + Sized + Send + 'static {
     /// Validate and deserialize from `payload`, bytes whose charge the caller holds, into
     /// `decoded`, memory of the class the caller already holds for the decoded value: as many bytes
     /// as the payload. Neither is reserved here, so the decoding never waits for or fails for
-    /// memory.
+    /// memory. A decoding whose `decoded` charge is larger than an inline job waits for a permit of
+    /// `semaphore`, the semaphore of the work the message serves.
     fn decode_rkyv_charged_within(
         executor: Executor,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> impl Future<Output = Result<(Self, Reservation), Report<TransportError>>> + Send;
@@ -271,20 +276,22 @@ where
     async fn encode_rkyv_within(
         self,
         executor: Executor,
+        semaphore: CpuSemaphore,
         limit: u64,
         charge: Reservation,
     ) -> Result<(Vec<u8>, Reservation), Report<TransportError>> {
-        wire::encode_rkyv_payload_within(&executor, limit, self, charge)
+        wire::encode_rkyv_payload_within(&executor, semaphore, limit, self, charge)
             .await
             .map(wire::EncodedPayload::into_parts)
     }
 
     async fn decode_rkyv_charged_within(
         executor: Executor,
+        semaphore: CpuSemaphore,
         payload: ChargedBytes,
         decoded: Reservation,
     ) -> Result<(Self, Reservation), Report<TransportError>> {
-        wire::decode_rkyv_within::<Self>(&executor, payload, decoded)
+        wire::decode_rkyv_within_behind::<Self>(&executor, semaphore, payload, decoded)
             .await
             .map(wire::Decoded::into_parts)
     }

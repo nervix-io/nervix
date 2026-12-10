@@ -450,9 +450,9 @@ median and up to 0.5 ms under load, while a yield costs almost nothing beside a 
 
 Data-plane work that cannot yield runs behind the data-path semaphore. Interconnect encoding and
 decoding runs as `BySize(DataPath)`, inline up to 64 KiB and behind the data-path semaphore above
-it, for every pool, management, commands, replication, relay and bulk alike; nothing on the
-interconnect takes the control semaphore. So do Arrow relay bodies and
-snapshot sections, Kafka start capture and decoding, materialized checkpoint reading and snapshot
+it, for every pool, management, commands, replication, relay and bulk alike; only a state
+inspection's page stream takes the control semaphore instead. So do Arrow relay bodies and
+snapshot sections outside an inspection page, Kafka start capture and decoding, materialized checkpoint reading and snapshot
 decoding, ingest-group branch preparation and an inferencer's initial `STATE` tensors. Always behind
 the data-path semaphore run client batch decoding, inferencer session loads and state snapshots,
 Kafka offset transfer, ingestor unit layouts, the window `COLLECT` gather, materialized snapshot seal
@@ -465,10 +465,13 @@ and resources), licensing decision verification, restore archive parsing and pla
 restore conversions of deduplicator, window and materialized state, backup section conversions and
 captures, state-inspection captures, selections and encodes of processor, window, inferencer,
 materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as
-`BySize(Control)`, and the inspection of a stored artifact's mapped staging. Its one default permit
-keeps compiles from piling up on the node's CPUs. Consensus and interconnect traffic never take a
-control permit, so they never queue behind a compile, and a statement never waits behind operator
-code, which holds data-path permits.
+`BySize(Control)`, a state-inspection page stream's descriptor, Arrow bodies and resident container,
+encoded by the owner and decoded by the reader as `BySize(Control)`, so a page never waits behind
+the data work whose state it reads, and the inspection of a stored artifact's mapped staging. Its
+one default permit keeps compiles from piling up on the node's CPUs. Consensus traffic and every
+interconnect exchange other than an inspection page never take a control permit, so they never
+queue behind a compile, and a statement never waits behind operator code, which holds data-path
+permits.
 
 ## Blocking Work Outside The Executor
 

@@ -1228,13 +1228,13 @@ async fn a_page_without_reply_memory_runs_again_within_a_share_that_holds_its_bo
     assert_eq!(bodies.len(), 2, "each section travels in its body");
 }
 
-/// A page is the owner's answer to a read it has already served, so an owner whose every data-path
-/// permit is held holds the encoding of the page's rows back instead of refusing the read, and
-/// frames the page once a permit frees.
+/// A page is the owner's answer to a read it has already served, so an owner whose control permit
+/// is held holds the encoding of the page's rows back instead of refusing the read, and frames the
+/// page once the permit frees.
 #[nervix_primitives::test]
-async fn an_owner_frames_a_page_once_a_data_path_permit_frees_instead_of_refusing_it() {
+async fn an_owner_frames_a_page_once_the_control_permit_frees_instead_of_refusing_it() {
     let executor = single_worker_executor();
-    let full = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
+    let full = FilledCpuPlace::fill(&executor, CpuSemaphore::Control).await;
     let mut framing = std::pin::pin!(stream_processor_page(
         &executor,
         Ok((
@@ -1248,37 +1248,37 @@ async fn an_owner_frames_a_page_once_a_data_path_permit_frees_instead_of_refusin
     ));
     assert!(
         framing.as_mut().now_or_never().is_none(),
-        "a held data-path permit holds the page back"
+        "a held control permit holds the page back"
     );
     full.release().await;
     let framed = framing.await;
     assert!(
         framed.is_ok(),
-        "the page is framed once a permit frees: {:?}",
+        "the page is framed once the permit frees: {:?}",
         framed.err()
     );
 }
 
-/// A received page carries rows its owner already read, so a coordinator whose every data-path
-/// permit is held holds the decoding of its rows back instead of refusing them, and presents the
-/// page once a permit frees.
+/// A received page carries rows its owner already read, so a coordinator whose control permit is
+/// held holds the decoding of its rows back instead of refusing them, and presents the page once
+/// the permit frees.
 #[nervix_primitives::test]
-async fn a_coordinator_presents_a_received_page_once_a_data_path_permit_frees_instead_of_refusing_it()
+async fn a_coordinator_presents_a_received_page_once_the_control_permit_frees_instead_of_refusing_it()
  {
     let owner = Executor::default();
     let (stream, request) = wide_page_stream(&owner).await;
     let coordinator = single_worker_executor();
-    let full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::DataPath).await;
+    let full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::Control).await;
     let expected = expected_sections();
     let mut decoding = std::pin::pin!(receive_sent(&coordinator, &stream, &request, &expected,));
     assert!(
         decoding.as_mut().now_or_never().is_none(),
-        "a held data-path permit holds the received page back"
+        "a held control permit holds the received page back"
     );
     full.release().await;
     let received = decoding
         .await
-        .assured("the page is decoded once a permit frees");
+        .assured("the page is decoded once the permit frees");
     let Ok(page) = received else {
         panic!("an owner that returned rows did not refuse the read");
     };
@@ -1293,6 +1293,63 @@ async fn a_coordinator_presents_a_received_page_once_a_data_path_permit_frees_in
         vec![1, 2, 3],
         "the rows are the body's rows in the order the owner returned them"
     );
+}
+
+/// An inspection answers a statement, so it never waits behind the data work whose state it reads:
+/// with every data-path permit held, an owner frames a page of rows larger than an inline job, and
+/// a coordinator presents a received one.
+#[nervix_primitives::test]
+async fn a_page_is_framed_and_presented_while_every_data_path_permit_is_held() {
+    let owner = single_worker_executor();
+    let owner_full = FilledCpuPlace::fill(&owner, CpuSemaphore::DataPath).await;
+    let framed = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        stream_processor_page(
+            &owner,
+            Ok((
+                returning_page(3, declared_fields(), None),
+                vec![ProcessorPageSection {
+                    batches: vec![wide_rows(&declared_fields(), &[1, 2, 3], 256 * 1024)],
+                }],
+            )),
+            u64::MAX,
+            None,
+        ),
+    )
+    .await
+    .assured("the owner frames its page beside held data-path permits");
+    assert!(
+        framed.is_ok(),
+        "the page is framed while every data-path permit is held: {:?}",
+        framed.err()
+    );
+    let (stream, request) = wide_page_stream(&Executor::default()).await;
+    let coordinator = single_worker_executor();
+    let coordinator_full = FilledCpuPlace::fill(&coordinator, CpuSemaphore::DataPath).await;
+    let expected = expected_sections();
+    let received = nervix_primitives::time::timeout(
+        std::time::Duration::from_secs(30),
+        receive_sent(&coordinator, &stream, &request, &expected),
+    )
+    .await
+    .assured("the coordinator decodes the page beside held data-path permits")
+    .assured("the page is decoded");
+    let Ok(page) = received else {
+        panic!("an owner that returned rows did not refuse the read");
+    };
+    let [section] = page.sections.as_slice() else {
+        panic!("a reorderer page carries its one held-row section");
+    };
+    let [rows] = section.batches.as_slice() else {
+        panic!("a section of three rows travels in one body");
+    };
+    assert_eq!(
+        rows.column(1).as_primitive::<Int64Type>().values().to_vec(),
+        vec![1, 2, 3],
+        "the rows are the body's rows in the order the owner returned them"
+    );
+    owner_full.release().await;
+    coordinator_full.release().await;
 }
 
 /// A page of three rows of 256 KiB text as its owner sends it, with the read that asked for it.

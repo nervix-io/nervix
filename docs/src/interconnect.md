@@ -918,8 +918,12 @@ Every pool encodes and decodes its frames the same way, management, commands, re
 and bulk alike. An encoding or decoding job whose charge is at most 64 KiB runs at once on the async
 worker that serves the frame, and a larger one waits for a data-path permit, behind the jobs that
 asked before it, and runs on a protected blocking thread
-([Where CPU Work Runs](./execution-primitives.md#where-cpu-work-runs)). Nothing on the interconnect
-takes the control semaphore, so no frame waits behind a compile. A typed request runs several jobs
+([Where CPU Work Runs](./execution-primitives.md#where-cpu-work-runs)). The one exception is a
+[state inspection](./state-inspection.md)'s page stream: an inspection answers a statement, so the
+owner's encoding of its descriptor, Arrow bodies and resident container, and the reader's decoding of
+them, wait for the control permit instead, and a page never waits behind the data work whose state
+it reads. Nothing else on the interconnect takes the control semaphore, so no other frame waits
+behind a compile. A typed request runs several jobs
 in turn, encoding its payload and envelope and later decoding the response. Held data-path permits
 hold each large one back until one frees, the request's own jobs as well as its answer's: the
 executor's semaphores are backpressure on the node's resources, never a reason to refuse a frame.

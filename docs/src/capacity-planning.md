@@ -66,8 +66,10 @@ semaphore has its own permits, so work saturating one cannot take the permits of
 
 A job behind a semaphore waits for a permit holding no thread and runs on a protected blocking
 thread once granted one. Nothing has CPU priority, so under full load control work shares the
-node's CPUs with operator code and every other job. Consensus and interconnect traffic never take a
-control permit, so they never queue behind a compile.
+node's CPUs with operator code and every other job. Consensus traffic and every interconnect
+exchange other than a state inspection's page never take a control permit, so they never queue
+behind a compile. A page answers a statement, so its frames and bodies wait for the control permit,
+never behind the data work whose state it reads.
 [Execution Capabilities](node-settings.md#execution-capabilities) lists the permit settings and
 their validation, and [Where CPU Work Runs](execution-primitives.md#where-cpu-work-runs) which
 operation runs in which form.
