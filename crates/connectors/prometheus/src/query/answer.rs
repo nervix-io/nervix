@@ -97,6 +97,7 @@ pub(super) struct PrometheusQueryResponse {
     pub(super) status: StatusCode,
     pub(super) body: Vec<u8>,
     pub(super) backoff_hint: Option<BackoffHint>,
+    pub(super) _held_body: Option<nervix_connector::HeldBytes>,
 }
 
 impl PrometheusQueryResponse {
@@ -306,6 +307,7 @@ mod tests {
             status,
             body: body.as_bytes().to_vec(),
             backoff_hint: None,
+            _held_body: None,
         }
     }
 
