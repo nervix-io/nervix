@@ -668,6 +668,10 @@ test-kafka-sign-in *args: build-deps build-plexus-format build-test-cli build-de
         --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
         {{ quote(args) }}
 
+# Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
+test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
+    python3 scripts/test_kafka_sign_in_high_fd.py
+
 # Exercise the WASM engine settings and guest limits through their server owners: the command
 # line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
 test-wasm-engine-owners *args: build-deps

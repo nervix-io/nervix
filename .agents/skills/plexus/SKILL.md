@@ -149,6 +149,8 @@ For VM admission/cache limits, WASM engine resources and connector-host cadences
 Keep external-system timing and pool choices in the connector's declared client configuration.
 For secure CLI connections and console leader redirects, follow those chapters' connection
 sections and [Native session TLS](../../../docs/src/installation-cargo.md#native-session-tls).
+For topology notices while the browser reconnects, see
+[Opening The Console](../../../docs/src/client-tools-web-console.md#opening-the-console).
 For scripted CLI use, read [Modes](../../../docs/src/client-tools-cli.md#modes) and
 [Exit Status](../../../docs/src/client-tools-cli.md#exit-status) for completion JSON, transaction
 inspection JSON, event output and partial drain outcomes. For browser access and transaction

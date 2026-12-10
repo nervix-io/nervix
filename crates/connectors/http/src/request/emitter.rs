@@ -12,10 +12,11 @@
 //!   one outcome for each request; the retry delay a retryable response asks for; and the
 //!   description of a failed attempt, which names its cause and never its target, a header value,
 //!   a body or a proxy credential.
-//! - **Depends on.** The connector contract and its actual-UTC read, shared client TLS and proxy
-//!   settings, the client transport and the declared headers both entities share, node DNS
-//!   resolver and its operation budget, vocabulary request fields, Tokio I/O, rustls, and hyper,
-//!   which alone speaks HTTP.
+//! - **Depends on.** The connector contract, including the emitter host's DNS, outward TLS and
+//!   client-places services and its actual-UTC read; shared client TLS and proxy settings; the
+//!   client transport and declared headers both entities share; the node DNS resolver and its
+//!   operation budget; vocabulary request fields; Tokio I/O and rustls for connections; and
+//!   Hyper, which alone speaks HTTP.
 //! - **Must not know.** How bodies were prepared, runtime batches, relays, branches,
 //!   acknowledgements, registry state or when the host retries.
 
