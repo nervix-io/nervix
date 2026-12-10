@@ -10,10 +10,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use ahash::RandomState;
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
-use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
 use nervix_execution::{CpuClass, MemoryClass};
 use nervix_models::UserName;
@@ -794,7 +792,7 @@ pub(super) struct IngestorMessageError<'a> {
 }
 
 /// Accumulates one ingestor's group before program execution, then holds its routed
-/// messages long enough to build one Arrow batch per (relay, branch key).
+/// messages long enough to build one Arrow batch per consecutive key run on each relay.
 ///
 /// An ingestor decodes its payloads into the open group through a [`BatchDecoding`] and accepts
 /// each run of messages with `collect`, so the group's records, metadata and ACKs stay
@@ -809,14 +807,9 @@ pub(super) struct IngestRouteCollector {
     metrics: MessageMetricsHandle,
     routing: Option<DomainRoutingCache>,
     pub(super) pending: PendingIngestGroup,
-    #[cfg_attr(
-        nervix_lint,
-        expect(
-            nervix::branch_inversion,
-            reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-        )
-    )]
-    pub(super) routed: IndexMap<RoutedGroupKey, Vec<RelayMessage>, RandomState>,
+    pub(super) routed: Vec<(RoutedGroupKey, Vec<RelayMessage>)>,
+    /// Last run for each output relay; branch membership remains with the partition owner.
+    last_routed_by_relay: HashMap<RelayName, usize>,
     pub(super) flush_at: Option<Instant>,
     idle_flush: Duration,
     /// Whether local input construction was refused during this collector's lifetime. This stays
@@ -846,7 +839,8 @@ impl IngestRouteCollector {
             context: None,
             metrics,
             routing: None,
-            routed: IndexMap::with_hasher(RandomState::default()),
+            routed: Vec::new(),
+            last_routed_by_relay: HashMap::new(),
             flush_at: None,
             input_refused: false,
             held: None,
@@ -1003,11 +997,16 @@ impl IngestRouteCollector {
     }
 
     pub(super) fn push(&mut self, relay: &RelayName, message: RelayMessage) {
-        let lookup = RoutedGroupLookup {
-            relay,
-            key: &message.key,
-        };
-        if let Some(messages) = self.routed.get_mut(&lookup) {
+        // A, B, A on one relay must stay three runs. Another output relay can have its own
+        // consecutive A run without forcing this relay to make one batch per source record.
+        if let Some((last, messages)) = self
+            .last_routed_by_relay
+            .get(relay)
+            .and_then(|index| self.routed.get_mut(*index))
+            && last.key == message.key
+            && last.key.as_ref().and_then(BranchKey::inherited_origin)
+                == message.key.as_ref().and_then(BranchKey::inherited_origin)
+        {
             messages.push(message);
             return;
         }
@@ -1016,7 +1015,9 @@ impl IngestRouteCollector {
             relay: relay.clone(),
             key: message.key.clone(),
         };
-        self.routed.insert(group_key, vec![message]);
+        self.last_routed_by_relay
+            .insert(relay.clone(), self.routed.len());
+        self.routed.push((group_key, vec![message]));
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1036,17 +1037,11 @@ impl IngestRouteCollector {
         self.flush_at
     }
 
-    /// Groups by relay and branch key, preserving arrival order within each group.
+    /// Groups consecutive records for one relay and branch key, preserving source order.
     /// `RelayRecordBatch::from_messages` requires a uniform key per batch.
     pub(super) fn drain_groups(&mut self) -> Vec<RoutedGroup> {
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "the entry point groups work by branch outside the parametrizer partition; move the work to its branch in https://app.clickup.com/t/86bd1z13v"
-            )
-        )]
         let routed = std::mem::take(&mut self.routed);
+        self.last_routed_by_relay.clear();
         let mut groups = Vec::with_capacity(routed.len());
         for (key, messages) in routed {
             groups.push(RoutedGroup {
@@ -1058,55 +1053,10 @@ impl IngestRouteCollector {
     }
 }
 
-/// The relay and branch key a routed message is grouped under. Branch identity is part of the key
-/// because a relay batch carries exactly one branch key.
+/// The relay and branch key of one consecutive source run. A relay batch has one branch key.
 pub(super) struct RoutedGroupKey {
     pub(super) relay: RelayName,
     pub(super) key: Option<BranchKey>,
-}
-
-/// A borrowed grouping key avoids reference-count traffic while an existing group is found.
-struct RoutedGroupLookup<'a> {
-    relay: &'a RelayName,
-    key: &'a Option<BranchKey>,
-}
-
-impl std::hash::Hash for RoutedGroupKey {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        RoutedGroupLookup {
-            relay: &self.relay,
-            key: &self.key,
-        }
-        .hash(state);
-    }
-}
-impl PartialEq for RoutedGroupKey {
-    fn eq(&self, other: &Self) -> bool {
-        RoutedGroupLookup {
-            relay: &self.relay,
-            key: &self.key,
-        }
-        .equivalent(other)
-    }
-}
-impl Eq for RoutedGroupKey {}
-impl std::hash::Hash for RoutedGroupLookup<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.relay.hash(state);
-        self.key.hash(state);
-        if let Some(partition) = self.key.as_ref().and_then(BranchKey::inherited_origin) {
-            partition.hash(state);
-        }
-    }
-}
-
-impl Equivalent<RoutedGroupKey> for RoutedGroupLookup<'_> {
-    fn equivalent(&self, key: &RoutedGroupKey) -> bool {
-        self.relay == &key.relay
-            && self.key == &key.key
-            && self.key.as_ref().and_then(BranchKey::inherited_origin)
-                == key.key.as_ref().and_then(BranchKey::inherited_origin)
-    }
 }
 
 /// Messages routed to one relay under one branch key, in arrival order.

@@ -1179,6 +1179,21 @@ impl BranchRuntime {
     }
 }
 
+/// Leave every later row in the route's existing input while only the current record and its
+/// acknowledgement wait for a branch. A batch has one branch key, but can have several rows.
+fn split_first_record_for_place(
+    batch: &RelayRecordBatch,
+) -> Result<
+    (RelayRecordBatch, Option<RelayRecordBatch>),
+    Report<super::relay_batch::RelayRecordBatchError>,
+> {
+    let first = batch.slice(0, 1)?;
+    let remainder = (batch.record_batch().num_rows() > 1)
+        .then(|| batch.slice(1, batch.record_batch().num_rows() - 1))
+        .transpose()?;
+    Ok((first, remainder))
+}
+
 impl IngestorRouteTask {
     /// Routes a failure of the route this task buffers through the entrypoint's own error policy.
     pub(super) fn handle_general_error<C: error_stack::Context>(
@@ -1386,8 +1401,8 @@ impl IngestorRouteTask {
                             // The source may have delivered several records in one input. Only the
                             // first record and its acknowledgement enter this wait; the remainder
                             // stays behind it in the input already held by this route.
-                            let first = match batch.slice(0, 1) {
-                                Ok(first) => first,
+                            let (first, remainder) = match split_first_record_for_place(&batch) {
+                                Ok(parts) => parts,
                                 Err(error) => {
                                     self.handle_general_error(
                                         &batch.acks,
@@ -1397,22 +1412,6 @@ impl IngestorRouteTask {
                                     );
                                     continue 'batch;
                                 }
-                            };
-                            let remainder = if batch.record_batch().num_rows() > 1 {
-                                match batch.slice(1, batch.record_batch().num_rows() - 1) {
-                                    Ok(remainder) => Some(remainder),
-                                    Err(error) => {
-                                        self.handle_general_error(
-                                            &batch.acks,
-                                            &error.change_context(
-                                                BranchEntrypointError::PrepareBranchBatch,
-                                            ),
-                                        );
-                                        continue 'batch;
-                                    }
-                                }
-                            } else {
-                                None
                             };
                             drop(batch);
                             let request = self.runtime_handle.next_branch_place_request();
@@ -1449,7 +1448,7 @@ impl IngestorRouteTask {
                                 .as_ref()
                                 .is_some_and(|rx| *rx.borrow() == Some(RouteStop::Now))
                             {
-                                let _ = self
+                                if let Err(error) = self
                                     .runtime_handle
                                     .withdraw_entrypoint_branch(
                                         &self.domain,
@@ -1457,7 +1456,15 @@ impl IngestorRouteTask {
                                         key,
                                         request,
                                     )
-                                    .await;
+                                    .await
+                                {
+                                    self.runtime_handle.events().report_error(format!(
+                                        "branch place withdrawal for '{}' in domain '{}' failed: \
+                                         {error:#}",
+                                        self.ingestor.as_str(),
+                                        self.domain.as_str(),
+                                    ));
+                                }
                                 for ack in &first.acks {
                                     ack.no_ack(ENFORCED_ROUTE_STOP);
                                 }
@@ -1896,6 +1903,14 @@ impl BranchExecutionRuntime {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "a temporary list selects follower handles to remove after consulting \
+                          the one partition owner; it owns no branch lifetime"
+            )
+        )]
         let stale = instances
             .branches()
             .filter_map(|(key, _)| {
@@ -2054,9 +2069,12 @@ impl BranchExecutionRuntime {
                     }
                 };
                 let state = match owned_incarnation {
-                    Some(incarnation) => {
-                        instances.insert_restored(key.clone(), accepted_at, incarnation, state)
-                    }
+                    Some(incarnation) => instances.insert_external_changed(
+                        key.clone(),
+                        accepted_at,
+                        incarnation,
+                        state,
+                    ),
                     None => instances.insert_changed(key.clone(), accepted_at, state),
                 };
                 GetOrCreateBranch {

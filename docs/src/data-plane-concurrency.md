@@ -1334,9 +1334,15 @@ that reads its report, and a finish's wait against the last report.
 A partitioned processor has one supervisor and local branch handles per `NodeUnitRef`. The
 parametrizer partition holds the one mutable branch registry for the partition. It serializes
 place requests in arrival order, publishes one immutable revision for each removal and creation,
-and supplies one view per cluster node through typed interconnect messages. An entry point waits
+and supplies one view per cluster node through typed interconnect messages. Only the partition
+owner changes the registry and table behind its async mutex. Followers read immutable published
+views; there is no synchronous shared owner operation for Loom to model. An entry point waits
 with one source record and its acknowledgement while a new key is placed; later records in an
-already accepted input stay behind it. A processor follows the published incarnation and never
+already accepted input stay behind it. For each output relay, the ingestor keeps consecutive runs
+of each key in source order, so records for A, B and A cannot become an A batch followed by a B
+batch before this wait. Relays may deliver different branches in another order after their entry
+points admit them.
+A processor follows the published incarnation and never
 chooses its own capacity victim or expires a branch. Its retained
 template names that exact unit for state, quiesce accounting and ownership freezes. Domain routing
 publishes plans under those same unit identities, while prepared engine artifacts are shared by

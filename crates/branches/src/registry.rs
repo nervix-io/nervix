@@ -178,6 +178,22 @@ where
         state
     }
 
+    /// Insert a branch whose lifetime another owner assigned. The follower's checkpoint changes
+    /// even though it did not choose the incarnation; its revision must also cover that lifetime
+    /// so a later handoff can restore it.
+    pub fn insert_external_changed(
+        &mut self,
+        key: K,
+        last_ingestion: Timestamp,
+        incarnation: u64,
+        state: V,
+    ) -> Arc<V> {
+        let state = self.insert_restored(key, last_ingestion, incarnation, state);
+        self.version = self.version.max(incarnation);
+        self.bump_version();
+        state
+    }
+
     /// Insert a branch whose lifecycle changed while it was absent from this registry.
     ///
     /// Unlike restore from a checkpoint or an ownership handoff, this advances the lifecycle
@@ -443,6 +459,20 @@ mod tests {
         fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
             std::hash::Hash::hash(&self.identity, state);
         }
+    }
+
+    #[test]
+    fn externally_assigned_lifetimes_advance_the_follower_checkpoint_past_their_incarnation() {
+        let mut registry = BranchRegistry::new();
+        registry.insert_external_changed(1, timestamp(1, 0), 7, ());
+        assert_eq!(registry.version(), 8);
+        assert_eq!(registry.snapshot_entries()[0].incarnation, 7);
+
+        // A later transfer can carry an older owner incarnation, but still changes this
+        // follower's checkpoint and must not reuse its previous revision.
+        registry.insert_external_changed(2, timestamp(2, 0), 3, ());
+        assert_eq!(registry.version(), 9);
+        assert_eq!(registry.snapshot_entries().len(), 2);
     }
 
     #[test]

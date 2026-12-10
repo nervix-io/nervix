@@ -5235,6 +5235,16 @@ workloads = [
 ]
 
 [[owner]]
+gap = "These workloads reach the tracked maintenance-handle lock during partition installation and retirement. The partition registry's async owner lock and immutable table publication are outside Deloxide; the targeted Shuttle and Turmoil tests cover their ordering and transport faults."
+path = "src/runtime/parametrizer_partition.rs"
+workloads = [
+  "scenario.branch-state-resume",
+  "stress.branch-state-resume",
+  "scenario.inherited-count-agreement",
+  "stress.inherited-count-agreement",
+]
+
+[[owner]]
 path = "src/runtime/branch_runtime.rs"
 workloads = [
   "scenario.inherited-kafka-readers",

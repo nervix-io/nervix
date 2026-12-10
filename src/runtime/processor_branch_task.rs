@@ -631,6 +631,14 @@ pub(super) async fn run_processor_node_runtime(
             && !steps.visits_whole_unit()
         {
             if let Some(parametrizer) = template.parametrizer.as_ref() {
+                #[cfg_attr(
+                    nervix_lint,
+                    expect(
+                        nervix::branch_inversion,
+                        reason = "one temporary list selects follower handles for the partition \
+                                  owner's published removals"
+                    )
+                )]
                 let stale = instances
                     .branches()
                     .filter_map(|(key, _)| {
@@ -638,6 +646,22 @@ pub(super) async fn run_processor_node_runtime(
                         let current = runtime_handle
                             .entrypoint_branch_incarnation(&domain, parametrizer, branch_key)
                             .ok()?;
+                        // The owner can drain the old partition before this processor claims
+                        // the branch's durable state. Retain the old handle until the old table
+                        // actually removes the key; the new owner may already have its lifetime.
+                        if current.is_none()
+                            && let Some(transition) = template.partition_transition.as_ref()
+                            && transition.misplaces(key)
+                            && runtime_handle.branch_partition_view_contains(
+                                &domain,
+                                parametrizer,
+                                template.owner.unit,
+                                transition.epoch,
+                                branch_key,
+                            ) != Some(false)
+                        {
+                            return None;
+                        }
                         (current != instances.incarnation_of(key)).then(|| key.clone())
                     })
                     .collect::<Vec<_>>();
@@ -1877,9 +1901,15 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         let mut decision =
             runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
         if !matches!(decision, Ok(Some(_))) {
-            let _ = runtime_handle
+            if let Err(error) = runtime_handle
                 .refresh_branch_partition_view(domain, parametrizer, branch_key)
-                .await;
+                .await
+            {
+                runtime_handle.events().report_error(format!(
+                    "processor branch table refresh in domain '{}' will retry: {error:#}",
+                    domain.as_str(),
+                ));
+            }
             decision =
                 runtime_handle.entrypoint_branch_incarnation(domain, parametrizer, branch_key);
         }
@@ -1905,8 +1935,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
     if let Some(incarnation) = owned_incarnation {
         if let (Some(parametrizer), Some(branch_key)) =
             (template.parametrizer.as_ref(), key.as_ref())
-        {
-            if let Err(error) = runtime_handle
+            && let Err(error) = runtime_handle
                 .report_branch_activity(
                     domain,
                     parametrizer,
@@ -1916,19 +1945,18 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                     accepted_at,
                 )
                 .await
-            {
-                runtime_handle.handle_internal_processor_error_for_acks(
-                    domain,
-                    template.owner.node.kind,
-                    &template.owner.node.identifier,
-                    &template.general_error_policy,
-                    batch.acks.iter(),
-                    &error.change_context(ProcessorBranchTaskError::OwnerDecision {
-                        branch: BranchScope::from(&key),
-                    }),
-                );
-                return DispatchedInput::Done;
-            }
+        {
+            runtime_handle.handle_internal_processor_error_for_acks(
+                domain,
+                template.owner.node.kind,
+                &template.owner.node.identifier,
+                &template.general_error_policy,
+                batch.acks.iter(),
+                &error.change_context(ProcessorBranchTaskError::OwnerDecision {
+                    branch: BranchScope::from(&key),
+                }),
+            );
+            return DispatchedInput::Done;
         }
         if instances
             .incarnation_of(&key)
@@ -1936,15 +1964,20 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
             && let Some(slot) = instances.remove(&key)
             && let Some(task) = slot.live()
         {
-            stop_processor_branch_task(
-                domain,
-                &template.owner.node.identifier,
-                &key,
-                task,
-                ProcessorBranchStopMode::Evict,
-                runtime_handle.graceful_task_stop(),
-            )
-            .await;
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "the partition owner published one removal of this branch incarnation; its \
+                 follower task ends once",
+                stop_processor_branch_task(
+                    domain,
+                    &template.owner.node.identifier,
+                    &key,
+                    task,
+                    ProcessorBranchStopMode::Evict,
+                    runtime_handle.graceful_task_stop(),
+                )
+                .await,
+            );
         }
     }
     if (key
@@ -2169,7 +2202,7 @@ impl FirstBatch {
         }
         let task = prepared.start(VecDeque::new());
         let state = if template.parametrizer.is_some() {
-            instances.insert_restored(
+            instances.insert_external_changed(
                 key.clone(),
                 accepted_at,
                 incarnation,

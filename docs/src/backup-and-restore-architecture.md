@@ -542,7 +542,8 @@ storage job, in blocks of the node's bulk chunk, under a bulk charge of exactly 
 the share its conversion holds.
 
 Unless the restore is `WITHOUT STATE`, preparation then converts state as installation will: every
-archived branch key is checked against the parametrization its restored entity declares, and every
+archived branch key, including a parametrizer partition owner's registry key, is checked against
+the parametrization its restored entity declares, and every
 materialized relay, deduplicator keyspace and window is converted under the shapes the restored
 models give it, and the converted files are dropped. A dry run runs the same conversion, so a dry
 run that succeeds plans an archive whose state installs. [Archived Branch

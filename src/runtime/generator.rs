@@ -889,6 +889,14 @@ impl Runtime {
                                 .push(row);
                         }
                         if let Some(parametrizer) = source_parametrization.parametrizer() {
+                            #[cfg_attr(
+                                nervix_lint,
+                                expect(
+                                    nervix::branch_inversion,
+                                    reason = "this temporary list only refreshes the partition \
+                                              owner's table before follower handles are retained"
+                                )
+                            )]
                             let missing = source_state_by_branch
                                 .keys()
                                 .filter_map(|branch_key| branch_key.as_ref())
@@ -904,9 +912,16 @@ impl Runtime {
                                 .cloned()
                                 .collect::<Vec<_>>();
                             for key in missing {
-                                let _ = runtime
+                                if let Err(error) = runtime
                                     .refresh_branch_partition_view(&task_domain, parametrizer, &key)
-                                    .await;
+                                    .await
+                                {
+                                    runtime.events().report_error(format!(
+                                        "generator branch table refresh in domain '{}' will \
+                                         retry: {error:#}",
+                                        task_domain.as_str(),
+                                    ));
+                                }
                             }
                             source_state_by_branch.retain(|branch_key, _| {
                                 let Some(key) = branch_key.as_ref() else {

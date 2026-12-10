@@ -59,6 +59,13 @@ pub(crate) fn decide_branch_lifetime(
 
 /// Decide from one partition's registry only. The registry's front key is its least recent one.
 /// The inputs are a value snapshot; this function neither mutates the registry nor waits.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "clones only the selected key from the partition owner's value snapshot; the \
+                  key's Clone implementation performs no external work"
+    )
+)]
 pub(crate) fn decide_branch_placement<K: Clone>(
     present: bool,
     count: usize,

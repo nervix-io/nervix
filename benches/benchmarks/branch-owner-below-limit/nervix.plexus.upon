@@ -1,0 +1,50 @@
+BEGIN;
+CREATE SCHEMA benchmark_record (
+  id STRING,
+  value STRING
+);
+CREATE SCHEMA benchmark_tenant (tenant STRING);
+CREATE WIRE JSON SCHEMA benchmark_wire MODE STRICT (
+  id string,
+  value string
+);
+CREATE WIRE JSON CODEC benchmark_codec
+  FROM WIRE SCHEMA benchmark_wire
+  TO SCHEMA benchmark_record;
+CREATE KAFKA CLIENT kafka_input
+  CONFIG {
+    'bootstrap.servers' = '{{ kafka_bootstrap_servers }}'
+  };
+CREATE KAFKA CLIENT kafka_output
+  CONFIG {
+    'bootstrap.servers' = '{{ kafka_bootstrap_servers }}',
+    'enable.idempotence' = 'true',
+    'acks' = 'all'
+  };
+CREATE PARAMETRIZER benchmark_tenants SCHEMA benchmark_tenant
+  TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY benchmark_records SCHEMA benchmark_record
+  PARAMETRIZED BY benchmark_tenants;
+{% for lane in lanes %}
+CREATE KAFKA TOPIC INGESTOR kafka_in_{{ lane }}
+  FROM kafka_input
+  TOPIC '{{ input_topic }}'
+  OFFSET BY CONSUMER GROUP '{{ consumer_group }}' START AT EARLIEST
+  INSTANCES 1
+  MODE NO ACK
+  ON QUIESCE SUSPEND DECODE USING benchmark_codec
+  TO benchmark_records
+    INHERIT ALL
+    PARAMETRIZED BY benchmark_tenants SET tenant = "benchmark"
+    FLUSH EACH {{ parameters.ingestor_flush_each }} MAX BATCH SIZE {{ parameters.ingestor_max_batch_size }}
+  ON GENERAL ERROR LOG;
+{% endfor %}
+CREATE KAFKA TOPIC EMITTER kafka_out
+  FROM benchmark_records
+  TO kafka_output TOPIC '{{ output_topic }}'
+    MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+    ENCODE USING benchmark_codec
+  INHERIT ALL
+  FLUSH EACH {{ parameters.emitter_flush_each }} MAX BATCH SIZE {{ parameters.emitter_max_batch_size }}
+  ON GENERAL ERROR LOG;
+COMMIT;

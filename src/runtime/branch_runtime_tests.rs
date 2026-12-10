@@ -21,6 +21,54 @@ use crate::{
 };
 
 #[nervix_primitives::test]
+async fn a_grouped_new_branch_waits_with_one_record_and_one_acknowledgement() {
+    let tracker = Arc::new(AckRootTracker::default());
+    let (first_ack, first_completion) = AckSet::tracked_root(tracker.clone());
+    let (later_ack, later_completion) = AckSet::tracked_root(tracker.clone());
+    let key = string_branch_key("tenant", "A");
+    let batch = RelayRecordBatch::from_messages(
+        test_schema(&[("value", ParseAsType::I64)]),
+        [(1, first_ack), (2, later_ack)]
+            .into_iter()
+            .map(|(value, acks)| RelayMessage {
+                key: key.clone(),
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
+                acks,
+            })
+            .collect(),
+    )
+    .assured("the grouped source rows fit their schema");
+
+    let (waiting, later) =
+        split_first_record_for_place(&batch).assured("the grouped rows can be separated");
+    drop(batch);
+    let later = later.assured("the second source record stays behind the first");
+    assert_eq!(waiting.record_batch().num_rows(), 1);
+    assert_eq!(later.record_batch().num_rows(), 1);
+    assert_eq!(
+        row_value(&waiting.runtime_row(0).assured("first row"), "value"),
+        Some(RuntimeValue::I64(1))
+    );
+    assert_eq!(
+        row_value(&later.runtime_row(0).assured("later row"), "value"),
+        Some(RuntimeValue::I64(2))
+    );
+    assert_eq!(waiting.acks.len(), 1);
+    assert_eq!(later.acks.len(), 1);
+
+    waiting.acks[0].ack_success();
+    assert_eq!(first_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(
+        tracker.outstanding(),
+        1,
+        "the later record still owns its acknowledgement"
+    );
+    later.acks[0].ack_success();
+    assert_eq!(later_completion.wait().await, AckOutcome::Ack);
+    assert_eq!(tracker.outstanding(), 0);
+}
+
+#[nervix_primitives::test]
 async fn runtime_report_chain_branch_routing_logs() {
     use crate::runtime::report_observer::ReportLogObserver;
 

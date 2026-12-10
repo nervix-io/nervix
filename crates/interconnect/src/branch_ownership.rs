@@ -153,7 +153,7 @@ impl InterconnectRequest for BranchOwnershipRequest {
 
 #[cfg(test)]
 mod properties {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_execution::Executor;
     use nervix_models::{ModelKind, ModelName, NodeRef, RemoteRuntimeField, RemoteRuntimeValue};
 

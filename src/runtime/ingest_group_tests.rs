@@ -299,6 +299,70 @@ fn parametrized_input(tenant: &str, value: i64) -> RelayRecordBatch {
     .expect("parametrized input fixture must match its compiled schema")
 }
 
+#[test]
+fn routed_source_runs_keep_a_b_a_instead_of_grouping_the_two_a_records() {
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    let relay = named("events");
+    for (tenant, value) in [("A", 1), ("B", 2), ("A", 3)] {
+        collector.push(
+            &relay,
+            RelayMessage {
+                key: string_branch_key("tenant", tenant),
+                record: test_runtime_row([
+                    (
+                        "tenant".to_string(),
+                        RuntimeValue::String(tenant.to_string()),
+                    ),
+                    ("value".to_string(), RuntimeValue::I64(value)),
+                ]),
+                acks: AckSet::empty(),
+            },
+        );
+    }
+    let runs = collector.drain_groups();
+    assert_eq!(runs.len(), 3);
+    for (run, expected) in runs.iter().zip(["A", "B", "A"]) {
+        assert_eq!(run.relay, relay);
+        assert_eq!(run.messages.len(), 1);
+        assert_eq!(run.messages[0].key, string_branch_key("tenant", expected));
+    }
+}
+
+#[test]
+fn interleaved_output_relays_keep_a_consecutive_run_for_each_relay() {
+    let mut collector = IngestRouteCollector::new(
+        IngestMetadataProjection::none(),
+        8,
+        grouped_event_ingestor_metrics(),
+        nervix_models::DataPlaneSettings::default().ingest_group_idle_flush(),
+    );
+    for value in [1, 2] {
+        for relay in ["first_events", "second_events"] {
+            collector.push(
+                &named(relay),
+                RelayMessage {
+                    key: string_branch_key("tenant", "A"),
+                    record: test_runtime_row([
+                        ("tenant".to_string(), RuntimeValue::String("A".to_string())),
+                        ("value".to_string(), RuntimeValue::I64(value)),
+                    ]),
+                    acks: AckSet::empty(),
+                },
+            );
+        }
+    }
+    let runs = collector.drain_groups();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0].relay, named("first_events"));
+    assert_eq!(runs[1].relay, named("second_events"));
+    assert!(runs.iter().all(|run| run.messages.len() == 2));
+}
+
 fn expect_failure<T, E>(result: Result<T, E>, reason: &str) -> E {
     match result {
         Ok(_) => panic!("{reason}"),

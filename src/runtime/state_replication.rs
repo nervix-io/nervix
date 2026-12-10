@@ -144,7 +144,12 @@ impl Runtime {
         if let Some(store) = self.inner.state_store.as_ref() {
             store.persist_latest_snapshot(&placement, lsm, &snapshot.payload)?;
         }
-        let lifecycle = self.replicated_branch_lifecycle(&placement);
+        let lifecycle = nervix_primitives::expect_lint!(
+            nervix::lifecycle_call,
+            "a changed partition registry publishes one lifecycle checkpoint to its retained \
+             replicas",
+            self.replicated_branch_lifecycle(&placement),
+        );
         lifecycle.publish(snapshot);
         self.announce_checkpoint(&placement, lifecycle.replication(), lsm);
         Ok(())

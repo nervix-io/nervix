@@ -83,12 +83,9 @@ impl BranchTableView {
         }
         let mut next = self.clone();
         for change in &publication.changes {
-            let Some(key) = BranchKey::from_remote_key(change.key.clone())
+            let key = BranchKey::from_remote_key(change.key.clone())
                 .ok()
-                .flatten()
-            else {
-                return None;
-            };
+                .flatten()?;
             match change.kind {
                 BranchDecisionKind::Create | BranchDecisionKind::Keep => {
                     next.branches.insert(
@@ -101,9 +98,7 @@ impl BranchTableView {
                     );
                 }
                 BranchDecisionKind::Drain => {
-                    let Some(entry) = next.branches.get_mut(&key) else {
-                        return None;
-                    };
+                    let entry = next.branches.get_mut(&key)?;
                     if entry.incarnation != change.incarnation {
                         return None;
                     }
@@ -265,7 +260,7 @@ impl ParametrizerPartition {
                 }
             }
             BranchPlacementDecision::Create { retire } => {
-                let mut changes = Vec::with_capacity(2);
+                let mut changes = Vec::new();
                 if let Some(retired) = retire {
                     let incarnation = self.registry.incarnation_of(&retired).verified(
                         "the decision selected this partition registry's least recent branch",
@@ -343,7 +338,7 @@ impl ParametrizerPartition {
                     .map(|(candidate, _)| candidate.clone())
             })
             .flatten();
-        let mut changes = Vec::with_capacity(2);
+        let mut changes = Vec::new();
         if let Some(retired) = retire {
             let old_incarnation = self
                 .registry
@@ -359,8 +354,13 @@ impl ParametrizerPartition {
         }
         self.registry
             .insert_restored(key.clone(), last_activity, incarnation, ());
-        self.registry
-            .set_version(self.registry.version().max(incarnation).saturating_add(1));
+        self.registry.set_version(
+            self.registry
+                .version()
+                .max(incarnation)
+                .checked_add(1)
+                .verified("a moved branch has room for its next registry revision"),
+        );
         self.table.branches.insert(
             key.clone(),
             BranchTableEntry {
@@ -431,8 +431,12 @@ impl ParametrizerPartition {
         if let Some(table_entry) = self.table.branches.get_mut(key) {
             table_entry.draining = true;
         }
-        self.registry
-            .set_version(self.registry.version().saturating_add(1));
+        self.registry.set_version(
+            self.registry
+                .version()
+                .checked_add(1)
+                .verified("a released branch has room for its next registry revision"),
+        );
         self.table.version = self.registry.version();
         (
             outcome,
@@ -586,7 +590,12 @@ impl ParametrizerPartitionService {
         }
         let valid = std::cell::Cell::new(true);
         self.view.rcu(|current| match current.apply(publication) {
-            Some(next) => StdArc::new(next),
+            Some(next) => {
+                // RCU may retry after another publication wins its compare-and-swap. The
+                // notification must describe the final attempt, not an earlier failed one.
+                valid.set(true);
+                StdArc::new(next)
+            }
             None => {
                 valid.set(false);
                 current.clone()
@@ -676,18 +685,23 @@ impl Runtime {
             .fetch_add(1, nervix_primitives::sync::atomic::Ordering::Relaxed)
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a backup checkpoints one selected parametrizer unit"
+        )
+    )]
     pub(super) async fn checkpoint_parametrizer_partition(
         &self,
         entity: &DomainNodeRef,
         unit: Unit,
     ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchOwnershipError> {
         let key = DomainNodeUnitRef::new(entity.clone(), unit);
-        let service = self
-            .inner
-            .parametrizer_partitions
-            .get(&key)
-            .map(|service| service.value().clone())
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+        let Some(service) = self.inner.parametrizer_partitions.get(&key) else {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        };
+        let service = service.value().clone();
         let guard = service.owner.lock().await;
         let owner = guard
             .as_ref()
@@ -724,10 +738,34 @@ impl Runtime {
             ),
             unit,
         );
-        self.inner
-            .parametrizer_partitions
-            .get(&key)
-            .map(|service| service.changes())
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "a follower subscribes to one installed partition's revision before waiting; the map \
+             guard is released immediately",
+            self.inner.parametrizer_partitions.get(&key),
+        )
+        .map(|service| service.changes())
+    }
+
+    /// While a key moves to another partition, its former unit retains the old table entry until
+    /// the owner drains or removes it. Followers keep their state for the partition claim while
+    /// that entry exists. A missing service is unknown, so it cannot authorize state removal.
+    pub(super) fn branch_partition_view_contains(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        key: &BranchKey,
+    ) -> Option<bool> {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch,
+        };
+        let service = self.branch_partition_service(&subject).ok()?;
+        Some(service.view.load().entry(key).is_some())
     }
 
     /// Read the node's one table view at the entry point where a key was computed. A present
@@ -740,12 +778,11 @@ impl Runtime {
     ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
-        Ok(service
-            .view
-            .load()
-            .entry(key)
-            .filter(|entry| !entry.draining)
-            .map(|entry| entry.incarnation))
+        let view = service.view.load();
+        Ok(match view.entry(key) {
+            Some(entry) if !entry.draining => Some(entry.incarnation),
+            _ => None,
+        })
     }
 
     /// The schedule's exact owner and partition epoch for a computed branch key. Entry points
@@ -756,11 +793,13 @@ impl Runtime {
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) -> error_stack::Result<BranchPartitionSubject, BranchOwnershipError> {
-        let execution = self
-            .inner
-            .executions
-            .get(domain)
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+        let execution = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short schedule lookup resolves the computed key's current partition and releases \
+             its guard before requesting a place",
+            self.inner.executions.get(domain),
+        )
+        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         let node = execution
             .revision
             .nodes
@@ -772,12 +811,10 @@ impl Runtime {
         let unit = RelayPartitioning::of(node.resolved_parametrization.as_ref())
             .unit_of(&Some(key.clone()))
             .change_context(BranchOwnershipError::WrongPartition)?;
-        let epoch = execution
-            .revision
-            .partition_epochs
-            .get(parametrizer)
-            .map(|epoch| epoch.number)
-            .unwrap_or(PartitionEpochNumber::FIRST);
+        let epoch = match execution.revision.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        };
         Ok(BranchPartitionSubject {
             domain: domain.clone(),
             parametrizer: parametrizer.clone(),
@@ -790,12 +827,20 @@ impl Runtime {
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<Arc<ParametrizerPartitionService>, BranchOwnershipError> {
-        self.inner
-            .parametrizer_partitions
-            .get(&partition_key(subject))
-            .map(|service| service.value().clone())
-            .filter(|service| service.subject == *subject)
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+        let Some(service) = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short lookup reads the installed service for this exact partition and releases \
+             its guard before any owner request",
+            self.inner
+                .parametrizer_partitions
+                .get(&partition_key(subject)),
+        ) else {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        };
+        if service.subject != *subject {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(service.value().clone())
     }
 
     /// A follower can recover its view after it joins or misses a publication. This reads the
@@ -833,11 +878,12 @@ impl Runtime {
         &self,
         subject: &BranchPartitionSubject,
     ) -> error_stack::Result<ClusterNodeName, BranchOwnershipError> {
-        let execution = self
-            .inner
-            .executions
-            .get(&subject.domain)
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
+        let execution = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short schedule lookup resolves the unit owner before a typed request",
+            self.inner.executions.get(&subject.domain),
+        )
+        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
         execution
             .revision
             .nodes
@@ -862,13 +908,16 @@ impl Runtime {
         subject: &BranchPartitionSubject,
         request: BranchOwnershipRequest,
     ) -> error_stack::Result<BranchOwnershipAnswer, BranchOwnershipError> {
+        let place_started =
+            matches!(&request, BranchOwnershipRequest::Place { .. }).then(Instant::now);
         let owner = self.branch_partition_owner(subject)?;
         let dispatcher = self
             .inner
             .remote_dispatcher
             .load_full()
             .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
-        let result = if dispatcher.local_node_id() == &owner {
+        let owner_local = dispatcher.local_node_id() == &owner;
+        let result = if owner_local {
             self.answer_branch_ownership(dispatcher.local_node_id(), request)
                 .await
         } else {
@@ -878,7 +927,15 @@ impl Runtime {
                 .change_context(BranchOwnershipError::Request)?
                 .result
         };
-        result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)))
+        let answer = result.map_err(|failure| Report::new(BranchOwnershipError::Refused(failure)));
+        if let (Some(started), Ok(_)) = (place_started, &answer) {
+            tracing::debug!(
+                owner_local,
+                wait_micros = ?started.elapsed().as_micros(),
+                "branch place decision answered"
+            );
+        }
+        answer
     }
 
     /// Called at the entry point while it holds the one source record and its acknowledgement.
@@ -990,6 +1047,13 @@ impl Runtime {
     /// Build one node-local view per scheduled partition before its execution tasks start. A
     /// partition assigned here restores the only mutable registry from the ordinary lifecycle
     /// checkpoint, which also carries through backup, handoff and replica failover.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule installs each partition unit once"
+        )
+    )]
     pub(super) async fn install_parametrizer_partitions(
         &self,
         domain: &DomainName,
@@ -1020,11 +1084,10 @@ impl Runtime {
                 .map_err(|_| Report::new(BranchOwnershipError::InvalidLimit))?;
             let limit = NonZeroUsize::new(count)
                 .ok_or_else(|| Report::new(BranchOwnershipError::InvalidLimit))?;
-            let epoch = revision
-                .partition_epochs
-                .get(&declaration.name)
-                .map(|epoch| epoch.number)
-                .unwrap_or(PartitionEpochNumber::FIRST);
+            let epoch = match revision.partition_epochs.get(&declaration.name) {
+                Some(epoch) => epoch.number,
+                None => PartitionEpochNumber::FIRST,
+            };
             for unit in node.units.keys().copied() {
                 let subject = BranchPartitionSubject {
                     domain: domain.clone(),
@@ -1071,7 +1134,9 @@ impl Runtime {
                     let maintenance = existing.maintenance.lock().take();
                     if let Some(maintenance) = maintenance {
                         maintenance.abort();
-                        let _ = maintenance.await;
+                        if let Err(error) = maintenance.await {
+                            tracing::debug!(?error, "replaced branch maintenance task ended");
+                        }
                     }
                 }
                 let owner = if node.unit_executes_on(unit, local_node_id) {
@@ -1085,6 +1150,14 @@ impl Runtime {
                             None,
                         )
                         .change_context(BranchOwnershipError::StatePlacement)?;
+                    #[cfg_attr(
+                        nervix_lint,
+                        expect(
+                            nervix::branch_inversion,
+                            reason = "this registry is transferred directly into the scheduled \
+                                      parametrizer partition owner before it serves any work"
+                        )
+                    )]
                     let mut registry = BranchRegistry::new();
                     let mut last_persisted_lsm = 0;
                     if let Some(restored) = self
@@ -1118,6 +1191,14 @@ impl Runtime {
                     owner.needs_resync = true;
                     owner.transition = UnitPartitionTransition::of(node, unit);
                     if let Some(transition) = owner.transition.as_ref() {
+                        #[cfg_attr(
+                            nervix_lint,
+                            expect(
+                                nervix::branch_inversion,
+                                reason = "this temporary snapshot seeds the partition owner's \
+                                          holdings tracker at installation"
+                            )
+                        )]
                         let keys = owner
                             .registry
                             .snapshot_entries()
@@ -1168,6 +1249,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a schedule or stop retires one installed partition service"
+        )
+    )]
     async fn retire_parametrizer_partition_service(&self, key: &DomainNodeUnitRef, persist: bool) {
         let Some((_, service)) = self.inner.parametrizer_partitions.remove(key) else {
             return;
@@ -1175,7 +1263,9 @@ impl Runtime {
         let maintenance = service.maintenance.lock().take();
         if let Some(maintenance) = maintenance {
             maintenance.abort();
-            let _ = maintenance.await;
+            if let Err(error) = maintenance.await {
+                tracing::debug!(?error, "retired branch maintenance task ended");
+            }
         }
         let mut guard = service.owner.lock().await;
         if let Some(owner) = guard.as_mut() {
@@ -1195,6 +1285,13 @@ impl Runtime {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a domain stop ends its installed partition services once"
+        )
+    )]
     pub(super) async fn stop_parametrizer_partition_services(&self, domain: &DomainName) {
         let keys = self
             .inner
@@ -1208,6 +1305,13 @@ impl Runtime {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a failed schedule application clears its temporary partition services"
+        )
+    )]
     pub(super) async fn clear_parametrizer_partitions(&self, domain: &DomainName) {
         let keys = self
             .inner
@@ -1222,6 +1326,13 @@ impl Runtime {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "schedule rollback captures installed partition services once"
+        )
+    )]
     pub(super) fn snapshot_parametrizer_partition_services(
         &self,
         domain: &DomainName,
@@ -1234,6 +1345,13 @@ impl Runtime {
             .collect()
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "schedule rollback restores installed partition services once"
+        )
+    )]
     pub(super) async fn restore_parametrizer_partition_services(
         &self,
         domain: &DomainName,
@@ -1261,6 +1379,13 @@ impl Runtime {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "installation starts one maintenance task for the owner"
+        )
+    )]
     fn start_parametrizer_partition_maintenance(
         &self,
         service: &Arc<ParametrizerPartitionService>,
@@ -1271,10 +1396,24 @@ impl Runtime {
         let generation = service.generation;
         let scan_interval = self.inner.branch_expiration_scan_interval;
         let snapshot_interval = self.state_snapshot_interval();
-        let task = nervix_primitives::task::spawn(async move {
-            let Ok(clock) = runtime.bind_domain_clock(&domain) else {
+        let clock = match self.bind_domain_clock(&domain) {
+            Ok(clock) => clock,
+            Err(error) => {
+                self.events().report_error(format!(
+                    "failed to bind parametrizer partition clock in domain '{}': {error:#}",
+                    domain.as_str(),
+                ));
                 return;
-            };
+            }
+        };
+        #[cfg_attr(
+            nervix_lint,
+            nervix::context(
+                recurring,
+                reason = "one partition maintenance tick per declared expiry scan interval"
+            )
+        )]
+        let task = nervix_primitives::task::spawn(async move {
             let mut node_save = runtime.inner.node_save.subscribe();
             let mut next_snapshot = Instant::now() + snapshot_interval;
             loop {
@@ -1288,12 +1427,16 @@ impl Runtime {
                 if *node_save.borrow() == NodeSave::Saving {
                     break;
                 }
-                let Some(service) = runtime
-                    .inner
-                    .parametrizer_partitions
-                    .get(&key)
-                    .map(|service| service.value().clone())
-                else {
+                let Some(service) = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one maintenance lookup per declared expiry scan observes whether this \
+                     generation is still installed",
+                    runtime
+                        .inner
+                        .parametrizer_partitions
+                        .get(&key)
+                        .map(|service| service.value().clone()),
+                ) else {
                     break;
                 };
                 if service.generation != generation {
@@ -1302,7 +1445,12 @@ impl Runtime {
                 let Ok(snapshot) = clock.snapshot() else {
                     break;
                 };
-                let mut guard = service.owner.lock().await;
+                let mut guard = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one partition owner lock per declared expiry scan serializes expiry with \
+                     placement and reports",
+                    service.owner.lock().await,
+                );
                 let Some(owner) = guard.as_mut() else {
                     break;
                 };
@@ -1328,7 +1476,13 @@ impl Runtime {
                         }
                     }
                     service.publish(&publication);
-                    if let Err(error) = runtime.send_partition_publication(owner, publication).await
+                    if let Err(error) = nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "each expiry revision is sent once to this partition's scheduled \
+                         followers after its registry change",
+                        runtime.send_partition_publication(owner, publication),
+                    )
+                    .await
                     {
                         owner.needs_resync = true;
                         runtime.events().report_error(format!(
@@ -1337,7 +1491,14 @@ impl Runtime {
                     }
                 }
                 if owner.needs_resync {
-                    match runtime.send_partition_table_snapshot(owner).await {
+                    match nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a missed expiry publication makes this owner retry one full follower \
+                         snapshot on the next maintenance tick",
+                        runtime.send_partition_table_snapshot(owner),
+                    )
+                    .await
+                    {
                         Ok(()) => owner.needs_resync = false,
                         Err(error) => runtime.events().report_error(format!(
                             "failed to resynchronize parametrizer partition followers: {error}"
@@ -1350,6 +1511,14 @@ impl Runtime {
                     ));
                     continue;
                 }
+                #[cfg_attr(
+                    nervix_lint,
+                    expect(
+                        nervix::branch_inversion,
+                        reason = "this temporary list is drawn from the partition owner's table \
+                                  for one catalog forget pass"
+                    )
+                )]
                 let pending = owner
                     .table
                     .branches
@@ -1359,14 +1528,17 @@ impl Runtime {
                     })
                     .collect::<Vec<_>>();
                 for (key, holder) in pending {
-                    if runtime
-                        .forget_claimed_partition_key(owner, &key, holder)
-                        .await
-                        .is_ok()
+                    if nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a moved key is forgotten only after its claimant has the branch \
+                         lifetime; a failed attempt retries on the next maintenance tick",
+                        runtime.forget_claimed_partition_key(owner, &key, holder),
+                    )
+                    .await
+                    .is_ok()
+                        && let Some(entry) = owner.table.branches.get_mut(&key)
                     {
-                        if let Some(entry) = owner.table.branches.get_mut(&key) {
-                            entry.pending_forget = None;
-                        }
+                        entry.pending_forget = None;
                     }
                 }
                 if !owner.catalog_done {
@@ -1376,29 +1548,49 @@ impl Runtime {
                                 ModelKind::Parametrizer,
                                 ModelName::from(&owner.subject.parametrizer),
                             );
-                            match runtime
-                                .read_partition_catalog(&owner.subject.domain, &entity, &transition)
-                                .await
+                            match nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "one repartition catalog read is retried after failure until this \
+                                 owner reconciles all inherited keys",
+                                runtime.read_partition_catalog(
+                                    &owner.subject.domain,
+                                    &entity,
+                                    &transition,
+                                ),
+                            )
+                            .await
                             {
                                 Ok(catalog) => {
                                     let mut complete = true;
                                     for cataloged in catalog.into_keys() {
                                         if owner.registry.contains_key(&cataloged.key) {
-                                            if runtime
-                                                .forget_claimed_partition_key(
+                                            if nervix_primitives::expect_lint!(
+                                                nervix::lifecycle_call,
+                                                "one already held catalog key is forgotten from \
+                                                 its previous partition after this owner has it",
+                                                runtime.forget_claimed_partition_key(
                                                     owner,
                                                     &cataloged.key,
                                                     cataloged.holder,
-                                                )
-                                                .await
-                                                .is_err()
+                                                ),
+                                            )
+                                            .await
+                                            .is_err()
                                             {
                                                 complete = false;
                                             }
-                                        } else if runtime
-                                            .claim_partition_key(&service, owner, &cataloged.key)
-                                            .await
-                                            .is_err()
+                                        } else if nervix_primitives::expect_lint!(
+                                            nervix::lifecycle_call,
+                                            "one catalog key is claimed from its previous \
+                                             partition during this repartition epoch",
+                                            runtime.claim_partition_key(
+                                                &service,
+                                                owner,
+                                                &cataloged.key,
+                                            ),
+                                        )
+                                        .await
+                                        .is_err()
                                         {
                                             complete = false;
                                         }
@@ -1430,6 +1622,13 @@ impl Runtime {
         *service.maintenance.lock() = Some(AbortOnDropHandle::new(task));
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "repartition forgets a moved key after its new owner persists it"
+        )
+    )]
     async fn forget_claimed_partition_key(
         &self,
         owner: &ParametrizerPartition,
@@ -1453,6 +1652,13 @@ impl Runtime {
 
     /// A new key waits for its previous partition before the owner may create a new lifetime.
     /// A claimed key keeps its original incarnation and activity order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a moved key is claimed once per repartition epoch"
+        )
+    )]
     async fn claim_partition_key(
         &self,
         service: &Arc<ParametrizerPartitionService>,
@@ -1553,10 +1759,9 @@ impl Runtime {
             .forget_claimed_partition_key(owner, key, holder)
             .await
             .is_ok()
+            && let Some(entry) = owner.table.branches.get_mut(key)
         {
-            if let Some(entry) = owner.table.branches.get_mut(key) {
-                entry.pending_forget = None;
-            }
+            entry.pending_forget = None;
         }
         Ok(())
     }
@@ -1587,7 +1792,12 @@ impl Runtime {
                     .ok()
                     .flatten()
                     .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-                let mut owner = service.owner.lock().await;
+                let mut owner = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one partition owner lock serializes a new-key place request with expiry and \
+                     reports",
+                    service.owner.lock().await,
+                );
                 if !self.serves_branch_partition(&subject) {
                     return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
                 }
@@ -1613,7 +1823,13 @@ impl Runtime {
                 }
                 let _backup_publication = self.backup_publication(&subject.domain);
                 if !owner.registry.contains_key(&key) {
-                    self.claim_partition_key(&service, owner, &key).await?;
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a new key makes at most one claim from its previous partition during the \
+                         current repartition epoch",
+                        self.claim_partition_key(&service, owner, &key),
+                    )
+                    .await?;
                 }
                 let placed = owner.place(key, accepted_at);
                 if let Some(publication) = &placed.publication {
@@ -1648,12 +1864,22 @@ impl Runtime {
                     service.publish(publication);
                 }
                 if owner.needs_resync {
-                    self.send_partition_table_snapshot(owner).await?;
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "one missed publication makes this owner resynchronize its scheduled \
+                         followers before it answers another place",
+                        self.send_partition_table_snapshot(owner),
+                    )
+                    .await?;
                     owner.needs_resync = false;
                 } else if let Some(publication) = &placed.publication
-                    && let Err(error) = self
-                        .send_partition_publication(owner, publication.clone())
-                        .await
+                    && let Err(error) = nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "each branch-table revision is sent once to this partition's scheduled \
+                         followers after its placement decision",
+                        self.send_partition_publication(owner, publication.clone()),
+                    )
+                    .await
                 {
                     owner.needs_resync = true;
                     return Err(error);
@@ -1690,7 +1916,12 @@ impl Runtime {
                     .ok()
                     .flatten()
                     .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-                let mut owner = service.owner.lock().await;
+                let mut owner = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one partition owner lock records the follower's accepted input against the \
+                     current incarnation",
+                    service.owner.lock().await,
+                );
                 if !self.serves_branch_partition(&subject) {
                     return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
                 }
@@ -1701,10 +1932,10 @@ impl Runtime {
                     return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
                 }
                 let _backup_publication = self.backup_publication(&subject.domain);
-                if source != BranchActivitySource::GeneratorOutput {
-                    if !owner.report(&key, incarnation, accepted_at) {
-                        return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                    }
+                if source != BranchActivitySource::GeneratorOutput
+                    && !owner.report(&key, incarnation, accepted_at)
+                {
+                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
                 }
                 Ok(BranchOwnershipAnswer::Reported)
             }
@@ -1719,7 +1950,13 @@ impl Runtime {
                     .branch_partition_service(&subject)
                     .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
                 if !self.serves_branch_partition(&subject)
-                    || service.owner.lock().await.is_none()
+                    || nervix_primitives::expect_lint!(
+                        nervix::sync_acquisition,
+                        "one short owner lock checks whether a progress report targets an \
+                         installed partition",
+                        service.owner.lock().await,
+                    )
+                    .is_none()
                     || BranchKey::from_remote_key(key).ok().flatten().is_none()
                 {
                     return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
@@ -1764,7 +2001,12 @@ impl Runtime {
                 let service = self
                     .branch_partition_service(&subject)
                     .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                let owner = service.owner.lock().await;
+                let owner = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one short owner lock reads the complete table for a follower \
+                     resynchronization request",
+                    service.owner.lock().await,
+                );
                 if !self.serves_branch_partition(&subject) {
                     return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
                 }
@@ -1784,6 +2026,13 @@ impl Runtime {
 
     /// Keep a moved key durable at its old owner until the claimant has stored its own
     /// lifecycle checkpoint. Repeated release and forget requests have the same answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant releases or forgets one moved branch key"
+        )
+    )]
     pub(super) async fn answer_parametrizer_partition_claim(
         &self,
         subject: &PartitionClaimSubject,
@@ -1889,6 +2138,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one changed branch-table revision is published to its scheduled peers"
+        )
+    )]
     async fn send_partition_publication(
         &self,
         owner: &ParametrizerPartition,
@@ -1932,6 +2188,13 @@ impl Runtime {
         Ok(())
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one owner handoff or missed revision resynchronizes scheduled peers"
+        )
+    )]
     async fn send_partition_table_snapshot(
         &self,
         owner: &ParametrizerPartition,
@@ -2196,12 +2459,13 @@ mod shuttle_tests {
                     let service = ParametrizerPartitionService::new(subject(), Some(owner), 1);
                     let writer = service.clone();
                     let b_writer = b.clone();
+                    let a_report = a.clone();
                     let publishing = nervix_primitives::task::spawn(async move {
                         let mut guard = writer.owner.lock().await;
                         let owner = guard.as_mut().expect("this node owns the partition");
                         let placed = owner.place(b_writer, at(2));
                         writer.publish(&placed.publication.expect("capacity changes the table"));
-                        assert!(!owner.report(&a, old, at(3)));
+                        assert!(!owner.report(&a_report, old, at(3)));
                     });
                     let reading = service.clone();
                     let a_reader = a.clone();

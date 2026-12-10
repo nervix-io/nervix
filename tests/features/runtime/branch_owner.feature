@@ -1,9 +1,10 @@
 Feature: One decision for the branches of a parametrizer partition
 
   # A single HTTP payload can already contain several source records. A cold A waits for its
-  # owner before B can advance, and the second A uses the branch that the first A created.
+  # owner before B advances. The relay may deliver different branches in either order, so this
+  # public check covers complete delivery; the route collector test checks source run order.
   @branch_owner
-  Scenario Outline: A new branch holds one unfolded source record and keeps later records in order
+  Scenario Outline: A grouped input with new branches delivers every unfolded record
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -32,7 +33,7 @@ Feature: One decision for the branches of a parametrizer partition
       """
       [{"tenant":"A","seq":1},{"tenant":"B","seq":2},{"tenant":"A","seq":3}]
       """
-    Then within "10s" the relay subscription receives payloads in order
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
       "seq":1,"tenant":"A"
       "seq":2,"tenant":"B"
@@ -125,8 +126,8 @@ Feature: One decision for the branches of a parametrizer partition
       | 3            |
 
   # With two partitions, eta, theta and lambda land in partition 0; beta and gamma land in
-  # partition 1. A full partition 0 may remove its own oldest branch, while partition 1 keeps
-  # beta's deduplicator state and admits gamma without waiting for partition 0.
+  # partition 1. The first filter sees a repeat of eta, but the second does not. The owner must
+  # remove theta from every step in partition 0, while partition 1 keeps beta's state.
   @branch_owner
   Scenario Outline: A full partition removes only one of its own branches
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -144,6 +145,7 @@ Feature: One decision for the branches of a parametrizer partition
       CREATE SCHEMA tenant_key (tenant STRING);
       CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h PARTITIONS 2 MAX BRANCHES 2 EVICT LRU;
       CREATE RELAY events SCHEMA event PARAMETRIZED BY tenants;
+      CREATE RELAY first_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE RELAY filtered_events SCHEMA event PARAMETRIZED BY tenants;
       CREATE VHOST edge branch-partitions-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
@@ -151,7 +153,10 @@ Feature: One decision for the branches of a parametrizer partition
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
-      CREATE DEDUPLICATOR tenant_filter FROM events
+      CREATE DEDUPLICATOR first_filter FROM events
+        DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
+        TO first_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR second_filter FROM first_events
         DEDUPLICATE ON input.seq MAX TIME 10m PARAMETRIZED BY tenants
         TO filtered_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observed TO filtered_events;
@@ -183,7 +188,7 @@ Feature: One decision for the branches of a parametrizer partition
       """
     When http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"theta","seq":1}
+      {"tenant":"eta","seq":1}
       """
     Then the relay subscription does not receive a payload within "500ms"
     When http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
@@ -209,11 +214,11 @@ Feature: One decision for the branches of a parametrizer partition
       """
     When http payload is posted to node "node-1" with host "branch-partitions-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"eta","seq":1}
+      {"tenant":"theta","seq":1}
       """
     Then the relay subscription receives a payload
       """
-      "seq":1,"tenant":"eta"
+      "seq":1,"tenant":"theta"
       """
 
     Examples:
