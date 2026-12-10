@@ -23,7 +23,8 @@ use nervix_interconnect::EntityGatePurpose;
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, Unit,
+    EntityGateTargets, GateOperation, ModelKind, ModelName, MoveId, MoveStep, NodeRef, NodeUnitRef,
+    RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -475,12 +476,12 @@ fn shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed() {
     explore(every_gauge_withdraws_exactly_what_it_contributed);
 }
 
-fn coordination() -> CoordinationIdentity {
-    CoordinationIdentity::new(
+fn coordination() -> GateOperation {
+    GateOperation::Coordination(CoordinationIdentity::new(
         ClusterNodeName::parse("coordinator-a").assured("the check names a valid cluster node"),
         7,
         11,
-    )
+    ))
 }
 
 fn scope(domain: &DomainName, relay: &RelayName) -> EntityGateScope {
@@ -560,7 +561,7 @@ fn one_engagement_wakes_every_waiter_and_is_taken_once(deadline: Instant) {
         let engagement = nervix_primitives::task::spawn(async move {
             nervix_primitives::task::yield_now().await;
             engaging.complete(EntityAlterHold {
-                coordination: coordination(),
+                held_for: coordination(),
                 gates: engage(
                     std::slice::from_ref(&engaged_gate),
                     "shuttle engagement",
@@ -793,7 +794,7 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
                 &releasing_entities,
                 &releasing_domain,
                 EntityAlterHold {
-                    coordination: coordination(),
+                    held_for: coordination(),
                     gates: engage(
                         std::slice::from_ref(&released_gate),
                         "shuttle ownership handoff",
@@ -869,7 +870,7 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
                 &releasing_entities,
                 &domain,
                 EntityAlterHold {
-                    coordination: coordination(),
+                    held_for: coordination(),
                     gates: EntityGateHold {
                         gates: Vec::new(),
                         branch_gates: Vec::new(),
@@ -1086,4 +1087,195 @@ fn an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor: Instant
 fn shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release() {
     let anchor = Instant::now();
     explore(move || an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release(anchor));
+}
+
+/// The step of the recorded move whose hold the move-end check engages.
+fn move_step() -> GateOperation {
+    GateOperation::Move(MoveStep {
+        id: MoveId::from_u128(42),
+        leader: ClusterNodeName::parse("leader-a").assured("the check names a valid cluster node"),
+        term: 3,
+        recorded_at: 9,
+    })
+}
+
+/// What the drain reading of a recorded move's hold reports while its move's end races it.
+#[derive(Debug, Default)]
+struct MoveHoldRecords {
+    /// Readings that took the hold up, after which a capture reads the frozen state.
+    taken_up: AtomicUsize,
+    /// Readings that found the hold ended or ending, and froze nothing a release does not lift.
+    refused: AtomicUsize,
+}
+
+/// Reads a recorded move's hold drained the way a participant's drain status does: while the
+/// operation stays registered, it publishes the capture freeze and takes the hold up.
+async fn read_drained_and_take_up(
+    holds: Arc<DashMap<GateOperation, Arc<EntityGateOperation>, RandomState>>,
+    frozen: Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>>,
+    key: DomainNodeUnitRef,
+    records: StdArc<MoveHoldRecords>,
+) {
+    let held_for = move_step();
+    let operation = match holds.get(&held_for) {
+        Some(operation) => operation.value().clone(),
+        None => {
+            records.refused.fetch_add(1, Ordering::SeqCst);
+            return;
+        }
+    };
+    if operation.wait_until_held().await.is_err() {
+        records.refused.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    // Registered: the release cannot take the operation out of the map before the freeze is
+    // published, as the drain status keeps its map entry while it publishes.
+    let Some(registered) = holds.get(&held_for) else {
+        records.refused.fetch_add(1, Ordering::SeqCst);
+        return;
+    };
+    frozen
+        .entry(key.clone())
+        .or_default()
+        .insert(held_for.clone());
+    let taken_up = registered.take_up();
+    drop(registered);
+    if taken_up {
+        records.taken_up.fetch_add(1, Ordering::SeqCst);
+    } else {
+        records.refused.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Ends a recorded move's hold the way a node does once it applied the move's end, or the way the
+/// move's executor releases it: both release the exact operation the map holds.
+async fn end_the_move_hold(
+    holds: Arc<DashMap<GateOperation, Arc<EntityGateOperation>, RandomState>>,
+    frozen: Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>>,
+    operation: Arc<EntityGateOperation>,
+    asks_for_the_end: bool,
+) {
+    if asks_for_the_end {
+        // Whichever end asks first, the release below takes the hold exactly once: an end the
+        // other release already finished is not asked for again, so the answer decides nothing.
+        operation.begin_end();
+    }
+    let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
+    let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
+    Runtime::release_entity_gate_operation_from_state(
+        &holds,
+        &ingestors,
+        &ingestor_quiescence,
+        &frozen,
+        &move_step(),
+        &operation,
+    )
+    .await;
+}
+
+/// A node applies a recorded move's end while the move's hold is still being engaged, a capture's
+/// drain reading takes it up, and the move's executor releases it too. Whatever the order, the hold
+/// ends exactly once, the relay its gate fenced opens again, the capture either took the hold up
+/// while it held or froze nothing, and no freeze outlives the hold.
+fn a_moves_end_racing_its_engagement_and_capture_has_one_outcome(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let relay = RelayName::parse("events").assured("the check names a valid relay");
+        let entity = NodeRef {
+            kind: ModelKind::Relay,
+            identifier: ModelName::from(&relay),
+        };
+        let key = DomainNodeUnitRef::single(DomainNodeRef::node_in(
+            domain.clone(),
+            entity.kind,
+            entity.identifier.clone(),
+        ));
+        let scope = EntityGateScope::new(
+            &domain,
+            std::slice::from_ref(&relay),
+            &EntityGateTargets::Entities(vec![entity.clone()]),
+            EntityGatePurpose::OwnershipHandoff,
+        );
+        let holds: Arc<DashMap<GateOperation, Arc<EntityGateOperation>, RandomState>> =
+            Arc::new(DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0)));
+        let frozen: Arc<DashMap<DomainNodeUnitRef, Arc<OwnershipHandoffFreezeState>, RandomState>> =
+            Arc::new(DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0)));
+        let operation = Arc::new(EntityGateOperation::new(scope, deadline));
+        holds.insert(move_step(), operation.clone());
+        let gate = Arc::new(RelayDispatchGate::new());
+        let records = StdArc::new(MoveHoldRecords::default());
+
+        let engaging = operation.clone();
+        let engaged_gate = gate.clone();
+        let engaged_entity = entity.clone();
+        let engagement = nervix_primitives::task::spawn(async move {
+            nervix_primitives::task::yield_now().await;
+            engaging.complete(EntityAlterHold {
+                held_for: move_step(),
+                gates: engage(
+                    std::slice::from_ref(&engaged_gate),
+                    "shuttle recorded move",
+                    deadline,
+                ),
+                targets: EntityGateTargets::Entities(vec![engaged_entity]),
+                purpose: EntityGatePurpose::OwnershipHandoff,
+                quiesced_ingestors: Vec::new(),
+            });
+        });
+        let capture = nervix_primitives::task::spawn(read_drained_and_take_up(
+            holds.clone(),
+            frozen.clone(),
+            key.clone(),
+            records.clone(),
+        ));
+        let applied_end = nervix_primitives::task::spawn(end_the_move_hold(
+            holds.clone(),
+            frozen.clone(),
+            operation.clone(),
+            true,
+        ));
+        let executor_release = nervix_primitives::task::spawn(end_the_move_hold(
+            holds.clone(),
+            frozen.clone(),
+            operation.clone(),
+            false,
+        ));
+
+        engagement.await.assured(CHECK_TASK_JOINS);
+        capture.await.assured(CHECK_TASK_JOINS);
+        applied_end.await.assured(CHECK_TASK_JOINS);
+        executor_release.await.assured(CHECK_TASK_JOINS);
+
+        assert_eq!(
+            records
+                .taken_up
+                .load(Ordering::SeqCst)
+                .checked_add(records.refused.load(Ordering::SeqCst))
+                .assured("both counts total the one capture this check spawned"),
+            1,
+            "the capture's drain reading has exactly one outcome"
+        );
+        assert!(
+            holds.get(&move_step()).is_none(),
+            "the move's end takes its hold out of the node's holds exactly once"
+        );
+        assert!(
+            !operation.is_held(),
+            "an ended move's hold is no longer reported held"
+        );
+        assert!(
+            !gate.is_closed(),
+            "the end of the move reopens the relay its hold fenced"
+        );
+        assert!(
+            frozen.iter().all(|entry| !entry.value().is_frozen()),
+            "no capture freeze outlives the hold of the move that raised it"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_moves_end_racing_its_engagement_and_capture_has_one_outcome() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || a_moves_end_racing_its_engagement_and_capture_has_one_outcome(deadline));
 }

@@ -12,7 +12,7 @@ use crate::runtime::RestoreStagingMaxBytes;
 /// and purges that select the same physical generation under the installation barrier.
 #[cfg(feature = "deloxide")]
 pub(super) fn diagnostic_installation_writers_and_purges() {
-    ownership_handoff_preparation_retains_exact_coordination_identity_across_reopen();
+    ownership_handoff_preparation_retains_its_exact_move_across_reopen();
     forced_recovery_preparation_survives_reopen_and_activation_is_idempotent();
     forced_recovery_preserves_checkpoint_after_incarnation_change();
     forced_recovery_preserves_checkpoint_after_fingerprint_change();
@@ -23,28 +23,23 @@ pub(super) fn diagnostic_installation_writers_and_purges() {
 }
 
 #[test]
-fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reopen() {
+fn ownership_handoff_preparation_retains_its_exact_move_across_reopen() {
     let dir = tempfile::tempdir().expect("temporary runtime state directory should open");
     let domain = DomainName::parse("testing").expect("valid domain name");
     let identifier = ModelName::parse("moving_state").expect("valid model name");
-    let coordinator = ClusterNodeName::parse("leader-a").expect("valid coordinator name");
     let source = ClusterNodeName::parse("node-1").expect("valid cluster node name");
     let destination = ClusterNodeName::parse("node-2").expect("valid cluster node name");
-    let coordination = CoordinationIdentity::new(coordinator.clone(), 22, 1);
-    let prior_incarnation = CoordinationIdentity::new(coordinator, 21, 1);
+    let move_id = MoveId::from_u128(22);
+    let another_move = MoveId::from_u128(21);
     let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, identifier.clone());
-    let operation_id = "handoff-operation";
     let transition = RuntimeStateHandoffTransition {
-        coordination: &coordination,
-        operation_id,
+        move_id,
         source: &source,
         destination: &destination,
         source_incarnation: ClusterNodeIncarnation::new(31),
         destination_incarnation: ClusterNodeIncarnation::new(32),
         entity: &entity,
         unit: nervix_models::Unit::SINGLE,
-        base_schedule_fingerprint: [4; 32],
-        target_schedule_fingerprint: [5; 32],
     };
 
     {
@@ -75,39 +70,41 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
         .handoff_preparations()
         .expect("persisted handoff preparation should load");
     assert_eq!(preparations.len(), 1);
-    assert_eq!(preparations[0].coordination, coordination);
+    assert_eq!(preparations[0].move_id, move_id);
 
     store
         .activate_handoff_preparation(&transition, &[])
         .expect("the exact preparation should activate");
+    let activations = store
+        .handoff_activations()
+        .expect("the activation should load as a later run loads it");
+    assert_eq!(activations.len(), 1);
+    assert_eq!(activations[0].move_id, move_id);
     assert!(
         store
             .handoff_activation(
-                &prior_incarnation,
-                operation_id,
+                another_move,
                 &domain,
                 ModelKind::Relay,
                 &identifier,
                 nervix_models::Unit::SINGLE,
             )
-            .expect("a stale activation lookup should be readable")
+            .expect("another move's activation lookup should be readable")
             .is_none()
     );
     store
         .discard_handoff_preparation(
-            &prior_incarnation,
-            operation_id,
+            another_move,
             &domain,
             ModelKind::Relay,
             &identifier,
             nervix_models::Unit::SINGLE,
         )
-        .expect("stale cleanup should remain idempotent");
+        .expect("discarding another move should remain idempotent");
     assert!(
         store
             .handoff_activation(
-                &coordination,
-                operation_id,
+                move_id,
                 &domain,
                 ModelKind::Relay,
                 &identifier,
@@ -118,19 +115,17 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
     );
     store
         .discard_handoff_preparation(
-            &coordination,
-            operation_id,
+            move_id,
             &domain,
             ModelKind::Relay,
             &identifier,
             nervix_models::Unit::SINGLE,
         )
-        .expect("the exact coordination identity should discard its activation");
+        .expect("the exact move should discard its activation");
     assert!(
         store
             .handoff_activation(
-                &coordination,
-                operation_id,
+                move_id,
                 &domain,
                 ModelKind::Relay,
                 &identifier,
@@ -138,6 +133,12 @@ fn ownership_handoff_preparation_retains_exact_coordination_identity_across_reop
             )
             .expect("discarded activation lookup should be readable")
             .is_none()
+    );
+    assert!(
+        store
+            .handoff_activations()
+            .expect("the remaining activations should load")
+            .is_empty()
     );
 }
 

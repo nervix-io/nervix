@@ -77,7 +77,7 @@ fn assert_same_checkpoints(
 
 /// Everything one generated ownership transition names.
 struct Transition {
-    coordination: CoordinationIdentity,
+    move_id: MoveId,
     operation_id: String,
     source: ClusterNodeName,
     destination: ClusterNodeName,
@@ -85,7 +85,6 @@ struct Transition {
     destination_incarnation: ClusterNodeIncarnation,
     entity: DomainNodeRef,
     unit: nervix_models::Unit,
-    base_schedule_fingerprint: [u8; 32],
     target_schedule_fingerprint: [u8; 32],
     namespace: StateNamespace,
     checkpoints: Vec<(RuntimeStatePlacement, CheckpointMetadata)>,
@@ -93,18 +92,14 @@ struct Transition {
 
 impl Transition {
     fn generated(arbitrary: &mut Arbitrary<'_>) -> Self {
-        let coordination = CoordinationIdentity::new(
-            arbitrary.rule_name(),
-            arbitrary.entropy().any_u64(),
-            arbitrary.entropy().any_u64(),
-        );
+        let move_id = arbitrary.move_id();
         let entity = DomainNodeRef::node_in(
             arbitrary.rule_name(),
             arbitrary.model_kind(),
             arbitrary.rule_name::<ModelName>(),
         );
         Self {
-            coordination,
+            move_id,
             operation_id: arbitrary.transaction_id(),
             source: arbitrary.rule_name(),
             destination: arbitrary.rule_name(),
@@ -112,7 +107,6 @@ impl Transition {
             destination_incarnation: arbitrary.incarnation(),
             entity,
             unit: generated_unit(arbitrary),
-            base_schedule_fingerprint: arbitrary.digest(),
             target_schedule_fingerprint: arbitrary.digest(),
             namespace: namespace(arbitrary),
             checkpoints: arbitrary.records(checkpoint),
@@ -121,16 +115,13 @@ impl Transition {
 
     fn handoff(&self) -> RuntimeStateHandoffTransition<'_> {
         RuntimeStateHandoffTransition {
-            coordination: &self.coordination,
-            operation_id: &self.operation_id,
+            move_id: self.move_id,
             source: &self.source,
             destination: &self.destination,
             source_incarnation: self.source_incarnation,
             destination_incarnation: self.destination_incarnation,
             entity: &self.entity,
             unit: self.unit,
-            base_schedule_fingerprint: self.base_schedule_fingerprint,
-            target_schedule_fingerprint: self.target_schedule_fingerprint,
         }
     }
 
@@ -148,8 +139,7 @@ impl Transition {
 
     fn handoff_key(&self) -> Vec<u8> {
         RuntimeStateStore::handoff_preparation_key(
-            &self.coordination,
-            &self.operation_id,
+            self.move_id,
             &self.entity.domain,
             self.entity.kind(),
             self.entity.identifier(),
@@ -169,7 +159,8 @@ impl Transition {
 
 /// A handoff preparation, a forced-recovery preparation and its completion each restore every
 /// identity, fingerprint and checkpoint of the transition they were stored for, and two transitions
-/// share a stored key exactly when they name the same handoff or the same recovered entity.
+/// share a stored key exactly when they name the same unit of the same move or the same recovered
+/// entity.
 #[test]
 fn bolero_runtime_state_identity_records_round_trip() {
     bolero::check!()
@@ -187,8 +178,7 @@ fn bolero_runtime_state_identity_records_round_trip() {
             .assured("a bounded handoff preparation encodes");
             let stored = RuntimeStateStore::decode_handoff_preparation(&encoded)
                 .assured("a stored handoff preparation decodes from its own encoding");
-            assert_eq!(stored.coordination, transition.coordination);
-            assert_eq!(stored.operation_id, transition.operation_id);
+            assert_eq!(stored.move_id, transition.move_id);
             assert_eq!(stored.source, transition.source);
             assert_eq!(stored.destination, transition.destination);
             assert_eq!(stored.source_incarnation, transition.source_incarnation);
@@ -200,14 +190,6 @@ fn bolero_runtime_state_identity_records_round_trip() {
             assert_eq!(stored.kind, transition.entity.kind());
             assert_eq!(&stored.identifier, transition.entity.identifier());
             assert_eq!(stored.unit, transition.unit);
-            assert_eq!(
-                stored.base_schedule_fingerprint,
-                transition.base_schedule_fingerprint
-            );
-            assert_eq!(
-                stored.target_schedule_fingerprint,
-                transition.target_schedule_fingerprint
-            );
             assert_eq!(stored.namespace, transition.namespace);
             assert_same_checkpoints(&stored.checkpoints, &transition.checkpoints);
 
@@ -249,8 +231,7 @@ fn bolero_runtime_state_identity_records_round_trip() {
             assert!(completed.matches(&forced));
 
             let other = Transition::generated(&mut arbitrary);
-            let same_handoff = other.coordination == transition.coordination
-                && other.operation_id == transition.operation_id
+            let same_handoff = other.move_id == transition.move_id
                 && other.entity == transition.entity
                 && other.unit == transition.unit;
             assert_eq!(
@@ -296,16 +277,13 @@ fn bolero_malformed_runtime_state_identity_records_fail_typed() {
                         stored.identifier.clone(),
                     );
                     let handoff = RuntimeStateHandoffTransition {
-                        coordination: &stored.coordination,
-                        operation_id: &stored.operation_id,
+                        move_id: stored.move_id,
                         source: &stored.source,
                         destination: &stored.destination,
                         source_incarnation: stored.source_incarnation,
                         destination_incarnation: stored.destination_incarnation,
                         entity: &entity,
                         unit: stored.unit,
-                        base_schedule_fingerprint: stored.base_schedule_fingerprint,
-                        target_schedule_fingerprint: stored.target_schedule_fingerprint,
                     };
                     let mut checkpoints = Vec::new();
                     for (envelope, entry) in &stored.checkpoints {
@@ -324,8 +302,19 @@ fn bolero_malformed_runtime_state_identity_records_fail_typed() {
                     .assured("a decoded handoff preparation encodes again");
                     let again = RuntimeStateStore::decode_handoff_preparation(&encoded)
                         .assured("a re-encoded handoff preparation decodes");
-                    assert_eq!(again.coordination, stored.coordination);
-                    assert_eq!(again.operation_id, stored.operation_id);
+                    assert_eq!(again.move_id, stored.move_id);
+                    assert_eq!(again.source, stored.source);
+                    assert_eq!(again.destination, stored.destination);
+                    assert_eq!(again.source_incarnation, stored.source_incarnation);
+                    assert_eq!(
+                        again.destination_incarnation,
+                        stored.destination_incarnation
+                    );
+                    assert_eq!(again.domain, stored.domain);
+                    assert_eq!(again.kind, stored.kind);
+                    assert_eq!(again.identifier, stored.identifier);
+                    assert_eq!(again.unit, stored.unit);
+                    assert_eq!(again.namespace, stored.namespace);
                     assert_same_checkpoints(&again.checkpoints, &checkpoints);
                 }
                 Err(report) => assert!(is_decode_failure(&report), "{report:?}"),

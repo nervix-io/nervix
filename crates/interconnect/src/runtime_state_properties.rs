@@ -16,8 +16,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, assert_remote_keys_eq};
 use nervix_execution::Executor;
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity, ModelName, NodeRef,
-    RemoteRuntimeField, SchemaFingerprint, WasmStateGeneration,
+    ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity, GateOperation, ModelName,
+    MoveStep, NodeRef, RemoteRuntimeField, SchemaFingerprint, WasmStateGeneration,
 };
 
 use super::*;
@@ -101,6 +101,16 @@ impl<'a> Messages<'a> {
 
     fn digest(&mut self) -> [u8; 32] {
         std::array::from_fn(|_| self.arbitrary.entropy().byte())
+    }
+
+    /// One step of a recorded move, from any leadership and revision.
+    fn move_step(&mut self) -> MoveStep {
+        MoveStep {
+            id: self.arbitrary.move_id(),
+            leader: self.arbitrary.cluster_node(),
+            term: self.number(),
+            recorded_at: self.number(),
+        }
     }
 
     fn state(&mut self) -> RuntimeState {
@@ -401,14 +411,9 @@ impl<'a> Messages<'a> {
                 lsm: self.number(),
             }),
             10 => {
-                let coordination = CoordinationIdentity::new(
-                    self.arbitrary.cluster_node(),
-                    self.number(),
-                    self.number(),
-                );
+                let step = self.move_step();
                 Message::Prepare(PrepareOwnershipHandoffStateRequest {
-                    coordination,
-                    operation_id: self.arbitrary.string(),
+                    step,
                     source: self.arbitrary.cluster_node(),
                     destination: self.arbitrary.cluster_node(),
                     source_incarnation: ClusterNodeIncarnation::new(self.number()),
@@ -419,20 +424,13 @@ impl<'a> Messages<'a> {
                         self.arbitrary.model_kind(),
                         self.arbitrary.rule_name::<ModelName>(),
                     ),
-                    base_schedule_fingerprint: self.digest(),
-                    target_schedule_fingerprint: self.digest(),
                     input: self.handoff_input(),
                 })
             }
             11 => {
-                let coordination = CoordinationIdentity::new(
-                    self.arbitrary.cluster_node(),
-                    self.number(),
-                    self.number(),
-                );
+                let step = self.move_step();
                 Message::Capture(CaptureOwnershipHandoffStateRequest {
-                    coordination,
-                    operation_id: self.arbitrary.string(),
+                    step,
                     source: self.arbitrary.cluster_node(),
                     source_incarnation: ClusterNodeIncarnation::new(self.number()),
                     domain: self.arbitrary.rule_name(),
@@ -441,7 +439,6 @@ impl<'a> Messages<'a> {
                         self.arbitrary.model_kind(),
                         self.arbitrary.rule_name::<ModelName>(),
                     ),
-                    base_schedule_fingerprint: self.digest(),
                     selection: self.handoff_selection(),
                 })
             }
@@ -466,12 +463,7 @@ impl<'a> Messages<'a> {
                     crate::OwnershipHandoffParticipant::Destination
                 };
                 Message::Confirm(ConfirmOwnershipHandoffStateRequest {
-                    coordination: CoordinationIdentity::new(
-                        self.arbitrary.cluster_node(),
-                        self.number(),
-                        self.number(),
-                    ),
-                    operation_id: self.arbitrary.string(),
+                    step: self.move_step(),
                     source: self.arbitrary.cluster_node(),
                     destination: self.arbitrary.cluster_node(),
                     source_incarnation: ClusterNodeIncarnation::new(self.number()),
@@ -482,8 +474,6 @@ impl<'a> Messages<'a> {
                         self.arbitrary.rule_name::<ModelName>(),
                     ),
                     unit: self.unit(),
-                    base_schedule_fingerprint: self.digest(),
-                    target_schedule_fingerprint: self.digest(),
                     participant,
                 })
             }
@@ -660,7 +650,7 @@ impl Message {
                 };
                 let reply: OwnershipHandoffResponse<()> = match first {
                     Some(_) => Ok(()),
-                    None => Err(OwnershipHandoffFailure::rejected(m.operation_id.clone())),
+                    None => Err(OwnershipHandoffFailure::rejected(m.step.to_string())),
                 };
                 drop(
                     round_trip(executor, PrepareOwnershipHandoffStateRequest::CLASS, &reply).await,
@@ -1024,18 +1014,25 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
         .for_each(|bytes: &[u8]| {
             let mut messages = Messages::new(bytes);
             let domain: nervix_models::DomainName = messages.arbitrary.rule_name();
-            let coordination = CoordinationIdentity::new(
-                messages.arbitrary.cluster_node(),
-                messages.number(),
-                messages.number(),
-            );
             let plan = messages.arbitrary.transaction_entity_gate_plan();
-            let purpose = match &plan.targets {
-                nervix_models::EntityGateTargets::Entities(_) => EntityGatePurpose::ModelAlteration,
-                nervix_models::EntityGateTargets::Units(_) => EntityGatePurpose::OwnershipHandoff,
+            // A hold of units is kept for a recorded move, and a hold of entities for an operation
+            // a coordinator names.
+            let (purpose, operation) = match &plan.targets {
+                nervix_models::EntityGateTargets::Entities(_) => (
+                    EntityGatePurpose::ModelAlteration,
+                    GateOperation::Coordination(CoordinationIdentity::new(
+                        messages.arbitrary.cluster_node(),
+                        messages.number(),
+                        messages.number(),
+                    )),
+                ),
+                nervix_models::EntityGateTargets::Units(_) => (
+                    EntityGatePurpose::OwnershipHandoff,
+                    GateOperation::Move(messages.move_step()),
+                ),
             };
             let gate = EntityGateRequest {
-                coordination: coordination.clone(),
+                operation: operation.clone(),
                 domain: domain.clone(),
                 relays: plan.relays,
                 targets: plan.targets,
@@ -1044,14 +1041,14 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 reason: messages.arbitrary.string(),
             };
             let status = EntityDrainStatusRequest {
-                coordination: coordination.clone(),
+                operation: operation.clone(),
                 domain: domain.clone(),
                 relays: gate.relays.clone(),
                 targets: gate.targets.clone(),
                 purpose,
             };
             let release = EntityGateReleaseRequest {
-                coordination,
+                operation,
                 domain: domain.clone(),
                 settled_at: if messages.arbitrary.entropy().flag() {
                     Some(messages.number())

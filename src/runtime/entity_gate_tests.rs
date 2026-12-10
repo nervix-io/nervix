@@ -11,8 +11,8 @@ use std::time::Duration;
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
     AckMode, ClusterNodeName, CoordinationIdentity, CreateEmitter, CreateJunction, CreateRelay,
-    EmitterEntity, EmitterName, GeneralErrorPolicy, IngestQuiesceMode, IngestorName, ModelKind,
-    ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
+    EmitterEntity, EmitterName, GateOperation, GeneralErrorPolicy, IngestQuiesceMode, IngestorName,
+    ModelKind, ModelName, NodeParametrization, NodeRef, ProcessorInputWhere, ProcessorInputs,
     ProcessorOutputs, RelayName, RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter,
     ZeroMqPushEmitter,
 };
@@ -29,8 +29,12 @@ use nonzero_ext::nonzero;
 use super::*;
 use crate::emitter_execution_plan::EmitterExecutionPlans;
 
-fn coordination(coordinator: &str, process_epoch: u64, sequence: u64) -> CoordinationIdentity {
-    CoordinationIdentity::new(named(coordinator), process_epoch, sequence)
+fn coordination(coordinator: &str, process_epoch: u64, sequence: u64) -> GateOperation {
+    GateOperation::Coordination(CoordinationIdentity::new(
+        named(coordinator),
+        process_epoch,
+        sequence,
+    ))
 }
 
 #[nervix_primitives::test]
@@ -79,7 +83,7 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
         &runtime.inner.frozen_ownership_handoff_entities,
         &domain,
         EntityAlterHold {
-            coordination: coordination("coordinator", 1, 1),
+            held_for: coordination("coordinator", 1, 1),
             gates: EntityGateHold {
                 gates: Vec::new(),
                 branch_gates: Vec::new(),
@@ -394,7 +398,7 @@ async fn entity_gate_operation_releases_when_its_lease_deadline_expires() {
 /// up, and returns the relay's gate.
 async fn engage_ownership_hold(
     runtime: &Runtime,
-    coordination: &CoordinationIdentity,
+    coordination: &GateOperation,
     domain: &DomainName,
     relay: &RelayName,
     deadline: Instant,
@@ -425,7 +429,7 @@ async fn engage_ownership_hold(
 /// Reads the drain of the hold `coordination` keeps on one relay, as its coordinator does.
 fn read_ownership_drain(
     runtime: &Runtime,
-    coordination: &CoordinationIdentity,
+    coordination: &GateOperation,
     domain: &DomainName,
     relay: &RelayName,
 ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
@@ -545,7 +549,7 @@ async fn an_ending_hold_stays_until_its_release_and_is_not_taken_up_again() {
     assert_eq!(
         runtime.ownership_holds(),
         vec![OwnershipHold {
-            coordination: coordination.clone(),
+            held_for: coordination.clone(),
             domain: domain.clone(),
             targets: EntityGateTargets::Entities(Vec::new()),
         }]

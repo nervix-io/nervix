@@ -191,7 +191,6 @@ pub struct SessionServiceImpl {
 pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) licensing: crate::licensing::PolicyHandle,
     pub(in crate::application) raft_timings: nervix_consensus::RaftTimings,
-    pub(in crate::application) gossip_interval: std::time::Duration,
     pub(in crate::application) operational: nervix_models::NodeOperationalCapabilities,
     pub(in crate::application) session_limits: nervix_client_wire::SessionLimits,
     pub(in crate::application) licensing_requests: super::licensing::LicensingRequests,
@@ -253,9 +252,11 @@ pub(in crate::application) struct SessionServiceInner {
         DashMap<String, StdArc<AsyncMutex<()>>, RandomState>,
     /// Bounded fair admission for leader-side recovery of durable COMMITTING work.
     pub(in crate::application) transaction_recovery: TransactionRecovery,
-    /// Serializes destination preparation with authority reconciliation so a request from a
-    /// superseded leader cannot race a current leader's preparation into the runtime.
+    /// Serializes a destination's preparation of a move's copy, so two steps of moves of one unit
+    /// never interleave their writes into the runtime.
     pub(in crate::application) ownership_handoff_operations: AsyncMutex<()>,
+    /// The recorded moves a run of this node carries, so the executor's takeover leaves them to it.
+    pub(in crate::application) move_runs: super::recorded_move::MoveRuns,
     /// Also held by a request while it installs. Calls with one durable identity share the lock,
     /// so only one of them can build and publish that assigned version on this leader.
     pub(in crate::application) resource_upload_executions: ResourceUploadExecutions,

@@ -637,10 +637,11 @@ async fn aborting_a_partitioned_reset_cleans_up_running_units_after_a_missing_un
             scheduled_unit_without_reads(commands, task),
         );
     let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
+    let held_for = nervix_models::GateOperation::Coordination(coordination.clone());
     let scope = WasmStateResetScope::AllBranches;
     runtime
         .engage_entity_gate_operation(
-            &coordination,
+            &held_for,
             &domain,
             &[],
             &nervix_models::EntityGateTargets::Entities(vec![NodeRef::new(
@@ -672,7 +673,7 @@ async fn aborting_a_partitioned_reset_cleans_up_running_units_after_a_missing_un
         .await
         .assured("the missing unit did not prevent cleanup of the running sibling");
     runtime
-        .release_entity_gate_operation(&coordination, &domain)
+        .release_entity_gate_operation(&held_for, &domain)
         .await
         .assured("the reset releases its gate");
 }

@@ -441,10 +441,9 @@ async fn a_unit_that_moves_back_starts_from_the_rows_it_was_moved_with() {
     runtime.inner.prepared_runtime_state_snapshots.insert(
         relay.placement(unit),
         PreparedRuntimeStateSnapshot {
-            preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
-                coordination: nervix_models::CoordinationIdentity::new(remote.clone(), 1, 1),
-                operation_id: "move-back".to_string(),
-            },
+            preparation: RuntimeStatePreparationIdentity::OwnershipHandoff(
+                nervix_models::MoveId::from_u128(1),
+            ),
             copy,
         },
     );

@@ -35,9 +35,10 @@ use thiserror::Error;
 
 use super::{
     background_task::BackgroundTask,
-    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
+        planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -260,6 +261,7 @@ impl SessionServiceImpl {
                     relays: plan.relays(),
                     targets: plan.targets(),
                     purpose,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
                 },
                 deadline,
@@ -305,10 +307,24 @@ impl SessionServiceImpl {
             .drain_observed_partition_update(&domain, existing, &next)
             .await?;
         let mut handoff = self
-            .begin_planned_ownership_handoff(&domain, Some(existing), Some(&next))
+            .begin_planned_ownership_handoff(
+                &domain,
+                Some(existing),
+                Some(&next),
+                MovePlan {
+                    change: &change,
+                    writer: MoveWriter::PartitionTopology,
+                },
+            )
             .await
             .change_context_lazy(context)?;
         let committed = async {
+            // The move's begin wrote every unit it moves, so the switch reads them at the generation
+            // the begin left them: the reads are checked as the switch writes them.
+            let change = match &handoff {
+                Some(handoff) => handoff.switching(change),
+                None => change,
+            };
             self.validate_domain_reads(&change.reads)
                 .change_context_lazy(context)?;
             planning

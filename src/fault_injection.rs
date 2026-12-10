@@ -85,6 +85,7 @@ mod live_targets;
 mod live_view_gap;
 #[cfg(test)]
 mod live_view_gap_tests;
+mod lost_handoff_copy;
 mod materialized_fetch_hold;
 mod materialized_reads;
 mod materialized_row_boundaries;
@@ -159,7 +160,7 @@ use live_view_gap::{LiveViewGap, LiveViewGapState};
 use materialized_reads::DelayedMaterializedReads;
 use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
-pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
+pub use ownership_handoff_commit::ObservedRecordedMoveApplications;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
@@ -468,10 +469,12 @@ struct FaultInjectionState {
     /// response, reproducing an ambiguous prepare RPC outcome.
     ownership_handoff_prepare_response_pauses: DashMap<String, Arc<TestPause>, RandomState>,
     /// What each observed node's ownership-handoff preparation reconciliations did.
-    ownership_handoff_reconciliations: ownership_handoff_commit::ObservedReconciliationsByNode,
+    recorded_move_applications: ownership_handoff_commit::ObservedMoveApplicationsByNode,
     ownership_handoff_release: watch::Sender<Option<ownership_handoff_release::ObservedRelease>>,
     /// Nodes that hold back the announcement of their record.
     held_node_record_announcements: node_record_announcement::HeldRecordAnnouncements,
+    /// Nodes that lose the next copy of a domain's state a planned move prepared on them.
+    lost_handoff_copies: lost_handoff_copy::LostHandoffCopies,
     /// The largest membership a scenario lowered.
     lowered_membership: membership_limit::LoweredMembership,
     forced_recovery_pauses:
@@ -729,9 +732,10 @@ impl Default for FaultInjection {
                 payload_decoding_holds: DashMap::default(),
                 ownership_handoff_preparation_pauses: DashMap::default(),
                 ownership_handoff_prepare_response_pauses: DashMap::default(),
-                ownership_handoff_reconciliations: Default::default(),
+                recorded_move_applications: Default::default(),
                 ownership_handoff_release: watch::channel(None).0,
                 held_node_record_announcements: Default::default(),
+                lost_handoff_copies: Default::default(),
                 lowered_membership: Default::default(),
                 forced_recovery_pauses: DashMap::default(),
                 domain_clock_progress_pauses: DashMap::default(),

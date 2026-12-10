@@ -18032,18 +18032,14 @@ async fn when_ownership_handoff_commit_pause_is_released(
         .release_ownership_handoff_commit_pause(&domain);
 }
 
-/// Counts the ownership-handoff preparation reconciliations a node completes from now on. A
-/// scenario observes a node while it is stopped, so the next reconciliation the node completes
-/// belongs to its new run.
-#[when(expr = "ownership handoff preparation reconciliations of node {string} are observed")]
-async fn when_ownership_handoff_reconciliations_are_observed(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Counts the applications of recorded moves a node completes from now on. A scenario observes a
+/// node while it is stopped, so the next application the node completes belongs to its new run.
+#[when(expr = "the recorded moves node {string} applies are observed")]
+async fn when_recorded_move_applications_are_observed(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     world
         .fault_injection
-        .observe_ownership_handoff_reconciliations(crate::common::cluster::node_name(&node_id));
+        .observe_recorded_move_applications(crate::common::cluster::node_name(&node_id));
 }
 
 /// Holds back the announcement of a node's record until a later step lets it announce. Armed
@@ -18065,30 +18061,27 @@ async fn when_node_announces_its_record_again(world: &mut ScenarioWorld, node_id
         .release_node_record_announcement(&crate::common::cluster::node_name(&node_id));
 }
 
-/// The leader asks every node to reconcile its preparations after it observes a change of
-/// leadership or of a node's run, such as a restart. A restarted node first rejoins, and the
-/// leader then reaches it on its next poll, which takes a while on a loaded machine.
-#[then(expr = "node {string} eventually reconciles its ownership handoff preparations")]
-async fn then_node_reconciles_ownership_handoff_preparations(
-    world: &mut ScenarioWorld,
-    node_id: String,
-) {
+/// Every node applies the moves the committed state records each time it applies that state,
+/// keeping what a recorded move left on it and discarding what an ended one left. A restarted node
+/// first rejoins and catches up, which takes a while on a loaded machine.
+#[then(expr = "node {string} eventually applies the recorded moves")]
+async fn then_node_applies_the_recorded_moves(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
     let node = crate::common::cluster::node_name(&node_id);
-    let reconciled = nervix_primitives::time::timeout(
+    let applied = nervix_primitives::time::timeout(
         Duration::from_secs(120),
         world
             .fault_injection
-            .wait_for_ownership_handoff_reconciliation(&node),
+            .wait_for_recorded_move_application(&node),
     )
     .await;
-    let Ok(observed) = reconciled else {
-        panic!("node '{node_id}' did not reconcile its ownership handoff preparations within 120s");
+    let Ok(observed) = applied else {
+        panic!("node '{node_id}' did not apply the recorded moves within 120s");
     };
     append_cucumber_log_line(&format!(
-        "node '{node_id}' completed {} ownership handoff preparation reconciliation(s), \
-         discarding {} preparation(s)",
-        observed.completed, observed.discarded
+        "node '{node_id}' applied the recorded moves {} time(s), discarding {} copy(ies) of moves \
+         that ended",
+        observed.applied, observed.discarded
     ));
 }
 
@@ -30765,6 +30758,201 @@ async fn then_within_duration_node_eventually_reports_scheduled_field(
         }
         observation.pause(Duration::from_millis(100)).await;
     }
+}
+
+/// What a `SHOW CLUSTER STATUS` schedule line of a unit must say of the move recorded for it.
+enum RecordedMoveExpectation<'a> {
+    /// A move is recorded for the unit, in this phase.
+    InPhase(&'a str),
+    /// No move is recorded for the unit.
+    None,
+    /// The line carries every field but this one.
+    Without(&'a str),
+}
+
+impl RecordedMoveExpectation<'_> {
+    fn is_met_by(&self, fields: &[&str]) -> bool {
+        let recorded = fields.iter().any(|field| field.starts_with("move="));
+        match self {
+            Self::InPhase(phase) => {
+                recorded
+                    && fields.contains(&"move_kind=planned")
+                    && fields.contains(&format!("move_phase={phase}").as_str())
+            }
+            Self::None => !recorded,
+            Self::Without(field) => !fields.contains(field),
+        }
+    }
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line on `node_id` says what `expected`
+/// requires of the move recorded for it.
+async fn eventually_reports_scheduled_move(
+    world: &mut ScenarioWorld,
+    duration: &str,
+    node_id: &str,
+    kind: &str,
+    name: &str,
+    expected: RecordedMoveExpectation<'_>,
+) {
+    let duration = parse_duration_text(duration).expect("step duration must be a valid duration");
+    let observation = PhaseDeadline::after(duration);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        assert!(
+            !observation.has_passed(),
+            "timed out waiting for the move recorded for scheduled {kind} {name} on node \
+             {node_id}. last output: {:?}, last error: {:?}",
+            world.last_command_output,
+            world.last_command_error
+        );
+        match world.cluster().status_text(node_id, observation).await {
+            Ok(output) => {
+                world.last_command_output = Some(output.clone());
+                let met = scheduled_node_status_fields(&output, &world.domain, kind, name)
+                    .is_some_and(|fields| expected.is_met_by(&fields));
+                if met {
+                    return;
+                }
+            }
+            Err(error) => world.last_command_error = Some(format!("{error:#}")),
+        }
+        observation.pause(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports a recorded planned move in
+/// `phase`, `preparing` or `switched`.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} moving \
+            in phase {string}"
+)]
+async fn then_node_eventually_reports_scheduled_moving_in_phase(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    phase: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let kind = expand_placeholders(world, &kind);
+    let name = expand_placeholders(world, &name);
+    eventually_reports_scheduled_move(
+        world,
+        &duration,
+        &node_id,
+        &kind,
+        &name,
+        RecordedMoveExpectation::InPhase(&phase),
+    )
+    .await;
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line reports no recorded move.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} with no \
+            recorded move"
+)]
+async fn then_node_eventually_reports_scheduled_without_recorded_move(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let kind = expand_placeholders(world, &kind);
+    let name = expand_placeholders(world, &name);
+    eventually_reports_scheduled_move(
+        world,
+        &duration,
+        &node_id,
+        &kind,
+        &name,
+        RecordedMoveExpectation::None,
+    )
+    .await;
+}
+
+/// Waits until the scheduled unit's `SHOW CLUSTER STATUS` line no longer carries one exact field,
+/// such as the `move=` of a move that ended.
+#[then(
+    expr = "within {string} node {string} eventually reports scheduled {string} {string} without \
+            {string}"
+)]
+async fn then_node_eventually_reports_scheduled_without_field(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    kind: String,
+    name: String,
+    field: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let kind = expand_placeholders(world, &kind);
+    let name = expand_placeholders(world, &name);
+    let field = expand_placeholders(world, &field);
+    eventually_reports_scheduled_move(
+        world,
+        &duration,
+        &node_id,
+        &kind,
+        &name,
+        RecordedMoveExpectation::Without(&field),
+    )
+    .await;
+}
+
+/// Saves the id of the move recorded for the scheduled unit, as `node_id`'s `SHOW CLUSTER STATUS`
+/// reports it now, so a later step can tell that move from any other.
+#[then(
+    expr = "the move recorded for scheduled {string} {string} on node {string} is saved as \
+            placeholder {string}"
+)]
+async fn then_recorded_move_is_saved_as_placeholder(
+    world: &mut ScenarioWorld,
+    kind: String,
+    name: String,
+    node_id: String,
+    placeholder: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let kind = expand_placeholders(world, &kind);
+    let name = expand_placeholders(world, &name);
+    let observation = PhaseDeadline::after(Duration::from_secs(30));
+    let output = world
+        .cluster()
+        .status_text(&node_id, observation)
+        .await
+        .unwrap_or_else(|error| panic!("node {node_id} did not report its status: {error:#}"));
+    let fields = scheduled_node_status_fields(&output, &world.domain, &kind, &name)
+        .unwrap_or_else(|| panic!("node {node_id} reports no {kind} {name}: {output}"));
+    let move_id = fields
+        .iter()
+        .find_map(|field| field.strip_prefix("move="))
+        .unwrap_or_else(|| panic!("node {node_id} records no move for {kind} {name}: {output}"))
+        .to_owned();
+    world.last_command_output = Some(output);
+    world.placeholders.insert(placeholder, move_id);
+}
+
+/// Makes `node_id` lose the next copy of the domain's state a planned move prepared on it, just
+/// before the node would install it, as when its storage lost the copy after the move switched.
+#[given(
+    expr = "node {string} loses the next ownership handoff copy it installs for domain {string}"
+)]
+async fn given_node_loses_next_ownership_handoff_copy(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    domain: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let domain = expand_placeholders(world, &domain);
+    world.fault_injection.lose_next_handoff_copy(
+        crate::common::cluster::node_name(&node_id),
+        nervix_models::DomainName::parse(&domain).assured("the scenario names a valid domain"),
+    );
 }
 
 #[then(

@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_ff4bdcb4b5eb78d8_logs`, `raft_ff4bdcb4b5eb78d8_meta`, `raft_ff4bdcb4b5eb78d8_state` and
-`raft_ff4bdcb4b5eb78d8_snapshots`, named by the stored-shape marker `ff4bdcb4b5eb78d8` ([Keyspace
+`raft_f847388f620f7f42_logs`, `raft_f847388f620f7f42_meta`, `raft_f847388f620f7f42_state` and
+`raft_f847388f620f7f42_snapshots`, named by the stored-shape marker `f847388f620f7f42` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -718,7 +718,7 @@ each under a generation that rises with every write of it:
 | Tag | Key | Value |
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
-| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts; and the recorded move the unit takes part in, while one is recorded |
 | `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has
@@ -756,9 +756,32 @@ conflicts when they changed while the undoing was decided. While the transaction
 an observed partition topology can be written beside the step. What it derived from the step's Models
 goes with them and is observed again.
 
+A unit's record holds the planned move the unit takes part in from the move's begin until its end:
+the move's identity, kind and phase, the runs it moves the unit between, the generation the move was
+planned against and the command that asked for it. A change writes a unit's move apart from where the
+unit is, and both parts take the record's one next generation:
+
+- **Begin** records the move, preparing, on a unit that takes part in no move, and is refused on one
+  that does.
+- **Switch** records the move switched, only while the unit's record holds it preparing, or for a
+  unit the same change creates while another unit of the domain holds it preparing, as a regrouped
+  reader's new layout. The same change must place the unit on the move's destination under the
+  ownership transition the move's identity names.
+- **End** removes the move, only while the unit's record holds it in the phase the end names, so an
+  end decided while the move prepared never ends one that switched meanwhile. The end records what
+  the move moved, whether it switched and where each unit ended, on the applying execution of the
+  command that asked for the move.
+
+A change that writes a unit's move reads that unit, like a change that writes where it is. The
+requester writes a move's begin and its switch in its own commands, under its domain mutation or,
+for the partition watcher, in its topology update. `RecordMoveStep` is the executor's command: it
+ends moves, or records the explicit reset of a switched unit whose destination holds no copy of its
+state, which keeps the unit where its move placed it. It needs no domain mutation, and it applies only
+under the term of the leadership that runs the move.
+
 A node reads the committed records of one revision together: the Models of a domain beside where its
-units run. [Execution Plans](execution-plans.md) are built from that pair, whose two parts stay
-apart.
+units run, and the recorded moves beside them. [Execution Plans](execution-plans.md) are built from
+the Models and where the units run, which stay apart, and never from a move.
 
 ### What A Change Of A Domain Depends On
 

@@ -30,9 +30,9 @@ use nervix_interconnect::{
     StoppingNodeUnmoved,
 };
 use nervix_models::{
-    ClusterNodeIdentity, ClusterNodeName, DomainName, DomainPlacement, NodePlacement, NodeUnitRef,
-    PlacementGroup, QuiesceLevel, ScheduledDomain, ScheduledNode, ScheduledUnit, StopCut,
-    StopCutReason, Unit,
+    ClusterNodeIdentity, ClusterNodeName, DomainName, DomainPlacement, MoveConclusion,
+    NodePlacement, NodeUnitRef, PlacementGroup, QuiesceLevel, ScheduledDomain, ScheduledNode,
+    ScheduledUnit, StopCut, StopCutReason, Unit,
 };
 use nervix_primitives::time::{Instant, sleep};
 use tracing::{debug, error, info, warn};
@@ -44,9 +44,9 @@ use super::{
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
-        AssignmentRelocation, DrainMove, PlannedMoveCommit, PlannedOwnershipHandoff,
-        format_planned_ownership_move, mark_complete_ownership_transitions, planned_move_change,
-        planned_ownership_moves,
+        AssignmentRelocation, DrainMove, MovePlan, MoveWriter, PlannedMoveCommit,
+        PlannedOwnershipHandoff, format_planned_ownership_move,
+        mark_complete_ownership_transitions, planned_move_change, planned_ownership_moves,
     },
     placement_groups::PlacementGroupIndex,
     schedule_planning::{DomainSchedulePlanningSnapshot, SchedulePlanningStale},
@@ -915,15 +915,41 @@ impl SessionServiceImpl {
                 .await;
         }
 
+        let mut moved = 0usize;
+        let mut outcomes = Vec::new();
+        // A drain a new leader resumes answers with the moves its earlier runs made, whichever
+        // leader ended them, and plans only what they left on the node.
+        if let Some(execution) = execution {
+            for ended in self.ended_moves_of(&execution.reference).await {
+                if ended.conclusion != MoveConclusion::Switched {
+                    continue;
+                }
+                for unit in &ended.units {
+                    moved = moved
+                        .checked_add(1)
+                        .assured("the moves counted here are schedule entries held in memory");
+                    let destination = match &unit.node {
+                        Some(node) => node.as_str(),
+                        None => "-",
+                    };
+                    outcomes.push(format!(
+                        "- kind={} name={}{} to={destination} moved before a leader change",
+                        unit.unit.node.kind.as_ref(),
+                        unit.unit.node.identifier.as_str(),
+                        unit.unit.unit.status_field(),
+                    ));
+                }
+            }
+        }
         let initial_schedule = self.inner.consensus.current_schedule().await;
         let total = initial_schedule
             .domains
             .values()
             .flat_map(ScheduledDomain::nodes)
             .map(|placed| placed.units_executing_on(&node_id).len())
-            .sum::<usize>();
-        let mut moved = 0usize;
-        let mut outcomes = Vec::new();
+            .sum::<usize>()
+            .checked_add(moved)
+            .assured("the units counted here are schedule entries held in memory");
         let mut failed_units = BTreeSet::<(DomainName, String)>::new();
         let mut failed_domains = BTreeSet::<DomainName>::new();
         // Destinations that refused a move because they are terminating, which this drain plans
@@ -1204,6 +1230,10 @@ impl SessionServiceImpl {
                     ));
                     break 'drain;
                 }
+                let plan = MovePlan {
+                    change: &change,
+                    writer: MoveWriter::Mutation(domain_mutation.as_ref()),
+                };
                 let preparation = async {
                     match unit_budget {
                         Some(budget) => {
@@ -1211,6 +1241,7 @@ impl SessionServiceImpl {
                                 &domain,
                                 Some(current_domain),
                                 Some(&next),
+                                plan,
                                 budget,
                             )
                             .await
@@ -1220,6 +1251,7 @@ impl SessionServiceImpl {
                                 &domain,
                                 Some(current_domain),
                                 Some(&next),
+                                plan,
                             )
                             .await
                         }

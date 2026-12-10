@@ -17,9 +17,7 @@ use nervix_models::{
 };
 
 use super::{entity_swap_restore::EntitySwapJournal, *};
-use crate::runtime::state_replication::{
-    OwnershipHandoffActivation, OwnershipHandoffActivationAuthorization,
-};
+use crate::runtime::state_replication::OwnershipHandoffActivation;
 
 #[test]
 fn connector_diagnostics_name_kafka_start_failures() {
@@ -206,7 +204,21 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         .copied()
         .filter(|unit| *unit != retired_unit.unit)
         .collect::<Vec<_>>();
-    let scheduled_source = scheduled_source.with_units(&units);
+    let mut scheduled_source = scheduled_source.with_units(&units);
+    // The switch of the regroup's move places the retained unit under the move's transition.
+    let regroup = nervix_models::MoveId::from_u128(1);
+    scheduled_source
+        .placement
+        .units
+        .get_mut(&unit_ref.unit)
+        .assured("the smaller layout keeps the retained unit")
+        .ownership_transition = Some(nervix_models::OwnershipTransition {
+        id: regroup.transition_id(),
+        source: node.clone(),
+        destination: node.clone(),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
     desired
         .placement
         .place(scheduled_source.identity(), scheduled_source.placement);
@@ -214,27 +226,22 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         .schedule
         .nodes
         .insert(scheduled_source.node.identity(), scheduled_source.node);
-    let source_unit = NodeUnitRef::new(unit_ref.entity.node.clone(), unit_ref.unit);
     let revision = ExecutionRevision::from_scheduled(&desired)
         .assured("the smaller layout has a complete execution plan");
     // The fixture starts with a passive graph, so give the removed unit its live checkpoint task.
     let retired_writer = runtime
         .spawn_kafka_offset_snapshot_task(retired.persistence())
         .assured("the removed unit has a native offset checkpoint writer");
-    let base = {
-        let mut execution = runtime
-            .inner
-            .executions
-            .get_mut(&fixture.domain)
-            .assured("the fixture installed the previous layout");
-        execution
-            .placement_tasks
-            .entry(retired_unit.clone())
-            .or_default()
-            .checkpoints
-            .push(retired_writer);
-        execution.revision.ownership_base(&source_unit)
-    };
+    runtime
+        .inner
+        .executions
+        .get_mut(&fixture.domain)
+        .assured("the fixture installed the previous layout")
+        .placement_tasks
+        .entry(retired_unit.clone())
+        .or_default()
+        .checkpoints
+        .push(retired_writer);
 
     // This retained unit still owns partition 0 after the regroup. The prepared checkpoint
     // carries its committed next offset into the new layout.
@@ -253,18 +260,14 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
         .read()
         .latest_snapshot()
         .assured("the offset state can be captured");
-    let coordination = nervix_models::CoordinationIdentity::new(node.clone(), 1, 1);
     let transition = RuntimeStateHandoffTransition {
-        coordination: &coordination,
-        operation_id: "regroup",
+        move_id: regroup,
         source: node,
         destination: node,
         source_incarnation: incarnation,
         destination_incarnation: incarnation,
         entity: &unit_ref.entity,
         unit: unit_ref.unit,
-        base_schedule_fingerprint: base,
-        target_schedule_fingerprint: revision.ownership_target(&source_unit),
     };
     let store = runtime
         .inner
@@ -283,17 +286,12 @@ async fn regroup_reinstalls_prepared_offsets_on_a_unit_that_keeps_its_owner() {
     runtime.inner.prepared_runtime_state_handoffs.insert(
         unit_ref.clone(),
         PreparedRuntimeStateHandoff {
-            coordination,
-            operation_id: "regroup".to_owned(),
+            move_id: regroup,
             source: node.clone(),
             destination: node.clone(),
             source_incarnation: incarnation,
             destination_incarnation: incarnation,
             unit: unit_ref.unit,
-            base_schedule_fingerprint: base,
-            target_schedule_fingerprint: revision.ownership_target(&source_unit),
-            activation_authorization:
-                OwnershipHandoffActivationAuthorization::AuthorizedByPreparation,
             activation: watch::channel(OwnershipHandoffActivation::Prepared).0,
             checkpoints,
         },

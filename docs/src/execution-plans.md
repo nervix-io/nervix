@@ -91,10 +91,11 @@ currently installed revision is the predecessor it was planned against. Applicat
 domain's change from the schedule that domain's execution runs ([Installation And
 Publication](#installation-and-publication)), and schedule application installs every domain
 execution a node runs, so the two match. The ownership fingerprints
-have a separate purpose: the preparation of a unit's move must be planned against the exact
-committed Models and the unit's exact record, and its activation must find the unit's record and its
-node's definition exactly as the move committed them. Planning does not substitute the source digest
-for either.
+have a separate purpose: the preparation of a unit's forced recovery must be planned against the
+exact committed Models and the unit's exact record, and its activation must find the unit's record
+and its node's definition exactly as the recovery committed them. A planned move needs neither: the
+reads of its recorded begin and switch fence it, and a copy activates only through the switch its
+move's identity names. Planning does not substitute the source digest for either.
 
 Entity labels remain in the authoritative Model index and committed schedule. Execution planning
 projects configuration without labels before constructing typed plans or computing source,

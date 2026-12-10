@@ -2248,16 +2248,29 @@ Checkpoint descriptions, replication requests and acknowledgements carry that un
 placement envelope. Ownership-handoff and forced-recovery requests carry the unit separately as
 part of their transition identity; a destination may prepare and activate one unit without
 replacing a sibling unit's checkpoints.
-A handoff or forced recovery of one unit is bound to two fingerprints of the unit's ownership. The
-base fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
-placement and generations, so nothing is prepared against another schedule than the move was planned
-from. The target fingerprint covers the definition of the unit's node with its schema fingerprint,
-and the unit's placement and generations as the move commits them, so a preparation staged against an
-earlier schema or generation cannot activate after a later one is committed, and a committed change
-of another unit or of another node's definition leaves it valid. An ingestor's units hand over one
-state, so each carries the fingerprints of all of them. The control plane computes the fingerprints
-of the committed Models before runtime installation and carries them in the complete typed execution
-revision used for activation and reconciliation; a node does not reconstruct them from a second
+Every step of a planned handoff (capture, preparation, confirmation and activation) is a step of a
+recorded move. It names the move's identity, the leadership that runs it, its leader and its term,
+and the revision whose application recorded the move. The transport refuses a step whose leader is
+not the node that authenticated the connection, with `MoveStepLeaderMismatch`, before the handler
+sees it. A node answers a step only once it applied that revision and while its applied record holds
+the move for the step's entity, and refuses a step from a leadership it knows to be over. The gate
+requests of a planned handoff, its engagement, drain status and release, name the same step as the
+operation their hold is kept for, while every other entity gate names its coordinator's coordination
+identity. The move replaces the schedule fingerprints a planned handoff carried: what its copy was
+planned against is fenced by the reads of the move's begin and switch, so a copy prepared against
+another schedule never activates, because its move never switches. An activation step answers
+`CopyMissing` from a destination that applied the move's switch while it holds no copy of the unit,
+and the move's executor then records an explicit reset of the unit's state.
+A forced recovery of one unit is still bound to two fingerprints of the unit's ownership. The base
+fingerprint covers the domain's Models with those schema fingerprints, and that unit's committed
+placement and generations, so nothing is prepared against another schedule than the recovery was
+planned from. The target fingerprint covers the definition of the unit's node with its schema
+fingerprint, and the unit's placement and generations as the recovery commits them, so a preparation
+staged against an earlier schema or generation cannot activate after a later one is committed, and a
+committed change of another unit or of another node's definition leaves it valid. An ingestor's units
+hand over one state, so each carries the fingerprints of all of them. The control plane computes the
+fingerprints of the committed Models before runtime installation and carries them in the complete
+typed execution revision used for activation; a node does not reconstruct them from a second
 schedule view.
 Before forced-recovery checkpoint selection, the destination waits for its local execution schedule
 to finish installing within the recovery's budget. It still validates the request's base

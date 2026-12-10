@@ -70,7 +70,6 @@ impl Replacement {
             lsm: 4,
             payload: b"replacement".to_vec(),
         };
-        let coordinator = ClusterNodeName::parse("leader").assured("the test coordinator is valid");
         let source = ClusterNodeName::parse("source").assured("the test source is valid");
         let destination =
             ClusterNodeName::parse("destination").assured("the test destination is valid");
@@ -88,18 +87,14 @@ impl Replacement {
                 assert_eq!(installed, Some(snapshot));
             }
             Self::Handoff => {
-                let coordination = CoordinationIdentity::new(coordinator, 22, 1);
                 let transition = RuntimeStateHandoffTransition {
-                    coordination: &coordination,
-                    operation_id: "handoff",
+                    move_id: MoveId::from_u128(22),
                     source: &source,
                     destination: &destination,
                     source_incarnation: ClusterNodeIncarnation::new(31),
                     destination_incarnation: ClusterNodeIncarnation::new(32),
                     entity: &entity,
                     unit: placement.unit,
-                    base_schedule_fingerprint: [4; 32],
-                    target_schedule_fingerprint: [5; 32],
                 };
                 let checkpoints = [(
                     placement.clone(),

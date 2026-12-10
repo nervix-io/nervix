@@ -260,6 +260,7 @@ checks = [
   "runtime::endpoint_route_table::shuttle_tests::shuttle_endpoint_unbind_fences_retained_requests_and_preserves_a_concurrent_replacement",
   "runtime::entity_gate::shuttle_tests::shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure",
   "runtime::entity_gate::shuttle_tests::shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged",
+  "runtime::entity_gate::shuttle_tests::shuttle_a_moves_end_racing_its_engagement_and_capture_has_one_outcome",
   "runtime::entity_gate::shuttle_tests::shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain",
   "runtime::entity_gate::shuttle_tests::shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release",
   "runtime::entity_gate::shuttle_tests::shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released",

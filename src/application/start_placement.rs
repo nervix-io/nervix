@@ -32,7 +32,8 @@ use super::{
     command_result::CommandResult,
     model_mutation::command_error,
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
+        planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -267,8 +268,17 @@ impl SessionServiceImpl {
         }
         mark_complete_ownership_transitions(Some(current), &mut planned);
         let change = planned_move_change(inputs, &planned);
+        let lease = self.inner.consensus.current_domain_mutation(domain).await;
         let handoff = match self
-            .begin_planned_ownership_handoff(domain, Some(current), Some(&planned))
+            .begin_planned_ownership_handoff(
+                domain,
+                Some(current),
+                Some(&planned),
+                MovePlan {
+                    change: &change,
+                    writer: MoveWriter::Mutation(lease.as_ref()),
+                },
+            )
             .await
         {
             Ok(handoff) => handoff,
@@ -283,10 +293,16 @@ impl SessionServiceImpl {
                 crate::fault_injection::StartPlacementBoundary::Moving,
             )
             .await;
-        let validated = match self.validate_domain_reads(&change.reads) {
+        // The move's begin wrote every unit it moves, so the switch reads them at the generation the
+        // begin left them: the reads are checked as the switch writes them.
+        let switching = match &handoff {
+            Some(handoff) => handoff.switching(change.clone()),
+            None => change.clone(),
+        };
+        let validated = match self.validate_domain_reads(&switching.reads) {
             Ok(()) => {
                 planning
-                    .validate_eligibility(self, change.reads.counted_nodes())
+                    .validate_eligibility(self, switching.reads.counted_nodes())
                     .await
             }
             Err(error) => Err(error),
@@ -307,7 +323,6 @@ impl SessionServiceImpl {
                 crate::fault_injection::StartPlacementBoundary::Publishing,
             )
             .await;
-        let lease = self.inner.consensus.current_domain_mutation(domain).await;
         if let Err(error) = self
             .change_schedule_of_planned_move(handoff.as_ref(), change, lease.as_ref())
             .await
@@ -332,10 +347,11 @@ impl SessionServiceImpl {
         let activation = self.apply_current_cluster_state().await;
         if let Some(handoff) = handoff {
             match &activation {
-                Ok(()) => self
-                    .finish_planned_ownership_handoff(domain, handoff, None)
-                    .await
-                    .change_context_lazy(moving)?,
+                Ok(()) => {
+                    self.finish_planned_ownership_handoff(domain, handoff, None)
+                        .await
+                        .change_context_lazy(moving)?;
+                }
                 Err(error) => {
                     self.hold_planned_ownership_handoff_until_applied(domain, handoff, error, None);
                 }

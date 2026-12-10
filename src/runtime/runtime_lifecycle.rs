@@ -158,26 +158,50 @@ impl Runtime {
                 let checkpoints = store.hold_prepared_copies(&persisted)?;
                 prepared_runtime_state_handoffs.insert(
                     DomainNodeUnitRef::new(
-                        DomainNodeRef::node_in(persisted.domain, persisted.kind, persisted.identifier),
+                        DomainNodeRef::node_in(
+                            persisted.domain,
+                            persisted.kind,
+                            persisted.identifier,
+                        ),
                         persisted.unit,
                     ),
                     PreparedRuntimeStateHandoff {
-                        coordination: persisted.coordination,
-                        operation_id: persisted.operation_id,
+                        move_id: persisted.move_id,
                         source: persisted.source,
                         destination: persisted.destination,
                         source_incarnation: persisted.source_incarnation,
                         destination_incarnation: persisted.destination_incarnation,
                         unit: persisted.unit,
-                        base_schedule_fingerprint: persisted.base_schedule_fingerprint,
-                        target_schedule_fingerprint: persisted.target_schedule_fingerprint,
-                        activation_authorization: super::state_replication::
-                            OwnershipHandoffActivationAuthorization::AuthorizedByCommittedTransition,
                         activation: watch::channel(
                             super::state_replication::OwnershipHandoffActivation::Prepared,
                         )
                         .0,
                         checkpoints,
+                    },
+                );
+            }
+        }
+        // A copy this node activated before it stopped is still answered for while its move is
+        // recorded, and forgotten once the move ends, as one activated by this run is.
+        let activated_runtime_state_handoffs = DashMap::default();
+        if let Some(store) = state_store.as_ref() {
+            for activated in store.handoff_activations()? {
+                activated_runtime_state_handoffs.insert(
+                    DomainNodeUnitRef::new(
+                        DomainNodeRef::node_in(
+                            activated.domain,
+                            activated.kind,
+                            activated.identifier,
+                        ),
+                        activated.unit,
+                    ),
+                    super::state_replication::ActivatedRuntimeStateHandoff {
+                        move_id: activated.move_id,
+                        source: activated.source,
+                        destination: activated.destination,
+                        source_incarnation: activated.source_incarnation,
+                        destination_incarnation: activated.destination_incarnation,
+                        unit: activated.unit,
                     },
                 );
             }
@@ -268,7 +292,8 @@ impl Runtime {
                 backup_capture_fences: ArcSwap::from_pointee(HashMap::default()),
                 replicated_branch_lifecycles: DashMap::default(),
                 prepared_runtime_state_handoffs,
-                activated_runtime_state_handoffs: DashMap::default(),
+                activated_runtime_state_handoffs,
+                recorded_moves: ArcSwap::from_pointee(RecordedMoves::default()),
                 prepared_forced_runtime_state_recoveries: DashMap::default(),
                 rejected_forced_recovery_round: watch::channel((0, 0)).0,
                 prepared_runtime_state_snapshots: DashMap::default(),
@@ -911,17 +936,6 @@ impl Runtime {
             .fault_injection
             .pause_ownership_handoff_commit_if_armed(domain)
             .await;
-    }
-
-    #[cfg(feature = "testing")]
-    pub(crate) fn record_ownership_handoff_reconciliation(
-        &self,
-        node_id: &ClusterNodeName,
-        discarded: u64,
-    ) {
-        self.inner
-            .fault_injection
-            .record_ownership_handoff_reconciliation(node_id, discarded);
     }
 
     #[cfg(feature = "testing")]

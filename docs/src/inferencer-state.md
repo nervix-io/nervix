@@ -258,10 +258,14 @@ for a branch without a routed state, as in a stopped domain.
 The source stores each captured snapshot and describes it by its revision, length and digest. The
 destination fetches it through the bulk stream into its own store and verifies it, keeps it there
 as the prepared copy until activation, and restores it when the branch starts, reading it once
-under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the handoff before the schedule changes.
-A later handoff onto a node that previously owned the unit replaces every snapshot it stored for
-that unit, so it never resumes from tensors it held before. See [Planned Ownership Handoffs And
-Failover](./control-plane.md#planned-ownership-handoffs-and-failover).
+under one `restore_metadata` charge of its exact length. A fetch, verification or restore failure ends the move without switching it, before the schedule changes.
+The destination keeps the prepared copy, under the identity of the move, for as long as the move is
+recorded, across its own restarts, and installs it when it applies the move's switch; a move that
+ends without switching discards it on every node that applies the end, and a destination that
+applies the switch without a copy runs the branch only once the move's executor records an explicit
+reset of its tensors. A later handoff onto a node that previously owned the unit replaces every
+snapshot it stored for that unit, so it never resumes from tensors it held before. See [The Record
+Of A Move](./control-plane.md#the-record-of-a-move).
 
 ## Forced Recovery And Restart
 

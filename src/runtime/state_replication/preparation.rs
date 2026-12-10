@@ -3,7 +3,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The exact preparation that may supply one pending runtime-state snapshot.
-//! - **Depends on.** Shared coordination identities and persisted runtime-state entries.
+//! - **Depends on.** Recorded moves, shared coordination identities and persisted runtime-state
+//!   entries.
 //! - **Must not know.** Schedule planning, interconnect transport, or state activation policy.
 
 #![cfg_attr(
@@ -43,24 +44,15 @@ pub(in crate::runtime) struct PreparedRuntimeStateSnapshot {
 
 #[derive(Debug)]
 pub(super) enum RuntimeStatePreparationIdentity {
-    OwnershipHandoff {
-        coordination: CoordinationIdentity,
-        operation_id: String,
-    },
+    /// The copy a recorded move prepared.
+    OwnershipHandoff(MoveId),
     ForcedRecovery,
 }
 
 impl RuntimeStatePreparationIdentity {
-    pub(super) fn is_ownership_handoff(
-        &self,
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
-    ) -> bool {
+    pub(super) fn is_ownership_handoff(&self, move_id: MoveId) -> bool {
         match self {
-            Self::OwnershipHandoff {
-                coordination: prepared_coordination,
-                operation_id: prepared_operation_id,
-            } => prepared_coordination == coordination && prepared_operation_id == operation_id,
+            Self::OwnershipHandoff(prepared) => *prepared == move_id,
             Self::ForcedRecovery => false,
         }
     }

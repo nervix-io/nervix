@@ -485,7 +485,9 @@ async fn ownership_handoff_flushes_the_route_before_freezing_its_state() {
         )
         .await;
     assert_eq!(counters.admitted_work(), 1);
-    let coordination = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+    let coordination = nervix_models::GateOperation::Coordination(
+        nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1),
+    );
     let entity = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
     let engagement = {
         let runtime = runtime.clone();

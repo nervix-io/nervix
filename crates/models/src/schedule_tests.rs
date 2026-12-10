@@ -3,14 +3,15 @@ use nervix_arbitrary::{Arbitrary, Domain};
 use nonzero_ext::nonzero;
 
 use crate::{
-    AckMode, BranchKeyFingerprint, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
-    CreateIngestor, CreateJunction, CreateRelay, CreateSchema, DomainName, DomainSchedule,
-    DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor,
-    HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind, NodeParametrization,
-    NodeRef, NodeSchedule, OwnershipStateComponent, PlacementGroup, ProcessorInputs,
-    ProcessorOutput, ProcessorOutputs, RelayParametrization, ResolvedParametrization,
-    ScheduledDomain, ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor,
-    SyslogListenerIngestor, Unit, UnitRecord, WasmStateResetReason, WasmStateResetScope,
+    AckMode, BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule,
+    CommandExecutionReference, CreateIngestor, CreateJunction, CreateRelay, CreateSchema,
+    DomainName, DomainSchedule, DomainWrites, EndpointIngestMode, FlushPolicy, GeneralErrorPolicy,
+    HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, Model, ModelKind,
+    MoveId, MoveKind, MovePhase, MoveRecord, NodeParametrization, NodeRef, NodeRun, NodeSchedule,
+    NodeUnitRef, OwnershipStateComponent, PlacementGroup, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayParametrization, ResolvedParametrization, ScheduledDomain,
+    ScheduledNode, SchemaFingerprint, SyslogIngestMode, SyslogIngestor, SyslogListenerIngestor,
+    Unit, UnitMove, UnitRecord, WasmStateResetReason, WasmStateResetScope,
 };
 
 #[test]
@@ -158,9 +159,15 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
             for (unit, scheduled) in &placement.units {
                 let decoded_unit: Unit = in_this_instance(unit);
                 assert_eq!(decoded_unit, *unit);
+                let moving = if arbitrary.entropy().flag() {
+                    Some(in_this_instance(&arbitrary.recorded_move()))
+                } else {
+                    None
+                };
                 let record = UnitRecord {
                     generation: in_this_instance(&arbitrary.record_generation()),
                     actual: scheduled.clone(),
+                    moving,
                 };
                 let decoded: UnitRecord = in_this_instance(&record);
                 assert_eq!(decoded, record);
@@ -757,4 +764,43 @@ fn a_relay_scheduled_as_partitions_takes_no_guest_state_lifetime_or_reset() {
     assert_eq!(relay, before);
     assert_eq!(relay.placement.wasm_state_generations(), None);
     assert_eq!(relay.placement.wasm_state_reset(), None);
+}
+
+/// A move record finds whether a node takes part in it by the node's own units, whichever unit
+/// comes first, and never by a unit of a node beside it in the order.
+#[test]
+fn a_move_record_finds_a_nodes_units_by_key() {
+    let relay = |name: &str| NodeRef::new(ModelKind::Relay, named::<crate::ModelName>(name));
+    let run = |node: &str| NodeRun {
+        node: named(node),
+        incarnation: ClusterNodeIncarnation::new(1),
+    };
+    let unit_move = UnitMove {
+        id: MoveId::from_u128(1),
+        kind: MoveKind::Planned,
+        source: run("node-a"),
+        destination: Some(run("node-b")),
+        planned_against: None,
+        origin: None,
+    };
+    let record = |units: &[NodeUnitRef]| MoveRecord {
+        domain: domain("tenant"),
+        phase: MovePhase::Preparing,
+        units: units
+            .iter()
+            .map(|unit| (unit.clone(), unit_move.clone()))
+            .collect(),
+    };
+
+    let partitioned = record(&[
+        NodeUnitRef::new(relay("events"), Unit::partition(3)),
+        NodeUnitRef::new(relay("events"), Unit::partition(7)),
+        NodeUnitRef::new(relay("orders"), Unit::SINGLE),
+    ]);
+    assert!(partitioned.moves_node(&relay("events")));
+    assert!(partitioned.moves_node(&relay("orders")));
+    assert!(!partitioned.moves_node(&relay("audit")));
+    assert!(!partitioned.moves_node(&relay("payments")));
+    assert!(!partitioned.moves_node(&relay("zeta")));
+    assert!(!record(&[]).moves_node(&relay("events")));
 }

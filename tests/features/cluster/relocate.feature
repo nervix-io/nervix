@@ -620,9 +620,10 @@ Feature: Relocating runtime nodes onto a named cluster node
       {"audited_id":"txn-1","tenant":"acme"} | key={"tenant":"acme"}
       {"audited_id":"txn-1","tenant":"beta"} | key={"tenant":"beta"}
       """
-    # The move commits with node-2 as the deduplicator's owner, and node-2 restarts before the
-    # coordinator asks it to activate the move. The restarted node-2 runs the moved deduplicator
-    # from the state the move prepared, and refuses the request, which names its earlier run.
+    # The move switches with node-2 as the deduplicator's owner, and node-2 restarts before the
+    # move's executor asks it to activate the move. The restarted node-2 kept the copy the move
+    # prepared while the move is recorded, runs the moved deduplicator from it, and answers the
+    # activation, so the move ends and its command answers once with the move it made.
     Given ownership handoff for domain "{{domain}}" pauses before activation
     When these Plexus commands begin executing in the background
       """
@@ -636,9 +637,11 @@ Feature: Relocating runtime nodes onto a named cluster node
     And every other node's gossip eventually lists a run of node "node-2" that is not terminating
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the ownership handoff activation pause for domain "{{domain}}" is released
-    # A leader that cannot record the coordinator's outcome runs the relocation again, and that
-    # later run finds the deduplicator already on node-2's new run.
-    Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
     # Read the status apart from the session that holds both subscriptions, which stays open
     # wherever leadership has gone.
     When this Plexus command request is executed on the leader node
@@ -674,10 +677,10 @@ Feature: Relocating runtime nodes onto a named cluster node
     And the relay subscription does not receive a payload within "5s"
 
   # The destination restarts after it confirmed its copy of the deduplicator's state and before
-  # the move is committed. Its new run's record is not committed yet, so the move's commit can
-  # still pass, as when a restarted node's announcement is slow to commit. The leader reconciles
-  # preparations when it sees the destination's new run, and only then does the held commit go
-  # ahead.
+  # the move switches. Its new run's record is not committed yet, so the move's switch can still
+  # pass, as when a restarted node's announcement is slow to commit. The restarted destination keeps
+  # the copy it reloaded while the move is recorded. Once its new run is recorded, it applies the
+  # switch and runs the moved deduplicator from that copy.
   @ownership-state-handoff @shutdown_qualification
   Scenario: A destination that restarts between confirming a move and its commit starts the moved deduplicator with its state
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
@@ -760,24 +763,31 @@ Feature: Relocating runtime nodes onto a named cluster node
     Then the ownership handoff commit pause for domain "{{domain}}" is reached
     When node "node-2" is stopped
     And node "node-2" holds back the announcement of its node record
-    And ownership handoff preparation reconciliations of node "node-2" are observed
+    And the recorded moves node "node-2" applies are observed
     And node "node-2" is started
     Then node "node-1" eventually reports interconnect to "node-2" as "connected"
     And node "node-2" eventually reports interconnect to "node-1" as "connected"
-    And node "node-2" eventually reconciles its ownership handoff preparations
     Given command finalization on node "node-1" pauses before its outcome is recorded
     When the ownership handoff commit pause for domain "{{domain}}" is released
     Then within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
     When node "node-2" announces its node record again
+    # A node applies the committed state only once its own run is recorded.
+    Then node "node-2" eventually applies the recorded moves
     # A leader that cannot record the coordinator's outcome runs the relocation again. The outcome
     # waits until node-2's new run is recorded, so a later run finds the deduplicator on node-2
     # rather than node-2 without a committed record.
     Then the command finalization pause on node "node-1" is reached
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the command finalization pause on node "node-1" is released
-    Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
-    # The refused activation releases the move's hold once each node runs the move, so fresh
-    # transactions show when records reach the moved deduplicator again before repeats are checked.
+    # The move switched and its executor activated it on node-2's new run, which kept the copy, so
+    # the relocation answers once with the move it made, whichever run of the command answers.
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
+    # The move's end releases its hold once each node runs the move, so fresh transactions show
+    # when records reach the moved deduplicator again before repeats are checked.
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/relocate"
       """
       {"tenant":"acme","transaction_id":"txn-probe","amount":3}
@@ -1234,7 +1244,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff @shutdown_qualification @slots_2
-  Scenario: A lost prepare response is reconciled before a later relocation
+  Scenario: A lost prepare response ends its move before a later relocation
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And entity gate deadline is configured as "1s"
     And the production sticky scheduler is configured
@@ -1329,7 +1339,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
 
   @ownership-state-handoff @shutdown_qualification @slots_12
-  Scenario: A new leader reconciles preparation left before schedule commit
+  Scenario: A new leader ends a move left before its switch, and a later relocation moves the unit
     Given runtime replication is configured with replica count 0 and snapshot interval "1h"
     And entity gate deadline is configured as "1s"
     And the production sticky scheduler is configured

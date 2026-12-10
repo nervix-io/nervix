@@ -43,9 +43,10 @@ use super::{
     describe_output::append_metrics_lines,
     domain_lifecycle::DomainAlterError,
     entity_drop::dropped_entity_text,
-    entity_gate::{ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     ownership_handoff::{
-        PlannedMoveCommit, mark_complete_ownership_transitions, planned_ownership_moves,
+        MovePlan, MoveWriter, PlannedMoveCommit, mark_complete_ownership_transitions,
+        planned_ownership_moves,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     scheduling::ScheduleTransition,
@@ -1549,6 +1550,7 @@ impl SessionServiceImpl {
                         relays,
                         targets: affected_entities,
                         purpose: gate_purpose,
+                        holder: GateHolder::Coordinator,
                         participants: EntityGateParticipants::EveryAvailableNode,
                     },
                     deadline,
@@ -1595,11 +1597,18 @@ impl SessionServiceImpl {
                 cluster_entity_gate = Some(gate);
             }
             if !is_noop && planned_relocations > 0 {
+                let move_change = change
+                    .as_ref()
+                    .verified("a non-noop model plan captures the change it publishes");
                 ownership_handoff =
                     match Box::pin(self.begin_planned_ownership_handoff_with_exact_gate(
                         &domain,
                         expected_schedule.as_ref(),
                         prepared_schedule.as_ref(),
+                        MovePlan {
+                            change: move_change,
+                            writer: MoveWriter::Mutation(domain_mutation.as_ref()),
+                        },
                         &ownership_gate,
                         transaction_step.as_ref().map(|step| {
                             (
@@ -1714,12 +1723,16 @@ impl SessionServiceImpl {
                             drops: None,
                         },
                     );
+                    let step_change = change
+                        .clone()
+                        .verified("a transaction model plan carries its frozen change");
+                    // The step's indivisible write switches the move its handoff recorded.
+                    let step_change = match ownership_handoff.as_ref() {
+                        Some(handoff) => handoff.switching(step_change),
+                        None => step_change,
+                    };
                     let effect = TransactionStepEffect::ChangeDomainSchedule {
-                        change: Box::new(
-                            change
-                                .clone()
-                                .verified("a transaction model plan carries its frozen change"),
-                        ),
+                        change: Box::new(step_change),
                     };
                     transaction_step.actual.begin_application(
                         transaction_step

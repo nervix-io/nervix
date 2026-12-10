@@ -25,7 +25,7 @@ use meticulous::ResultExt as _;
 use nervix_execution::{ChargedBytes, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
-    DomainName,
+    DomainName, MoveStep,
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
@@ -45,12 +45,11 @@ use thiserror::Error;
 use super::{
     ActivateOwnershipHandoffStateRequest, CaptureOwnershipHandoffStateRequest,
     ConfirmOwnershipHandoffStateRequest, ControlEnvelope, DescribeIngestorRequest,
-    DiscardForcedOwnershipRecoveryRequest, DiscardOwnershipHandoffStateRequest,
-    DomainClockProgressRequest, ForcedOwnershipRecoveryPreparation, IngestorDescribeEnvelope,
-    OwnershipHandoffCheckpoint, OwnershipHandoffResponse, PoolClass,
-    PrepareForcedOwnershipRecoveryRequest, PrepareOwnershipHandoffStateRequest,
-    ReconcileOwnershipHandoffPreparationsRequest, RemoteOperationFailure,
-    RemoteOperationFailureKind, Transport, TransportError, wire,
+    DiscardForcedOwnershipRecoveryRequest, DomainClockProgressRequest,
+    ForcedOwnershipRecoveryPreparation, IngestorDescribeEnvelope, OwnershipHandoffCheckpoint,
+    OwnershipHandoffResponse, PoolClass, PrepareForcedOwnershipRecoveryRequest,
+    PrepareOwnershipHandoffStateRequest, RemoteOperationFailure, RemoteOperationFailureKind,
+    Transport, TransportError, wire,
 };
 use crate::{
     connection::{
@@ -122,6 +121,8 @@ pub enum RemoteRequestFailure {
     ExecutionPoolClosed { class: PoolClass },
     #[error("the coordination identity does not belong to the authenticated request sender")]
     CoordinationIdentityMismatch,
+    #[error("the step of a recorded move names a leader other than the authenticated sender")]
+    MoveStepLeaderMismatch,
     #[error("the producer's described state changed before the transfer opened")]
     PreconditionChanged,
 }
@@ -418,6 +419,12 @@ pub trait InterconnectRequest: RkyvMessage {
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
+        None
+    }
+
+    /// A step of a recorded move names the leader whose executor sends it, which the transport
+    /// binds to the authenticated sending node before application code sees the request.
+    fn move_step(&self) -> Option<&MoveStep> {
         None
     }
 }
@@ -751,6 +758,11 @@ pub trait InterconnectStreamRequest: RkyvMessage {
 
     /// Bind a coordinated stream to the authenticated peer process before its handler runs.
     fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
+        None
+    }
+
+    /// Bind a stream that carries a step of a recorded move to the leader that sends it.
+    fn move_step(&self) -> Option<&MoveStep> {
         None
     }
 }
@@ -1327,6 +1339,11 @@ where
             {
                 return Err(RemoteRequestFailure::CoordinationIdentityMismatch.into());
             }
+            if let Some(step) = request.move_step()
+                && step.leader != context.peer_node_id
+            {
+                return Err(RemoteRequestFailure::MoveStepLeaderMismatch.into());
+            }
             (handler)(context, request)
                 .await
                 .map_err(StreamOpeningFailure::handler)
@@ -1391,6 +1408,11 @@ where
                 && !context.authenticates(identity)
             {
                 return Err(RemoteRequestFailure::CoordinationIdentityMismatch);
+            }
+            if let Some(step) = request.move_step()
+                && step.leader != context.peer_node_id
+            {
+                return Err(RemoteRequestFailure::MoveStepLeaderMismatch);
             }
             let response = (handler)(context, request).await;
             // The handler already did its work, so a full queue holds the answer back rather than
@@ -2242,8 +2264,8 @@ impl InterconnectRequest for CaptureOwnershipHandoffStateRequest {
     const NAME: &'static str = "capture_ownership_handoff_state";
     const CLASS: PoolClass = PoolClass::Replication;
 
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+    fn move_step(&self) -> Option<&MoveStep> {
+        Some(&self.step)
     }
 }
 
@@ -2253,8 +2275,8 @@ impl InterconnectRequest for PrepareOwnershipHandoffStateRequest {
     const NAME: &'static str = "prepare_ownership_handoff_state";
     const CLASS: PoolClass = PoolClass::Replication;
 
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+    fn move_step(&self) -> Option<&MoveStep> {
+        Some(&self.step)
     }
 }
 
@@ -2264,8 +2286,8 @@ impl InterconnectRequest for ConfirmOwnershipHandoffStateRequest {
     const NAME: &'static str = "confirm_ownership_handoff_state";
     const CLASS: PoolClass = PoolClass::Replication;
 
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+    fn move_step(&self) -> Option<&MoveStep> {
+        Some(&self.step)
     }
 }
 
@@ -2297,30 +2319,8 @@ impl InterconnectRequest for ActivateOwnershipHandoffStateRequest {
     const NAME: &'static str = "activate_ownership_handoff_state";
     const CLASS: PoolClass = PoolClass::Replication;
 
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
-}
-
-impl InterconnectRequest for DiscardOwnershipHandoffStateRequest {
-    type Response = OwnershipHandoffResponse<()>;
-
-    const NAME: &'static str = "discard_ownership_handoff_state";
-    const CLASS: PoolClass = PoolClass::Replication;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
-    }
-}
-
-impl InterconnectRequest for ReconcileOwnershipHandoffPreparationsRequest {
-    type Response = OwnershipHandoffResponse<u64>;
-
-    const NAME: &'static str = "reconcile_ownership_handoff_preparations";
-    const CLASS: PoolClass = PoolClass::Replication;
-
-    fn coordination_identity(&self) -> Option<&CoordinationIdentity> {
-        Some(&self.coordination)
+    fn move_step(&self) -> Option<&MoveStep> {
+        Some(&self.step)
     }
 }
 

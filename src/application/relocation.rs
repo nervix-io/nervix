@@ -15,11 +15,13 @@ use std::collections::BTreeSet;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::{ConsensusError, DomainChange, DomainMutationLease, DomainPlanningInputs};
+use nervix_consensus::{
+    ConsensusError, DomainChange, DomainMutationLease, DomainMutationOwner, DomainPlanningInputs,
+};
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, DomainStatus, Model, NodeRef, NodeUnitRef,
-    PlacementName, PlacementPolicy, QuiesceLevel, RelayName, Relocation,
-    RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
+    ClusterNodeName, CommandExecutionReference, DomainName, DomainPlacement, DomainStatus, Model,
+    MoveConclusion, NodeRef, NodeUnitRef, PlacementName, PlacementPolicy, QuiesceLevel, RelayName,
+    Relocation, RelocationPreferenceStrategy, ScheduledDomain, ScheduledNode,
 };
 
 use super::{
@@ -30,8 +32,8 @@ use super::{
     domain_lifecycle::DomainAlterError,
     model_mutation::{command_error, command_ok, quiesce_level_message},
     ownership_handoff::{
-        PlannedMoveCommit, PlannedOwnershipHandoff, mark_complete_ownership_transitions,
-        planned_move_change,
+        MovePlan, MoveWriter, PlannedMoveCommit, PlannedOwnershipHandoff,
+        mark_complete_ownership_transitions, planned_move_change,
     },
     schedule_planning::DomainSchedulePlanningSnapshot,
     session_service::SessionServiceImpl,
@@ -222,11 +224,32 @@ impl SessionServiceImpl {
             ));
         }
 
+        // A command a new leader resumes answers with the moves it already made, whichever leader
+        // ended them, and plans again only when none of them switched.
+        let ended = match relocation_origin(mutation) {
+            Some(origin) => self.ended_moves_of(origin).await,
+            None => Vec::new(),
+        };
+        // A move recorded later for a unit waits for an earlier one to end: a move a run of an
+        // earlier command left is ended or finished by the executor.
+        self.wait_for_domain_moves_to_end(domain).await;
         let plan = match self.plan_relocation(domain, &relocation).await {
             Ok(plan) => plan,
             Err(error) => return command_error(format!("{error:#}")),
         };
         let total = plan.members.len();
+        let switched = ended
+            .iter()
+            .filter(|ended| ended.conclusion == MoveConclusion::Switched)
+            .map(|ended| ended.units.len())
+            .sum::<usize>();
+        if switched > 0 {
+            return command_ok(format!(
+                "relocated {switched} of {total} execution unit(s) onto node '{}'\n{}",
+                plan.destination,
+                plan.render()
+            ));
+        }
         let moved = plan.moved_count();
         let Some(mut planned_schedule) = plan.schedule.clone() else {
             return command_ok(format!(
@@ -267,11 +290,31 @@ impl SessionServiceImpl {
                     domain,
                     plan.inputs.scheduled(),
                     Some(&planned_schedule),
+                    MovePlan {
+                        change: &change,
+                        writer: MoveWriter::Mutation(mutation),
+                    },
                 )
                 .await
             {
                 Ok(handoff) => handoff,
-                Err(error) => return command_error(format!("{error:#}")),
+                Err(error) => {
+                    // A begin consensus refused answers as the commit it stands for would.
+                    if let Some(refusal) = error.downcast_ref::<ConsensusError>() {
+                        return self
+                            .consensus_error_response(
+                                refusal,
+                                format!(
+                                    "failed to commit the relocation onto node '{}' for domain \
+                                     '{}'",
+                                    plan.destination,
+                                    domain.as_str()
+                                ),
+                            )
+                            .await;
+                    }
+                    return command_error(format!("{error:#}"));
+                }
             }
         } else {
             None
@@ -293,18 +336,27 @@ impl SessionServiceImpl {
                 .await;
         }
 
-        let local_activation_error = self.apply_current_cluster_state().await.err();
+        let mut local_activation_error = self.apply_current_cluster_state().await.err();
         // The hold spans planning through release, which is what the operator waited for.
         let hold_duration = handoff.as_ref().map(|handoff| handoff.started_at.elapsed());
         let mut handoff_activation_error = None;
+        let mut reset = Vec::new();
         if let Some(handoff) = handoff {
-            if let Some(error) = &local_activation_error {
-                self.hold_planned_ownership_handoff_until_applied(domain, handoff, error, None);
-            } else if let Err(error) = self
+            // A destination that holds no copy of a moved unit does not apply the move's switch
+            // until the move records what became of the unit's state, so the move's activation
+            // runs even when that application failed: it records the reset the destination waits
+            // for, and the revision is then applied again.
+            match self
                 .finish_planned_ownership_handoff(domain, handoff, None)
                 .await
             {
-                handoff_activation_error = Some(error);
+                Ok(units) => {
+                    if local_activation_error.is_some() && !units.is_empty() {
+                        local_activation_error = self.apply_current_cluster_state().await.err();
+                    }
+                    reset = units;
+                }
+                Err(error) => handoff_activation_error = Some(error),
             }
         }
 
@@ -319,6 +371,16 @@ impl SessionServiceImpl {
                 format_millis_duration(
                     u64::try_from(hold_duration.as_millis()).unwrap_or(u64::MAX)
                 )
+            ));
+        }
+        for unit in &reset {
+            message.push_str(&format!(
+                "\nstate reset: {} '{}'{} started on node '{}' without its state, because no copy \
+                 of it reached that node",
+                unit.node.kind.as_str(),
+                unit.node.identifier.as_str(),
+                unit.unit.status_field(),
+                plan.destination
             ));
         }
         if let Some(error) = local_activation_error {
@@ -819,6 +881,14 @@ fn relocation_member_owner<'a>(
 
 fn relay_without_materialized_state(node: &ScheduledNode) -> bool {
     matches!(node.config.as_ref(), Model::Relay(relay) if relay.materialized_state.is_none())
+}
+
+/// The command a relocation runs as, whose moves learn what they made when they end.
+fn relocation_origin(mutation: Option<&DomainMutationLease>) -> Option<&CommandExecutionReference> {
+    match mutation?.owner() {
+        DomainMutationOwner::Command(reference) => Some(reference),
+        DomainMutationOwner::Transaction(_) => None,
+    }
 }
 
 fn format_node_list(nodes: &[ClusterNodeName]) -> String {

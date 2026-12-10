@@ -5786,6 +5786,12 @@ test-chaos-correctness-harness:
 test-chaos-alteration-handover:
     exec bash scripts/chaos/tests/alteration-handover-self-test.sh
 
+# Run the relocate-leader-loss option checks, its fixture generator, kill plan, schedule reading,
+# placement off the leader, window and round verdicts, and the shared harness's counter lifetimes,
+# declared observer gaps and observer restart without the other external harness checks.
+test-chaos-relocate-leader-loss:
+    exec bash scripts/chaos/tests/relocate-leader-loss-self-test.sh
+
 # Run the correlator-comparison option checks, its fixture generator, its expected pairs and its
 # verdict over the reported comparison failures without the other external harness checks.
 test-chaos-correlator-comparison:

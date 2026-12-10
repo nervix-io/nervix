@@ -10,6 +10,15 @@ set -euo pipefail
 # An error event whose text contains an --expected-error-event TEXT is one the scenario expects, such
 # as the report of a failure it injects: it is counted apart, and every other one still counts.
 #
+# A scenario that kills nodes gives the counters as the lifetimes of each node's series instead of a
+# before and an after snapshot (--negative-outcome-lifetime, negative-outcomes.sh compare-lifetimes),
+# because a killed process starts its counters again. It also declares each node it killed with
+# --declared-kill HOST START_NS END_NS: from the kill until the observer of that node, whose
+# transcript is named after it (events-HOST.log), attached again. The observer of a killed node loses
+# its follow for that time, and a gap in its transcript inside its own declared kill is explained;
+# any other gap still leaves a quiet window unjudged, and an error event inside a declared kill still
+# counts.
+#
 # Each source's ledger is verify-ledger.sh without --allow-replay-duplicates, over the output records
 # whose event_id the source accepted. An output record no source accepted is unexpected. The verdict
 # names every violation as a symptom, which a scenario reports and an expected failure matches.
@@ -27,9 +36,10 @@ usage() {
     cat >&2 <<'EOF'
 usage: verify-strict-delivery.sh --output OBSERVED_NDJSON --result RESULT_JSON
            --source NAME=ACCEPTED_NDJSON [--source NAME=ACCEPTED_NDJSON]...
-           [--negative-outcomes BEFORE_JSON AFTER_JSON]
+           [--negative-outcomes BEFORE_JSON AFTER_JSON
+            | --negative-outcome-lifetime NODE FIRST_JSON LAST_JSON...]
            [--events-window WINDOW_JSON --events TRANSCRIPT [--events TRANSCRIPT]...
-            [--expected-error-event TEXT]...]
+            [--expected-error-event TEXT]... [--declared-kill HOST START_NS END_NS]...]
            [--expected-failures NAME=FAILING_NDJSON]... [--message-errors BEFORE_JSON AFTER_JSON]
 EOF
     exit 2
@@ -41,29 +51,41 @@ result=""
 sources=()
 outcomes_before=""
 outcomes_after=""
+outcome_lifetimes=()
 events_window=""
 transcripts=()
 expected_failures=()
 message_errors_before=""
 message_errors_after=""
 expected_events=()
+declared_kills=()
 while [[ "$#" -gt 0 ]]; do
     case "$1" in
         --output) [[ "$#" -ge 2 ]] || usage; observed="$2"; shift 2 ;;
         --result) [[ "$#" -ge 2 ]] || usage; result="$2"; shift 2 ;;
         --source) [[ "$#" -ge 2 ]] || usage; sources+=("$2"); shift 2 ;;
         --negative-outcomes) [[ "$#" -ge 3 ]] || usage; outcomes_before="$2"; outcomes_after="$3"; shift 3 ;;
+        --negative-outcome-lifetime) [[ "$#" -ge 4 ]] || usage; outcome_lifetimes+=("$2" "$3" "$4"); shift 4 ;;
         --events-window) [[ "$#" -ge 2 ]] || usage; events_window="$2"; shift 2 ;;
         --events) [[ "$#" -ge 2 ]] || usage; transcripts+=("$2"); shift 2 ;;
         --expected-failures) [[ "$#" -ge 2 ]] || usage; expected_failures+=("$2"); shift 2 ;;
         --message-errors) [[ "$#" -ge 3 ]] || usage; message_errors_before="$2"; message_errors_after="$3"; shift 3 ;;
         --expected-error-event) [[ "$#" -ge 2 && -n "$2" ]] || usage; expected_events+=("$2"); shift 2 ;;
+        --declared-kill) [[ "$#" -ge 4 ]] || usage; declared_kills+=("$2" "$3" "$4"); shift 4 ;;
         *) usage ;;
     esac
 done
 [[ -n "${observed}" && -n "${result}" && "${#sources[@]}" -gt 0 ]] || usage
 if [[ -n "${events_window}" && "${#transcripts[@]}" -eq 0 ]] \
     || [[ -z "${events_window}" && "${#transcripts[@]}" -gt 0 ]]; then
+    usage
+fi
+# The counters come either as one before and after pair or as the lifetimes of each node's series.
+if [[ -n "${outcomes_before}" && "${#outcome_lifetimes[@]}" -gt 0 ]]; then
+    usage
+fi
+# A declared kill explains only the gaps of an observer's transcript inside the window.
+if [[ -z "${events_window}" && "${#declared_kills[@]}" -gt 0 ]]; then
     usage
 fi
 # Expected failures are judged by the counters that report them.
@@ -185,7 +207,8 @@ if ((${#expected_failures[@]} > 0)); then
           message_errors: $counters[0]}' <<<'null')"
 fi
 
-# The negative-outcome counters, which may not increase.
+# The negative-outcome counters, which may not increase: over one window of the same processes, or
+# summed over the lifetimes of each node's series.
 outcomes_json=null
 if [[ -n "${outcomes_before}" ]]; then
     status=0
@@ -193,23 +216,47 @@ if [[ -n "${outcomes_before}" ]]; then
         --output "${work}-negative-outcomes.json" 2>"${work}-negative-outcomes.txt" || status=$?
     ((status <= 1)) || invalid "the negative-outcome counters cannot be judged: $(head -n 1 "${work}-negative-outcomes.txt")"
     outcomes_json="$(cat "${work}-negative-outcomes.json")"
+elif ((${#outcome_lifetimes[@]} > 0)); then
+    lifetime_args=()
+    for ((index = 0; index < ${#outcome_lifetimes[@]}; index += 3)); do
+        lifetime_args+=(--lifetime "${outcome_lifetimes[index]}" "${outcome_lifetimes[index + 1]}"
+            "${outcome_lifetimes[index + 2]}")
+    done
+    status=0
+    "${script_dir}/negative-outcomes.sh" compare-lifetimes "${lifetime_args[@]}" \
+        --output "${work}-negative-outcomes.json" 2>"${work}-negative-outcomes.txt" || status=$?
+    ((status <= 1)) || invalid "the negative-outcome counters cannot be judged: $(head -n 1 "${work}-negative-outcomes.txt")"
+    outcomes_json="$(cat "${work}-negative-outcomes.json")"
 fi
 
 # The error events every observer saw inside the window. A seen event is conclusive. Seeing none
 # needs complete observation: every observer attached before the window opened and kept following
-# until it closed, without its follow ending or its CLI reporting notices it lost. An event whose
-# text names the report of an expected failure is expected and kept apart.
+# until it closed, without its follow ending or its CLI reporting notices it lost, except while a
+# declared kill held its own node down. An event whose text names the report of an expected failure
+# is expected and kept apart.
 events_json=null
 if [[ -n "${events_window}" ]]; then
     jq -e '(.start_ns | type == "number") and (.end_ns | type == "number") and .end_ns >= .start_ns' \
         "${events_window}" >/dev/null 2>&1 || invalid "the error-event window ${events_window} has no start and end"
     expected_texts="$(printf '%s\n' ${expected_events[@]+"${expected_events[@]}"} | jq -R . | jq -s -c 'map(select(length > 0))')"
+    kills='[]'
+    for ((index = 0; index < ${#declared_kills[@]}; index += 3)); do
+        kill_host="${declared_kills[index]}"
+        kill_start="${declared_kills[index + 1]}"
+        kill_end="${declared_kills[index + 2]}"
+        [[ "${kill_host}" =~ ^[A-Za-z0-9._-]+$ && "${kill_start}" =~ ^[0-9]+$ && "${kill_end}" =~ ^[0-9]+$ ]] \
+            && ((kill_end >= kill_start)) \
+            || invalid "a declared kill is HOST START_NS END_NS with END_NS at or after START_NS, not ${kill_host} ${kill_start} ${kill_end}"
+        kills="$(jq -c --arg host "${kill_host}" --argjson start_ns "${kill_start}" --argjson end_ns "${kill_end}" \
+            '. + [{host: $host, start_ns: $start_ns, end_ns: $end_ns}]' <<<"${kills}")"
+    done
     observers='{}'
     for transcript in "${transcripts[@]}"; do
         [[ -e "${transcript}" ]] || invalid "the error-event transcript ${transcript} does not exist"
         observer="$(basename "${transcript}" .log)"
         observers="$(jq -c --arg observer "${observer}" --slurpfile window "${events_window}" \
-            --argjson expected_texts "${expected_texts}" --rawfile transcript "${transcript}" '
+            --argjson expected_texts "${expected_texts}" --argjson kills "${kills}" \
+            --rawfile transcript "${transcript}" '
             $window[0] as $w
             | ($transcript | split("\n") | map(select(length > 0)
                 | capture("^(?<ns>[0-9]+) (?<text>.*)$")? // {ns: null, text: .}
@@ -217,22 +264,30 @@ if [[ -n "${events_window}" ]]; then
             | ($lines | map(select(.ns != null and .ns >= $w.start_ns and .ns <= $w.end_ns))) as $inside
             | [$inside[] | select((.text | startswith("[events] runtime "))
                                   or (.text | test("^\\[events\\] control plane (WARN|ERROR): ")))] as $seen
+            # The kills of the node this observer follows, which its transcript is named after, as
+            # events-HOST.log.
+            | [$kills[] | . as $kill | select($observer == $kill.host or ($observer | endswith("-" + $kill.host)))]
+              as $own_kills
             | def expected: .text as $text | any($expected_texts[]; . as $named | $text | contains($named));
+              def gap: (.text | startswith("observer: the notice follow ended"))
+                       or (.text | startswith("[events] notice: "));
+              def explained: .ns as $ns | any($own_kills[]; $ns >= .start_ns and $ns <= .end_ns);
             .[$observer] = {
                 attached_before_window: any($lines[]; .ns != null and .ns <= $w.start_ns
                                             and (.text | contains("listening for events from relay"))),
                 unstamped_lines: ($lines | map(select(.ns == null)) | length),
-                gaps: [$inside[] | select((.text | startswith("observer: the notice follow ended"))
-                                         or (.text | startswith("[events] notice: ")))],
+                gaps: [$inside[] | select(gap) | select(explained | not)],
+                explained_gaps: ([$inside[] | select(gap) | select(explained)] | length),
                 events: [$seen[] | select(expected | not)],
                 expected_events: ([$seen[] | select(expected)] | length)
               }' <<<"${observers}")"
     done
-    events_json="$(jq -c --slurpfile window "${events_window}" '
-        {window: $window[0], observers: .,
+    events_json="$(jq -c --slurpfile window "${events_window}" --argjson kills "${kills}" '
+        {window: $window[0], observers: ., declared_kills: $kills,
          count: ([.[].events[]] | length),
          distinct: ([.[].events[].text] | unique),
          expected_count: ([.[].expected_events] | add // 0),
+         explained_gaps: ([.[].explained_gaps] | add // 0),
          complete: all(.[]; .attached_before_window and (.gaps | length) == 0 and .unstamped_lines == 0)}
         ' <<<"${observers}")"
     if [[ "$(jq -r '.count' <<<"${events_json}")" -eq 0 && "$(jq -r '.complete' <<<"${events_json}")" != true ]]; then

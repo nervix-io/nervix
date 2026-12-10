@@ -51,7 +51,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
         .request(
             &node_b,
             EntityGateReleaseRequest {
-                coordination: current.clone(),
+                operation: GateOperation::Coordination(current.clone()),
                 domain: domain.clone(),
                 settled_at: None,
             },
@@ -68,7 +68,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
         .request(
             &node_b,
             EntityGateReleaseRequest {
-                coordination: prior_incarnation,
+                operation: GateOperation::Coordination(prior_incarnation),
                 domain: domain.clone(),
                 settled_at: None,
             },
@@ -107,7 +107,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
         .request(
             &node_b,
             EntityGateReleaseRequest {
-                coordination: replacement,
+                operation: GateOperation::Coordination(replacement),
                 domain: domain.clone(),
                 settled_at: None,
             },
@@ -118,7 +118,7 @@ async fn coordination_identity_is_unique_and_bound_to_the_authenticated_process(
         .request(
             &node_b,
             EntityGateReleaseRequest {
-                coordination: current,
+                operation: GateOperation::Coordination(current),
                 domain,
                 settled_at: None,
             },

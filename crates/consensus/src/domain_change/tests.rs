@@ -1173,6 +1173,7 @@ fn writes_no_plan_could_make_are_refused_whole() {
         writes: DomainWrites {
             models: ModelsWrite::Keep,
             units: BTreeMap::from([(relay_unit("missing"), UnitWrite::Place(Box::new(placed)))]),
+            moves: BTreeMap::new(),
         },
     };
     let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
@@ -1195,6 +1196,7 @@ fn writes_no_plan_could_make_are_refused_whole() {
         writes: DomainWrites {
             models: ModelsWrite::Replace(Box::new(foreign.schedule)),
             units: BTreeMap::new(),
+            moves: BTreeMap::new(),
         },
     };
     let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
@@ -1215,6 +1217,7 @@ fn writes_no_plan_could_make_are_refused_whole() {
         writes: DomainWrites {
             models: ModelsWrite::Clear,
             units: BTreeMap::new(),
+            moves: BTreeMap::new(),
         },
     };
     let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { .. }) =
@@ -1385,4 +1388,616 @@ fn an_observation_of_a_source_reads_the_units_of_the_ingestor_that_reads_it() {
         ["intake", "intake"],
         "what its units deal among themselves never changes behind a move of one of them"
     );
+}
+
+/// The leadership of `node-1` in term `term`, which runs every move of these tests.
+fn leading(term: u64) -> crate::LeaderTenure {
+    crate::LeaderTenure {
+        leader_id: node("node-1"),
+        term,
+    }
+}
+
+/// The part the relay `raw` takes in move `id` from `source` to `destination`, asked for by
+/// `origin`.
+fn relay_move(
+    id: nervix_models::MoveId,
+    source: &str,
+    destination: &str,
+    origin: Option<nervix_models::CommandExecutionReference>,
+) -> nervix_models::UnitMove {
+    let run = |raw: &str| nervix_models::NodeRun {
+        node: node(raw),
+        incarnation: ClusterNodeIncarnation::new(1),
+    };
+    nervix_models::UnitMove {
+        id,
+        kind: nervix_models::MoveKind::Planned,
+        source: run(source),
+        destination: Some(run(destination)),
+        planned_against: None,
+        origin,
+    }
+}
+
+/// The begin of `unit_move` on the relay `raw`, read from `state`.
+fn begin_move(
+    state: &StateMachineData,
+    raw: &str,
+    unit_move: &nervix_models::UnitMove,
+) -> DomainChange {
+    inputs(state).move_step_change(DomainWrites {
+        models: ModelsWrite::Keep,
+        units: BTreeMap::new(),
+        moves: BTreeMap::from([(
+            relay_unit(raw),
+            nervix_models::MoveWrite::Begin(Box::new(unit_move.clone())),
+        )]),
+    })
+}
+
+/// The switch of `unit_move` on the relay `raw` to its destination, read from `state`.
+fn switch_move(
+    state: &StateMachineData,
+    raw: &str,
+    unit_move: &nervix_models::UnitMove,
+) -> DomainChange {
+    let destination = unit_move
+        .destination
+        .as_ref()
+        .verified("the test moves name their destination")
+        .node
+        .clone();
+    let mut change = relocation(state, raw, destination.as_str());
+    // A relay already on the destination is placed there again, so the switch is still written.
+    let mut placed = inputs(state)
+        .placement()
+        .and_then(|placement| placement.unit(&relay_unit(raw)))
+        .verified("the test domain schedules this relay")
+        .clone();
+    placed.primary_node = Some(destination.clone());
+    placed.assigned_nodes = vec![destination.clone()];
+    placed.ownership_transition = Some(OwnershipTransition {
+        id: unit_move.id.transition_id(),
+        source: unit_move.source.node.clone(),
+        destination,
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Complete,
+        resets: Vec::new(),
+    });
+    change
+        .writes
+        .units
+        .insert(relay_unit(raw), UnitWrite::Place(Box::new(placed)));
+    change.writes.moves.insert(
+        relay_unit(raw),
+        nervix_models::MoveWrite::Switch(Box::new(unit_move.clone())),
+    );
+    change
+}
+
+/// The end of move `id` on the relay `raw`, decided while it was in phase `from`.
+fn end_move(
+    state: &StateMachineData,
+    raw: &str,
+    id: nervix_models::MoveId,
+    from: nervix_models::MovePhase,
+) -> DomainChange {
+    inputs(state).move_step_change(DomainWrites {
+        models: ModelsWrite::Keep,
+        units: BTreeMap::new(),
+        moves: BTreeMap::from([(relay_unit(raw), nervix_models::MoveWrite::End { id, from })]),
+    })
+}
+
+/// Records `change` as a step of recorded moves the leadership of `tenure` takes, in an entry the
+/// leadership of `applied_under` wrote.
+fn record_step(
+    state: &mut StateMachineData,
+    tenure: u64,
+    applied_under: u64,
+    change: &DomainChange,
+) -> ConsensusResponse {
+    crate::apply_consensus_command_at(
+        state,
+        &ConsensusCommand::RecordMoveStep {
+            tenure: leading(tenure),
+            change: Box::new(change.clone()),
+        },
+        crate::AppliedEntryContext {
+            leader_term: applied_under,
+        },
+    )
+    .response
+}
+
+fn recorded_phase(
+    state: &StateMachineData,
+    raw: &str,
+) -> Option<(nervix_models::MoveId, nervix_models::MovePhase)> {
+    let record = state.schedule.unit(&tenant(), &relay_unit(raw))?;
+    let recorded = record.moving.as_ref()?;
+    Some((recorded.unit_move.id, recorded.phase))
+}
+
+fn move_id(bits: u128) -> nervix_models::MoveId {
+    nervix_models::MoveId::from_u128(bits)
+}
+
+#[test]
+fn a_recorded_move_begins_switches_and_ends_on_the_record_of_its_unit() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let id = move_id(7);
+    let unit_move = relay_move(id, "node-1", "node-3", None);
+    let before = generation(&state, &relay_unit("events"));
+
+    let begun = begin_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((id, nervix_models::MovePhase::Preparing))
+    );
+    let record = state
+        .schedule
+        .unit(&tenant(), &relay_unit("events"))
+        .verified("the moved relay stays scheduled");
+    // The begin writes the record, and the unit stays where it runs.
+    assert_eq!(record.generation, before.next());
+    assert_eq!(record.actual.primary_node, Some(node("node-1")));
+    assert!(state.schedule.recorded_moves().contains(id));
+
+    let switched = switch_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &switched), ConsensusResponse::Applied);
+    let record = state
+        .schedule
+        .unit(&tenant(), &relay_unit("events"))
+        .verified("the moved relay stays scheduled");
+    assert_eq!(record.actual.primary_node, Some(node("node-3")));
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((id, nervix_models::MovePhase::Switched))
+    );
+
+    let ended = end_move(&state, "events", id, nervix_models::MovePhase::Switched);
+    assert_eq!(
+        record_step(&mut state, 0, 0, &ended),
+        ConsensusResponse::Applied
+    );
+    assert_eq!(recorded_phase(&state, "events"), None);
+    assert!(state.schedule.recorded_moves().is_empty());
+    let record = state
+        .schedule
+        .unit(&tenant(), &relay_unit("events"))
+        .verified("the moved relay stays scheduled");
+    assert_eq!(record.actual.primary_node, Some(node("node-3")));
+}
+
+#[test]
+fn a_unit_takes_part_in_one_move_at_a_time() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let first = relay_move(move_id(1), "node-1", "node-3", None);
+    let begun = begin_move(&state, "events", &first);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+
+    let second = relay_move(move_id(2), "node-1", "node-4", None);
+    let refused = begin_move(&state, "events", &second);
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        commit(&mut state, &refused)
+    else {
+        panic!("a move recorded later waits for the earlier one on the same unit to end");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::MoveAlreadyRecorded {
+            domain: tenant(),
+            unit: relay_unit("events"),
+            recorded: move_id(1),
+        }
+    );
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((move_id(1), nervix_models::MovePhase::Preparing))
+    );
+}
+
+#[test]
+fn a_switch_needs_its_move_preparing_and_places_the_unit_on_the_move_destination() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let id = move_id(3);
+    let unit_move = relay_move(id, "node-1", "node-3", None);
+
+    // A switch of a move that was never begun.
+    let unbegun = switch_move(&state, "events", &unit_move);
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        commit(&mut state, &unbegun)
+    else {
+        panic!("a switch needs its move recorded");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::MoveNotPreparing {
+            domain: tenant(),
+            unit: relay_unit("events"),
+            id,
+        }
+    );
+
+    let begun = begin_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+    // A switch that places the unit anywhere but on the move's destination.
+    let mut elsewhere = switch_move(&state, "events", &unit_move);
+    if let Some(UnitWrite::Place(placed)) = elsewhere.writes.units.get_mut(&relay_unit("events")) {
+        placed.primary_node = Some(node("node-4"));
+        placed.assigned_nodes = vec![node("node-4")];
+    }
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        commit(&mut state, &elsewhere)
+    else {
+        panic!("a switch places the unit on the move's destination");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::SwitchOffDestination {
+            domain: tenant(),
+            unit: relay_unit("events"),
+            id,
+        }
+    );
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((id, nervix_models::MovePhase::Preparing))
+    );
+}
+
+#[test]
+fn an_end_decided_while_a_move_prepared_never_ends_it_once_it_switched() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let id = move_id(4);
+    let unit_move = relay_move(id, "node-1", "node-3", None);
+    let begun = begin_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+    let switched = switch_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &switched), ConsensusResponse::Applied);
+
+    let stale = end_move(&state, "events", id, nervix_models::MovePhase::Preparing);
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        record_step(&mut state, 0, 0, &stale)
+    else {
+        panic!("an end decided while the move prepared does not end it once it switched");
+    };
+    assert_eq!(
+        cause,
+        DomainWriteError::MoveNotRecorded {
+            domain: tenant(),
+            unit: relay_unit("events"),
+            id,
+            phase: nervix_models::MovePhase::Preparing,
+        }
+    );
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((id, nervix_models::MovePhase::Switched))
+    );
+}
+
+#[test]
+fn a_move_step_applies_only_under_its_leadership_and_only_ends_or_resets() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let id = move_id(5);
+    let unit_move = relay_move(id, "node-1", "node-3", None);
+    let begun = begin_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+
+    // An end another leadership wrote does not apply.
+    let ended = end_move(&state, "events", id, nervix_models::MovePhase::Preparing);
+    let ConsensusResponse::Conflict(_) = record_step(&mut state, 6, 7, &ended) else {
+        panic!("a step applies only under the leadership that runs its move");
+    };
+    assert!(recorded_phase(&state, "events").is_some());
+
+    // A step never switches a move: the requester's own write does.
+    let switched = switch_move(&state, "events", &unit_move);
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        record_step(&mut state, 0, 0, &switched)
+    else {
+        panic!("a step of a recorded move never switches it");
+    };
+    assert_eq!(cause, DomainWriteError::NotAMoveStep { domain: tenant() });
+
+    // A step never moves a unit that takes part in no switched move.
+    let moved = relocation(&state, "audit", "node-4");
+    let ConsensusResponse::Conflict(ConsensusConflict::DomainWrites { cause }) =
+        record_step(&mut state, 0, 0, &moved)
+    else {
+        panic!("a step of a recorded move never places a unit outside a switched move");
+    };
+    assert_eq!(cause, DomainWriteError::NotAMoveStep { domain: tenant() });
+
+    assert_eq!(
+        record_step(&mut state, 7, 7, &ended),
+        ConsensusResponse::Applied
+    );
+    assert_eq!(recorded_phase(&state, "events"), None);
+}
+
+#[test]
+fn a_move_step_records_an_explicit_reset_of_a_switched_unit_where_its_move_placed_it() {
+    let mut state = cluster([
+        relay("events", "node-1", &[]),
+        relay("audit", "node-2", &[]),
+    ]);
+    let id = move_id(6);
+    let unit_move = relay_move(id, "node-1", "node-3", None);
+    let begun = begin_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+    let switched = switch_move(&state, "events", &unit_move);
+    assert_eq!(commit(&mut state, &switched), ConsensusResponse::Applied);
+
+    let inputs = inputs(&state);
+    let mut placed = inputs
+        .placement()
+        .and_then(|placement| placement.unit(&relay_unit("events")))
+        .verified("the moved relay stays scheduled")
+        .clone();
+    let transition = placed
+        .ownership_transition
+        .as_mut()
+        .verified("the switch wrote the move's transition");
+    transition.state_recovery = nervix_models::OwnershipStateRecoveryOutcome::Reset;
+    let reset = inputs.move_step_change(DomainWrites {
+        models: ModelsWrite::Keep,
+        units: BTreeMap::from([(relay_unit("events"), UnitWrite::Place(Box::new(placed)))]),
+        moves: BTreeMap::new(),
+    });
+    assert_eq!(
+        record_step(&mut state, 0, 0, &reset),
+        ConsensusResponse::Applied
+    );
+    let record = state
+        .schedule
+        .unit(&tenant(), &relay_unit("events"))
+        .verified("the moved relay stays scheduled");
+    assert_eq!(
+        record
+            .actual
+            .ownership_transition
+            .as_ref()
+            .map(|transition| transition.state_recovery),
+        Some(nervix_models::OwnershipStateRecoveryOutcome::Reset)
+    );
+    assert_eq!(
+        recorded_phase(&state, "events"),
+        Some((id, nervix_models::MovePhase::Switched))
+    );
+}
+
+#[test]
+fn the_end_of_a_move_leaves_its_outcome_to_the_command_that_asked_for_it() {
+    use crate::{CommandExecution, CommandExecutionAdmissionPolicy, CommandExecutionEffect};
+
+    for (switch_first, conclusion) in [
+        (true, nervix_models::MoveConclusion::Switched),
+        (false, nervix_models::MoveConclusion::NotSwitched),
+    ] {
+        let mut state = cluster([
+            relay("events", "node-1", &[]),
+            relay("audit", "node-2", &[]),
+        ]);
+        let reference =
+            nervix_models::CommandExecutionReference::parse("018bcfe5-6800-7000-8000-000000000001")
+                .assured("the fixture reference is a valid UUIDv7");
+        let admitted_at = Timestamp::from_unix_nanos(1);
+        state.command_executions.insert_admitted(
+            CommandExecution::applying(
+                reference.clone(),
+                nervix_models::UserName::parse("operator")
+                    .assured("the fixture user is a valid name"),
+                Some(tenant()),
+                [0; 32],
+                admitted_at,
+                CommandExecutionEffect::Statement {
+                    source: "RELOCATE RELAY events ONTO NODE node-3;".to_string(),
+                    statement: Box::new(nervix_models::Statement::ShowClusterStatus(
+                        nervix_models::ShowClusterStatus,
+                    )),
+                },
+            ),
+            &CommandExecutionAdmissionPolicy::at(
+                admitted_at,
+                std::time::Duration::from_secs(60),
+                4,
+            ),
+        );
+        let id = move_id(8);
+        let unit_move = relay_move(id, "node-1", "node-3", Some(reference.clone()));
+        let begun = begin_move(&state, "events", &unit_move);
+        assert_eq!(commit(&mut state, &begun), ConsensusResponse::Applied);
+        let from = if switch_first {
+            let switched = switch_move(&state, "events", &unit_move);
+            assert_eq!(commit(&mut state, &switched), ConsensusResponse::Applied);
+            nervix_models::MovePhase::Switched
+        } else {
+            nervix_models::MovePhase::Preparing
+        };
+        let ended = end_move(&state, "events", id, from);
+        assert_eq!(
+            record_step(&mut state, 0, 0, &ended),
+            ConsensusResponse::Applied
+        );
+        let owner = if switch_first { "node-3" } else { "node-1" };
+        assert_eq!(
+            state.command_executions.ended_moves(&reference),
+            vec![nervix_models::EndedMove {
+                id,
+                conclusion,
+                units: vec![nervix_models::EndedMoveUnit {
+                    unit: relay_unit("events"),
+                    node: Some(node(owner)),
+                }],
+            }]
+        );
+        // A move ends once: the record no longer holds it, so a second end is refused and the
+        // command keeps the one outcome.
+        let again = end_move(&state, "events", id, from);
+        let ConsensusResponse::Conflict(_) = record_step(&mut state, 0, 0, &again) else {
+            panic!("a move ends exactly once");
+        };
+        assert_eq!(state.command_executions.ended_moves(&reference).len(), 1);
+    }
+}
+
+/// One thing that can happen to a recorded move of the relay `events`.
+#[derive(Debug, Clone, Copy)]
+enum MoveOperation {
+    /// A requester records a move of the relay onto the node it names.
+    Begin(usize),
+    /// The requester's write switches the move it recorded.
+    Switch,
+    /// The executor ends the move, decided while it was in the phase it names.
+    End(bool),
+    /// Leadership passes to the next term; the old one's steps no longer apply.
+    LeaderChange,
+}
+
+#[test]
+fn bolero_recorded_moves_keep_one_owner_and_end_exactly_once() {
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(64)
+        .for_each(|bytes: &[u8]| {
+            let mut state = cluster([
+                relay("events", "node-1", &[]),
+                relay("audit", "node-2", &[]),
+            ]);
+            let mut term = 0_u64;
+            let mut next_id = 1_u128;
+            // The move a requester began, as the requester knows it.
+            let mut begun: Option<nervix_models::UnitMove> = None;
+            let mut ended = BTreeSet::new();
+            for byte in bytes {
+                let operation = match byte % 4 {
+                    0 => MoveOperation::Begin(usize::from(byte / 4) % 3),
+                    1 => MoveOperation::Switch,
+                    2 => MoveOperation::End(byte & 0x10 != 0),
+                    _ => MoveOperation::LeaderChange,
+                };
+                let before = state
+                    .schedule
+                    .unit(&tenant(), &relay_unit("events"))
+                    .verified("the relay stays scheduled")
+                    .clone();
+                let response = match operation {
+                    MoveOperation::Begin(destination) => {
+                        let source = before
+                            .actual
+                            .primary_node
+                            .clone()
+                            .verified("the relay always has an owner");
+                        let destination = ["node-2", "node-3", "node-4"][destination];
+                        if source.as_str() == destination {
+                            continue;
+                        }
+                        let unit_move =
+                            relay_move(move_id(next_id), source.as_str(), destination, None);
+                        next_id = next_id.checked_add(1).verified("a case makes few moves");
+                        let change = begin_move(&state, "events", &unit_move);
+                        let response = commit(&mut state, &change);
+                        if response == ConsensusResponse::Applied {
+                            begun = Some(unit_move);
+                        }
+                        response
+                    }
+                    MoveOperation::Switch => {
+                        let Some(unit_move) = &begun else {
+                            continue;
+                        };
+                        let change = switch_move(&state, "events", unit_move);
+                        commit(&mut state, &change)
+                    }
+                    MoveOperation::End(switched) => {
+                        let Some(unit_move) = &begun else {
+                            continue;
+                        };
+                        let from = if switched {
+                            nervix_models::MovePhase::Switched
+                        } else {
+                            nervix_models::MovePhase::Preparing
+                        };
+                        let change = end_move(&state, "events", unit_move.id, from);
+                        let response = record_step(&mut state, term, term, &change);
+                        if response == ConsensusResponse::Applied {
+                            // A move ends exactly once.
+                            assert!(ended.insert(unit_move.id), "{unit_move:?} ended twice");
+                        }
+                        response
+                    }
+                    MoveOperation::LeaderChange => {
+                        let previous = term;
+                        term = term
+                            .checked_add(1)
+                            .verified("a case changes leaders few times");
+                        // A step the previous leadership sends after the change never applies.
+                        if let Some(unit_move) = &begun {
+                            let change = end_move(
+                                &state,
+                                "events",
+                                unit_move.id,
+                                nervix_models::MovePhase::Preparing,
+                            );
+                            let stale = record_step(&mut state, previous, term, &change);
+                            assert_ne!(stale, ConsensusResponse::Applied);
+                        }
+                        continue;
+                    }
+                };
+                let after = state
+                    .schedule
+                    .unit(&tenant(), &relay_unit("events"))
+                    .verified("the relay stays scheduled")
+                    .clone();
+                // The unit always has exactly one owner, which only the switch of its move changes.
+                assert!(after.actual.primary_node.is_some());
+                if after.actual.primary_node != before.actual.primary_node {
+                    assert!(
+                        matches!(operation, MoveOperation::Switch)
+                            && response == ConsensusResponse::Applied,
+                        "{operation:?} moved the relay"
+                    );
+                    let destination = begun
+                        .as_ref()
+                        .and_then(|unit_move| unit_move.destination.as_ref())
+                        .map(|run| run.node.clone());
+                    assert_eq!(after.actual.primary_node, destination);
+                }
+                // A move is recorded from its begin until its end, never after it.
+                if let Some(recorded) = &after.moving {
+                    assert!(!ended.contains(&recorded.unit_move.id));
+                }
+                // The index of moving units agrees with every unit's record.
+                assert_eq!(
+                    state.schedule.recorded_moves(),
+                    state.schedule.recorded_moves_of_every_unit()
+                );
+                if let Some(unit_move) = &begun
+                    && ended.contains(&unit_move.id)
+                {
+                    assert!(after.moving.is_none());
+                    begun = None;
+                }
+            }
+        });
 }

@@ -2,7 +2,7 @@
   "ci_reserve_minutes": 21,
   "suites": {
     "smoke": {
-      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, every state inspection family read through a partitioned three-node owner crash, the Python binding through graceful stop, crash and restart, and the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite",
+      "description": "Three-node baseline, a leader crash with its restart, connector counters across ingestor and emitter owner crashes, the recovery from an isolated follower's partition, endpoint intake on one node and through a three-node owner crash, the lifetimes workloads through a three-node owner crash, every state inspection family read through a partitioned three-node owner crash, a deduplicator and a window processor relocated between followers while the leader executing each move is killed, the Python binding through graceful stop, crash and restart, and the rolling node-settings changes: a relay receive bound rolled across every node, a parameter change a returning node adopts and one applied live under load, and a node refused over a prerequisite",
       "entries": [
         {
           "id": "stateful-partitions-3-owner-crash",
@@ -27,6 +27,13 @@
           "shard": 1,
           "budget_minutes": 9,
           "run": ["partition-recovery", "--case", "follower"]
+        },
+        {
+          "id": "relocate-leader-loss",
+          "shard": 1,
+          "budget_minutes": 30,
+          "note": "the chaos reproduction of Desired Placement 02; budget estimated before the first CI measurement",
+          "run": ["relocate-leader-loss"]
         },
         {
           "id": "endpoints-1",
@@ -143,7 +150,7 @@
       ]
     },
     "soak": {
-      "description": "Every delivered scenario, topology, case, profile and fault, with fixed and rotating mixed-instability seeds",
+      "description": "Every delivered scenario, topology, case, profile and fault, the correctness reproductions included, with fixed and rotating mixed-instability seeds",
       "entries": [
         {
           "id": "stateful-partitions-3-owner-crash",
@@ -631,6 +638,13 @@
           "budget_minutes": 10,
           "note": "the chaos reproduction of Error Handling 04",
           "run": ["key-failures"]
+        },
+        {
+          "id": "relocate-leader-loss",
+          "shard": 16,
+          "budget_minutes": 30,
+          "note": "the chaos reproduction of Desired Placement 02; budget estimated before the first CI measurement",
+          "run": ["relocate-leader-loss"]
         },
         {
           "id": "ingestor-metrics-owner-crash",

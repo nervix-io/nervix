@@ -24,8 +24,8 @@ struct StoredHandoffCheckpoint {
 
 #[derive(Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(super) struct StoredHandoffPreparation {
-    coordination: CoordinationIdentity,
-    operation_id: String,
+    /// The 128 bits of the recorded move's identity.
+    move_id: u128,
     source: ClusterNodeName,
     destination: ClusterNodeName,
     source_incarnation: ClusterNodeIncarnation,
@@ -34,8 +34,6 @@ pub(super) struct StoredHandoffPreparation {
     kind: ModelKind,
     identifier: ModelName,
     unit: Unit,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
     /// The restore generation of the namespace its copies' chunks are written in, or `None` for
     /// the initial namespace.
     namespace: Option<u64>,
@@ -72,20 +70,13 @@ impl PersistedForcedRecoveryPreparation {
 
 impl RuntimeStateStore {
     pub(super) fn handoff_preparation_key(
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
+        move_id: MoveId,
         domain: &DomainName,
         kind: ModelKind,
         identifier: &ModelName,
         unit: Unit,
     ) -> Vec<u8> {
-        let mut key = coordination.coordinator().as_str().as_bytes().to_vec();
-        key.push(0);
-        key.extend_from_slice(&coordination.process_epoch().to_be_bytes());
-        key.extend_from_slice(&coordination.sequence().to_be_bytes());
-        key.push(0);
-        key.extend_from_slice(operation_id.as_bytes());
-        key.push(0);
+        let mut key = move_id.as_u128().to_be_bytes().to_vec();
         key.extend_from_slice(domain.as_str().as_bytes());
         key.push(0);
         key.extend_from_slice(kind.as_str().as_bytes());
@@ -157,8 +148,7 @@ impl RuntimeStateStore {
         checkpoints: &[(RuntimeStatePlacement, CheckpointMetadata)],
     ) -> Result<Vec<u8>, Report<RuntimePersistenceError>> {
         let stored = StoredHandoffPreparation {
-            coordination: transition.coordination.clone(),
-            operation_id: transition.operation_id.to_string(),
+            move_id: transition.move_id.as_u128(),
             source: transition.source.clone(),
             destination: transition.destination.clone(),
             source_incarnation: transition.source_incarnation,
@@ -167,8 +157,6 @@ impl RuntimeStateStore {
             kind: transition.entity.kind(),
             identifier: transition.entity.identifier().clone(),
             unit: transition.unit,
-            base_schedule_fingerprint: transition.base_schedule_fingerprint,
-            target_schedule_fingerprint: transition.target_schedule_fingerprint,
             namespace: Self::stored_namespace(namespace),
             checkpoints: checkpoints
                 .iter()
@@ -191,8 +179,7 @@ impl RuntimeStateStore {
         let stored = rkyv::from_bytes::<StoredHandoffPreparation, rkyv::rancor::Error>(&aligned)
             .change_context(RuntimePersistenceError::DecodeState)?;
         Ok(PersistedRuntimeStateHandoffPreparation {
-            coordination: stored.coordination,
-            operation_id: stored.operation_id,
+            move_id: MoveId::from_u128(stored.move_id),
             source: stored.source,
             destination: stored.destination,
             source_incarnation: stored.source_incarnation,
@@ -201,8 +188,6 @@ impl RuntimeStateStore {
             kind: stored.kind,
             identifier: stored.identifier,
             unit: stored.unit,
-            base_schedule_fingerprint: stored.base_schedule_fingerprint,
-            target_schedule_fingerprint: stored.target_schedule_fingerprint,
             namespace: Self::namespace_of(stored.namespace),
             checkpoints: stored
                 .checkpoints

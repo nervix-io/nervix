@@ -150,6 +150,9 @@ impl OwnershipHandoffError {
             }
             OwnershipHandoffFailure::BudgetPassed => Report::new(Self::BudgetPassed),
             OwnershipHandoffFailure::Rejected { reason } => Self::participant(reason),
+            OwnershipHandoffFailure::CopyMissing { node } => Self::participant(format!(
+                "node '{node}' holds no copy of the state its move switched to it"
+            )),
         }
     }
 }

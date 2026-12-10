@@ -1,6 +1,7 @@
 //! Layer: data plane.
 //! - **Owns.** Retained entity and partition dispatch gates, drain observation and branch freezes.
-//! - **Depends on.** Typed execution revisions, relay boundaries and coordination identities.
+//! - **Depends on.** Typed execution revisions, relay boundaries and the operations holds are kept
+//!   for: a coordinator's operation or a step of a recorded move.
 //! - **Must not know.** Plexus Models, consensus publication or placement decisions.
 
 #![cfg_attr(
@@ -97,7 +98,7 @@ impl TaskStopWait {
     }
 }
 
-/// The complete logical scope one coordination operation fenced. A retry must name this exact
+/// The complete logical scope one held_for operation fenced. A retry must name this exact
 /// scope before it can reuse the completed hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EntityGateScope {
@@ -125,10 +126,8 @@ impl EntityGateScope {
 
 #[derive(Debug, Clone, Error)]
 pub(crate) enum EntityGateOperationError {
-    #[error(
-        "coordination identity '{coordination}' is already bound to a different entity gate scope"
-    )]
-    ScopeConflict { coordination: CoordinationIdentity },
+    #[error("the entity gate hold kept for {held_for} is bound to a different scope")]
+    ScopeConflict { held_for: GateOperation },
     #[error("entity gate operation was already released")]
     Released,
     #[error("the receiver-owned entity gate release task terminated before cleanup completed")]
@@ -139,20 +138,19 @@ pub(crate) enum EntityGateOperationError {
     EngagementExpired { domain: DomainName },
     #[error("entity gate for domain '{domain}' ended because the node's runtime stopped")]
     RuntimeStopped { domain: DomainName },
-    #[error("entity gate coordination identity '{coordination}' reached the end of its lease")]
-    LeaseEnded { coordination: CoordinationIdentity },
-    #[error("entity gate coordination identity '{coordination}' is not held")]
-    NotHeld { coordination: CoordinationIdentity },
-    #[error("entity gate coordination identity '{coordination}' does not own the requested scope")]
-    ScopeMismatch { coordination: CoordinationIdentity },
-    #[error("entity gate coordination identity '{coordination}' has not completed engagement")]
-    EngagementIncomplete { coordination: CoordinationIdentity },
+    #[error("the entity gate hold kept for {held_for} reached the end of its lease")]
+    LeaseEnded { held_for: GateOperation },
+    #[error("no entity gate hold is kept for {held_for}")]
+    NotHeld { held_for: GateOperation },
+    #[error("the entity gate hold kept for {held_for} does not own the requested scope")]
+    ScopeMismatch { held_for: GateOperation },
+    #[error("the entity gate hold kept for {held_for} has not completed engagement")]
+    EngagementIncomplete { held_for: GateOperation },
     #[error(
-        "entity gate coordination identity '{coordination}' belongs to domain '{actual}', not \
-         '{requested}'"
+        "the entity gate hold kept for {held_for} belongs to domain '{actual}', not '{requested}'"
     )]
     DomainMismatch {
-        coordination: CoordinationIdentity,
+        held_for: GateOperation,
         actual: DomainName,
         requested: DomainName,
     },
@@ -161,7 +159,7 @@ pub(crate) enum EntityGateOperationError {
 impl EntityGateOperationError {
     /// How a node that could not serve this gate operation reports it to the node that asked.
     ///
-    /// A coordination identity this node never held, or holds for another scope or domain, is a
+    /// A held_for identity this node never held, or holds for another scope or domain, is a
     /// rejection: the asking node addressed a hold that is not here, and retrying against this
     /// node cannot help. Everything else ran against a hold this node does own and lost, so the
     /// caller can only report it.
@@ -196,7 +194,7 @@ impl EntityGateOperationError {
     nervix_lint,
     nervix::context(
         bounded,
-        key = "entity gate coordination identity",
+        key = "entity gate held_for identity",
         bound = "one engagement state and one retained hold per operation; mutex guards never \
                  cross await",
         reason = "the transaction retains the exact engagement whose hold it observes or releases"
@@ -503,14 +501,14 @@ pub(crate) struct EntityGateLease<'a> {
 /// The hold a planned move keeps on this node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnershipHold {
-    pub(crate) coordination: CoordinationIdentity,
+    pub(crate) held_for: GateOperation,
     pub(crate) domain: DomainName,
     /// What the hold freezes and fences.
     pub(crate) targets: EntityGateTargets,
 }
 
 pub(super) struct EntityAlterHold {
-    pub(super) coordination: CoordinationIdentity,
+    pub(super) held_for: GateOperation,
     pub(super) gates: EntityGateHold,
     pub(super) targets: EntityGateTargets,
     pub(super) purpose: EntityGatePurpose,
@@ -914,7 +912,7 @@ impl Drop for EntityGateHold {
 /// Coordination owners mutate only on handoff engagement and release. Tasks retain this slot.
 #[derive(Debug)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeState {
-    published: ArcSwap<BTreeSet<CoordinationIdentity>>,
+    published: ArcSwap<BTreeSet<GateOperation>>,
     changed: Notify,
 }
 
@@ -928,36 +926,36 @@ impl Default for OwnershipHandoffFreezeState {
 }
 
 impl OwnershipHandoffFreezeState {
-    pub(in crate::runtime) fn insert(&self, coordination: CoordinationIdentity) {
-        if self.published.load().contains(&coordination) {
+    pub(in crate::runtime) fn insert(&self, held_for: GateOperation) {
+        if self.published.load().contains(&held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if current.contains(&coordination) {
+            if current.contains(&held_for) {
                 return current.clone();
             }
             let mut owners = (**current).clone();
-            owners.insert(coordination.clone());
+            owners.insert(held_for.clone());
             StdArc::new(owners)
         });
-        if !preceding.contains(&coordination) {
+        if !preceding.contains(&held_for) {
             self.changed.notify_waiters();
         }
     }
 
-    fn remove(&self, coordination: &CoordinationIdentity) {
-        if !self.published.load().contains(coordination) {
+    fn remove(&self, held_for: &GateOperation) {
+        if !self.published.load().contains(held_for) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if !current.contains(coordination) {
+            if !current.contains(held_for) {
                 return current.clone();
             }
             let mut owners = (**current).clone();
-            owners.remove(coordination);
+            owners.remove(held_for);
             StdArc::new(owners)
         });
-        if preceding.contains(coordination) {
+        if preceding.contains(held_for) {
             self.changed.notify_waiters();
         }
     }
@@ -966,8 +964,8 @@ impl OwnershipHandoffFreezeState {
         !self.published.load().is_empty()
     }
 
-    pub(in crate::runtime) fn contains(&self, coordination: &CoordinationIdentity) -> bool {
-        self.published.load().contains(coordination)
+    pub(in crate::runtime) fn contains(&self, held_for: &GateOperation) -> bool {
+        self.published.load().contains(held_for)
     }
 }
 
@@ -1261,7 +1259,7 @@ impl Runtime {
 
     pub(crate) async fn engage_entity_gate_operation(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
@@ -1277,19 +1275,19 @@ impl Runtime {
             }));
         }
         let scope = EntityGateScope::new(domain, relays, targets, purpose);
-        let operation = match self.inner.entity_gate_holds.entry(coordination.clone()) {
+        let operation = match self.inner.entity_gate_holds.entry(held_for.clone()) {
             nervix_primitives::collections::dash_map::Entry::Occupied(entry) => {
                 let operation = entry.get().clone();
                 if !operation.scope_matches(&scope) {
                     return Err(Report::new(EntityGateOperationError::ScopeConflict {
-                        coordination: coordination.clone(),
+                        held_for: held_for.clone(),
                     }));
                 }
                 // Another engagement of the same identity and scope is a retry: it observes the
                 // operation, and moves nothing of it.
                 if operation.has_ended() {
                     return Err(Report::new(EntityGateOperationError::LeaseEnded {
-                        coordination: coordination.clone(),
+                        held_for: held_for.clone(),
                     }));
                 }
                 operation
@@ -1298,13 +1296,13 @@ impl Runtime {
                 let operation = Arc::new(EntityGateOperation::new(scope.clone(), deadline));
                 entry.insert(operation.clone());
                 let runtime = self.clone();
-                let coordination = coordination.clone();
+                let held_for = held_for.clone();
                 let reason = reason.to_string();
                 let engagement = operation.clone();
                 let stopping = self.inner.entity_gate_tasks.stopping();
                 drop(self.inner.entity_gate_tasks.spawn(async move {
                     let completion = runtime.clone().complete_entity_gate_engagement(
-                        coordination.clone(),
+                        held_for.clone(),
                         scope,
                         deadline,
                         reason,
@@ -1313,7 +1311,7 @@ impl Runtime {
                     nervix_primitives::select! {
                         biased;
                         _ = stopping.cancelled() => {
-                            runtime.end_interrupted_entity_gate_engagement(&coordination, &engagement);
+                            runtime.end_interrupted_entity_gate_engagement(&held_for, &engagement);
                         }
                         _ = completion => {}
                     }
@@ -1330,7 +1328,7 @@ impl Runtime {
     /// that will never exist.
     fn end_interrupted_entity_gate_engagement(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         operation: &Arc<EntityGateOperation>,
     ) {
         operation.end_lease();
@@ -1339,12 +1337,12 @@ impl Runtime {
         });
         self.inner
             .entity_gate_holds
-            .remove_if(coordination, |_, current| Arc::ptr_eq(current, operation));
+            .remove_if(held_for, |_, current| Arc::ptr_eq(current, operation));
     }
 
     async fn complete_entity_gate_engagement(
         self,
-        coordination: CoordinationIdentity,
+        held_for: GateOperation,
         scope: EntityGateScope,
         deadline: Instant,
         reason: String,
@@ -1370,7 +1368,7 @@ impl Runtime {
                     operation.fail(failure);
                     self.inner
                         .entity_gate_holds
-                        .remove_if(&coordination, |_, current| Arc::ptr_eq(current, &operation));
+                        .remove_if(&held_for, |_, current| Arc::ptr_eq(current, &operation));
                     return;
                 };
                 gates
@@ -1406,7 +1404,7 @@ impl Runtime {
             operation.fail(failure);
             self.inner
                 .entity_gate_holds
-                .remove_if(&coordination, |_, current| Arc::ptr_eq(current, &operation));
+                .remove_if(&held_for, |_, current| Arc::ptr_eq(current, &operation));
             return;
         }
         let ingestors = self
@@ -1445,7 +1443,7 @@ impl Runtime {
             }
         }
         let hold = EntityAlterHold {
-            coordination: coordination.clone(),
+            held_for: held_for.clone(),
             gates,
             targets: scope.targets.clone(),
             purpose,
@@ -1476,7 +1474,7 @@ impl Runtime {
             operation.fail(failure);
             self.inner
                 .entity_gate_holds
-                .remove_if(&coordination, |_, current| Arc::ptr_eq(current, &operation));
+                .remove_if(&held_for, |_, current| Arc::ptr_eq(current, &operation));
             return;
         }
         operation.complete(hold);
@@ -1496,14 +1494,14 @@ impl Runtime {
                     expiring_operation.end_lease();
                     debug!(
                         domain = expiring_operation.scope().domain.as_str(),
-                        %coordination,
+                        %held_for,
                         "entity gate lease ended with its runtime"
                     );
                 }
                 () = expiring_operation.run_lease_to_its_end() => {
                     debug!(
                         domain = expiring_operation.scope().domain.as_str(),
-                        %coordination,
+                        %held_for,
                         "entity gate lease reached its end"
                     );
                 }
@@ -1513,7 +1511,7 @@ impl Runtime {
                 &ingestors,
                 &ingestor_quiescence,
                 &frozen_ownership_handoff_entities,
-                &coordination,
+                &held_for,
                 &expiring_operation,
             )
             .await;
@@ -1525,7 +1523,7 @@ impl Runtime {
     /// between the drained observation and publication.
     pub(in crate::runtime) fn freeze_drained_ownership_handoff(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
@@ -1541,7 +1539,7 @@ impl Runtime {
                         member.unit,
                     ))
                     .or_default()
-                    .insert(coordination.clone());
+                    .insert(held_for.clone());
             }
         }
         status
@@ -1549,27 +1547,27 @@ impl Runtime {
 
     pub(crate) fn entity_gate_operation_drain_status(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         relays: &[RelayName],
         targets: &EntityGateTargets,
         purpose: EntityGatePurpose,
     ) -> Result<EntityDrainStatus, Report<EntityGateOperationError>> {
         let requested_scope = EntityGateScope::new(domain, relays, targets, purpose);
-        let Some(operation) = self.inner.entity_gate_holds.get(coordination) else {
+        let Some(operation) = self.inner.entity_gate_holds.get(held_for) else {
             return Err(Report::new(EntityGateOperationError::NotHeld {
-                coordination: coordination.clone(),
+                held_for: held_for.clone(),
             }));
         };
         if !operation.scope_matches(&requested_scope) {
             return Err(Report::new(EntityGateOperationError::ScopeMismatch {
-                coordination: coordination.clone(),
+                held_for: held_for.clone(),
             }));
         }
         if !operation.is_held() {
             return Err(Report::new(
                 EntityGateOperationError::EngagementIncomplete {
-                    coordination: coordination.clone(),
+                    held_for: held_for.clone(),
                 },
             ));
         }
@@ -1578,7 +1576,7 @@ impl Runtime {
         // remove the hold between this drained observation and capture readiness.
         let status = if scope.purpose == EntityGatePurpose::OwnershipHandoff {
             let status = self.freeze_drained_ownership_handoff(
-                coordination,
+                held_for,
                 &scope.domain,
                 &scope.relays,
                 &scope.targets,
@@ -1587,7 +1585,7 @@ impl Runtime {
             // whose end won against this reading lifts its freeze with its release.
             if status.is_drained() && !operation.take_up() {
                 return Err(Report::new(EntityGateOperationError::LeaseEnded {
-                    coordination: coordination.clone(),
+                    held_for: held_for.clone(),
                 }));
             }
             status
@@ -1604,7 +1602,7 @@ impl Runtime {
             let scope = entry.value().scope();
             if scope.purpose == EntityGatePurpose::OwnershipHandoff {
                 holds.push(OwnershipHold {
-                    coordination: entry.key().clone(),
+                    held_for: entry.key().clone(),
                     domain: scope.domain.clone(),
                     targets: scope.targets.clone(),
                 });
@@ -1613,28 +1611,25 @@ impl Runtime {
         holds
     }
 
-    /// The hold the planned move of `coordination` keeps on this node, when it keeps one.
-    pub(crate) fn ownership_hold(
-        &self,
-        coordination: &CoordinationIdentity,
-    ) -> Option<OwnershipHold> {
-        let operation = self.inner.entity_gate_holds.get(coordination)?;
+    /// The hold the planned move of `held_for` keeps on this node, when it keeps one.
+    pub(crate) fn ownership_hold(&self, held_for: &GateOperation) -> Option<OwnershipHold> {
+        let operation = self.inner.entity_gate_holds.get(held_for)?;
         let scope = operation.scope();
         if scope.purpose != EntityGatePurpose::OwnershipHandoff {
             return None;
         }
         Some(OwnershipHold {
-            coordination: coordination.clone(),
+            held_for: held_for.clone(),
             domain: scope.domain.clone(),
             targets: scope.targets.clone(),
         })
     }
 
-    /// Asks for the end of the hold `coordination` keeps on this node, which lasts until
+    /// Asks for the end of the hold `held_for` keeps on this node, which lasts until
     /// [`Self::release_entity_gate_operation`]. Answers whether this call asked for it, rather than
     /// one before it.
-    pub(crate) fn begin_ownership_hold_end(&self, coordination: &CoordinationIdentity) -> bool {
-        let Some(operation) = self.inner.entity_gate_holds.get(coordination) else {
+    pub(crate) fn begin_ownership_hold_end(&self, held_for: &GateOperation) -> bool {
+        let Some(operation) = self.inner.entity_gate_holds.get(held_for) else {
             return false;
         };
         operation.begin_end()
@@ -1656,12 +1651,12 @@ impl Runtime {
 
     pub(crate) fn entity_gate_operation_owns_unit(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         member: &NodeUnitRef,
         purpose: EntityGatePurpose,
     ) -> bool {
-        let Some(operation) = self.inner.entity_gate_holds.get(coordination) else {
+        let Some(operation) = self.inner.entity_gate_holds.get(held_for) else {
             return false;
         };
         let scope = operation.scope();
@@ -1677,7 +1672,7 @@ impl Runtime {
                         member.node.in_domain(domain),
                         member.unit,
                     ))
-                    .is_some_and(|freeze| freeze.contains(coordination)))
+                    .is_some_and(|freeze| freeze.contains(held_for)))
     }
 
     fn entity_gate_units(
@@ -1729,20 +1724,20 @@ impl Runtime {
 
     pub(crate) async fn release_entity_gate_operation(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
     ) -> Result<(), Report<EntityGateOperationError>> {
         let Some(operation) = self
             .inner
             .entity_gate_holds
-            .get(coordination)
+            .get(held_for)
             .map(|entry| entry.value().clone())
         else {
             return Ok(());
         };
         if &operation.scope().domain != domain {
             return Err(Report::new(EntityGateOperationError::DomainMismatch {
-                coordination: coordination.clone(),
+                held_for: held_for.clone(),
                 actual: operation.scope().domain.clone(),
                 requested: domain.clone(),
             }));
@@ -1752,14 +1747,14 @@ impl Runtime {
         let ingestor_quiescence = self.inner.ingestor_quiescence.clone();
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
-        let coordination = coordination.clone();
+        let held_for = held_for.clone();
         let release = self.inner.entity_gate_tasks.spawn(async move {
             Self::release_entity_gate_operation_from_state(
                 &entity_gate_holds,
                 &ingestors,
                 &ingestor_quiescence,
                 &frozen_ownership_handoff_entities,
-                &coordination,
+                &held_for,
                 &operation,
             )
             .await;
@@ -1771,7 +1766,7 @@ impl Runtime {
     }
 
     async fn release_entity_gate_operation_from_state(
-        entity_gate_holds: &DashMap<CoordinationIdentity, Arc<EntityGateOperation>, RandomState>,
+        entity_gate_holds: &DashMap<GateOperation, Arc<EntityGateOperation>, RandomState>,
         ingestors: &DashMap<DomainNodeUnitRef, IngestorRuntime, RandomState>,
         ingestor_quiescence: &DashMap<DomainNodeUnitRef, Arc<IngestorQuiesceControl>, RandomState>,
         frozen_ownership_handoff_entities: &DashMap<
@@ -1779,12 +1774,12 @@ impl Runtime {
             Arc<OwnershipHandoffFreezeState>,
             RandomState,
         >,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         expected_operation: &Arc<EntityGateOperation>,
     ) {
         // The pointer comparison binds this removal to the exact lease instance captured by its
         // deadline task. A delayed deadline cannot take a replacement out of the map.
-        let removed = entity_gate_holds.remove_if(coordination, |_, current| {
+        let removed = entity_gate_holds.remove_if(held_for, |_, current| {
             Arc::ptr_eq(current, expected_operation)
         });
         let Some((_, operation)) = removed else {
@@ -1827,7 +1822,7 @@ impl Runtime {
                         entry.key().unit,
                     ))
                 {
-                    entry.value().remove(&hold.coordination);
+                    entry.value().remove(&hold.held_for);
                 }
             }
             // Each retained entity slot publishes and wakes its own observers.
@@ -1860,13 +1855,10 @@ impl Runtime {
     }
 
     #[cfg(test)]
-    pub(crate) fn entity_gate_operation_is_held(
-        &self,
-        coordination: &CoordinationIdentity,
-    ) -> bool {
+    pub(crate) fn entity_gate_operation_is_held(&self, held_for: &GateOperation) -> bool {
         self.inner
             .entity_gate_holds
-            .get(coordination)
+            .get(held_for)
             .is_some_and(|operation| operation.is_held())
     }
 
