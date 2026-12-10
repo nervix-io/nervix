@@ -318,13 +318,17 @@ impl ClientConfigValue {
     }
 
     /// Whether `value`, which parses as `count`, is the count an integer kind admits: written as
-    /// plain decimal digits, without the sign the integer parser also accepts, and not zero for a
-    /// positive integer.
+    /// plain decimal digits, without the sign the integer parser also accepts, not zero for a
+    /// positive integer, and within HTTP/2's flow-control limit for a window size.
     fn admits_count(self, value: &str, count: u64) -> bool {
         if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
             return false;
         }
-        self != Self::PositiveInteger || count != 0
+        match self {
+            Self::PositiveInteger => count != 0,
+            Self::Http2WindowBytes => count != 0 && count <= u64::from(HTTP2_MAX_WINDOW_BYTES),
+            _ => true,
+        }
     }
 
     /// Zero has a duration meaning for the nonnegative millisecond kind, including decimal zero
@@ -355,17 +359,9 @@ impl ClientConfigValue {
                     return Err(Report::new(invalid()));
                 }
             }
-            Self::UnsignedInteger | Self::PositiveInteger => {
+            Self::UnsignedInteger | Self::PositiveInteger | Self::Http2WindowBytes => {
                 let count = value.parse::<u64>().change_context(invalid())?;
                 if !self.admits_count(value, count) {
-                    return Err(Report::new(invalid()));
-                }
-            }
-            Self::Http2WindowBytes => {
-                let window = value.parse::<u64>().change_context(invalid())?;
-                let admitted = Self::PositiveInteger.admits_count(value, window)
-                    && window <= u64::from(HTTP2_MAX_WINDOW_BYTES);
-                if !admitted {
                     return Err(Report::new(invalid()));
                 }
             }
