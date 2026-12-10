@@ -517,6 +517,7 @@ class InventoryTests(unittest.TestCase):
             "clickhouse-table-emitter-plan",
             "zeromq-emitter-plan",
             "zeromq-announced-lengths",
+            "zeromq-peer-frames",
             "emitter-batch-subdivision",
             "emitter-batch-packing",
             "codec-bounded-encodings",
