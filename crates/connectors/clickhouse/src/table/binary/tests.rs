@@ -1,7 +1,5 @@
 //! The binary insert's selected row identities, native values and exact request size.
 
-use std::sync::Arc;
-
 use arrow_array::{
     ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
     Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -11,6 +9,7 @@ use arrow_array::{
 use clickhouse_rowbinary::{RowBinaryValueReader, Value};
 use nervix_connector::MappedEmitterCarrier;
 use nervix_models::{MessageErrorOperation, RejectedErrorClass, Timestamp};
+use nervix_primitives::sync::StdArc;
 
 use super::*;
 
@@ -48,9 +47,9 @@ fn binary_rows_keep_null_elements_and_float_bits_in_mapping_order() {
     let chunks = chunks.finish();
     let floats = [f32::from_bits(0x7fc0_abcd), -0.0_f32];
     let columns: [(&str, ArrayRef); 3] = [
-        ("sample", Arc::new(UInt64Array::from(vec![u64::MAX, 0]))),
-        ("ratio", Arc::new(Float32Array::from(floats.to_vec()))),
-        ("chunks", Arc::new(chunks)),
+        ("sample", StdArc::new(UInt64Array::from(vec![u64::MAX, 0]))),
+        ("ratio", StdArc::new(Float32Array::from(floats.to_vec()))),
+        ("chunks", StdArc::new(chunks)),
     ];
     let batch =
         RecordBatch::try_from_iter(columns).assured("the native test columns have two rows");
@@ -113,57 +112,57 @@ fn binary_rows_keep_each_declared_integer_width_and_both_float_widths() {
     let columns: [(&str, ArrayRef, Value); 11] = [
         (
             "flag",
-            Arc::new(BooleanArray::from(vec![true])),
+            StdArc::new(BooleanArray::from(vec![true])),
             Value::Bool(true),
         ),
         (
             "u8",
-            Arc::new(UInt8Array::from(vec![u8::MAX])),
+            StdArc::new(UInt8Array::from(vec![u8::MAX])),
             Value::UInt8(u8::MAX),
         ),
         (
             "u16",
-            Arc::new(UInt16Array::from(vec![u16::MAX])),
+            StdArc::new(UInt16Array::from(vec![u16::MAX])),
             Value::UInt16(u16::MAX),
         ),
         (
             "u32",
-            Arc::new(UInt32Array::from(vec![u32::MAX])),
+            StdArc::new(UInt32Array::from(vec![u32::MAX])),
             Value::UInt32(u32::MAX),
         ),
         (
             "u64",
-            Arc::new(UInt64Array::from(vec![u64::MAX])),
+            StdArc::new(UInt64Array::from(vec![u64::MAX])),
             Value::UInt64(u64::MAX),
         ),
         (
             "i8",
-            Arc::new(Int8Array::from(vec![i8::MIN])),
+            StdArc::new(Int8Array::from(vec![i8::MIN])),
             Value::Int8(i8::MIN),
         ),
         (
             "i16",
-            Arc::new(Int16Array::from(vec![i16::MIN])),
+            StdArc::new(Int16Array::from(vec![i16::MIN])),
             Value::Int16(i16::MIN),
         ),
         (
             "i32",
-            Arc::new(Int32Array::from(vec![i32::MIN])),
+            StdArc::new(Int32Array::from(vec![i32::MIN])),
             Value::Int32(i32::MIN),
         ),
         (
             "i64",
-            Arc::new(Int64Array::from(vec![i64::MIN])),
+            StdArc::new(Int64Array::from(vec![i64::MIN])),
             Value::Int64(i64::MIN),
         ),
         (
             "f32",
-            Arc::new(Float32Array::from(vec![f32::INFINITY])),
+            StdArc::new(Float32Array::from(vec![f32::INFINITY])),
             Value::Float32(f32::INFINITY),
         ),
         (
             "f64",
-            Arc::new(Float64Array::from(vec![f64::NEG_INFINITY])),
+            StdArc::new(Float64Array::from(vec![f64::NEG_INFINITY])),
             Value::Float64(f64::NEG_INFINITY),
         ),
     ];
@@ -196,7 +195,7 @@ fn binary_rows_keep_each_declared_integer_width_and_both_float_widths() {
 fn a_narrow_unsigned_column_refuses_negative_and_oversized_integers() {
     let names = ["sample".to_string()];
     let maximum = i64::from(u32::MAX);
-    let values: ArrayRef = Arc::new(Int64Array::from(vec![-1, maximum, maximum + 1]));
+    let values: ArrayRef = StdArc::new(Int64Array::from(vec![-1, maximum, maximum + 1]));
     let batch =
         RecordBatch::try_from_iter([("sample", values)]).assured("the input column has three rows");
     let encoded = EncodedRows::encode(
@@ -225,7 +224,7 @@ fn a_narrow_unsigned_column_refuses_negative_and_oversized_integers() {
 #[test]
 fn text_and_inexact_timestamps_refuse_the_row_and_name_its_column() {
     let names = ["sample".to_string()];
-    let text: ArrayRef = Arc::new(StringArray::from(vec!["41"]));
+    let text: ArrayRef = StdArc::new(StringArray::from(vec!["41"]));
     let strings =
         RecordBatch::try_from_iter([("sample", text)]).assured("the text test column has one row");
     let encoded = EncodedRows::encode(
@@ -251,7 +250,7 @@ fn text_and_inexact_timestamps_refuse_the_row_and_name_its_column() {
     );
     assert!(!refusal.error.message.contains("41"));
 
-    let instants: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![
+    let instants: ArrayRef = StdArc::new(TimestampNanosecondArray::from(vec![
         -1_000_000, -1, 2_000_000,
     ]));
     let dates = RecordBatch::try_from_iter([("sample", instants)])
@@ -293,15 +292,15 @@ fn text_and_inexact_timestamps_refuse_the_row_and_name_its_column() {
 #[test]
 fn writes_fixed_size_lists_and_infers_a_missing_nullable_column() {
     let pairs = FixedSizeListArray::try_new(
-        Arc::new(arrow_schema::Field::new("item", DataType::Int64, false)),
+        StdArc::new(arrow_schema::Field::new("item", DataType::Int64, false)),
         2,
-        Arc::new(Int64Array::from(vec![1, 10, 2, 20])),
+        StdArc::new(Int64Array::from(vec![1, 10, 2, 20])),
         None,
     )
     .assured("there are two pairs of integers");
     let octets = b"\x80\xff\0\"";
     let raw = BinaryArray::from(vec![Some(octets.as_slice()), None]);
-    let columns: [(&str, ArrayRef); 2] = [("pair", Arc::new(pairs)), ("raw", Arc::new(raw))];
+    let columns: [(&str, ArrayRef); 2] = [("pair", StdArc::new(pairs)), ("raw", StdArc::new(raw))];
     let batch = RecordBatch::try_from_iter(columns).assured("both columns have two rows");
     let names = ["pair".to_string(), "raw".to_string()];
     let types = BTreeMap::from([(
@@ -339,7 +338,7 @@ fn bolero_binary_request_size_includes_the_header_and_exact_selected_rows() {
         bytes.append_value(input);
         bytes.append_value([]);
         bytes.append_value(input);
-        let payload: ArrayRef = Arc::new(bytes.finish());
+        let payload: ArrayRef = StdArc::new(bytes.finish());
         let batch = RecordBatch::try_from_iter([("payload", payload)])
             .assured("the three variable-length rows share one Arrow column");
         let names = ["payload".to_string()];
