@@ -3,9 +3,9 @@
 //!
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
-//! - **Owns.** One loopback listener, the connections it accepts, the scripted responses they
-//!   answer with, the requests they captured, the faults they observed, its own TLS identity and the
-//!   client identity it issues, and the bounded stop that ends all of them.
+//! - **Owns.** A runtime worker, one loopback listener, the connections it accepts, the scripted
+//!   responses they answer with, the requests they captured, the faults they observed, its own TLS
+//!   identity and the client identity it issues, and the bounded stop that ends them.
 //! - **Depends on.** Tokio, Rustls and rcgen, the HTTP/1.1 request grammar through `httparse`, and
 //!   hyper's HTTP/2 server.
 //! - **Must not know.** Scenario state, nodes, Plexus, or what the requests it captures mean.
@@ -55,7 +55,8 @@
 //!
 //! # Bounds
 //!
-//! The receiver runs inside the scenario that started it, so everything it holds is bounded. A
+//! The scenario owns the receiver, which binds its socket and serves connections on one dedicated
+//! runtime worker. The receiver can read and answer while scenario runtime workers are busy. A
 //! request head, a request body, the number of captured requests, and the number of recorded faults
 //! each have a limit, and exceeding one is recorded as a fault rather than captured. Every wait a
 //! connection makes observes the receiver's cancellation, so a held response or a stalled body ends
@@ -81,6 +82,7 @@ use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
+    runtime::{Builder as RuntimeBuilder, Runtime},
     sync::{Arc, CancellationToken, StdArc, blocking::Mutex, watch},
     task::{AbortOnDropHandle, JoinSet},
     time::Instant,
@@ -854,6 +856,10 @@ impl ReceiverFault {
 /// A receiver could not start.
 #[derive(Debug, Error)]
 pub(crate) enum ReceiverStartError {
+    #[error("starting the receiver's runtime worker failed")]
+    Runtime(#[source] io::Error),
+    #[error("the receiver's listener task failed during binding")]
+    BindTask(#[source] nervix_primitives::task::JoinError),
     #[error("binding the receiver to {address} failed")]
     Bind {
         address: SocketAddr,
@@ -1299,6 +1305,18 @@ pub(crate) struct HttpReceiver {
     state: Arc<ReceiverState>,
     cancellation: CancellationToken,
     accept_loop: AbortOnDropHandle<ConnectionSummary>,
+    runtime: ReceiverRuntime,
+}
+
+/// A receiver can be stopped or dropped inside the scenario's async runtime.
+struct ReceiverRuntime(Option<Runtime>);
+
+impl Drop for ReceiverRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl fmt::Debug for HttpReceiver {
@@ -1319,8 +1337,19 @@ impl HttpReceiver {
         transport: ReceiverTransport,
         length: LengthPolicy,
     ) -> Result<Self, ReceiverStartError> {
-        let listener = TcpListener::bind(address)
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("http-receiver")
+            .enable_all()
+            .build()
+            .map_err(ReceiverStartError::Runtime)?;
+        let handle = runtime.handle().clone();
+        let runtime = ReceiverRuntime(Some(runtime));
+        // Bind on the worker too, so the socket's readiness is driven by the receiver's runtime.
+        let binding = AbortOnDropHandle::new(handle.spawn(TcpListener::bind(address)));
+        let listener = binding
             .await
+            .map_err(ReceiverStartError::BindTask)?
             .map_err(|source| ReceiverStartError::Bind { address, source })?;
         let address = listener
             .local_addr()
@@ -1346,7 +1375,8 @@ impl HttpReceiver {
             tls_files,
             state,
             cancellation,
-            accept_loop: AbortOnDropHandle::new(nervix_primitives::task::spawn(accept_loop.run())),
+            accept_loop: AbortOnDropHandle::new(handle.spawn(accept_loop.run())),
+            runtime,
         })
     }
 
@@ -1551,6 +1581,7 @@ impl HttpReceiver {
         let Self {
             state,
             mut accept_loop,
+            runtime: _runtime,
             ..
         } = self;
         let joined = nervix_primitives::time::timeout(RECEIVER_STOP_BUDGET, &mut accept_loop).await;

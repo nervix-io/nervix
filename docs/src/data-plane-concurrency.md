@@ -1034,9 +1034,37 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. One other owner still serves both planes
-from one task: a processor branch's task, whose inspections, checkpoints and stop wait behind the
-batch it runs ([its task](https://app.clickup.com/t/86bd8azya)).
+removes it once every branch reads its own relay channel.
+
+A processor branch's task answers its commands beside the event it runs: a batch, a tick, a retry of
+messages parked on materialized state, a force flush, or a checkpoint's own work. It takes its
+processor out for the event, drives the event as a future and takes its commands while the event
+waits, as the unit's loop does beside an attempt; the event runs alone while it makes progress.
+
+- An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
+  branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
+  waits for the event's wait for a worker or for memory, and never sees part of the event.
+- A checkpoint that publishes nothing from the live state is answered at once: a reorderer's, a
+  correlator's and a junction's, and the backup cut of an inferencer, whose carried state the branch
+  published at the end of the last batch that advanced it, and of a WASM guest, whose last
+  callback's checkpoint already holds its state. A deduplicator's and a window's checkpoint, and a
+  handoff's checkpoint of an inferencer or a WASM guest, publish the live state, which holds part of
+  an event while one runs, so they wait for the event's end. A backup cut and a handoff send them
+  only after their drain has waited for the batch in hand, so they wait at most for a tick, a flush
+  or a retry the branch began before. A checkpoint's own work, a WASM guest's save and its wait for
+  the replicas included, then runs as an event of its own, beside further commands.
+- A planned stop, a handoff, an eviction or a detach, waits for the event in hand, as backpressure,
+  while the branch keeps answering inspections. The drop that destroys the processor waits for
+  nothing: the branch throws the event away where it waits, releases as done everything its
+  processor still holds and the input still queued for it, and the messages of the event it threw
+  away are refused, as the drop statements of the [Plexus Overview](./plexus-overview.md) say.
+- A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
+  state of the branch, so the branch takes that request between two events.
+
+The branch keeps at most three commands for the end of its event: a checkpoint, a stop and the end
+of its command channel. The unit asks a branch for one checkpoint at a time and waits for its
+answer, and stops a branch once, so the bound is never exceeded; a full queue would only leave
+further commands in the channel until the event ends.
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -4591,48 +4619,71 @@ Reorderer route buffers and correlator pending sides stay exclusively owned by t
 `DESCRIBE` state counts read them through a cold request on that branch task's existing command
 channel, the bounded channel that already carries its checkpoint and stop commands.
 
-The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch
-key. The unit task answers a `SelectStateBranches` read, which reaches it on a channel of its own
-beside its commands, from its own branch registry by cloning the selected live tasks' handles in
-canonical branch order, without waiting for any branch, so input dispatch is never held behind the
-branches' answers and the read never waits behind a command or a step. A branch a step of the unit
-is changing is not selected, since its task is stopping for that step. While the unit task's restore
-is pending,
+The request is scoped by the `NodeUnitRef` of the inspected processor unit and the branch key. The
+unit task answers a `SelectStateBranches` read, which reaches it on a channel of its own beside its
+commands, from its own branch registry by cloning the selected live tasks' handles in canonical
+branch order, without waiting for any branch, so input dispatch is never held behind the branches'
+answers and the read never waits behind a command or a step. A branch a step of the unit is changing
+is not selected, since its task is stopping for that step. While the unit task's restore is pending,
 the branches its lifecycle names are not installed yet and hold rows no branch task can copy, so it
 refuses the selection as unrestored, which the read reports as `not_ready`, rather than selecting
 fewer branches than the unit holds. The reader then sends each selected branch task one `Inspect`
-command with its skip, row and byte bounds, and waits on a `oneshot` reply. The branch loop serves
-commands before its next input batch, buffer deadline or force flush, so it answers between two
-batches: an immutable copy of row views over the Arrow batches it holds, bounded by the requested
-rows and bytes before anything is copied, the complete row and byte counts of the branch, its
-lifetime and the number of events it has handled. The copy borrows nothing the task keeps mutable
-and changes neither what the branch holds nor when or in which order it releases it. A task that
-ended, or that stopped serving commands while it drains, drops the request, and the reader refuses
-the read as `owner_unavailable` rather than waiting. The command channel's capacity of one bounds
-what the request queues, and the inspection read deadline, `StateInspectionReadTimeout`, bounds the
-reader's whole wait, from the unit selection to the last branch's answer; a reply to a reader that
-left is discarded. Gathering the copies into Arrow columns runs on the bounded Bulk executor after
-the branch tasks answered. Before any column is built, the page admits the copied rows in order,
-within the allowances its owner runs the read in: the first row takes the bytes of its columns,
-the views and indices that gather them, its run record and, for a page another node reads, the
-bytes of its body. This charge is required, so a share
-without room for it runs the read again within a larger one; every later row takes them only while
-the share has room for them now, and the page ends before the first row it has none for. The page
-keeps that charge until its rows are presented or carried.
+command and waits on a `oneshot` reply. The branch task answers at once, between two of its events
+or beside the one it runs ([Control Commands Beside Data Work](#control-commands-beside-data-work)),
+with the ready copy of what it held at the end of its last event: a snapshot of the immutable
+journal each reorderer route and correlator side keeps of the rows it holds, its lifetime and the
+number of events it had handled then. The reader copies from that snapshot, on its own task, the row
+views its skip, row and byte bounds select, bounded before anything is copied, with the complete row
+and byte counts of the branch. The copy borrows nothing the task keeps mutable and changes neither
+what the branch holds nor when or in which order it releases it. A task that ended, or that stopped
+serving commands while it runs the input still queued after its stop, drops the request, and the
+reader refuses the read as `owner_unavailable` rather than waiting. The command channel's capacity
+of one bounds what the request queues, and the inspection read deadline,
+`StateInspectionReadTimeout`, bounds the reader's whole wait, from the unit selection to the last
+branch's answer; a reply to a reader that left is discarded. Gathering the copies into Arrow columns
+runs on the bounded Bulk executor after the branch tasks answered. Before any column is built, the
+page admits the copied rows in order, within the allowances its owner runs the read in: the first
+row takes the bytes of its columns, the views and indices that gather them, its run record and, for
+a page another node reads, the bytes of its body. This charge is required, so a share without room
+for it runs the read again within a larger one; every later row takes them only while the share has
+room for them now, and the page ends before the first row it has none for. The page keeps that
+charge until its rows are presented or carried.
 
-Answering takes the branch task time proportional to the batches a reorderer's routes hold and the
-records a correlator's sides hold, plus the copied rows: a reorderer counts the rows of each held
-batch and keeps its byte estimate as batches arrive, and a correlator counts each batch its pending
+Answering takes the branch task constant time: the copy it answers with is taken as each event
+begins, two pointer copies and at most one small allocation for each route or side that holds rows,
+and, while a reorderer holds rows, one that lists its routes. The reader's copy takes time
+proportional to the batches a reorderer's routes held and the records a correlator's sides held,
+plus the copied rows: it counts the rows and bytes of each held batch, and each batch the pending
 records keep alive once, by identity, without copying or measuring the records themselves. Only the
 copied rows are measured one by one, and the read's row bound limits them.
 
-The request adds no lock, shared map or publication on the record path. The branch task's event
-count is a task-local integer incremented once per handled event. The protocol takes no tracked
-`sync::blocking` lock, so Deloxide does not observe it.
-The Shuttle check `runtime::processor_state_inspection::shuttle_tests` races inspections with a
-branch task taking batches and ending, using the production request, answer and reorderer buffer
-copy: every answered copy holds exactly the whole batches the task had taken, in arrival order, a
-request the task no longer takes is refused, and a task that ended answers nothing. The request
+A journal is the base of entries it held when the base was built and the groups of changes made
+since, newest first. A route records a change for each batch it takes and empties its journal when
+it releases what it holds; a side records one for each record that starts or stops waiting and
+empties its journal when the drop releases it. The copy taken as the next event begins commits every
+change recorded since the last copy as one group, which keeps a single change inline and otherwise
+takes the list the changes were recorded in, and later groups share the earlier ones; a copy of a
+journal that holds nothing commits nothing and starts the journal again empty. Once what a route or
+a side released since its base outnumbers what it holds, that copy rebuilds the base from what is
+held, so a reader walks at most three entries or changes for each one held, and a rebuild costs a
+constant amortized over the releases that start it. An entry is a row view and its arrival time,
+never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
+a reader still copies from alive. `just bench-processor-branches` measures what a branch task spends
+on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
+alone.
+
+The request adds no lock or shared map on the record path. The journal is owned by the branch task
+like the buffers it follows, and its snapshots are shared only by reference count. The branch
+task's event count is a task-local integer incremented once per handled event. The protocol takes
+no tracked `sync::blocking` lock, so Deloxide does not observe it.
+The Shuttle checks of `runtime::processor_state_inspection::shuttle_tests` race inspections with a
+branch task that runs its batches beside its commands through the production driver, using the
+production request, answer, reorderer buffer and ready copy. Every answered copy holds exactly the
+whole batches the task had finished, in arrival order, also while a batch is under way; a request
+the task no longer takes is refused, and a task that ended answers nothing. A batch that waits for
+room the test grants only once the branch answered an inspection taken during the wait shows that
+the answer never waits for the batch; a planned stop sent during that wait ends the branch only
+after the batch, and a drop ends it at once, without the batch. The request
 makes no cross-location memory-ordering claim, so it has no Loom model. The one- and three-node
 public scenarios exercise the local and remote owner pages, interleaved branches, paging, stale
 continuations, inspection during steady input and the `DESCRIBE` counts of a stopped processor.

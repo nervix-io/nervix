@@ -445,11 +445,7 @@ impl RelayProcessorNode {
                 }
             }
             RelayProcessorOperationNode::Correlator { state, .. } => {
-                for pending in std::mem::take(&mut state.pending_left) {
-                    pending.message.acks.ack_success();
-                    released.add(DiscardedWorkKind::WaitingRecords, 1);
-                }
-                for pending in std::mem::take(&mut state.pending_right) {
+                for pending in state.release_all() {
                     pending.message.acks.ack_success();
                     released.add(DiscardedWorkKind::WaitingRecords, 1);
                 }
@@ -1430,11 +1426,11 @@ impl RelayProcessorNode {
                     let materialized_state = Arc::new(materialized_values);
                     for message in messages {
                         nervix_primitives::task::consume_budget().await;
-                        let incoming = CorrelatorPendingMessage {
-                            received_at: execution_now,
+                        let incoming = CorrelatorPendingMessage::arriving(
+                            execution_now,
                             message,
-                            materialized_state: materialized_state.clone(),
-                        };
+                            materialized_state.clone(),
+                        );
                         match self
                             .remote_ack_timing
                             .keep_alive_while_pending(
@@ -1840,35 +1836,14 @@ impl RelayProcessorNode {
                     state,
                     ..
                 } => {
-                    let timed_out = {
-                        let mut timed_out = Vec::new();
-
-                        let mut left_remaining = Vec::new();
-                        for entry in std::mem::take(&mut state.pending_left) {
-                            if checked_add_duration_to_timestamp(entry.received_at, *max_time)
-                                <= now
-                            {
-                                timed_out.push((timeout_policy.left.clone(), entry.message));
-                            } else {
-                                left_remaining.push(entry);
-                            }
-                        }
-                        state.pending_left = left_remaining;
-
-                        let mut right_remaining = Vec::new();
-                        for entry in std::mem::take(&mut state.pending_right) {
-                            if checked_add_duration_to_timestamp(entry.received_at, *max_time)
-                                <= now
-                            {
-                                timed_out.push((timeout_policy.right.clone(), entry.message));
-                            } else {
-                                right_remaining.push(entry);
-                            }
-                        }
-                        state.pending_right = right_remaining;
-
-                        timed_out
-                    };
+                    let timed_out = state
+                        .take_timed_out(*max_time, now)
+                        .into_iter()
+                        .map(|(side, message)| match side {
+                            CorrelatorSide::Left => (timeout_policy.left.clone(), message),
+                            CorrelatorSide::Right => (timeout_policy.right.clone(), message),
+                        })
+                        .collect::<Vec<_>>();
                     for (action, message) in timed_out {
                         handle_correlator_timeout_action(
                             CorrelatorTimeoutContext {
@@ -2363,12 +2338,7 @@ impl RelayProcessorNode {
                 .min(),
             RelayProcessorOperationNode::Correlator {
                 max_time, state, ..
-            } => state
-                .pending_left
-                .iter()
-                .chain(state.pending_right.iter())
-                .map(|entry| checked_add_duration_to_timestamp(entry.received_at, *max_time))
-                .min(),
+            } => state.next_timeout(*max_time),
             RelayProcessorOperationNode::Inferencer { .. } => None,
             RelayProcessorOperationNode::WasmProcessor { instance, .. } => {
                 wasm_instance_next_deadline(instance.as_deref())
