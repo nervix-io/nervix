@@ -171,9 +171,10 @@ fn pubsub_declares_its_read_ahead_bound_connection_deadlines_and_server_limits()
     let ingest = IngestorEntityKind::Redis(RedisIngestorEntity::PubSub).capabilities();
     let emit = EmitterEntityKind::Redis(RedisEmitterEntity::PubSub).capabilities();
 
-    assert_eq!(ingest.bounds.buffers.len(), 1);
+    assert_eq!(ingest.bounds.buffers.len(), 2);
+    assert_eq!(ingest.bounds.buffers[0].bound, BufferBound::Unbounded);
     assert_eq!(
-        ingest.bounds.buffers[0].bound,
+        ingest.bounds.buffers[1].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting("subscription_buffer_messages"),
             overflow: BufferOverflow::Backpressure,

@@ -390,7 +390,7 @@ Feature: Emitter batching configuration
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE OTEL LOGS EMITTER record_emitter FROM outgoing
         TO otel_main
-          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'time' = NOW(), 'body' = 'record' } FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+          MODE ACK RETRY POLICY BACKOFF 10ms MAX 100ms VALUES { 'time' = NOW(), 'body' = 'record' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
     When these Plexus commands fail with "MONGODB COLLECTION emitters require BATCH MAX MESSAGES"
       """

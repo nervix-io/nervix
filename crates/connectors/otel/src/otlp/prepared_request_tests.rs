@@ -36,7 +36,7 @@ async fn logs_emitter(
     endpoint: &str,
     protocol: &str,
     compression: Option<&str>,
-    batch: Option<EmitterBatchPolicy>,
+    batch: EmitterBatchPolicy,
 ) -> OtlpEncoder {
     let mut entries = vec![("endpoint", endpoint), ("protocol", protocol)];
     if let Some(compression) = compression {
@@ -192,7 +192,7 @@ async fn prepared_requests_divide_records_by_count_and_share_one_observed_time()
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(2, 1024 * 1024)),
+        batch_limits(2, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d"), Some("e")]);
@@ -230,27 +230,12 @@ async fn prepared_requests_divide_records_by_count_and_share_one_observed_time()
 }
 
 #[nervix_primitives::test]
-async fn a_request_prepared_without_batch_carries_every_record_of_the_batch() {
-    let mut connector = logs_emitter("http://127.0.0.1:9", "http/protobuf", None, None).await;
-    let batch = mapped_logs(&[Some("a"), Some("b"), Some("c")]);
-
-    let preparation = prepare_all(&mut connector, &batch).await;
-
-    assert!(preparation.rejected.is_empty());
-    let [request] = preparation.requests.as_slice() else {
-        panic!("without BATCH one Arrow batch is one Export request");
-    };
-    assert_eq!(members(request), vec![0, 1, 2]);
-    assert_eq!(bodies(&log_records(&request.body)), vec!["a", "b", "c"]);
-}
-
-#[nervix_primitives::test]
 async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_record() {
     let mut unbounded = logs_emitter(
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(3, 1024 * 1024)),
+        batch_limits(3, 1024 * 1024),
     )
     .await;
     let short = mapped_logs(&[Some("aaaa"), Some("bbbb")]);
@@ -270,7 +255,7 @@ async fn preparation_halves_a_candidate_above_max_size_and_refuses_an_oversized_
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(3, pair_size - 1)),
+        batch_limits(3, pair_size - 1),
     )
     .await;
     let oversized = "x".repeat(usize::try_from(pair_size).assured("small"));
@@ -321,7 +306,7 @@ async fn preparation_refuses_a_record_whose_values_are_invalid_and_carries_the_r
         "http://127.0.0.1:9",
         "http/protobuf",
         None,
-        Some(batch_limits(10, 1024 * 1024)),
+        batch_limits(10, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), None, Some("c")]);
@@ -585,7 +570,7 @@ async fn publish_sends_each_prepared_request_unchanged_over_http_and_answers_for
         &endpoint,
         "http/protobuf",
         Some("gzip"),
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
@@ -710,13 +695,8 @@ async fn publish_sends_each_prepared_request_unchanged_over_grpc_and_answers_for
             Err(GrpcStatus::unavailable("try again")),
         ])
         .await;
-        let mut connector = logs_emitter(
-            &endpoint,
-            "grpc",
-            compression,
-            Some(batch_limits(1, 1024 * 1024)),
-        )
-        .await;
+        let mut connector =
+            logs_emitter(&endpoint, "grpc", compression, batch_limits(1, 1024 * 1024)).await;
         let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
         let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -759,8 +739,7 @@ async fn an_oversized_grpc_export_response_does_not_leave_the_request_for_retry(
         }),
     };
     let (endpoint, received) = grpc_receiver(vec![Ok(response)]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(1, 1024 * 1024))).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let batch = mapped_logs(&[
         Some("accepted with an oversized reply"),
         Some("next export"),
@@ -800,7 +779,7 @@ async fn a_collector_out_of_range_answer_keeps_its_code_and_can_be_retried() {
         "the collector asked the sender to retry",
     ))])
     .await;
-    let mut connector = logs_emitter(&endpoint, "grpc", None, None).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let batch = mapped_logs(&[Some("send again when the collector answers OUT_OF_RANGE")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -846,7 +825,7 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
         &endpoint,
         "http/protobuf",
         Some("gzip"),
-        Some(batch_limits(3, 1024 * 1024)),
+        batch_limits(3, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
@@ -884,8 +863,7 @@ async fn a_request_of_several_records_refused_over_http_is_divided_one_record_at
 async fn a_request_of_several_records_refused_over_grpc_is_divided_one_record_at_a_time() {
     let (endpoint, received) =
         grpc_receiver(vec![Err(GrpcStatus::invalid_argument("refused"))]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(3, 1024 * 1024))).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(3, 1024 * 1024)).await;
     let batch = mapped_logs(&[Some("a"), Some("b"), Some("c"), Some("d")]);
     let preparation = prepare_all(&mut connector, &batch).await;
 
@@ -916,7 +894,7 @@ async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_t
         &endpoint,
         "http/protobuf",
         None,
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let batch = mapped_logs(&[Some("large"), Some("small")]);
@@ -937,19 +915,11 @@ async fn a_413_rejects_a_request_of_one_record_as_over_the_receivers_limit_and_t
 
 #[nervix_primitives::test]
 async fn a_413_for_a_request_of_several_records_misconfigures_the_emitter_by_its_batch_bound() {
-    for (batch, reason) in [
-        (
-            Some(batch_limits(2, 1024 * 1024)),
-            "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: \
-             the receiver takes less than BATCH MAX SIZE 1048576B in one request",
-        ),
-        (
-            None,
-            "OTEL HTTP export of 3 records returned non-retryable status 413 Payload Too Large: \
-             the receiver takes less than the one request an emitter without BATCH sends; declare \
-             BATCH with a MAX SIZE the receiver takes",
-        ),
-    ] {
+    for (batch, reason) in [(
+        batch_limits(2, 1024 * 1024),
+        "OTEL HTTP export of 2 records returned non-retryable status 413 Payload Too Large: the \
+         receiver takes less than BATCH MAX SIZE 1048576B in one request",
+    )] {
         let (endpoint, received) = http_receiver(vec![(413, Vec::new())]).await;
         let mut connector = logs_emitter(&endpoint, "http/protobuf", None, batch).await;
         let rows = mapped_logs(&[Some("a"), Some("b"), Some("c")]);
@@ -988,7 +958,7 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
         &endpoint,
         "http/protobuf",
         None,
-        Some(batch_limits(1, 1024 * 1024)),
+        batch_limits(1, 1024 * 1024),
     )
     .await;
     let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
@@ -1021,8 +991,7 @@ async fn refused_credentials_misconfigure_the_emitter_and_leave_every_request_un
 
     let (endpoint, received) =
         grpc_receiver(vec![Err(GrpcStatus::unauthenticated("no token"))]).await;
-    let mut connector =
-        logs_emitter(&endpoint, "grpc", None, Some(batch_limits(1, 1024 * 1024))).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(1, 1024 * 1024)).await;
     let preparation = prepare_all(&mut connector, &mapped_logs(&[Some("a"), Some("b")])).await;
 
     let outcome = undivided(connector.publish(handed_over(&preparation)).await);
@@ -1088,7 +1057,7 @@ async fn a_prepared_grpc_export_reaches_its_receiver_after_a_negative_dns_answer
     .await
     .assured("the fixture DNS configuration is valid");
     let named_endpoint = endpoint.replacen("127.0.0.1", name, 1);
-    let mut connector = logs_emitter(&endpoint, "grpc", None, None).await;
+    let mut connector = logs_emitter(&endpoint, "grpc", None, batch_limits(100, 1024 * 1024)).await;
     connector.client.transport = OtlpEncoder::transport_from_config(
         &config(&[
             ("endpoint", &named_endpoint),
@@ -1271,7 +1240,7 @@ fn entity_export() -> crate::OtelExportConfig {
             ("protocol", "http/protobuf"),
             ("timeout_ms", "5000"),
         ]),
-        batch: None,
+        batch: batch_limits(100, 1024 * 1024),
         values: Vec::new(),
         attributes: Vec::new(),
         resource: Vec::new(),

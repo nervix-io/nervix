@@ -640,6 +640,7 @@ Feature: Stalled peers
         TO otel_main <signal_options>
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           <signal_body>
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON GENERAL ERROR LOG;
       START;

@@ -805,6 +805,12 @@ fn client_key(key: &ClientConfigKey) -> Value {
                 choices.join(" or ")
             )
         }
+        ClientConfigPresence::ExactlyForChoice { selector, choices } => {
+            format!(
+                "required by its readers when `{selector}` is {}; refused otherwise",
+                choices.join(" or ")
+            )
+        }
     };
     let owner = match owner {
         ClientConfigOwner::Nervix => "Nervix; strict",

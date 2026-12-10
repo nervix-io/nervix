@@ -903,6 +903,12 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   query included, so declare one client for each polled resource; a client an `HTTP REQUEST`
   emitter also uses must name an origin, and
   [`HTTP CLIENT`](../../../docs/src/ingestors.md#http-client) lists the keys both directions share.
+- A driver's byte bound is a client key that defaults to the driver's own value, which Nervix
+  writes explicitly: `http2_stream_window_bytes` (2 MiB) and `http2_connection_window_bytes`
+  (5 MiB) on `HTTP`, `PROMETHEUS`, `SENTRY` and `OTEL` clients, and on a `KAFKA` client the
+  consumer's `max.partition.fetch.bytes`, `queued.max.messages.kbytes` and `queued.min.messages`
+  and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
+  entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
   '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
   followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
@@ -1046,7 +1052,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   its codec, `VALUES` mapping or `WITHOUT BODY`. Client consumers use `TO SCHEMA <schema> MODE ACK`.
   Iceberg resolves its storage backend from its client; put required `NAMESPACE`, then `LOCATION`,
   `CATALOG` and `COMMIT EACH` before `MODE`. Put OTEL attributes, resource and scope with `VALUES`
-  after `MODE`.
+  after `MODE`, then the required `BATCH MAX MESSAGES <n> MAX SIZE <bytes>`.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
@@ -1157,7 +1163,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   client transport, and use only the documented `SYSLOG LISTENER INGESTOR ... MODE NO ACK` ingestor
   and `SYSLOG COLLECTOR EMITTER ... MODE NO ACK` forms. Read its `Client`, `Quiesce` and `Emitter`
   sections before choosing direction-specific keys, promising retention across a suspension, or
-  sizing a frame; a successful collector write confirms local socket acceptance and flush.
+  sizing a frame; a successful collector write confirms local socket acceptance and flush. A
+  `tcp` or `tls` client a listener reads must write `max_connections`, the most connections the
+  listener holds on each node; it has no default, and a collector refuses the key.
 - For a Sentry emitter, reference a `SENTRY CLIENT` containing the project DSN and a positive
   `timeout_ms`, and use a codec that emits one Sentry event JSON object per record. Do not add header
   writes to the Sentry route.

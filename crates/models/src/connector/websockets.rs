@@ -141,7 +141,8 @@ const WEBSOCKETS_CONNECTION_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "the incoming message assembled by the transport",
+            holds: "the incoming message assembled by the transport, beside the frame being read, \
+                    which is copied once out of the read buffer",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
                     "max_message_size bytes (default 67108864), with each frame bounded by \

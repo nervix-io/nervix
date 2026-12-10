@@ -883,7 +883,11 @@ async fn an_http2_exchange_ends_its_connection_even_while_its_writes_are_blocked
 
     // The exchange ends unanswered here, as an attempt's timeout ends one: its future is dropped.
     nervix_primitives::select! {
-        _ = HttpRequestEmitter::exchange(established, prepared) => {
+        _ = HttpRequestEmitter::exchange(
+            established,
+            prepared,
+            nervix_connector::Http2Windows::read(&[], "http").assured("the declared defaults"),
+        ) => {
             panic!("an endpoint that never answers settles no exchange")
         }
         () = read_until_the_first_body_frame(&mut endpoint) => {}

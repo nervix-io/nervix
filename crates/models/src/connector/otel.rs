@@ -49,6 +49,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::optional("compression", V::Choice(&["gzip"])),
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("headers", V::PercentEncodedHeaders).secret(),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::required("protocol", V::Choice(&["grpc", "http/protobuf"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA.only_for_scheme("endpoint", "https"),
@@ -253,9 +255,20 @@ pub const OTEL_GRPC_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// What the connector of a OTEL holds and how long it waits.
 const OTEL_BOUNDS: DeclaredBounds = DeclaredBounds {
+    // BATCH is required, so every Export request is divided at the emitter's MAX SIZE: a
+    // candidate above it is halved, and a record that alone exceeds it is rejected.
     buffers: &[
         DeclaredBuffer {
-            holds: "the export request of a publish without BATCH",
+            holds: "one Export request while it is sent: its converted records and their protobuf \
+                    encoding, at most BATCH MAX SIZE encoded bytes",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("BATCH MAX SIZE"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+        super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "the Export response under http/protobuf, read whole after decompression",
             bound: BufferBound::Unbounded,
         },
         DeclaredBuffer {
@@ -345,7 +358,9 @@ const fn otel_capabilities(
         reference: EmitterReferenceKind::Client(ConnectorKind::Otel),
         body: EmitterBodyForm::Values,
         payload: super::EmitterPayloadFormat::Otlp,
-        batch: EmitterBatchLegality::Optional { maximum: None },
+        // An Export request holds every record it carries while it is sent, so the emitter's
+        // own BATCH bounds it.
+        batch: EmitterBatchLegality::Required { maximum: None },
         requires_batch_transformation: false,
         publishing_modes,
         // One export request is applied whole or not at all.
