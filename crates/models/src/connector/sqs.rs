@@ -178,15 +178,25 @@ pub struct SqsQueueIngestor {
 
 /// What the connector of a SQS QUEUE ingestor holds and how long it waits.
 const SQS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages gathered for one host read",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting(
-                "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
-            ),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "one ReceiveMessage response, which the SDK reads whole before it is parsed; \
+                    the service sends at most the messages it asks for, each at most 1 MiB",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver("10 messages of at most 1 MiB each"),
+                overflow: BufferOverflow::Backpressure,
+            },
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages gathered for one host read",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(
+                    "1 under ACK SEQUENTIAL; ACK PARALLEL MAX otherwise, at most 10",
+                ),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "gathering further messages after the first under ACK PARALLEL; cancellation \

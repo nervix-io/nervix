@@ -123,10 +123,7 @@ Feature: NATS client authentication and permissions
       """
       misconfigured: NATS answered: Authorization Violation
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
 
     Examples:
       | cluster_size | method      |
@@ -173,7 +170,7 @@ Feature: NATS client authentication and permissions
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER refused_out FROM posted
-        TO restricted SUBJECT 'refused.out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
+        TO restricted SUBJECT 'refused.out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 1s MAX 1s
         ON LOST IN FLIGHT RESEND ENCODE USING notification_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
@@ -181,6 +178,8 @@ Feature: NATS client authentication and permissions
       """
       misconfigured: NATS answered: Permissions Violation for Subscription to "refused.in_{{test_id}}" using queue "refused"
       """
+    # The NO ACK publish can clear the displayed error on its next attempt. Give this permission
+    # check a full second to observe the refusal; retry growth is tested by the cadence scenarios.
     When http payloads are posted to host "refused-{{test_id}}.example.com" path "/notifications" until DESCRIBE EMITTER "refused_out" on the leader node reports it misconfigured
       """
       [{"user_id":7}]
@@ -291,10 +290,7 @@ Feature: NATS client authentication and permissions
       """
       misconfigured: NATS answered: Permissions Violation for Publish to "refused.stream_{{test_id}}"
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
 
     Examples:
       | cluster_size |

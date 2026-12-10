@@ -101,9 +101,10 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       | 1            |
       | 3            |
 
-  # A window keeps a row it retains until the window fills, and its acknowledgement share parks
-  # while it waits, so the tree reports nothing until the ACK TIMEOUT expires. The placement keeps
-  # the window on the ingestor's node, where no remote owner reports progress on the parked share.
+  # A REQUIRED WAIT keeps a message whose materialized state is absent, and its acknowledgement
+  # share parks while it waits, so the tree reports nothing until the ACK TIMEOUT expires. The
+  # placement keeps the junction on the ingestor's node, where no remote owner reports progress on
+  # the parked share.
   Scenario Outline: An expired ACK TIMEOUT is counted as a timeout and not as a failed tree on <cluster_size> nodes
     Given Kafka is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
@@ -113,40 +114,60 @@ Feature: Ingestor acknowledgement and lifecycle interactions
       CREATE UNPACED DOMAIN {{domain}};
       """
     And Kafka topic "ack_timeout_{{test_id}}" exists with 1 partitions
+    And Kafka topic "ack_timeout_settings_{{test_id}}" exists with 1 partitions
     When these Plexus commands are executed
       """
-      CREATE SCHEMA event ( user_id I64 );
-      CREATE SCHEMA pair ( first_user I64, samples I64 );
-      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
+      CREATE SCHEMA event ( tenant STRING, user_id I64 );
+      CREATE SCHEMA setting ( tenant STRING, limit_value I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, user_id integer );
+      CREATE WIRE JSON SCHEMA setting_wire MODE STRICT ( tenant string, limit_value integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
-      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RELAY pairs SCHEMA pair UNPARAMETRIZED;
+      CREATE WIRE JSON CODEC setting_codec FROM WIRE SCHEMA setting_wire TO SCHEMA setting;
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY settings SCHEMA setting PARAMETRIZED BY by_tenant
+        WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY resolved SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC INGESTOR measured
         FROM broker TOPIC 'ack_timeout_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'ack_timeout_{{test_id}}' START AT EARLIEST
         MODE ACK SEQUENTIAL ACK TIMEOUT 2s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
-      CREATE WINDOW PROCESSOR pairing FROM events
-        WIDTH 2 MESSAGES STEP 2 MESSAGES UNPARAMETRIZED
-        TO pairs SET first_user = FIRST(input.user_id), samples = COUNT(input.user_id);
-      CREATE PLACEMENT keep_window_local FROM measured TO pairing REQUIRE COLOCATION;
-      CREATE SUBSCRIPTION pairs_subscription TO pairs;
+        TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC INGESTOR setting_source
+        FROM broker TOPIC 'ack_timeout_settings_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'ack_timeout_settings_{{test_id}}' START AT EARLIEST
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING setting_codec
+        TO settings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE JUNCTION gate FROM events
+        PARAMETRIZED BY by_tenant
+        USING MATERIALIZED STATE settings REQUIRED WAIT
+        TO resolved INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT keep_gate_local FROM measured TO gate REQUIRE COLOCATION;
+      CREATE SUBSCRIPTION resolved_subscription TO resolved;
       START;
       """
     And Kafka message is published to topic "ack_timeout_{{test_id}}"
       """
-      {"user_id":7}
+      {"tenant":"acme","user_id":7}
       """
-    # The rejected record is read again and fills the window, which acknowledges both of its rows.
-    Then within "30s" the relay subscription receives a payload
-      """
-      "samples":2
-      """
-    And within "30s" the active session observes a server error containing
+    Then within "30s" the active session observes a server error containing
       """
       ingestor ACK chain for ingestor 'measured' in domain '{{domain}}' timed out: no acknowledgement progress within ACK TIMEOUT 2s
+      """
+    # The rejected record is read again and waits beside the first delivery. Once the tenant's
+    # setting is present, the junction passes both, which acknowledges the record read again.
+    When Kafka message is published to topic "ack_timeout_settings_{{test_id}}"
+      """
+      {"tenant":"acme","limit_value":5}
+      """
+    Then within "30s" the relay subscription receives a payload
+      """
+      "user_id":7
       """
     When these Plexus commands are executed
       """

@@ -171,7 +171,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
         TO otel_down
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'body' = input.id }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE OTEL TRACES EMITTER otel_traces_stranded FROM events
@@ -186,7 +186,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
             'end_time' = now(),
             'status_code' = 'OK'
           }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE OTEL METRICS EMITTER otel_metrics_stranded FROM events
@@ -195,7 +195,7 @@ Feature: Every emitter entity gives up its rows once GIVE UP AFTER passes
           SUM MONOTONIC DELTA
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 500ms GIVE UP AFTER 1s
           VALUES { 'time' = now(), 'start_time' = now(), 'value' = 1 }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET id = input.id, node = error.node, error_code = error.class, operation = error.operation;
       CREATE POSTGRES TABLE EMITTER postgres_stranded FROM events

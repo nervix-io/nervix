@@ -189,13 +189,20 @@ const AUTH_WITH_NO_SERVER_PASSWORD: ExternalOutcomeDeclaration = ExternalOutcome
 
 /// What the connector of a REDIS PUBSUB ingestor holds and how long it waits.
 const REDIS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
-    buffers: &[DeclaredBuffer {
-        holds: "messages read ahead of intake",
-        bound: BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("subscription_buffer_messages"),
-            overflow: BufferOverflow::Backpressure,
+    buffers: &[
+        DeclaredBuffer {
+            holds: "the message the reply decoder is reading, held whole; only the server's \
+                    proto-max-bulk-len bounds it",
+            bound: BufferBound::Unbounded,
         },
-    }],
+        DeclaredBuffer {
+            holds: "messages read ahead of intake, each held whole",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting("subscription_buffer_messages"),
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
+    ],
     waits: &[
         DeclaredWait {
             wait: "subscription: name resolution, address attempts, TLS, Redis setup and \

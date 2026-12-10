@@ -77,7 +77,7 @@ Feature: OTEL emission
         'service.name' = 'nervix-cucumber',
         'deployment.environment.name' = '{{test_id}}'
       }
-      SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      SCOPE 'nervix/audit' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL TRACES EMITTER audit_trace_to_otel
       FROM audit_events
       TO otel_main
@@ -101,7 +101,7 @@ Feature: OTEL emission
         'service.name' = 'nervix-cucumber',
         'deployment.environment.name' = '{{test_id}}'
       }
-      SCOPE 'nervix/audit' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      SCOPE 'nervix/audit' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START AT '2000-01-01T00:00:00Z' TIME RATE 1.0;
       """
     When the DNS fixture answers "otel-grpc.nervix.test" with "name not found"
@@ -211,7 +211,7 @@ Feature: OTEL emission
       }
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
-      SCOPE 'nervix/metrics' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      SCOPE 'nervix/metrics' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL METRICS EMITTER request_count_to_otel_grpc
       FROM request_counts
       TO otel_grpc
@@ -224,7 +224,7 @@ Feature: OTEL emission
       }
       ATTRIBUTES { 'http.route' = input.route }
       RESOURCE { 'service.name' = 'nervix-cucumber' }
-      SCOPE 'nervix/metrics' VERSION '1.0' FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      SCOPE 'nervix/metrics' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -321,7 +321,7 @@ Feature: OTEL emission
         'time' = input.observed_at,
         'value' = input.temperature
       }
-      RESOURCE { 'service.name' = 'nervix-cucumber' } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      RESOURCE { 'service.name' = 'nervix-cucumber' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE OTEL METRICS EMITTER latency_to_otel
       FROM latency_points
       TO otel_main
@@ -333,7 +333,7 @@ Feature: OTEL emission
         'bucket_counts' = input.bucket_counts,
         'explicit_bounds' = input.explicit_bounds
       }
-      RESOURCE { 'service.name' = 'nervix-cucumber' } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      RESOURCE { 'service.name' = 'nervix-cucumber' } BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "otel-points-{{test_id}}.example.com" path "/points"

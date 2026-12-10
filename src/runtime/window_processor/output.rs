@@ -15,7 +15,9 @@
 
 use error_stack::{Report, ResultExt as _};
 
-use super::{WindowProcessorError, WindowProcessorState, evaluate_window_aggregate};
+use super::{
+    WindowProcessorError, WindowProcessorState, WindowResultRoots, evaluate_window_aggregate,
+};
 use crate::runtime::{
     message_error::{finalized_partial_output, partial_output_batch},
     message_error_program::MessageErrorRemains,
@@ -32,6 +34,7 @@ pub(super) async fn build_window_output(
     program: &CompiledWindowAggregateProgram,
     key: &Option<BranchKey>,
     metadata: &RuntimeRecordMetadata,
+    roots: &WindowResultRoots,
 ) -> error_stack::Result<RelayRecordBatch, WindowProcessorError> {
     let schema = dispatch
         .branch
@@ -60,24 +63,16 @@ pub(super) async fn build_window_output(
             finalized_partial_output(&output, 0),
         )
     })?;
-    let mut batch = RelayRecordBatch::single(schema, key.clone(), record, AckSet::empty())
-        .map_err(|error| {
-            window_output_with_partial(
-                error.change_context(WindowProcessorError::OutputBatch {
-                    relay: relay.clone(),
-                }),
-                finalized_partial_output(&output, 0),
-            )
-        })?;
-    // Only a complete output owns shares of the retained rows. An error while building it
-    // has nothing to acknowledge or refuse, and the window releases its rows when it steps.
-    batch.acks[0] = AckSet::merged(
-        state
-            .entries
-            .iter()
-            .map(|entry| entry.message.acks.attached()),
-    );
-    Ok(batch)
+    // A result is a new row: it starts its own acknowledgement root and carries no share of the
+    // rows it was computed from, which the window answered as it took them in.
+    RelayRecordBatch::single(schema, key.clone(), record, roots.start()).map_err(|error| {
+        window_output_with_partial(
+            error.change_context(WindowProcessorError::OutputBatch {
+                relay: relay.clone(),
+            }),
+            finalized_partial_output(&output, 0),
+        )
+    })
 }
 
 pub(super) fn window_output_with_partial(

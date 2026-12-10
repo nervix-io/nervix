@@ -125,10 +125,7 @@ Feature: NATS emission
       """
       misconfigured: NATS stream 'captured_{{test_id}}' does not take what is published to subject 'outside_{{test_id}}': no stream found for given subject
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
     And the relay subscription does not receive a payload within "2s"
     And within "2s" Kafka consumer group "outside_group_{{test_id}}" next offset for topic "outside_in_{{test_id}}" partition 0 is "below 1"
     When NATS JetStream stream "captured_{{test_id}}" is changed to capture subject "outside_{{test_id}}" too

@@ -405,12 +405,6 @@ fn a_teardown_cuts_each_kind_of_work_by_how_its_stop_ended() {
         ),
         case(
             StopWaitKind::ProcessorHeld,
-            ModelKind::WindowProcessor,
-            Some(StopCutKind::WindowAcknowledgements),
-            Some(StopCutKind::WindowAcknowledgements),
-        ),
-        case(
-            StopWaitKind::ProcessorHeld,
             ModelKind::Junction,
             Some(StopCutKind::NodeBatches),
             Some(StopCutKind::NodeBatches),

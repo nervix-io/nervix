@@ -15,9 +15,8 @@ use nervix_models::{
     ClickHouseEmitter, ClickHouseTableEmitter, FlushPolicy, HttpEmitter, HttpRequestEmitter,
     HttpRequestHeader, HttpRequestHeaderValue, IcebergEmitter, IcebergTableEmitter, KafkaEmitter,
     MongoDbCollectionEmitter, MongoDbEmitter, MqttEmitter, MySqlEmitter, MySqlTableEmitter,
-    NatsEmitter, OtelEmitter, OtelLogsEmitter, OtelMetricsEmitter, PostgresEmitter,
-    PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter, RedisEmitter, SqsEmitter,
-    SqsQueueEmitter, SyslogEmitter, ZeroMqEmitter,
+    NatsEmitter, PostgresEmitter, PostgresTableEmitter, PulsarEmitter, RabbitMqEmitter,
+    RedisEmitter, SqsEmitter, SqsQueueEmitter, SyslogEmitter, ZeroMqEmitter,
 };
 
 use super::*;
@@ -371,143 +370,6 @@ fn to_tokens(input: &str) -> Vec<Token> {
         .collect()
 }
 
-fn otel_emitter(signal: &str, values: &str, tail: &str) -> String {
-    let (entity, option) = match signal {
-        "LOGS" | "TRACES" => (signal, ""),
-        _ => ("METRICS", signal),
-    };
-    format!(
-        "CREATE OTEL {entity} EMITTER telemetry FROM telemetry_relay TO otel_main {option} MODE \
-         ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} FLUSH IMMEDIATE;"
-    )
-}
-
-#[test]
-fn parses_otel_logs_traces_and_metric_shapes() {
-    let logs = parse_create_emitter(&otel_emitter(
-        "LOGS",
-        "'time' = input.event_ts, 'body' = input.message",
-        "ATTRIBUTES {'service.instance.id' = input.instance_id} RESOURCE {'service.name' = \
-         'checkout'} SCOPE 'nervix/audit' VERSION '1.0'",
-    ))
-    .expect("OTEL logs emitter should parse");
-    let EmitterEntity::Otel(OtelEmitter::Logs(OtelLogsEmitter { mappings, .. })) =
-        logs.connector.as_ref()
-    else {
-        panic!("expected OTEL logs emitter");
-    };
-    assert_eq!(mappings.attributes.len(), 1);
-    assert_eq!(mappings.resource.len(), 1);
-    assert_eq!(
-        mappings.scope.as_ref().map(|scope| scope.name.as_str()),
-        Some("nervix/audit")
-    );
-
-    let traces = parse_create_emitter(&otel_emitter(
-        "TRACES",
-        "'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = input.name, \
-         'start_time' = input.started_at, 'end_time' = input.finished_at",
-        "",
-    ))
-    .expect("OTEL traces emitter should parse");
-    assert!(matches!(
-        traces.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Traces(_))
-    ));
-
-    let gauge = parse_create_emitter(&otel_emitter(
-        "METRIC 'queue.depth' UNIT '1' DESCRIPTION 'Pending work' GAUGE",
-        "'time' = input.observed_at, 'value' = input.depth",
-        "",
-    ))
-    .expect("OTEL gauge emitter should parse");
-    assert!(matches!(
-        gauge.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Gauge,
-                ..
-            },
-            ..
-        }))
-    ));
-
-    let sum = parse_create_emitter(&otel_emitter(
-        "METRIC 'http.requests' UNIT '1' SUM MONOTONIC DELTA",
-        "'time' = input.finished_at, 'start_time' = input.started_at, 'value' = input.count",
-        "",
-    ))
-    .expect("OTEL sum emitter should parse");
-    assert!(matches!(
-        sum.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Sum {
-                    monotonic: true,
-                    temporality: OtelAggregationTemporality::Delta,
-                },
-                ..
-            },
-            ..
-        }))
-    ));
-
-    let histogram = parse_create_emitter(&otel_emitter(
-        "METRIC 'http.duration' UNIT 'ms' HISTOGRAM CUMULATIVE",
-        "'time' = input.observed_at, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.bounds",
-        "",
-    ))
-    .expect("OTEL histogram emitter should parse");
-    assert!(matches!(
-        histogram.connector.as_ref(),
-        EmitterEntity::Otel(OtelEmitter::Metrics(OtelMetricsEmitter {
-            metric: OtelMetric {
-                kind: OtelMetricKind::Histogram {
-                    temporality: OtelAggregationTemporality::Cumulative,
-                },
-                ..
-            },
-            ..
-        }))
-    ));
-}
-
-#[test]
-fn rejects_invalid_otel_emitter_clause_surfaces() {
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s FLUSH IMMEDIATE;"
-        )
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(&otel_emitter(
-            "LOGS",
-            "'time' = input.event_ts, 'body' = input.message",
-            "RESOURCE {'service.name' = input.service_name}",
-        ))
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE NO ACK \
-             RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} FLUSH IMMEDIATE;"
-        )
-        .is_err()
-    );
-    assert!(
-        parse_create_emitter(
-            "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK RETRY \
-             POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
-             input.message} ENCODE USING telemetry_codec FLUSH IMMEDIATE;"
-        )
-        .is_err()
-    );
-}
-
 #[test]
 fn otel_completion_stays_within_the_selected_signal_grammar() {
     let logs = "CREATE OTEL LOGS EMITTER telemetry FROM events TO collector ";
@@ -784,14 +646,16 @@ fn every_publishing_mode_body_parses_and_canonical_round_trips() {
         "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'time' = input.time, 'body' = input.body } ATTRIBUTES { \
          'service.instance.id' = input.instance_id } RESOURCE { 'service.name' = 'checkout' } \
-         SCOPE 'nervix/logs' VERSION '1.0' ",
+         SCOPE 'nervix/logs' VERSION '1.0' BATCH MAX MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL TRACES EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
          30s VALUES { 'trace_id' = input.trace_id, 'span_id' = input.span_id, 'name' = \
-         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } ",
+         input.name, 'start_time' = input.start_time, 'end_time' = input.end_time } BATCH MAX \
+         MESSAGES 100 MAX SIZE 1MiB ",
         "OTEL METRICS EMITTER emit FROM p99 TO otel_main METRIC 'request.duration' UNIT 'ms' \
          DESCRIPTION 'Request duration' HISTOGRAM CUMULATIVE MODE ACK RETRY POLICY BACKOFF 250ms \
          MAX 30s VALUES { 'time' = input.time, 'count' = input.count, 'bucket_counts' = \
-         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } ",
+         input.bucket_counts, 'explicit_bounds' = input.explicit_bounds } BATCH MAX MESSAGES 100 \
+         MAX SIZE 1MiB ",
     ] {
         let source = format!("CREATE {connector} FLUSH IMMEDIATE;");
         assert_canonical_emitter_roundtrip(&source, connector);
@@ -2826,9 +2690,9 @@ fn every_emitter_family_accepts_an_optional_batch_clause_and_round_trips_it() {
         assert_canonical_emitter_roundtrip(&batched, connector);
     }
 
+    // An OTEL emitter requires BATCH, so only ICEBERG is checked with and without it here;
+    // `otel_emitters_require_a_batch_clause` covers OTEL.
     let direct_emitters = [
-        "OTEL LOGS EMITTER emit FROM p99 TO otel_main  MODE ACK RETRY POLICY BACKOFF 250ms MAX \
-         30s VALUES { 'time' = input.time, 'body' = input.body } ",
         "ICEBERG TABLE EMITTER emit FROM p99 TO store TABLE 'events' NAMESPACE 'Analytics.Events' \
          LOCATION 's3://bucket/events' CATALOG catalog COMMIT EACH 1m MAX SIZE 64MiB MODE ACK \
          RETRY POLICY BACKOFF 250ms MAX 30s VALUES { 'id' = input.id } ",

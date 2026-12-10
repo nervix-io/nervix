@@ -261,7 +261,7 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}',
+        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}',
         'max_message_size' = '4096'
       };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
@@ -337,7 +337,7 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
-          'protocol' = 'tls', 'addr' = '{{syslog_ingest_addr}}',
+          'protocol' = 'tls', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
           'tls_key_file' = '{{ syslog_tls }}/tls.key',
           'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt'

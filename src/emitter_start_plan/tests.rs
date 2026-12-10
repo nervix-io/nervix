@@ -860,15 +860,18 @@ fn iceberg_plan_preserves_namespace_and_exact_commit_bytes() {
 
 #[test]
 fn carries_the_batch_clause_into_the_plan_of_every_emitter() {
-    for kind in [
-        EmitterKind::Kafka,
-        EmitterKind::Sentry,
-        EmitterKind::Otel,
-        EmitterKind::IcebergS3,
+    // An OTEL emitter requires BATCH, so its case is already batched; the others plan without one.
+    for (kind, batch_optional) in [
+        (EmitterKind::Kafka, true),
+        (EmitterKind::Sentry, true),
+        (EmitterKind::Otel, false),
+        (EmitterKind::IcebergS3, true),
     ] {
         let case = kind.case();
-        let unbatched = case.decide().expect("the emitter must be planned");
-        assert_eq!(unbatched.connector.batch(), None, "{}", kind.label());
+        if batch_optional {
+            let unbatched = case.decide().expect("the emitter must be planned");
+            assert_eq!(unbatched.connector.batch(), None, "{}", kind.label());
+        }
 
         let mut emitter = case.emitter();
         emitter.batch = Some(batch_policy());

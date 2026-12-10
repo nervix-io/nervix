@@ -2262,10 +2262,12 @@ A refused row is logged and not acknowledged, and no route's error arms receive 
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
 does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
-overflows `F64` fails the window: every retained row's acknowledgement fails, the window is
-cleared, and routes the window emitted before the failing one keep their output. The same rule
-applies when a collected list cannot be built or exceeds the node's relay output limits; that is a
-window emission failure before publication, with its typed cause retained.
+overflows `F64` fails that result: the failure is reported to the route's [error
+arms](processors.md#message-errors), no input row's acknowledgement is affected, since the window
+confirmed each row as it admitted it, the window keeps its rows and steps as after any result, and
+routes the window emitted before the failing one keep their output. The same rule applies when a
+collected list cannot be built or exceeds the node's relay output limits; that is a window
+emission failure before publication, with its typed cause retained.
 
 **Sensitivity.** An aggregate is sensitive when an argument reads a sensitive field, including
 `COUNT`, `COUNT_IF`, `APPROX_COUNT_DISTINCT`, and `APPROX_TOP_K`, whose results do not contain the

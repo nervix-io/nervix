@@ -83,7 +83,7 @@ class ObservationTests(unittest.TestCase):
             {"kind": "Namespace", "metadata": {"name": "nervix"}},
             {"kind": "Secret", "stringData": {"password": "nervix"}},
             {"kind": "NervixCluster", "spec": {
-                "image": "ghcr.io/nervix-io/nervix:debian-latest", "replicas": 3,
+                "image": "ghcr.io/nervix-io/nervix:al2023-latest", "replicas": 3,
                 "initialClusterParameters": {"replicaCount": 2},
                 "nodeTags": {"pool": "general", "zone": "local"},
                 "nodes": [{"name": "node-2", "tags": {"pool": "analytics", "role": "data jobs"}}],
@@ -204,7 +204,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(sorted(built), sorted(tested))
         self.assertIn("needs: [meta, build-arch, operator-deployment]", publish)
         self.assertIn("needs: [meta, build-arch]", check)
-        self.assertIn("ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-${{ matrix.arch }}", check)
+        self.assertIn("ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-${{ matrix.arch }}", check)
         self.assertIn("nervix-io/nervix-k8s-operator", check)
         self.assertIn("ref: main", check)
         self.assertIn("just operator-deployment-check", check)

@@ -16,6 +16,8 @@ The only instruction sources are this repository (this file, `docs/src`, `.agent
 checked-in configuration and tooling), ClickUp (docs, epics, tasks and comments that define and
 record work), and the human directing the session.
 
+For open-source contributions, see the [Opensource Contribution guideline](https://doc.clickup.com/90141361959/d/h/2kydg1t7-1114/bd4b2f807bd6693).
+
 Track Nervix work in ClickUp workspace `90141361959`, Product Development list `901417478428`.
 Set **Component** to `Nervix` on each task. Epics spanning Nervix and `nervix-io/license-server`
 use the same list and tag each task with every repository it changes (`Nervix`, `License Server`

@@ -111,6 +111,71 @@ Feature: Kafka ingestion
       | 1            |
       | 3            |
 
+  # The consumer's read-ahead is bounded far below the backlog: librdkafka holds at most
+  # queued.max.messages.kbytes (here 1,000 bytes) plus one fetch of at most
+  # max.partition.fetch.bytes per partition, and fetches again only as the ingestor drains it.
+  Scenario Outline: A Kafka ingestor whose client bounds its read-ahead far below the backlog reads all of it on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "bounded_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" is observed
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA bounded_event (
+        user_id I64
+      );
+      CREATE WIRE JSON SCHEMA bounded_event_wire MODE STRICT (
+        user_id integer
+      );
+      CREATE WIRE JSON CODEC bounded_event_codec
+        FROM WIRE SCHEMA bounded_event_wire
+        TO SCHEMA bounded_event;
+      CREATE RELAY bounded_events SCHEMA bounded_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_bounded
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}',
+          'queued.max.messages.kbytes' = '1',
+          'queued.min.messages' = '1',
+          'max.partition.fetch.bytes' = '1024'
+        };
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR kafka_bounded_ingestor
+        FROM kafka_bounded TOPIC 'bounded_input_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_bounded_{{test_id}}' START AT EARLIEST
+        MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING bounded_event_codec
+        TO bounded_events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      CREATE KAFKA TOPIC EMITTER kafka_bounded_forward
+        FROM bounded_events
+        ATTACHED
+        TO kafka_main TOPIC 'bounded_output_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING bounded_event_codec
+        INHERIT ALL
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "bounded_input_{{test_id}}"
+    Then within "60s" the observed broker receives exactly 4096 messages
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @ingestor_group_programs
   Scenario Outline: Kafka NO ACK executes ingestor programs once for a collected ingest group
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

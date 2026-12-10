@@ -273,7 +273,7 @@ Feature: An emitter's retry policy gives up after GIVE UP AFTER
         TO otel_main
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1s VALUES { 'time' = now(), 'body' = input.body }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
-        FLUSH IMMEDIATE
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET seq = input.seq, error_code = error.class;
       CREATE SUBSCRIPTION failed_events_subscription TO failed_events;

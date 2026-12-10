@@ -25,12 +25,11 @@ use nervix_primitives::sync::Arc;
 pub enum DiscardedWorkKind {
     UndeliveredRecords = 1,
     HeldRows = 2,
-    WindowRows = 3,
-    WaitingRecords = 4,
-    WaitingMessages = 5,
-    RetainedPayloads = 6,
-    RelayMessages = 7,
-    UnprocessedMessages = 8,
+    WaitingRecords = 3,
+    WaitingMessages = 4,
+    RetainedPayloads = 5,
+    RelayMessages = 6,
+    UnprocessedMessages = 7,
 }
 
 impl From<nervix_models::DiscardedWorkKind> for DiscardedWorkKind {
@@ -38,7 +37,6 @@ impl From<nervix_models::DiscardedWorkKind> for DiscardedWorkKind {
         match kind {
             nervix_models::DiscardedWorkKind::UndeliveredRecords => Self::UndeliveredRecords,
             nervix_models::DiscardedWorkKind::HeldRows => Self::HeldRows,
-            nervix_models::DiscardedWorkKind::WindowRows => Self::WindowRows,
             nervix_models::DiscardedWorkKind::WaitingRecords => Self::WaitingRecords,
             nervix_models::DiscardedWorkKind::WaitingMessages => Self::WaitingMessages,
             nervix_models::DiscardedWorkKind::RetainedPayloads => Self::RetainedPayloads,
@@ -75,15 +73,14 @@ pub enum StopCutKind {
     EmitterRecordsInMotion = 4,
     /// Publish attempts of an emitter that were on the wire.
     PublishOnTheWire = 5,
-    WindowAcknowledgements = 6,
-    ReordererRows = 7,
-    CorrelatorRecords = 8,
-    RequiredWaitMessages = 9,
-    EmitterUndelivered = 10,
-    BranchLimitEntry = 11,
-    RelayBatches = 12,
-    NodeBatches = 13,
-    IngestorPauseBuffer = 14,
+    ReordererRows = 6,
+    CorrelatorRecords = 7,
+    RequiredWaitMessages = 8,
+    EmitterUndelivered = 9,
+    BranchLimitEntry = 10,
+    RelayBatches = 11,
+    NodeBatches = 12,
+    IngestorPauseBuffer = 13,
 }
 
 impl From<nervix_models::StopCutKind> for StopCutKind {
@@ -94,7 +91,6 @@ impl From<nervix_models::StopCutKind> for StopCutKind {
             nervix_models::StopCutKind::RelayAdmitting => Self::RelayAdmitting,
             nervix_models::StopCutKind::EmitterRecordsInMotion => Self::EmitterRecordsInMotion,
             nervix_models::StopCutKind::PublishOnTheWire => Self::PublishOnTheWire,
-            nervix_models::StopCutKind::WindowAcknowledgements => Self::WindowAcknowledgements,
             nervix_models::StopCutKind::ReordererRows => Self::ReordererRows,
             nervix_models::StopCutKind::CorrelatorRecords => Self::CorrelatorRecords,
             nervix_models::StopCutKind::RequiredWaitMessages => Self::RequiredWaitMessages,

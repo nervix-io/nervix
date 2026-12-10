@@ -290,7 +290,9 @@ Feature: Deduplicator and window state in backup archives
       """
     And the CLI backs up "domain {{domain}}" from node "{{leader}}" into "stopped.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
-    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state
+    # The quiesced cut archived each window as a final copy while its branch kept running; the STOP
+    # publishes the unchanged window once more as its final copy, one generation later.
+    And backup archives "running.nvxb" and "stopped.nvxb" have identical deduplicator and window state, each window published once more as the stop's final copy
 
     Examples:
       | cluster_size | replica_count |

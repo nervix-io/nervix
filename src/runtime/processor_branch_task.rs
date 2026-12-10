@@ -2183,6 +2183,16 @@ pub(super) struct PreparedProcessorBranch {
 }
 
 impl PreparedProcessorBranch {
+    /// When the window this branch was built for continued from a running copy, the domain time
+    /// the copy was published at, taken once.
+    pub(super) fn take_window_recovery(&mut self, template: &BranchTemplate) -> Option<Timestamp> {
+        if template.owner.node.kind != ModelKind::WindowProcessor {
+            return None;
+        }
+        let processor = ModelName::from(&template.owner.node.identifier);
+        self.branch.take_window_recovery(&processor)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2330,18 +2340,19 @@ pub(super) async fn stop_processor_snapshot_task(
     }
     // The branch publishes its live state as it stops, whether or not this node persists it: the
     // next task for this branch restores from what was published, and the snapshot task's final
-    // flush persists it. A failed snapshot routes the entries it could not store through the
-    // processor's error policy and clears them, so the second attempt is what publishes that
-    // cleared state: without it a replacement would restore entries this branch has already
-    // failed. The first failure is reported by the error policy; the second one leaves the earlier
-    // publication as the last state anyone can restore, and this is the only place that fact exists.
-    if branch.snapshot_processor_live_state(processor).is_err()
-        && let Err(error) = branch.snapshot_processor_live_state(processor)
+    // flush persists it. It is the branch's final copy: a window's says it confirmed nothing after
+    // it. A failed publication keeps the state it could not publish and reports the failure
+    // through the processor's error policy, so the branch tries once more. If that attempt fails
+    // too, the earlier publication stays the last state anyone can restore, and this is the only
+    // place that fact exists.
+    if branch.publish_final_processor_state(processor).is_err()
+        && let Err(error) = branch.publish_final_processor_state(processor)
     {
         warn!(
             processor = processor.as_str(),
             error = %format_args!("{error:#}"),
-            "processor state snapshot failed again after clearing the entries it could not store"
+            "processor state publication failed again as its branch stopped; the earlier \
+             publication stays the state a restore reads"
         );
     }
     snapshot.shutdown_tx.send_replace(true);

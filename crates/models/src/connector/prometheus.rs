@@ -61,6 +61,8 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     ClientConfigSchema::new(
         &[
             K::required("addr", V::Url(&["http", "https"])),
+            K::HTTP2_CONNECTION_WINDOW,
+            K::HTTP2_STREAM_WINDOW,
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
             K::TLS_CERT,
@@ -185,6 +187,7 @@ const QUERY_INTAKE_BATCH: DeclaredIntakeBatch = DeclaredIntakeBatch {
 /// What the connector of a PROMETHEUS QUERY holds and how long it waits.
 const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
+        super::bounds::HTTP2_RESPONSE_WINDOW,
         DeclaredBuffer {
             holds: "the query response",
             bound: BufferBound::Bounded {

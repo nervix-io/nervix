@@ -55,11 +55,17 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
             K::required("bootstrap.servers", V::String).driver(),
             K::optional("client.id", V::String).driver(),
             K::optional("delivery.timeout.ms", V::UnsignedInteger).driver(),
+            K::optional("fetch.max.bytes", V::PositiveInteger).driver(),
             K::optional("fetch.wait.max.ms", V::UnsignedInteger).driver(),
             K::optional("heartbeat.interval.ms", V::PositiveInteger).driver(),
             K::optional("linger.ms", V::UnsignedInteger).driver(),
+            K::defaulted("max.partition.fetch.bytes", V::PositiveInteger, "1048576").driver(),
             K::optional("message.max.bytes", V::PositiveInteger).driver(),
+            K::defaulted("queue.buffering.max.kbytes", V::PositiveInteger, "1048576").driver(),
             K::optional("queue.buffering.max.messages", V::UnsignedInteger).driver(),
+            K::defaulted("queued.max.messages.kbytes", V::PositiveInteger, "65536").driver(),
+            K::defaulted("queued.min.messages", V::PositiveInteger, "100000").driver(),
+            K::optional("receive.message.max.bytes", V::PositiveInteger).driver(),
             K::optional("sasl.mechanism", V::String).driver(),
             K::optional("sasl.oauthbearer.config", V::String)
                 .secret()
@@ -102,6 +108,20 @@ const CLIENT_CONFIG: crate::ClientConfigSchema = {
     }])
     .with_driver_aliases(LIBRDKAFKA_ALIASES, Some(LIBRDKAFKA_TOPIC_PREFIX))
 };
+
+/// The defaulted keys that bound what a consumer prefetches, which a consumer is created with when
+/// its client leaves them out. Each default is librdkafka 2.12.1's own, written explicitly so that
+/// a driver upgrade cannot move it: the operator configures these bounds, and Nervix picks no
+/// number of its own (the human's decision of 2026-12-07 on Node Memory 10).
+pub const KAFKA_CONSUMER_DEFAULTED_KEYS: &[&str] = &[
+    "max.partition.fetch.bytes",
+    "queued.max.messages.kbytes",
+    "queued.min.messages",
+];
+
+/// The defaulted key that bounds what a producer queues, which a producer is created with when its
+/// client leaves it out, as [`KAFKA_CONSUMER_DEFAULTED_KEYS`] are for a consumer.
+pub const KAFKA_PRODUCER_DEFAULTED_KEYS: &[&str] = &["queue.buffering.max.kbytes"];
 
 /// The other names librdkafka reads for its properties, each with the name a Kafka client accepts
 /// instead: the Apache Kafka Java client's, which librdkafka reads as an alias. Sorted by the name
@@ -290,11 +310,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
-            holds: "messages librdkafka prefetches",
+            holds: "messages librdkafka prefetches for one consumer across its partitions: \
+                    queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and \
+                    queued.min.messages per partition (default 100000); a fetch sent below the \
+                    bound can overshoot it by one fetch response per broker, each at most \
+                    fetch.max.bytes, which librdkafka derives as the queue bound capped at \
+                    52428800 and raised to message.max.bytes unless set",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queued.min.messages 100000 per partition, queued.max.messages.kbytes 65536",
-                ),
+                capacity: BufferCapacity::Setting("queued.max.messages.kbytes"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
@@ -369,7 +392,9 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         "A consumer whose last handle is gone is destroyed by one connector control job, which \
          waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s \
          LeaveGroup timeout.",
-        "receive.message.max.bytes 100000000",
+        "A fetch response is at most receive.message.max.bytes, which librdkafka derives as \
+         fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the \
+         broker connection, which librdkafka reconnects.",
     ],
 };
 
@@ -377,27 +402,26 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
 const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         DeclaredBuffer {
-            holds: "native topic metadata response for verification or PARTITION FROM BRANCH",
+            holds: "native topic metadata response for verification or PARTITION FROM BRANCH, at \
+                    most receive.message.max.bytes (default 100000000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver("receive.message.max.bytes 100000000"),
+                capacity: BufferCapacity::Setting("receive.message.max.bytes"),
                 overflow: BufferOverflow::FailPublish,
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under ACK",
+            holds: "records the producer queues under ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576",
-                ),
+                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::Backpressure,
             },
         },
         DeclaredBuffer {
-            holds: "records the producer queues under NO ACK",
+            holds: "records the producer queues under NO ACK: queue.buffering.max.kbytes (default \
+                    1048576 KiB) and queue.buffering.max.messages (default 100000)",
             bound: BufferBound::Bounded {
-                capacity: BufferCapacity::Driver(
-                    "queue.buffering.max.messages 100000, queue.buffering.max.kbytes 1048576",
-                ),
+                capacity: BufferCapacity::Setting("queue.buffering.max.kbytes"),
                 overflow: BufferOverflow::FailPublish,
             },
         },

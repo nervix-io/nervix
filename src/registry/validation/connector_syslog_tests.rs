@@ -131,6 +131,7 @@ fn a_syslog_listener_accepts_the_keys_its_side_reads() {
         ("framing", "non-transparent"),
         ("max_message_size", "4096"),
         ("idle_timeout_ms", "1000"),
+        ("max_connections", "64"),
     ])
     .expect("a listener reads every key of this client");
 }

@@ -275,7 +275,7 @@ Feature: Websocket client ingestion
       """
       transient error: -
       """
-    And the WebSocket ending peer ends 2 connections at least "4s" apart
+    And the WebSocket ending peer ends 2 connections at least "200ms" apart
     When the WebSocket ending peer lets the client in
     Then within "60s" the relay subscription receives a payload
       """
@@ -295,8 +295,8 @@ Feature: Websocket client ingestion
 
   # A peer that closes its connection with 1008 says the client broke a rule of it: a missing
   # subscription, a login it does not accept. No later attempt helps until an operator changes what
-  # the client sends, so the ingestor waits its node's longest reconnect wait and keeps the peer's
-  # code and reason in what it shows.
+  # the client sends. The ingestor starts with its short reconnect wait, grows it on later failures,
+  # and keeps the peer's code and reason in what it shows.
   @websocket_outcomes
   Scenario Outline: A WebSocket peer that closes with 1008 is shown as misconfigured with its code and reason until it lets the client in on <cluster_size> nodes
     Given a WebSocket ending peer closes every connection with code 1008 and reason "subscribe first"
@@ -330,7 +330,7 @@ Feature: Websocket client ingestion
       """
       transient error: -
       """
-    And the WebSocket ending peer ends 2 connections at least "4s" apart
+    And the WebSocket ending peer ends 2 connections at least "200ms" apart
     When the WebSocket ending peer lets the client in
     Then within "60s" the relay subscription receives a payload
       """
@@ -385,7 +385,7 @@ Feature: Websocket client ingestion
       """
       transient error: -
       """
-    And the WebSocket ending peer ends 2 connections at least "4s" apart
+    And the WebSocket ending peer ends 2 connections at least "200ms" apart
     When the WebSocket ending peer lets the client in
     Then within "60s" DESCRIBE INGESTOR "ws_notifications" on every node contains
       """

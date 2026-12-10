@@ -399,8 +399,9 @@ impl RelayProcessorNode {
 
     /// Releases as done every message this branch's processor holds, as the drop that destroys
     /// the processor does, and counts what it released by kind: collected input and output
-    /// waiting in a route's buffer, `REQUIRED WAIT` messages, rows resting in a window, rows a
-    /// reorderer holds, records a correlator holds and messages a WASM guest holds.
+    /// waiting in a route's buffer, `REQUIRED WAIT` messages, rows a reorderer holds, records a
+    /// correlator holds and messages a WASM guest holds. A window's rows are state it confirmed as
+    /// it took them in, so they go with the processor and release nothing.
     pub(super) fn release_held_work_as_done(
         &mut self,
         released: &mut entity_drop::DiscardedWorkCounts,
@@ -427,10 +428,6 @@ impl RelayProcessorNode {
             }
         }
         match &mut self.operation {
-            RelayProcessorOperationNode::WindowProcessor { state, .. } => {
-                let rows = state.release_retained_as_done();
-                released.add(DiscardedWorkKind::WindowRows, rows);
-            }
             RelayProcessorOperationNode::Reorderer { output_buffers, .. } => {
                 for buffer in output_buffers.iter_mut() {
                     for acks in buffer.acks() {
@@ -458,6 +455,7 @@ impl RelayProcessorNode {
                 }
             }
             RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Inferencer { .. } => {}
         }
@@ -470,12 +468,25 @@ impl RelayProcessorNode {
             plan,
             state,
             replicated_state,
+            continued_from,
             ..
         } = &mut self.operation
         {
             *state = WindowProcessorState::new(plan, state.incarnation);
+            *continued_from = None;
             replicated_state.generations.mark_live_dirty();
         }
+    }
+
+    /// When this window continued from a running copy as its branch was built, the domain time the
+    /// copy was published at, taken once.
+    pub(super) fn take_window_recovery(&mut self) -> Option<Timestamp> {
+        let RelayProcessorOperationNode::WindowProcessor { continued_from, .. } =
+            &mut self.operation
+        else {
+            return None;
+        };
+        continued_from.take()
     }
 
     pub(super) fn evict_inferencer_state(&mut self) {
@@ -914,6 +925,7 @@ impl RelayProcessorNode {
                     compiled_aggregates,
                     state,
                     replicated_state,
+                    result_roots,
                     ..
                 } => {
                     let messages = match batch.try_into_messages() {
@@ -1080,6 +1092,7 @@ impl RelayProcessorNode {
                                 branch,
                                 output_routes,
                                 materialized_state: &self.materialized_state,
+                                result_roots,
                                 execution_now,
                             },
                             state,
@@ -1695,6 +1708,7 @@ impl RelayProcessorNode {
                     compiled_aggregates,
                     state,
                     replicated_state,
+                    result_roots,
                     ..
                 } => {
                     let changed = flush_ready_window_processor(
@@ -1704,6 +1718,7 @@ impl RelayProcessorNode {
                             branch,
                             output_routes,
                             materialized_state: &self.materialized_state,
+                            result_roots,
                             execution_now: now,
                         },
                         state,
@@ -2121,10 +2136,28 @@ impl RelayProcessorNode {
         })
     }
 
-    /// Publish the live state this branch task owns for everything outside the task to read.
+    /// Publish the live state this branch task owns for everything outside the task to read,
+    /// while the branch keeps running.
     pub(super) fn snapshot_live_state(
         &mut self,
         branch: &mut BranchRuntime,
+    ) -> error_stack::Result<(), ProcessorLiveStateError> {
+        self.publish_live_state(branch, LiveStatePublication::Running)
+    }
+
+    /// Publish the live state this branch task owns as the last state before the branch stops,
+    /// so a window's copy says it confirmed nothing after it.
+    pub(super) fn publish_final_live_state(
+        &mut self,
+        branch: &mut BranchRuntime,
+    ) -> error_stack::Result<(), ProcessorLiveStateError> {
+        self.publish_live_state(branch, LiveStatePublication::Final)
+    }
+
+    fn publish_live_state(
+        &mut self,
+        branch: &mut BranchRuntime,
+        publication: LiveStatePublication,
     ) -> error_stack::Result<(), ProcessorLiveStateError> {
         match &mut self.operation {
             RelayProcessorOperationNode::Deduplicator { keyspace, .. } => {
@@ -2132,29 +2165,54 @@ impl RelayProcessorNode {
                 Ok(())
             }
             RelayProcessorOperationNode::WindowProcessor {
-                plan,
                 state,
                 replicated_state,
                 ..
             } => {
-                if !replicated_state.generations.is_live_dirty() {
+                let changed = replicated_state.generations.is_live_dirty();
+                let publication = match publication {
+                    LiveStatePublication::Final => WindowPublication::Final,
+                    LiveStatePublication::Running => {
+                        if !changed {
+                            return Ok(());
+                        }
+                        let now = match branch.domain_clock.snapshot() {
+                            Ok(snapshot) => snapshot.now(),
+                            Err(error) => {
+                                let error =
+                                    error.change_context(WindowProcessorError::PublicationTime {
+                                        processor: self.processor.clone(),
+                                    });
+                                return Err(report_window_publication_failure(
+                                    branch,
+                                    self.kind,
+                                    &self.processor,
+                                    error,
+                                ));
+                            }
+                        };
+                        WindowPublication::Running { now }
+                    }
+                };
+                if !publication.is_due(state.last_copy, changed) {
                     return Ok(());
                 }
-                if let Err(error) =
-                    snapshot_window_processor_live_state(&self.processor, replicated_state, state)
-                {
-                    branch.runtime.handle_internal_processor_error_for_acks(
-                        &branch.domain,
+                // The window confirmed its rows as it took them in, so a publication that fails
+                // keeps every row: the failure is reported, the window stays changed, and the next
+                // publication tries again.
+                if let Err(error) = publish_window_processor_live_state(
+                    &self.processor,
+                    replicated_state,
+                    state,
+                    publication,
+                ) {
+                    replicated_state.generations.mark_live_dirty();
+                    return Err(report_window_publication_failure(
+                        branch,
                         self.kind,
                         &self.processor,
-                        state.entries.iter().map(|entry| &entry.message.acks),
-                        &error,
-                    );
-                    state.clear(plan);
-                    replicated_state.generations.mark_live_dirty();
-                    return Err(error.change_context(ProcessorLiveStateError {
-                        branch: BranchScope::from(&branch.key),
-                    }));
+                        error,
+                    ));
                 }
                 Ok(())
             }
@@ -2188,11 +2246,25 @@ impl RelayProcessorNode {
                 replicated_state,
                 ..
             } => {
-                if !replicated_state.generations.is_live_dirty() {
+                // A handoff moves the branch next, so its copy is final. A backup cut's branch
+                // keeps running after it; the quiesced cut itself marks the copy it archives.
+                let publication = match purpose {
+                    ProcessorCheckpointPurpose::OwnershipHandoff => WindowPublication::Final,
+                    ProcessorCheckpointPurpose::BackupCut => {
+                        WindowPublication::Running { now: execution_now }
+                    }
+                };
+                let changed = replicated_state.generations.is_live_dirty();
+                if !publication.is_due(state.last_copy, changed) {
                     return Ok(());
                 }
-                snapshot_window_processor_live_state(&self.processor, replicated_state, state)
-                    .map_err(|error| OwnershipHandoffError::checkpoint(format!("{error:#}")))
+                publish_window_processor_live_state(
+                    &self.processor,
+                    replicated_state,
+                    state,
+                    publication,
+                )
+                .map_err(|error| OwnershipHandoffError::checkpoint(format!("{error:#}")))
             }
             RelayProcessorOperationNode::WasmProcessor {
                 instance,
@@ -2335,3 +2407,31 @@ impl RelayProcessorNode {
 )]
 #[path = "relay_processor_node_tests.rs"]
 mod tests;
+
+/// Whether a branch publishes its live state while it keeps running or as it stops.
+#[derive(Debug, Clone, Copy)]
+enum LiveStatePublication {
+    Running,
+    Final,
+}
+
+/// Report a window publication that failed as an internal error. It names no row, so no arm
+/// handles it and it refuses none: the window keeps every row it confirmed and publishes again
+/// next time.
+fn report_window_publication_failure(
+    branch: &BranchRuntime,
+    kind: ModelKind,
+    processor: &ModelName,
+    error: Report<WindowProcessorError>,
+) -> Report<ProcessorLiveStateError> {
+    branch.runtime.handle_internal_processor_error_for_acks(
+        &branch.domain,
+        kind,
+        processor,
+        [],
+        &error,
+    );
+    error.change_context(ProcessorLiveStateError {
+        branch: BranchScope::from(&branch.key),
+    })
+}

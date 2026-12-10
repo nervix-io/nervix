@@ -680,13 +680,9 @@ impl EmitterConnectorState {
             Self::Open(open) => open.resume_failure.as_ref().map(|failure| failure.wait),
             Self::Unavailable { .. } => None,
         };
-        reconnect_backoff::connector_retry_delay(
-            self.installation_retry_kind() == EmitterRetryKind::Misconfigured,
-            backoff
-                .take_next_delay()
-                .max(resume_wait.unwrap_or_default()),
-            backoff.max_delay(),
-        )
+        backoff
+            .take_next_delay()
+            .max(resume_wait.unwrap_or_default())
     }
 
     pub(super) fn installation_retry_kind(&self) -> EmitterRetryKind {
@@ -1266,11 +1262,7 @@ impl EmitterConnectorState {
         give_up_at: Option<PhysicalDeadline>,
     ) -> EmitterRuntimeResult<bool> {
         let reason = emitter_error_message(error);
-        let wait = reconnect_backoff::connector_retry_delay(
-            error.current_context().is_misconfiguration(),
-            control.backoff.take_next_delay(),
-            control.backoff.max_delay(),
-        );
+        let wait = control.backoff.take_next_delay();
         context.record_retry(
             reason.clone(),
             wait,
@@ -1732,6 +1724,34 @@ mod tests {
         emitter_context, input_batch, input_batch_with, input_value, test_domain_clock_authority,
         unpaced_domain_state,
     };
+
+    #[test]
+    fn a_misconfigured_open_retries_from_backoff_and_grows_to_maximum() {
+        let unavailable = EmitterConnectorState::Unavailable {
+            reason: "refused setup".to_owned(),
+            external_code: None,
+            retry_open: Some(EmitterRetryKind::Misconfigured),
+        };
+        let mut backoff = RuntimeReconnectBackoff::from_policy(
+            ParsedRetryPolicy {
+                backoff: Duration::from_millis(10),
+                max_backoff: Duration::from_millis(40),
+            },
+            nervix_connector::RetryBackoffSettings::default(),
+        );
+
+        for expected in [10, 20, 40, 40] {
+            assert_eq!(
+                unavailable.installation_retry_delay(&mut backoff),
+                Duration::from_millis(expected)
+            );
+        }
+        backoff.reset();
+        assert_eq!(
+            unavailable.installation_retry_delay(&mut backoff),
+            Duration::from_millis(10)
+        );
+    }
 
     #[nervix_primitives::test]
     async fn queued_stop_bounds_an_active_infrastructure_retry() {
