@@ -277,30 +277,23 @@ def series(items):
     return f"{', '.join(items[:-1])} and {items[-1]}"
 
 
-def readers_text(surface, client):
-    """The keys only one side of a client reads, each side naming its entities; none when all read all."""
-    sides = {"ingestors": "ingest", "emitters": "emit"}
-    restricted = {"ingestors": [], "emitters": []}
-    for key in client["keys"]:
-        readers = key["readers"]
-        if readers == "every":
-            continue
-        if readers not in restricted:
-            raise ValueError(f"{client['kind']} client: `{key['name']}` declares unknown readers '{readers}'")
-        restricted[readers].append(f"`{key['name']}`")
-    sentences = []
-    for readers, names in restricted.items():
-        if not names:
-            continue
-        entities = [f"`{row['entity']}`" for row in surface[sides[readers]] if row["client"] == client["kind"]]
-        if not entities:
-            raise ValueError(f"{client['kind']} client: {names[0]} is read only by {readers}, "
-                             f"but no {client['kind']} {readers[:-1]} references the client")
-        sentences.append(f"Only its {series(entities)} {readers} read {series(names)}.")
-    if not sentences:
-        return ""
-    sentences.append("Every entity that references the client reads its other keys.")
-    return " ".join(sentences) + "\n"
+def client_key_readers(surface, client, key):
+    """Names each reader of a scoped key and checks its declared client reference."""
+    if key["readers"] is None:
+        return "every use of this block"
+    names = []
+    for reader in key["readers"]:
+        side, entity = reader["side"], reader["entity"]
+        noun = {"ingest": "ingestor", "emit": "emitter"}.get(side)
+        if noun is None or (key["block"] != "CONFIG" and key["block"] != noun.upper()) or not any(
+            row["entity"] == entity and row["client"] == client["kind"] for row in surface[side]
+        ):
+            raise ValueError(f"{client['kind']} client: `{key['name']}` declares an incompatible reader "
+                             f"'{entity}' for {key['block']}")
+        names.append(f"`{entity}` {noun}")
+    if not names:
+        raise ValueError(f"{client['kind']} client: `{key['name']}` has no readers")
+    return series(names)
 
 
 def driver_names(client):
@@ -342,11 +335,12 @@ def render_matrix(surface, notes):
                             ("CONFIG owner class", client["config_owner"]),
                             ("Statement options", option_text(client["options"]))]))
         lines.append(table([
-            (f"`{key['name']}`", key["presence"], key["type"], key["owner"],
+            (f"`{key['name']}`", f"`{key['block']}`", client_key_readers(surface, client, key),
+             key["presence"], key["type"], key["owner"],
              "yes" if key["confidential"] else "no",
              key["file"])
             for key in client["keys"]
-        ], ("CONFIG key", "Presence", "Value", "Owner", "Confidential", "File role")))
+        ], ("Key", "Block", "Readers", "Presence", "Value", "Owner", "Confidential", "File role")))
         secret_keys = client["secret_keys"]
         only_declared = "none" if secret_keys else "none; only declared keys are accepted"
         namespaces = ", ".join(client["namespaces"]) or only_declared
@@ -361,9 +355,6 @@ def render_matrix(surface, notes):
                          "string a statement reads by its whole key. Nervix owns them; no driver "
                          "reads them, and every other key must be declared.\n")
         lines.extend(driver_names(client))
-        readers = readers_text(surface, client)
-        if readers:
-            lines.append(readers)
         if client["constraints"]:
             lines.append(table([("Additional declared constraints", "\n".join(client["constraints"]))]))
     return "\n".join(lines)

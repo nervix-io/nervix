@@ -940,10 +940,7 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             requires_batch_transformation: true,
             ..codec(None, &["RequestAck"])
         },
-        EmitterEntityKind::Otel(
-            OtelEmitterEntity::Logs | OtelEmitterEntity::Traces | OtelEmitterEntity::Metrics,
-        )
-        | EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => request(optional),
+        EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table) => request(optional),
         EmitterEntityKind::Postgres(PostgresEmitterEntity::Table) => EmitterDeclaration {
             batch: EmitterBatchLegality::Required {
                 maximum: Some(
@@ -954,7 +951,10 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
             },
             ..request(required)
         },
-        EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
+        EmitterEntityKind::Otel(
+            OtelEmitterEntity::Logs | OtelEmitterEntity::Traces | OtelEmitterEntity::Metrics,
+        )
+        | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
     }

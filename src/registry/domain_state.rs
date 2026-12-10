@@ -179,12 +179,13 @@ impl DomainState {
                     .connector
                     .client()
                     .assured("a configured client has a connector declaration");
-                declaration.config.validate(client.config).change_context(
-                    RegistryError::ClientConfig {
+                declaration
+                    .config
+                    .validate_blocks(client.connector, client.config)
+                    .change_context(RegistryError::ClientConfig {
                         domain: domain.clone(),
                         client: client.name.clone(),
-                    },
-                )?;
+                    })?;
             }
             let validation = ModelValidationContext {
                 domain,
@@ -322,8 +323,13 @@ impl DomainState {
                     }
                 }
                 Model::ClientPrometheus(client) => {
-                    if !client.config.iter().any(|entry| entry.value.contains("{{")) {
-                        PrometheusApiRoot::of_client_config(&client.config).change_context(
+                    if !client
+                        .config
+                        .global
+                        .iter()
+                        .any(|entry| entry.value.contains("{{"))
+                    {
+                        PrometheusApiRoot::of_client_config(&client.config.global).change_context(
                             RegistryError::InvalidPrometheusClientConfig {
                                 domain: domain.clone(),
                                 client: client.name.clone(),
@@ -332,8 +338,13 @@ impl DomainState {
                     }
                 }
                 Model::ClientWebsockets(client) => {
-                    if !client.config.iter().any(|entry| entry.value.contains("{{")) {
-                        WebsocketsClientConfig::parse(&client.config).change_context(
+                    if !client
+                        .config
+                        .global
+                        .iter()
+                        .any(|entry| entry.value.contains("{{"))
+                    {
+                        WebsocketsClientConfig::parse(&client.config.global).change_context(
                             RegistryError::InvalidWebsocketsClientConfig {
                                 domain: domain.clone(),
                                 client: client.name.clone(),
@@ -1550,7 +1561,9 @@ impl DomainState {
                                 models,
                                 table,
                                 backend,
-                                storage.config,
+                                &storage
+                                    .config
+                                    .entries_for(nervix_models::ClientConfigBlock::Emitter),
                             )?;
                         }
                         if let (

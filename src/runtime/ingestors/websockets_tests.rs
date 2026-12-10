@@ -62,7 +62,8 @@ fn planned_connection(
                 config: vec![ClientConfigEntry {
                     key: "endpoint".to_string(),
                     value: "ws://127.0.0.1:9".to_string(),
-                }],
+                }]
+                .into(),
             }),
             Model::Ingestor(CreateIngestor {
                 labels: Default::default(),

@@ -860,9 +860,9 @@ the pool and the lease each emitter borrows through, as the
 [pooled-client service](#the-pooled-client-service) describes. `bb8` tests every connection it hands
 to a checkout with the manager's `PING`, its `test_on_check_out` default, inside the checkout's
 `connect_timeout_ms`, and closes one that fails it. The manager sets each connection's response
-timeout to the client's `timeout_ms`, read through `ConfiguredDeadline::timeout_or` with the
-vocabulary's `DEFAULT_REDIS_COMMAND_TIMEOUT` of 500 ms where the client leaves it out, so every
-command on a command connection, that `PING` and each `PUBLISH`, waits that long for its answer. A
+timeout to `timeout_ms` in the client's `EMITTER` block. It reads the deadline through
+`ConfiguredDeadline::timeout_or`, with the vocabulary's `DEFAULT_REDIS_COMMAND_TIMEOUT` of 500 ms
+when omitted. The checkout's `PING` and each `PUBLISH` wait that long for a reply. A
 late `PUBLISH` answer fails the publish as transient with the deadline leading its report, the
 driver's timeout beneath it, and its retry can deliver a message Redis already published a second
 time. A pooled socket may remain open past an answer's TTL until the pool retires it. The pool reads the client's
@@ -1251,16 +1251,32 @@ redirects and uses a proxy only as [HTTP client transport](#http-client-transpor
 HTTP response carries its status and scheduled poll instant into the same metadata group as its
 response headers, including when quiescence buffers the poll.
 
-A per-connection bound does not bound the total when the listener accepts an unlimited number of
-connections. The Syslog listener declares frame assembly and completed frames waiting for its
-intake queue as separate unbounded totals, with their per-connection limits in each description.
-Its assembly buffer holds at most `max_message_size + 11` bytes per connection, and each connection
-may also hold one completed frame of at most `max_message_size` bytes while its queue send waits.
-An oversized stream frame closes only its connection; it neither fails the listener's ingestor read
-nor makes the host reconnect. UDP admission separately drops and counts a datagram above
-`max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The shared stream
-intake queue holds at most the node's `syslog-intake-queue-capacity` frames and applies backpressure;
-that queue does not limit the connection count or total connection-local retention.
+A per-connection bound only bounds a listener's total when the listener also limits how many
+connections it holds. A TCP or TLS Syslog listener's client therefore requires `max_connections`,
+with no default, and a collector's client refuses the key, so one client cannot serve both. The
+listener accepts a connection beyond the ceiling and closes it at once, keeping every connection it
+already holds reading; the declaration shows this as `RefuseRequest`. Each held connection's
+assembly buffer holds at most `max_message_size + 11` bytes, and each may also hold one completed
+frame of at most `max_message_size` bytes while its queue send waits, so the listener holds at most
+`max_connections` times both. An oversized stream frame closes only its connection; it neither fails
+the listener's ingestor read nor makes the host reconnect. UDP admission separately drops and counts
+a datagram above `max_message_size`, after receiving it into a fixed 65,535-byte scratch buffer. The
+shared stream intake queue holds at most the node's `syslog-intake-queue-capacity` frames and
+applies backpressure.
+
+A byte bound a connector's driver offers is a declared client key whose default is the driver's own
+value, which Nervix writes into the driver's configuration so that no such option is left implicit;
+an operator who wants another bound sets the key. The Kafka consumer's `max.partition.fetch.bytes`,
+`queued.max.messages.kbytes` and `queued.min.messages`, the Kafka producer's
+`queue.buffering.max.kbytes`, and the `http2_stream_window_bytes` and
+`http2_connection_window_bytes` receive windows of every HTTP-based client (`HTTP`, `PROMETHEUS`,
+`SENTRY` and `OTEL`) work this way, and an entity's declaration names the key that bounds each
+buffer. A driver bound that drops or fails data at the limit, in place of holding the transport
+back, is not offered as a default. A byte bound Nervix fixes because the protocol requires the
+client to choose one is a declared constant instead, such as the largest packet an MQTT emitter's
+broker may send it, which the client advertises in its CONNECT packet and the broker honours by
+discarding what is larger. An OTEL emitter requires `BATCH`, so each Export request is divided at
+its `MAX SIZE` and no request is unbounded.
 
 A connector that refuses a request it cannot hold declares which refusal it gives. A full queue or
 pool refuses the request for its sender to retry. A request above its size limit is refused as too
@@ -1389,7 +1405,7 @@ or scenario registration, but neither substitutes for observing the transport.
 | --- | --- |
 | Ingestor | Header reads, the typed metadata fields in their order, its [host policy](#ingestor-host-policy), the reference its body names, its position class and acknowledgement confirmation; the [outcomes](#failure-and-observation) it declares for its outside system's answers; its [bounds](#bounds-and-deadlines); the delivery modes its ingestors may name and the quiesce modes its transport can honor, each with the option choices it requires; the locator, which is the keywords and the external name with its completion label and an example its rule admits, and any alternative locators a body may write instead of it, each with its own keywords and name; and its options in the order a statement writes them, each with its value type, presence and default, and choices. |
 | Emitter | Header writes; its [bounds](#bounds-and-deadlines); the reference its body names (a client of one connector, the object store an Iceberg emitter writes to, or the schema of a client emitter's native batches); how its body is formed (a codec, a codec or `WITHOUT BODY`, `VALUES`, or native output); its `BATCH` legality, which is required, optional with the protocol maximum, or unavailable with its reason; whether a batch needs the codec's batch transformation; its publishing modes; whether a transfer of several messages can break partway, and if so its transfer unit and the modes and client transports where it can, or that its emitters take no `ON LOST IN FLIGHT`; its locator and options; what its `error.external_code` holds, which is the name of its outside system's code space, the form a code takes there, an example and the [outcomes](#failure-and-observation) it declares for particular answers, or nothing where its destination answers with no code of its own; and its envelope clauses and `PROPERTIES` keys, of which `KAFKA TOPIC` declares `TIMESTAMP`, `PULSAR TOPIC` declares `TIMESTAMP` and `DELIVER AFTER`, `SQS QUEUE` declares `DELAY` and `DEDUPLICATION ID`, the two RabbitMQ emitter entities declare `PERSISTENT`, `MANDATORY`, `TIMESTAMP` and their AMQP basic properties, and every entity refuses clauses and keys it does not declare. |
-| Client | Whether it is pooled and bounds its pool with `POOL SIZE`, who reads its `CONFIG` keys (Nervix, the driver, or Nervix while the driver reads the address URL's query or the object store's and catalog's property namespaces), and the options its statement writes, such as a WebSocket client's signaling protocol. Every client declares its CONFIG key names, required or optional presence, value type, confidentiality, file role and Nervix or driver ownership, and which of its entities read each key: every ingestor and emitter that references the client, or only its ingestors or only its emitters. Only a client both sides reference declares a key for one side; a SYSLOG client does. The registry enforces that declaration where a statement binds a client, at `CREATE` and at every alteration that changes the client: an entity refuses a client that sets a key only the other side reads, naming the key and the side that reads it. A key may also be conditioned on another key's declared choice, as a SYSLOG TLS file is on `protocol`, which `CREATE CLIENT` holds it to. What an entity demands of a client beyond those declarations is the entity's own rule, which it applies at the same binding: a SYSLOG LISTENER binds only a literal socket address, requires a TLS identity, and refuses `connect_timeout_ms` where it performs no handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
+| Client | Whether it is pooled and bounds its pool with `POOL SIZE` and which other options its statement accepts, such as a WebSocket client's signaling protocol. Every key declares its clause (`CONFIG`, `INGESTOR`, `EMITTER` or `QUERY`), readers, required or optional presence, default, value type, confidentiality, file role and Nervix or driver ownership. The client is validated at `CREATE` and `ALTER`. At a binding, the registry checks shared settings and the block for that entity's use. It refuses keys the entity cannot use and missing required keys, including on an alteration of an already-bound client. An entity can impose an additional rule on its own binding. For example, a SYSLOG LISTENER binds a literal socket address, needs a TLS identity over TLS and can use `connect_timeout_ms` for a TLS handshake. The declaration explicitly names delegated property namespaces and reserved keys, the statement clause that sets a reserved key a statement owns, which its refusal names, and the other names its driver reads for one property: each pair of names with the one the client accepts, and a prefix the driver strips from a key before reading it, with the driver's own properties that begin with it. Validation, composed-grammar completion, public inspection and the generated key reference read this one schema. |
 
 Plexus client definitions start with `CREATE [IF NOT EXISTS] <CONNECTOR> CLIENT <name>`. The
 composed head and canonical rendering use the vocabulary's connector kind; a console choice uses
