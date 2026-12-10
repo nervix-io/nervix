@@ -25,7 +25,12 @@ id = "relay-body-interruption"
 kind = "libtest-each"
 marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
 package = "nervix-server"
-selections = ["deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"]
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
 target = "lib"
 
 [[workload]]
@@ -33,7 +38,12 @@ coverage = "A real loopback relay body resets after the receiver grants it. The 
 id = "owner.relay-body-interruption"
 invariant = "An interrupted pre-admission body is retried at the next position and admitted once without a tracked lock cycle."
 invocation = "relay-body-interruption"
-selections = ["deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"]
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
 test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
 
 [[invocation]]
@@ -44,7 +54,12 @@ id = "relay-body-cancellation"
 kind = "libtest-each"
 marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
 package = "nervix-server"
-selections = ["deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"]
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
 target = "lib"
 
 [[workload]]
@@ -52,7 +67,12 @@ coverage = "A real loopback relay grant is cancelled before its body is sent. Th
 id = "owner.relay-body-cancellation"
 invariant = "A cancelled pre-admission grant is retried at the next position and admitted once without a tracked lock cycle."
 invocation = "relay-body-cancellation"
-selections = ["deloxide", "deloxide-order", "deloxide-stress", "deloxide-stress-restore"]
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
 test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
 
 [[invocation]]
