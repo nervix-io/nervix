@@ -253,6 +253,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s VALUES { <values> }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'refusal-test' VERSION '1.0'
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
@@ -652,6 +653,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
           ATTRIBUTES { 'event.seq' = input.seq }
           RESOURCE { 'service.name' = 'nervix-cucumber' }
           SCOPE 'signal-retry' VERSION '1.0'
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """

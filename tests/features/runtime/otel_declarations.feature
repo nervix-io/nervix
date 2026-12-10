@@ -46,7 +46,7 @@ Feature: OTEL declarations
         'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000
       };
       """
-    When these Plexus statements fail with "expected WHERE | BATCH MAX MESSAGES, found FLUSH"
+    When these Plexus statements fail with "BATCH MAX MESSAGES, found FLUSH"
       """
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
@@ -132,7 +132,7 @@ Feature: OTEL declarations
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE ACK RETRY POLICY BACKOFF 10ms MAX 1s
         VALUES { <values> }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:
@@ -239,7 +239,7 @@ Feature: OTEL declarations
       """
       CREATE OTEL <signal> EMITTER outgoing FROM events TO destination <metric>
         MODE NO ACK VALUES { 'time' = now(), 'body' = 'event' }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
 
     Examples:

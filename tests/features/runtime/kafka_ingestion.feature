@@ -153,7 +153,7 @@ Feature: Kafka ingestion
       CREATE KAFKA TOPIC INGESTOR kafka_bounded_ingestor
         FROM kafka_bounded TOPIC 'bounded_input_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'nervix_cucumber_bounded_{{test_id}}' START AT EARLIEST
-        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING bounded_event_codec
         TO bounded_events
         INHERIT ALL

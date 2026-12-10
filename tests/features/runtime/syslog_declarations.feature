@@ -543,7 +543,7 @@ Feature: Syslog listener and collector declarations
         ON QUIESCE SUSPEND DECODE USING syslog_codec
         TO outcomes SET message = input.message UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_main CONFIG {
-        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}', 'framing' = 'non-transparent'
+        'protocol' = 'tcp', 'addr' = '{{syslog_ingest_addr}}', 'framing' = 'non-transparent'
       };
       CREATE SYSLOG COLLECTOR EMITTER framed_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
