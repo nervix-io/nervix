@@ -37,7 +37,7 @@ use async_trait::async_trait;
 use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
+use nervix_execution::{Executor, HeldLine};
 use nervix_models::{
     ConnectorOutcome, ExternalErrorCode, FailedErrorClass, FieldPath, MessageErrorClass,
     MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass, Timestamp,
@@ -1540,6 +1540,10 @@ pub trait EmitterBatchFailureHandler: Send + Sync + 'static {
 )]
 pub trait EmitterBoundedExecution: Send + Sync + 'static {
     fn executor(&self) -> Executor;
+    /// The emitter figure that counts buffers owned by this connector while it holds them.
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        None
+    }
 }
 
 /// Readiness of the exact emitter instance, independent of pending-work failures.
@@ -1859,6 +1863,15 @@ impl EmitterHost {
     )]
     pub fn executor(&self) -> Executor {
         self.inner.services.executor()
+    }
+
+    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(executor, reason = "reports owned buffers through the node executor")
+    )]
+    pub fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line()
     }
 
     /// The node's resolver, through which a connector dials every host it names.

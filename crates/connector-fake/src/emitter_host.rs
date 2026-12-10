@@ -19,8 +19,8 @@ use nervix_connector::{
     PooledClientLease, UndeclaredConnectorEvent,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
-use nervix_models::{ConnectorEvent, DeclaredEvents, MessageErrorClass};
+use nervix_execution::{Executor, HeldLine};
+use nervix_models::{ConnectorEvent, DeclaredEvents, HeldMemoryHolder, MessageErrorClass};
 use nervix_primitives::sync::{
     Arc, CancellationToken,
     atomic::{AtomicU64, Ordering},
@@ -340,5 +340,11 @@ impl EmitterBoundedExecution for FakeEmitterHost {
             .as_ref()
             .assured("an execution-using fixture supplies its executor")
             .clone()
+    }
+
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.executor
+            .as_ref()
+            .map(|executor| executor.held_memory().line(HeldMemoryHolder::Emitters))
     }
 }

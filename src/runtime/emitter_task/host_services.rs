@@ -32,8 +32,8 @@ use nervix_connector::{
     EmitterTransientErrorStatus, HostServiceError, OutwardTlsPolicy,
 };
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
-use nervix_models::{MessageErrorClass, ModelKind, NodeRef};
+use nervix_execution::{Executor, HeldLine};
+use nervix_models::{HeldMemoryHolder, MessageErrorClass, ModelKind, NodeRef};
 use nervix_primitives::{
     sync::{CancellationToken, atomic::Ordering},
     time::Instant,
@@ -187,6 +187,15 @@ impl nervix_connector::EmitterPayloadObserver for EmitterConnectorContext {
 impl EmitterBoundedExecution for EmitterConnectorContext {
     fn executor(&self) -> Executor {
         self.runtime.executor().clone()
+    }
+
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        Some(
+            self.runtime
+                .executor()
+                .held_memory()
+                .line(HeldMemoryHolder::Emitters),
+        )
     }
 }
 

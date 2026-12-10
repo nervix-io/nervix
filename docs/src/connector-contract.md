@@ -252,7 +252,7 @@ Every public method of a handle hands over one service:
 | --- | --- | --- | --- |
 | `status` | `record_transient_error`, `clear_transient_error`, `report_error`. Emitters can also report `record_misconfiguration` and withdraw their status with `clear_connector_error`. | Both | The failure status the entity shows and the error events it reports. A connector publishes beside the host task that drives it, and each withdraws only what it published. A successful read leaves a connector's separate connection failure visible. A connector that recovers withdraws its own status. |
 | `readiness` | `mark_ready`, `mark_unready` | Emitter | The readiness of the exact emitter instance. |
-| `executor` | `executor` | Both | The node's bounded executor, as [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) describes. |
+| `executor` | `executor`, `held_buffer_line` | Both | The node's bounded executor and the line where a connector records the buffers it owns. See [Blocking work and the node's executor](#blocking-work-and-the-nodes-executor) and [Bounds and deadlines](#bounds-and-deadlines). |
 | `dns` | `dns` | Both | The node's resolver, through which a connector dials every host it names. |
 | `tls_policy` | `tls_policy` | Both | The node's committed outward TLS policy. The handle hands over the node's own publication, so a client built from it follows a later commit as [Live Outward TLS Algorithms](#live-outward-tls-algorithms) describes. |
 | `cancellation` | `cancellation` | Both | A token cancelled once the host has let the instance go, for work a connector started beside its reads or publishes. |
@@ -1213,6 +1213,17 @@ it waits: each buffer between its transport and the host with its capacity and w
 is full, each network wait with what ends it, and the limits its driver imposes that no Nervix key
 changes. The [Connector Capabilities](connector-capabilities.md) reference and each entity's manual
 render these bounds from the declaration, so a reader sees the same facts a reviewer checks.
+
+The node's held-memory report includes storage the connector itself keeps. A Syslog listener
+counts frame assembly and completed frames waiting for intake. `HTTP REQUEST` and `PROMETHEUS
+QUERY` ingestors count whole response bodies as their storage grows. Redis Pub/Sub and MQTT
+ingestors count the messages waiting in their read-ahead queues. OTLP emitters count the request
+storage they hold while preparing and sending an export.
+
+The host supplies the accounting handle when the connector opens. Ingestors report under
+`ingest` and emitters under `emitters`. The current owner's count follows its allocation until
+the owner releases the storage or hands it on. Each buffer's capacity and each wait still
+follow the entity's declaration.
 
 HTTP and WebSocket endpoint declarations include the HTTP/1 request head they accept and its
 deadline. The WebSocket endpoint also declares its frame and assembled-message caps and the

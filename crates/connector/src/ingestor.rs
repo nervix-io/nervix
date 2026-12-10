@@ -36,7 +36,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::Report;
 use nervix_dns::DnsResolver;
-use nervix_execution::Executor;
+use nervix_execution::{Executor, HeldLine};
 use nervix_models::{ConnectorOutcome, PositionClass, Timestamp};
 use nervix_primitives::{
     sync::{Arc, CancellationToken, StdArc},
@@ -1010,6 +1010,10 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
     fn report_error(&self, message: String);
     /// The node's bounded executor.
     fn executor(&self) -> Executor;
+    /// The ingest figure that counts buffers owned by this connector while it holds them.
+    fn held_buffer_line(&self) -> Option<HeldLine> {
+        None
+    }
     /// The node's resolver, or `None` on a node that runs without one.
     fn dns(&self) -> Option<DnsResolver>;
     /// The node's committed outward TLS policy.
@@ -1162,6 +1166,15 @@ impl IngestorHost {
     )]
     pub fn executor(&self) -> Executor {
         self.inner.services.executor()
+    }
+
+    /// Resolve a handle to count the connector's buffers for the lifetime of this instance.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(executor, reason = "reports owned buffers through the node executor")
+    )]
+    pub fn held_buffer_line(&self) -> Option<HeldLine> {
+        self.inner.services.held_buffer_line()
     }
 
     /// The node's resolver, through which a connector dials every host it names.
