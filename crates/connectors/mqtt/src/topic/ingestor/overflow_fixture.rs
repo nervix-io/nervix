@@ -17,6 +17,8 @@ use nervix_primitives::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
+use super::driver::ReadAheadReports;
+
 /// Its count uses sequentially consistent operations, the only ordering Shuttle models exactly,
 /// because the driver's Shuttle checks read it too.
 pub(crate) struct ReadAheadOverflowFixture {
@@ -32,11 +34,14 @@ impl ReadAheadOverflowFixture {
 
     /// A report that records into this fixture's count, as the host's report records into the
     /// unit's counter.
-    pub(crate) fn report(&self) -> IngestorReadAheadOverflow {
+    pub(super) fn report(&self) -> ReadAheadReports {
         let dropped = self.dropped.clone();
-        IngestorReadAheadOverflow::new(move || {
-            dropped.fetch_add(1, Ordering::SeqCst);
-        })
+        ReadAheadReports {
+            overflow: IngestorReadAheadOverflow::new(move || {
+                dropped.fetch_add(1, Ordering::SeqCst);
+            }),
+            memory: None,
+        }
     }
 
     /// How many drops the reports of this fixture recorded.
