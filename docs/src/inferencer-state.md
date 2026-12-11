@@ -67,9 +67,9 @@ admitted job behind the node's data-path semaphore, and the job hands it back wi
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
-inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
-partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
+An unparametrized inferencer carries one state sequence. A parametrized inferencer carries one
+sequence for each branch key. The branch belongs to one partition of its
+[parametrizer](./parametrization.md), and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
 the partition count](./relay.md#changing-the-partition-count) and [Branch-Owned

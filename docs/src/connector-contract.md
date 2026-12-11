@@ -5417,9 +5417,10 @@ An entity whose transport carries no answer at all declares `ExternalAnswers::No
 `EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
 Such an entity has nothing to classify, so it declares no outcome and no external code, which its
 declaration checks when it compiles. Every failed send or receive is transient, no record is
-rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
-it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm.
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL`, `ZEROMQ PUSH`,
+`SYSLOG LISTENER` and `SYSLOG COLLECTOR` declare it. A ZeroMQ peer never answers a frame.
+A Syslog peer never answers a record over UDP, TCP or TLS. The socket address identifies a
+transport endpoint.
 
 An entity whose outside system answers, but whose every answer judges a whole operation, never a
 single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
@@ -5691,7 +5692,10 @@ it does not classify network or server failures as validation outcomes. HTTP res
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
-and Arrow type retained beneath the publish context. It is not a per-record rejection. The task
+and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
+one row of which needs more placeholders than one statement binds fails the write as
+`Misconfigured`, with the mapped column count as a typed cause beneath it, since no insert can
+carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
 driver's error, before its next pass retries; a later writer's failure remains a separate

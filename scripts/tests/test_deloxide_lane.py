@@ -470,6 +470,8 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(
             list(inventory.invocations),
             [
+                "relay-body-interruption",
+                "relay-body-cancellation",
                 "pool-wait",
                 "stress-pool-wait",
                 "rate-limit-store",
