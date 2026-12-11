@@ -300,6 +300,8 @@ impl OpenWindowFixture {
             next_sequence: 1,
             incarnation: Some(branch.incarnation),
             accumulators: vec![WindowAccumulatorSnapshot::Retained],
+            copy: crate::runtime::WindowCopy::Final,
+            pace: crate::runtime::window_state::WindowSavePace::Interval,
         };
         encode_window_processor_snapshot(&window, 1, executor)
             .await
@@ -618,7 +620,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
             std::num::NonZeroU16::new(count).expect("the test counts are positive"),
         )
     };
-    // Unit 5 of a branch growing from four partitions to eight: four placed `beta` in unit 1.
+    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
@@ -722,7 +724,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
             std::num::NonZeroU16::new(count).expect("the test counts are positive"),
         )
     };
-    // Unit 5 of a branch growing from four partitions to eight: four placed `beta` in unit 1.
+    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),

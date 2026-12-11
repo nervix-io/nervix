@@ -144,16 +144,17 @@ fn stand_in(listener: TcpListener) -> JoinHandle<String> {
     })
 }
 
+pub(super) fn test_insert_body() -> InsertBody {
+    InsertBody {
+        first: bytes::Bytes::from_static(b"\x01\x02id\x05Int64\x01\x00\x00\x00\x00\x00\x00\x00"),
+        rest: bytes::Bytes::new(),
+    }
+}
+
 async fn insert(client: &ClickHouseClient) -> error_stack::Result<(), ClickHouseWriteError> {
     let table = ClickHouseTableName::parse("events").expect("valid table name");
     let statement = ClickHouseTableEmitter::insert_statement(client, &table, &["id".to_string()]);
-    ClickHouseTableEmitter::insert(
-        client,
-        &statement,
-        Bytes::from_static(b"{\"id\":1}\n"),
-        GENEROUS_TIMEOUT,
-    )
-    .await
+    ClickHouseTableEmitter::insert(client, &statement, test_insert_body(), GENEROUS_TIMEOUT).await
 }
 
 /// Completes an actual chunked insert, including any byte already read by the reuse probe.
@@ -359,14 +360,9 @@ async fn insert_request_quotes_each_case_preserving_table_part() {
 
     let client = fixture.client(&format!("http://127.0.0.1:{port}"));
     let statement = ClickHouseTableEmitter::insert_statement(&client, &table, &["id".to_string()]);
-    ClickHouseTableEmitter::insert(
-        &client,
-        &statement,
-        Bytes::from_static(b"{\"id\":1}\n"),
-        GENEROUS_TIMEOUT,
-    )
-    .await
-    .expect("the insert succeeds");
+    ClickHouseTableEmitter::insert(&client, &statement, test_insert_body(), GENEROUS_TIMEOUT)
+        .await
+        .expect("the insert succeeds");
 
     let request = server.await.expect("the stand-in does not panic");
     assert!(
@@ -533,6 +529,7 @@ async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
                 },
             ],
             table: ClickHouseTableName::parse("events").expect("valid table name"),
+            target_columns: vec!["id".to_string()],
             batch: EmitterBatchPolicy {
                 max_messages: nervix_models::BatchMessageLimit::try_from(1_u32)
                     .expect("one is a valid message limit"),
@@ -546,7 +543,7 @@ async fn an_emitter_keeps_its_client_when_an_insert_loses_its_connection() {
     .await
     .expect("opening prepares the client without reaching the server");
     // The host verified the table before this write; the stand-in answers inserts only.
-    emitter.verified = true;
+    emitter.column_types = Some(BTreeMap::from([("id".to_string(), TypeDesc::Int64)]));
     let batch = RecordBatch::try_new(
         StdArc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
         vec![StdArc::new(Int64Array::from(vec![1]))],

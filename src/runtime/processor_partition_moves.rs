@@ -1,5 +1,5 @@
-//! A processor unit's part in moving its branch's keys between units while the branch's partition
-//! count changes.
+//! A processor unit's part in moving its parametrizer's keys between units while the parametrizer's
+//! partition count changes.
 //!
 //! Layer: data plane.
 //!
@@ -46,7 +46,7 @@ use tracing::{debug, warn};
 use super::{
     BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock, ProcessorBranchLifetime,
     ProcessorBranchTask, ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening,
-    Runtime, RuntimeStateKind, RuntimeStatePlacement,
+    Runtime, RuntimeStateKind, RuntimeStatePlacement, WindowRecoveries,
     capacity_attempt::CapacityAttempt,
     partition_claims::{
         CatalogResolution, ClaimAdmission, ClaimRetries, ClaimStart, PartitionClaimError,
@@ -175,7 +175,7 @@ pub(super) enum ClaimedKey {
     },
 }
 
-/// A processor unit's moves while its branch is in a partition transition.
+/// A processor unit's moves while its parametrizer is in a partition transition.
 pub(super) struct ProcessorPartitionMoves {
     transition: UnitPartitionTransition,
     entity: NodeRef,
@@ -810,9 +810,18 @@ fn install_built_branch(
     key: &BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
-    prepared: PreparedProcessorBranch,
+    mut prepared: PreparedProcessorBranch,
 ) {
     let branch = Some(key.clone());
+    let mut recoveries = WindowRecoveries::default();
+    if let Some(published_at) = prepared.take_window_recovery(template) {
+        recoveries.observe(published_at);
+    }
+    recoveries.report(
+        &context.runtime_handle,
+        &context.domain,
+        &ModelName::from(&template.owner.node.identifier),
+    );
     let task = prepared.start(VecDeque::new());
     instances.insert_restored(
         branch.clone(),
@@ -1143,7 +1152,7 @@ async fn release_branch(
                 if let Some(batch) = pending.batch.take() {
                     for ack in batch.acks.iter() {
                         ack.no_ack(
-                            "the key moved to the partition its branch's count places it in",
+                            "the key moved to the partition its parametrizer's count places it in",
                         );
                     }
                 }

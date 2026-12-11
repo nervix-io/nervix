@@ -359,7 +359,8 @@ transport offset conversion. The SDK's indexed authoring and typed-inspection vi
 empty JSON value arrays. These driver representations never enter semantic Models or plans.
 
 A NATS ingestor or emitter Model distinguishes `NATS SUBJECT` and `NATS STREAM` entities in its archived union.
-The registry's `NERVIX BRANCHMAX` archive signature identifies the current Model layout, including
+The registry's `NERVIX CLIENTCFG` archive signature identifies the current Model layout, including
+the shared and per-use client settings blocks and the order of entries in each block,
 the optional positive `MAX REQUESTS` count on `HTTP` and `CLICKHOUSE` clients,
 the `parametrizer` kind with its required positive branch maximum, that union, a
 placement's colocation or node rule with its `FOR` members or domain-wide scope and its
@@ -389,7 +390,7 @@ complete unsigned 64-bit range. Duration settings preserve their declared range 
 precision in eight bytes. Decoding validates the same declaration before publishing a parameter
 value.
 
-Consensus's `raft_ff4bdcb4b5eb78d8_` keyspaces and `ClusterState`
+Consensus's `raft_22f8f465ecc0c2a0_` keyspaces and `ClusterState`
 metadata encoding 81 identify its stored shapes, including a domain's Models apart from the record of each of its units, the MQTT session retirements a write of its Models left owed, the licensing transitions that keep a removed capability, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the outcome a `CANCEL` or `ENFORCE` by id records with its command, the withdrawal of a `STOP` request, the publication revision and targets
 kept by a completed drop step, the drop report and the stop report a command's stored result keeps,
 the `parametrizer` kind text, endpoint pause response choices,
@@ -414,7 +415,7 @@ reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through
 native checkpoints and archive records.
-Fixed intake counts remain `NonZeroU64`; branch partition counts remain `NonZeroU16`. The
+Fixed intake counts remain `NonZeroU64`; parametrizer partition counts remain `NonZeroU16`. The
 registry's instancing boundary checks native count conversion and the layout of the scheduled
 unit entries before materialization. An unaddressable declaration is a typed validation failure;
 its full-width Model remains representable independently of the target's execution capacity. The
@@ -563,15 +564,15 @@ fails with `BranchKeyError::RemoteFieldValue`; both name the field. A concrete k
 branch schema when it holds exactly the schema's fields, each with a value of exactly its declared
 type; a missing or undeclared field and a value of another type are distinct
 `BranchKeyShapeError` states naming the field, never a value converted to fit. The subscription
-Row encoder holds each key to its relay's branch with that one check, and a restore holds every
-archived key it installs to the parametrization its restored entity declares before staging it; see
-[Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads use the
-incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
+Row encoder holds each key to its relay's parametrization with that one check, and a restore holds
+every archived key it installs to the parametrization its restored entity declares before staging
+it; see [Backup And Restore](./backup-and-restore.md#archived-branch-keys). Materialized-state reads
+use the incoming branch, or the actual unparametrized state, and reporting keeps the optional branch
 identity until the display boundary. The structural ASCII graph projection is domain-free; a
 serialized graph retains its real typed domain.
 
 An emitter's buffered Arrow carrier keeps its typed source relay and optional branch key.
-The relay's declared branch name is fixed, so the pair identifies the exact source branch even if
+The relay's parametrizer is fixed, so the pair identifies the exact source branch even if
 another relay uses the same key fields and values. Payload assembly compares the pair before
 combining carriers, and unparametrized absence remains `None` throughout buffering and packing. Each
 buffered row is one of three states: pending, carried by a batch payload or prepared request the
@@ -1131,11 +1132,12 @@ local output destination remains a client download concern. Recovery may change 
 while the server continues to validate the original semantic request and execution reference.
 
 The registry rejects unresolved or contradictory contracts before a graph becomes active. It
-resolves branch names, schemas, fields, and sensitivity as one branch state. Scheduling supplies
-the required runtime-state identity. Runtime owners enforce transitions that depend on concurrent
-execution or recovery. Connectors and the session edge validate external representations when
-they decode or publish them. A caller does not compensate for a failed lookup, absent required
-field, type mismatch, or conversion by supplying a default zero, empty value, or null.
+resolves parametrizer names, schemas, fields, and sensitivity as one parametrization state.
+Scheduling supplies the required runtime-state identity. Runtime owners enforce transitions that
+depend on concurrent execution or recovery. Connectors and the session edge validate external
+representations when they decode or publish them. A caller does not compensate for a failed lookup,
+absent required field, type mismatch, or conversion by supplying a default zero, empty value, or
+null.
 
 NATS stream metadata crosses that boundary with nonzero stream sequence and delivery counts and
 a typed publication timestamp. Requested fields are decoded from the opaque acknowledgement during
@@ -1259,8 +1261,8 @@ A second in-memory decision, the domain's entrypoint plans, resolves every inges
 client, codec and routes and every reingestor's inputs, node filter and routes. It records how a
 route's records get their branch key as one of three states: unparametrized, keeping the incoming key,
 or constructing a new key with a lowered program. The two parametrized states carry the branch and the
-retention of the relay the route writes, so the branch a route declares and the branch its
-entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
+retention of the relay the route writes, so the parametrizer a route declares and the parametrizer
+its entrypoint retains are one value, and a route whose declaration disagrees with its relay fails
 planning. An ingestor's transport class is read from the one entity it declares rather than stored
 beside it. A Kafka ingestor's offsets are either a consumer group or domain offsets together with
 their placement. The planner lowers every filter, route construction and parametrization before a
@@ -1288,8 +1290,8 @@ remain typed through the consensus response, so bounded metric reasons come from
 refusal rather than from its rendered text. History observations keep an unestablished retry fence
 as `None`; exposition omits that timestamp instead of inventing an epoch fence.
 
-Error-route branch validation carries the node, source route, error relay, and both branch
-declarations as typed data. Direct emitter `VALUES` validation identifies a sensitive external
+Error-route parametrization validation carries the node, source route, error relay, and both
+parametrizations as typed data. Direct emitter `VALUES` validation identifies a sensitive external
 target by name and requires explicit leakage; neither error needs the source payload value.
 
 ## Restore Installation Authority

@@ -7,7 +7,7 @@
 //! - **Depends on.** The table module it tests, the fake emitter host and Arrow test batches.
 //! - **Must not know.** A running MySQL server: a test that dials one dials a port that refuses it.
 
-use arrow_array::builder::{BinaryBuilder, ListBuilder};
+use arrow_array::builder::{BinaryBuilder, ListBuilder, TimestampNanosecondBuilder};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use nervix_primitives::sync::StdArc;
 
@@ -29,7 +29,7 @@ fn a_driver_failure_names_its_cause_once() {
     let rendered = format!("{report:#}");
 
     assert!(
-        rendered.starts_with(&format!("MySQL insert failed: {cause}")),
+        rendered.starts_with(&format!("MYSQL insert failed: {cause}")),
         "{rendered}"
     );
     assert_eq!(rendered.matches(&cause).count(), 1, "{rendered}");
@@ -183,7 +183,7 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
             StdArc::new(Float64Array::from(vec![Some(1.5), Some(2.0)])),
             StdArc::new(StringArray::from(vec![Some("first"), Some("second")])),
             StdArc::new(TimestampNanosecondArray::from(vec![
-                Some(1_700_000_000_123_456_789),
+                Some(1_700_000_000_123_456_000),
                 None,
             ])),
         ],
@@ -209,7 +209,7 @@ fn binds_each_mapped_column_from_the_row_it_holds() {
             Value::Int(7),
             Value::Double(1.5),
             Value::Bytes(b"first".to_vec()),
-            Value::Bytes(b"2023-11-14T22:13:20.123456789+00:00".to_vec()),
+            Value::Date(2023, 11, 14, 22, 13, 20, 123_456),
         ]
     );
     let second = columns
@@ -280,7 +280,13 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
             Datetime,
             TimestampNanosecondArray,
             0_i64,
-            Value::Bytes(b"1970-01-01T00:00:00+00:00".to_vec())
+            Value::Date(1970, 1, 1, 0, 0, 0, 0)
+        ),
+        binding!(
+            Datetime,
+            TimestampNanosecondArray,
+            -1_000_i64,
+            Value::Date(1969, 12, 31, 23, 59, 59, 999_999)
         ),
         binding!(I64, Int64Array, None::<i64>, Value::NULL),
     ];
@@ -309,6 +315,9 @@ fn declared_scalar_encodings_match_the_driver_parameters() {
         ParseAsType::Vec {
             element: Box::new(ParseAsType::Bytes),
         },
+        ParseAsType::Vec {
+            element: Box::new(ParseAsType::Datetime),
+        },
     ] {
         assert!(
             matches!(MYSQL_STORE_ENCODINGS.of(&ty), StoreEncoding::Native { .. }),
@@ -323,10 +332,10 @@ struct NoConnections;
 #[async_trait]
 impl ConnectionCheckout for NoConnections {
     async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
-        Err(
-            Report::new(EmitterWriteError::NotInitialized { connector: MYSQL })
-                .attach_printable("pool-acquire-detail"),
-        )
+        Err(Report::new(EmitterWriteError::NotInitialized {
+            connector: MYSQL.keyword(),
+        })
+        .attach_printable("pool-acquire-detail"))
     }
 }
 
@@ -381,31 +390,40 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
             let mut numbers = Vec::with_capacity(rows);
             let mut strings = Vec::with_capacity(rows);
             let mut octets = Vec::with_capacity(rows);
+            let mut timestamps = Vec::with_capacity(rows);
             for _ in 0..rows {
                 let length = usize::try_from(arbitrary.entropy().boundary_biased(0..=300))
                     .assured("a generated payload has at most 300 bytes");
                 let number = arbitrary.entropy().any_u64();
                 let text = arbitrary.entropy().pick(["a", "é", "'", "`", "\0"]);
                 let octet = arbitrary.entropy().byte();
+                let micros = arbitrary.entropy().any_i64() / 1_000;
+                let timestamp = micros
+                    .checked_mul(1_000)
+                    .assured("truncating i64 nanoseconds toward zero keeps the multiple in i64");
                 if arbitrary.entropy().flag() {
                     numbers.push(None);
                     strings.push(None);
                     octets.push(None);
+                    timestamps.push(None);
                 } else {
                     numbers.push(Some(number));
                     strings.push(Some(text.repeat(length)));
                     octets.push(Some(vec![octet; length]));
+                    timestamps.push(Some(timestamp));
                 }
             }
             let names = [
                 "key.with.dot".to_string(),
                 "tick`column".to_string(),
                 "octets".to_string(),
+                "at".to_string(),
             ];
             let schema = StdArc::new(Schema::new(vec![
                 Field::new("id", DataType::UInt64, true),
                 Field::new("text", DataType::Utf8, true),
                 Field::new("data", DataType::Binary, true),
+                Field::new("at", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
             ]));
             let batch = RecordBatch::try_new(
                 schema,
@@ -413,11 +431,12 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
                     StdArc::new(UInt64Array::from(numbers)),
                     StdArc::new(StringArray::from(strings)),
                     StdArc::new(BinaryArray::from_iter(octets)),
+                    StdArc::new(TimestampNanosecondArray::from(timestamps)),
                 ],
             )
             .assured("the generated columns have the same bounded row count");
             let columns = MappedMySqlColumns::new(&batch, &names)
-                .assured("the declared integer, string and byte columns are supported");
+                .assured("the declared integer, string, byte and datetime columns are supported");
             let mut members = (0..rows)
                 .map(|row| MappedEmitterMember { carrier: 0, row })
                 .collect::<Vec<_>>();
@@ -428,7 +447,7 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
             members.rotate_left(rotation);
             let statement = emitter
                 .insert_statement(&names)
-                .assured("a declared table and three columns form an insert");
+                .assured("a declared table and four columns form an insert");
             let values = BoundValues::bind(&[columns], &members, names.len());
             for start in 0..rows {
                 let first_end = start
@@ -437,10 +456,10 @@ fn bolero_mysql_insert_measure_matches_binary_parameters() {
                 for end in first_end..=rows {
                     let begin = start
                         .checked_mul(names.len())
-                        .assured("eight rows of three parameters fit usize");
+                        .assured("eight rows of four parameters fit usize");
                     let finish = end
                         .checked_mul(names.len())
-                        .assured("eight rows of three parameters fit usize");
+                        .assured("eight rows of four parameters fit usize");
                     let mut encoded = Vec::new();
                     for value in &values.values[begin..finish] {
                         value.serialize(&mut encoded);
@@ -516,6 +535,113 @@ async fn an_unsupported_mapped_column_keeps_its_exact_cause_and_fails_the_publis
     let rendered = format!("{report:#}");
     assert!(rendered.contains("partition"), "{rendered}");
     assert!(rendered.contains("Date32"), "{rendered}");
+}
+
+/// The rows of one carrier, each of the given columns, as the host hands them to a publish.
+async fn publish_one_carrier(
+    connector: &mut MySqlTableEmitter,
+    batch: &RecordBatch,
+    target_columns: &[String],
+) -> nervix_connector::PerRecordOutcomeParts<EmitterRecordPosition> {
+    let selected_rows: Vec<usize> = (0..batch.num_rows()).collect();
+    connector
+        .publish(MappedEmitterRows {
+            target_columns,
+            carriers: vec![nervix_connector::MappedEmitterCarrier {
+                batch_index: 0,
+                batch,
+                selected_rows: &selected_rows,
+                occurred_at: nervix_models::Timestamp::from_unix_nanos(5),
+                acknowledgements: None,
+            }],
+        })
+        .await
+        .into_parts()
+}
+
+/// A mapping one row of which needs more placeholders than a statement binds can never be
+/// written, so the write fails as the misconfiguration the operator has to repair, with the
+/// column count as a typed cause beneath it.
+#[nervix_primitives::test]
+async fn a_mapping_wider_than_one_statement_fails_the_write_as_misconfigured() {
+    let mut connector = test_emitter(MySqlConflictAction::None);
+    let columns = MYSQL_MAX_PLACEHOLDERS + 1;
+    let target_columns: Vec<String> = (0..columns).map(|index| format!("c{index}")).collect();
+    let values: ArrayRef = StdArc::new(Int64Array::from(vec![1]));
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(
+            target_columns
+                .iter()
+                .map(|name| Field::new(name, DataType::Int64, false))
+                .collect::<Vec<_>>(),
+        )),
+        vec![values; columns],
+    )
+    .expect("every column holds the one row");
+
+    let parts = publish_one_carrier(&mut connector, &batch, &target_columns).await;
+
+    assert!(parts.delivered.is_empty());
+    assert!(parts.rejected.is_empty());
+    let report = parts
+        .infrastructure_error
+        .expect("no insert can carry the row");
+    assert_eq!(
+        report.current_context(),
+        &EmitterWriteError::Misconfigured {
+            connector: MYSQL.keyword()
+        }
+    );
+    assert!(matches!(
+        report.downcast_ref::<MySqlWriteError>(),
+        Some(MySqlWriteError::Placeholders { columns: 65_536 })
+    ));
+    let rendered = format!("{report:#}");
+    assert!(
+        rendered.contains(
+            "a MYSQL insert of 65536 columns binds more than the 65535 placeholders one statement \
+             accepts"
+        ),
+        "{rendered}"
+    );
+}
+
+/// A row above `MAX SIZE` is refused naming the request as the emitter's declared kind measures
+/// it, never a spelling of its own.
+#[nervix_primitives::test]
+async fn an_oversized_row_names_the_insert_by_the_emitter_kind() {
+    let mut connector = test_emitter(MySqlConflictAction::None);
+    let payload = vec![b'x'; 2048];
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Binary,
+            false,
+        )])),
+        vec![StdArc::new(BinaryArray::from(vec![payload.as_slice()]))],
+    )
+    .expect("the batch matches its schema");
+
+    let parts = publish_one_carrier(&mut connector, &batch, &["payload".to_string()]).await;
+
+    assert!(parts.delivered.is_empty());
+    assert!(parts.infrastructure_error.is_none());
+    let [rejected] = parts.rejected.as_slice() else {
+        panic!("the one row is refused: {:?}", parts.rejected);
+    };
+    assert!(
+        rejected
+            .error
+            .message
+            .starts_with("MYSQL TABLE insert of one row measures "),
+        "{}",
+        rejected.error.message
+    );
+    assert!(
+        rejected.error.message.ends_with("above MAX SIZE 1KiB"),
+        "{}",
+        rejected.error.message
+    );
 }
 
 /// The measured size is the statement a candidate executes and every value exactly as the
@@ -622,18 +748,33 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
     blobs.values().append_value(b"\x00\xff");
     blobs.append(true);
     let blobs = blobs.finish();
+    let mut instants = ListBuilder::new(TimestampNanosecondBuilder::new());
+    instants.values().append_value(1_700_000_000_123_456_789);
+    instants.append(true);
+    let instants = instants.finish();
     let raw = BinaryArray::from(vec![b"\x00\xff".as_slice()]);
     let schema = StdArc::new(Schema::new(vec![
         Field::new("pair", pairs.data_type().clone(), true),
         Field::new("blobs", blobs.data_type().clone(), true),
+        Field::new("instants", instants.data_type().clone(), true),
         Field::new("raw", DataType::Binary, true),
     ]));
     let batch = RecordBatch::try_new(
         schema,
-        vec![StdArc::new(pairs), StdArc::new(blobs), StdArc::new(raw)],
+        vec![
+            StdArc::new(pairs),
+            StdArc::new(blobs),
+            StdArc::new(instants),
+            StdArc::new(raw),
+        ],
     )
     .expect("the mapped batch should build");
-    let names = ["pair".to_string(), "blobs".to_string(), "raw".to_string()];
+    let names = [
+        "pair".to_string(),
+        "blobs".to_string(),
+        "instants".to_string(),
+        "raw".to_string(),
+    ];
 
     let columns = MappedMySqlColumns::new(&batch, &names).expect("columns should be mapped");
 
@@ -642,6 +783,7 @@ fn binds_bytes_as_they_are_and_arrays_as_json_text() {
         vec![
             Value::Bytes(b"[1,10]".to_vec()),
             Value::Bytes(br#"["AP8="]"#.to_vec()),
+            Value::Bytes(br#"["2023-11-14T22:13:20.123456789+00:00"]"#.to_vec()),
             Value::Bytes(b"\x00\xff".to_vec()),
         ]
     );
@@ -705,7 +847,9 @@ async fn an_emitter_whose_host_leased_no_pool_fails_to_open_and_names_the_lease(
     // The failure is the host's, not the configuration's, so the host opens the emitter again.
     assert_eq!(
         *error.current_context(),
-        EmitterOpenError::Initialize { connector: MYSQL }
+        EmitterOpenError::Initialize {
+            connector: MYSQL.keyword()
+        }
     );
     assert_eq!(
         error
@@ -808,9 +952,8 @@ fn insert_answered(code: u16, state: &str) -> Report<MySqlWriteError> {
     })
 }
 
-/// Every answer the emitter declares a misconfiguration fails the write as one, which its host
-/// shows and retries at the retry policy's maximum delay, and keeps the answer as the code the
-/// rows name if the emitter gives them up.
+/// A declared setup refusal fails the write as `misconfigured:`. The host retries with a delay
+/// that grows from `BACKOFF` to `MAX` and keeps the server's code for any rows the emitter gives up.
 #[test]
 fn every_declared_misconfiguration_fails_the_write_as_misconfigured() {
     for (code, state) in [
@@ -833,7 +976,9 @@ fn every_declared_misconfiguration_fails_the_write_as_misconfigured() {
         let report = MySqlWriteError::into_report(failure, &events());
         assert_eq!(
             report.current_context(),
-            &EmitterWriteError::Misconfigured { connector: MYSQL },
+            &EmitterWriteError::Misconfigured {
+                connector: MYSQL.keyword()
+            },
             "{code}"
         );
         assert_eq!(
@@ -860,7 +1005,9 @@ fn transient_answers_leave_the_rows_for_the_ordinary_retry() {
         let report = MySqlWriteError::into_report(failure, &events());
         assert_eq!(
             report.current_context(),
-            &EmitterWriteError::Publish { connector: MYSQL },
+            &EmitterWriteError::Publish {
+                connector: MYSQL.keyword()
+            },
             "{code}"
         );
     }
@@ -891,12 +1038,16 @@ fn an_insert_answered_that_its_table_is_gone_keeps_the_table_beneath() {
 #[test]
 fn a_checkout_the_server_refused_is_misconfigured_and_described_by_the_answer() {
     let failure = answered(1045, "28000", MySqlWriteError::CheckOut)
-        .change_context(EmitterWriteError::NotInitialized { connector: MYSQL })
+        .change_context(EmitterWriteError::NotInitialized {
+            connector: MYSQL.keyword(),
+        })
         .change_context(MySqlWriteError::Pool);
     let report = MySqlWriteError::into_report(failure, &events());
     assert_eq!(
         report.current_context(),
-        &EmitterWriteError::Misconfigured { connector: MYSQL }
+        &EmitterWriteError::Misconfigured {
+            connector: MYSQL.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<ExternalErrorCode>(),
@@ -910,7 +1061,7 @@ fn a_checkout_the_server_refused_is_misconfigured_and_described_by_the_answer() 
     });
     assert_eq!(
         described.as_deref(),
-        Some("MySQL refused the connection with error 1045 (28000)")
+        Some("MYSQL refused the connection with error 1045 (28000)")
     );
     assert_eq!(
         report.downcast_ref::<MissingExternalEntity>(),
@@ -927,14 +1078,16 @@ fn a_validation_the_server_refused_as_configured_fails_the_open_as_misconfigured
     let refused = MySqlPool::open_failure(answered(1045, "28000", MySqlWriteError::CheckOut));
     assert_eq!(
         refused.current_context(),
-        &EmitterOpenError::DestinationMisconfigured { connector: MYSQL }
+        &EmitterOpenError::DestinationMisconfigured {
+            connector: MYSQL.keyword()
+        }
     );
     assert_eq!(
         refused.downcast_ref::<ExternalErrorCode>(),
         ExternalErrorCode::new("1045 (28000)").as_ref()
     );
     assert!(
-        format!("{refused:?}").contains("MySQL refused the connection with error 1045 (28000)")
+        format!("{refused:?}").contains("MYSQL refused the connection with error 1045 (28000)")
     );
 
     for failure in [
@@ -946,7 +1099,9 @@ fn a_validation_the_server_refused_as_configured_fails_the_open_as_misconfigured
     ] {
         assert_eq!(
             MySqlPool::open_failure(failure).current_context(),
-            &EmitterOpenError::Initialize { connector: MYSQL }
+            &EmitterOpenError::Initialize {
+                connector: MYSQL.keyword()
+            }
         );
     }
 }
@@ -997,14 +1152,14 @@ impl UnusableMethod {
     fn described(self) -> &'static str {
         match self {
             Self::Unsupported => {
-                "MySQL asked the client to log in with 'sha256_password', which it cannot use"
+                "MYSQL asked the client to log in with 'sha256_password', which it cannot use"
             }
             Self::Cleartext => {
-                "MySQL asked the client to log in with 'mysql_clear_password', which its address \
+                "MYSQL asked the client to log in with 'mysql_clear_password', which its address \
                  does not enable"
             }
             Self::OldPassword => {
-                "MySQL asked the client to log in with 'mysql_old_password', which its address \
+                "MYSQL asked the client to log in with 'mysql_old_password', which its address \
                  does not enable"
             }
         }
@@ -1023,7 +1178,9 @@ fn a_login_the_driver_cannot_complete_is_refused_as_configured() {
             MySqlPool::open_failure(driver_failed(unusable.failure(), MySqlWriteError::CheckOut));
         assert_eq!(
             unopened.current_context(),
-            &EmitterOpenError::DestinationMisconfigured { connector: MYSQL },
+            &EmitterOpenError::DestinationMisconfigured {
+                connector: MYSQL.keyword()
+            },
             "{unusable:?}"
         );
         assert_eq!(
@@ -1038,7 +1195,9 @@ fn a_login_the_driver_cannot_complete_is_refused_as_configured() {
         );
         assert_eq!(
             unwritten.current_context(),
-            &EmitterWriteError::Misconfigured { connector: MYSQL },
+            &EmitterWriteError::Misconfigured {
+                connector: MYSQL.keyword()
+            },
             "{unusable:?}"
         );
         assert_eq!(
@@ -1057,7 +1216,9 @@ fn a_login_the_driver_cannot_complete_is_refused_as_configured() {
     );
     assert_eq!(
         closed.current_context(),
-        &EmitterWriteError::Publish { connector: MYSQL }
+        &EmitterWriteError::Publish {
+            connector: MYSQL.keyword()
+        }
     );
     assert_eq!(first_description(&closed), None);
 }
@@ -1187,8 +1348,13 @@ async fn a_checkout_refused_as_configured_refuses_the_check() {
     #[async_trait]
     impl ConnectionCheckout for RefusedLogin {
         async fn connection(&self) -> EmitterWriteResult<MySqlConnection> {
-            Err(answered(1045, "28000", MySqlWriteError::CheckOut)
-                .change_context(EmitterWriteError::NotInitialized { connector: MYSQL }))
+            Err(
+                answered(1045, "28000", MySqlWriteError::CheckOut).change_context(
+                    EmitterWriteError::NotInitialized {
+                        connector: MYSQL.keyword(),
+                    },
+                ),
+            )
         }
     }
 
@@ -1227,7 +1393,9 @@ async fn a_checkout_the_driver_cannot_log_in_refuses_the_check() {
                 UnusableMethod::Unsupported.failure(),
                 MySqlWriteError::CheckOut,
             )
-            .change_context(EmitterWriteError::NotInitialized { connector: MYSQL }))
+            .change_context(EmitterWriteError::NotInitialized {
+                connector: MYSQL.keyword(),
+            }))
         }
     }
 
@@ -1260,7 +1428,9 @@ fn an_insert_refused_for_its_setup_makes_the_emitter_check_again() {
     let retried = emitter.failed_insert(insert_answered(1205, "HY000"));
     assert_eq!(
         retried.current_context(),
-        &EmitterWriteError::Publish { connector: MYSQL }
+        &EmitterWriteError::Publish {
+            connector: MYSQL.keyword()
+        }
     );
     assert!(
         !emitter.needs_resume(),
@@ -1270,7 +1440,9 @@ fn an_insert_refused_for_its_setup_makes_the_emitter_check_again() {
     let refused = emitter.failed_insert(insert_answered(1146, "42S02"));
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Misconfigured { connector: MYSQL }
+        &EmitterWriteError::Misconfigured {
+            connector: MYSQL.keyword()
+        }
     );
     assert!(emitter.needs_resume(), "a missing table is checked again");
     assert!(emitter.verify_entity().is_some());
@@ -1407,11 +1579,13 @@ fn bolero_every_mysql_answer_reaches_its_declared_outcome_through_a_failed_inser
                 );
                 let published = MySqlWriteError::into_report(Report::new(failure), &table);
                 let failed = match outcome {
-                    ConnectorOutcome::Misconfiguration => {
-                        EmitterWriteError::Misconfigured { connector: MYSQL }
-                    }
+                    ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                        connector: MYSQL.keyword(),
+                    },
                     ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
-                        EmitterWriteError::Publish { connector: MYSQL }
+                        EmitterWriteError::Publish {
+                            connector: MYSQL.keyword(),
+                        }
                     }
                 };
                 assert_eq!(published.current_context(), &failed, "{code} ({state})");

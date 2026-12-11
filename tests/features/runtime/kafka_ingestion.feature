@@ -59,6 +59,74 @@ Feature: Kafka ingestion
       | 3            | 1         | 1             |
       | 3            | 2         | 1             |
 
+  @kafka_group_worker
+  Scenario Outline: Kafka takes up a changed group assignment on connector workers and keeps reading
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "group_worker_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR {
+        'session.timeout.ms' = '6000',
+        'heartbeat.interval.ms' = '500'
+      };
+      CREATE KAFKA TOPIC INGESTOR incoming
+        FROM kafka_main TOPIC 'group_worker_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'group_worker_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR incoming;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    # Opening the consumer, subscribing, and accepting the assignment each use the connector executor.
+    And within "10s" node "{{ingestor_owner}}" sees at least 3 connector calls completed
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":1
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 1"
+    When an external member joins Kafka consumer group "group_worker_{{test_id}}" on topic "group_worker_{{test_id}}"
+    Then within "15s" the external member of Kafka consumer group "group_worker_{{test_id}}" holds topic "group_worker_{{test_id}}" partition 0
+    When the external member leaves Kafka consumer group "group_worker_{{test_id}}"
+    Then within "10s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":2
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 2"
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka emitter forwards a multi-chunk unparametrized batch with exact count parity
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -108,6 +176,68 @@ Feature: Kafka ingestion
       """
     And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "forwarding_input_{{test_id}}"
     Then within "30s" the observed broker receives exactly 4096 messages
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The consumer's read-ahead is bounded far below the backlog: librdkafka holds at most
+  # queued.max.messages.kbytes (here 1,000 bytes) plus one fetch of at most
+  # max.partition.fetch.bytes per partition, and fetches again only as the ingestor drains it.
+  Scenario Outline: A Kafka ingestor whose client bounds its read-ahead far below the backlog reads all of it on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "bounded_input_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" exists with 1 partitions
+    And Kafka topic "bounded_output_{{test_id}}" is observed
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA bounded_event (
+        user_id I64
+      );
+      CREATE WIRE JSON SCHEMA bounded_event_wire MODE STRICT (
+        user_id integer
+      );
+      CREATE WIRE JSON CODEC bounded_event_codec
+        FROM WIRE SCHEMA bounded_event_wire
+        TO SCHEMA bounded_event;
+      CREATE RELAY bounded_events SCHEMA bounded_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_bounded
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        } INGESTOR { 'queued.max.messages.kbytes' = '1', 'queued.min.messages' = '1', 'max.partition.fetch.bytes' = '1024' };
+      CREATE KAFKA CLIENT kafka_main
+        CONFIG {
+          'bootstrap.servers' = '{{kafka_addr}}'
+        };
+      CREATE KAFKA TOPIC INGESTOR kafka_bounded_ingestor
+        FROM kafka_bounded TOPIC 'bounded_input_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'nervix_cucumber_bounded_{{test_id}}' START AT EARLIEST
+        MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING bounded_event_codec
+        TO bounded_events
+        INHERIT ALL
+        UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      CREATE KAFKA TOPIC EMITTER kafka_bounded_forward
+        FROM bounded_events
+        ATTACHED
+        TO kafka_main TOPIC 'bounded_output_{{test_id}}'
+        MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
+        ENCODE USING bounded_event_codec
+        INHERIT ALL
+        FLUSH EACH 500ms MAX BATCH SIZE 1MiB
+        ON GENERAL ERROR LOG;
+      START;
+      """
+    And 4096 JSON messages with user id 42 are rapidly published to "KAFKA" input "bounded_input_{{test_id}}"
+    Then within "60s" the observed broker receives exactly 4096 messages
 
     Examples:
       | cluster_size |
@@ -641,10 +771,8 @@ Feature: Kafka ingestion
         FROM WIRE SCHEMA retired_event_wire TO SCHEMA retired_event;
       CREATE RELAY retired_events SCHEMA retired_event UNPARAMETRIZED;
       CREATE KAFKA CLIENT retiring_kafka CONFIG {
-        'bootstrap.servers' = '{{mock_kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'heartbeat.interval.ms' = '1000'
-      };
+        'bootstrap.servers' = '{{mock_kafka_addr}}'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '1000' };
       CREATE KAFKA TOPIC INGESTOR retiring_ingestor
         FROM retiring_kafka TOPIC 'retired_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'retired_group_{{test_id}}' START AT EARLIEST INSTANCES 8

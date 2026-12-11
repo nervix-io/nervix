@@ -17,11 +17,12 @@
 
 use std::{collections::BTreeMap, net::SocketAddr, time::Duration};
 
-use nervix_execution::{Executor, MemoryClass, Reservation};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, PoolClass, ReceivedEnvelope,
-    RelayAdmissionDecision, RelayAdmissionOutcome, RelayDelivery, RelayMessagePosition,
-    RelayPayload, RelayPayloadRoute, Transport, TransportOptions, TransportSnapshot,
+    RelayAdmissionDecision, RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery,
+    RelayMessagePosition, RelayPayload, RelayPayloadRoute, Transport, TransportOptions,
+    TransportSnapshot,
 };
 use nervix_models::{ClusterNodeName, NodeEndpoint, RemoteAckOutcome, RemoteAckTiming, Unit};
 use nervix_primitives::{
@@ -62,11 +63,9 @@ async fn wait_until(
     .unwrap_or_else(|elapsed| panic!("{what}: {elapsed}"));
 }
 
-/// One run of the receiving node: its transport and its budgets, and what it receives for its
-/// application.
+/// One run of the receiving node: its transport, and what it receives for its application.
 struct ReceiverRun {
     transport: Transport,
-    executor: Executor,
     received: mpsc::Receiver<ReceivedEnvelope>,
 }
 
@@ -113,18 +112,6 @@ impl ReceiverRun {
         );
     }
 
-    /// Takes every byte of the run's relay budget, so that it holds every grant back meanwhile.
-    fn fill_relay_memory(&self) -> Reservation {
-        let memory = self.executor.memory(MemoryClass::Relay);
-        let room = memory
-            .capacity_bytes
-            .checked_sub(memory.reserved_bytes)
-            .verified("a budget never reserves more than its capacity");
-        self.executor
-            .try_reserve(MemoryClass::Relay, room)
-            .expect("an idle run's relay budget takes all of its room")
-    }
-
     async fn stop(self) {
         self.transport.shutdown(test_teardown_ceiling()).await;
     }
@@ -163,20 +150,12 @@ impl RelaySender {
 
     /// Delivers one batch on the channel, which ends with the receiver run that admitted it.
     async fn deliver(self) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
-        self.deliver_with(RemoteAckTiming::default()).await
-    }
-
-    /// [`Self::deliver`] for a delivery that captures `timing`.
-    async fn deliver_with(
-        self,
-        timing: RemoteAckTiming,
-    ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
         let _gate = self
             .slot
             .lock_for_delivery()
             .await
             .expect("the channel stays open");
-        let mut payload = self.next_payload(timing);
+        let mut payload = self.next_payload(RemoteAckTiming::default());
         let deadline = self.dispatcher.delivery_deadline(payload.ack_timing);
         self.dispatcher
             .dispatch_admitted_relay_payload(
@@ -198,6 +177,27 @@ impl RelaySender {
             )
             .await
             .expect("the run's application queue takes one item");
+    }
+
+    /// Waits until the receiver holds the body of `delivery`, received and undecided, as a run
+    /// whose application queue is full holds it while it waits for a place there.
+    async fn wait_until_the_receiver_holds_the_body_of(&self, delivery: RelayDelivery) {
+        let interconnect = &self.dispatcher.interconnect;
+        timeout(HANG_GUARD, async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let status = interconnect
+                    .relay_admission_status(&self.receiver, delivery, RemoteAckTiming::default())
+                    .await
+                    .expect("the receiver answers the batch's status");
+                if status == RelayAdmissionStatus::BodyReceived {
+                    return;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|elapsed| panic!("the receiver holds the batch's body: {elapsed}"));
     }
 }
 
@@ -269,10 +269,9 @@ impl RestartingReceiver {
     async fn run(&self, options: TransportOptions) -> ReceiverRun {
         let sending = &self.sender.dispatcher.interconnect;
         let receiver = &self.sender.receiver;
-        let executor = Executor::default();
         let (transport, received) = self
             .authority
-            .interconnect_at("test", receiver, loopback(), options, executor.clone())
+            .interconnect_at("test", receiver, loopback(), options, Executor::default())
             .await;
         transport.register_outbound_target(
             sending.node_id().clone(),
@@ -282,7 +281,6 @@ impl RestartingReceiver {
             .register_outbound_target(receiver.clone(), NodeEndpoint::from(transport.local_addr()));
         ReceiverRun {
             transport,
-            executor,
             received,
         }
     }
@@ -314,6 +312,66 @@ async fn assert_admitted(
         .expect("the delivery ends once the new run admits the batch")
         .expect("the delivery joins")
         .expect("the new run admits the batch");
+}
+
+/// A real HTTP/2 body reset after the grant resolves as an unadmitted position. The sender keeps
+/// the held batch and its original deadline, advances the channel, and the receiver gets it once.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_body_broken_after_grant_is_resent_once_at_the_next_position() {
+    let (fixture, mut receiver) = RestartingReceiver::start(8).await;
+    let sending = &fixture.sender.dispatcher.interconnect;
+    sending.interrupt_next_relay_body_for_test(named("default"));
+
+    let delivery = spawn(fixture.sender.clone().deliver());
+    let accepted = receiver.admit_next().await;
+    assert_eq!(
+        accepted.sequence, 1,
+        "the first position was never admitted"
+    );
+    assert_eq!(
+        sending.interrupted_relay_bodies_for_test(),
+        1,
+        "the first body was actually reset after its grant"
+    );
+    assert_eq!(
+        refused_batches(&receiver.transport.snapshot()),
+        1,
+        "the receiver decided the broken body before the replacement"
+    );
+    assert_admitted(delivery).await;
+    assert!(
+        receiver.received.try_recv().is_err(),
+        "the batch arrives once"
+    );
+    receiver.stop().await;
+}
+
+/// Cancellation can win the race against a broken body. Its terminal verdict likewise proves the
+/// receiver took nothing, so a live sender advances the held batch without losing its ACKs.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position() {
+    let (fixture, mut receiver) = RestartingReceiver::start(8).await;
+    let sending = &fixture.sender.dispatcher.interconnect;
+    sending.cancel_next_relay_body_for_test(named("default"));
+
+    let delivery = spawn(fixture.sender.clone().deliver());
+    let accepted = receiver.admit_next().await;
+    assert_eq!(accepted.sequence, 1, "the cancelled grant took no batch");
+    assert_eq!(sending.cancelled_relay_bodies_for_test(), 1);
+    assert_eq!(
+        receiver.transport.snapshot().counters.relay_outcomes
+            [RelayAdmissionOutcome::Cancelled.index()],
+        1,
+        "the receiver decided the cancelled grant before the replacement"
+    );
+    assert_admitted(delivery).await;
+    assert!(
+        receiver.received.try_recv().is_err(),
+        "the batch arrives once"
+    );
+    receiver.stop().await;
 }
 
 /// A node that stops ends its application before its transport. The transport then takes no batch:
@@ -352,8 +410,19 @@ async fn a_batch_the_ended_run_refused_reaches_the_run_that_replaces_it_once() {
     let (fixture, mut first) = RestartingReceiver::start(1).await;
     let opened = fixture.open_channel(&mut first).await;
 
+    // The run takes the batch's body and holds it while its application queue is full. Its
+    // application then closes the queue, as a stopping node's application ends before its
+    // transport, so the run refuses the batch.
     fixture.sender.fill_queue_of(&first).await;
     let delivery = spawn(fixture.sender.clone().deliver());
+    fixture
+        .sender
+        .wait_until_the_receiver_holds_the_body_of(RelayDelivery {
+            sequence: 1,
+            ..opened
+        })
+        .await;
+    first.received.close();
     wait_until(
         &first.transport,
         "the run refuses the batch and answers the request repeated for it",
@@ -384,28 +453,20 @@ async fn a_batch_the_ended_run_may_have_admitted_ends_as_indeterminate() {
     let opened = fixture.open_channel(&mut first).await;
     let sending = &fixture.sender.dispatcher.interconnect;
 
-    // The run holds the batch's grant back for room until the sender has lost its route to the run.
-    // The sender then holds the streams of the grant and of the body and can repeat neither, so it
-    // hands the body over and never learns that the run refused the batch. A grant is held back for
-    // twenty-five alive intervals at most, far longer than this takes.
+    // The run takes the batch's body and holds it while its application queue is full. The sender
+    // then loses its route to the run: it holds the stream of the body and can ask nothing more, so
+    // it never learns that the run refused the batch once the run's application closed the queue.
     fixture.sender.fill_queue_of(&first).await;
-    let held_back = first.fill_relay_memory();
-    let timing = RemoteAckTiming {
-        remote_ack_alive_interval: Duration::from_millis(400),
-        ..RemoteAckTiming::default()
-    };
-    let undecided = spawn(fixture.sender.clone().deliver_with(timing));
-    wait_until(
-        sending,
-        "the sender leases the streams of the grant and of the body",
-        |snapshot| {
-            snapshot.leased_streams[PoolClass::Relay.index()] > 0
-                && snapshot.leased_streams[PoolClass::Management.index()] > 0
-        },
-    )
-    .await;
+    let undecided = spawn(fixture.sender.clone().deliver());
+    fixture
+        .sender
+        .wait_until_the_receiver_holds_the_body_of(RelayDelivery {
+            sequence: 1,
+            ..opened
+        })
+        .await;
     sending.replace_outbound_targets(&BTreeMap::new());
-    drop(held_back);
+    first.received.close();
     wait_until(
         &first.transport,
         "the run takes the body and refuses the batch",
@@ -466,6 +527,7 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
             }),
             &mut guard,
             timing,
+            false,
         ),
     )
     .await

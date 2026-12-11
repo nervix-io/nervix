@@ -1,10 +1,10 @@
-//! One ordered processor input list, its collection, and the node-wide branch contract.
+//! One ordered processor input list, its collection, and the node-wide parametrization.
 //!
 //! Layer: edges.
 //!
 //! - **Owns.** Browser editing of one input list's relay order, source predicates and collection,
 //!   a correlator's `RIGHT FROM` list included, and the node-wide parametrization the primary
-//!   list of a branch-preserving processor shows.
+//!   list of a parametrization-preserving processor shows.
 //! - **Depends on.** Shared processor drafts and typed choice controls.
 //! - **Must not know.** Runtime input collection or registry implementation.
 
@@ -132,14 +132,14 @@ pub(super) fn ProcessorInputEditor(
     let pending = move || signals.progress.get().is_pending();
     let controls = input_list_controls(list);
     // The node-wide branch is chosen once, beside the draft's primary list.
-    let node_branch = (list == family.primary_input_list()).then(|| {
+    let node_parametrization = (list == family.primary_input_list()).then(|| {
         view! { <ProcessorNodeParametrization family=family signals=signals request_tx=request_tx session_generation=session_generation /> }
     });
     let collects = move || read_list(draft, list, |inputs| inputs.collect.is_some());
     let section = view! {
         <section class=controls.section>
             <h3>{controls.heading}</h3>
-            {node_branch}
+            {node_parametrization}
             <div class=controls.list>
                 <For each=move || indices(read_list(draft, list, |inputs| inputs.relays.len())) key=|index| *index
                     children=move |index| view! {

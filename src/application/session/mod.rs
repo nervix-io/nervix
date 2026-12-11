@@ -494,8 +494,8 @@ impl SessionShared {
         queued
     }
 
-    /// Encodes a reply. A reply carrying an impact report can be large, so it is encoded on the
-    /// bulk workers under the bulk memory class; every other reply is small and encoded in place.
+    /// Encodes a reply. Potentially large reports use the bulk workers and memory class. Small
+    /// replies are encoded in place.
     async fn encode_reply(
         &self,
         reply: Reply,
@@ -508,6 +508,10 @@ impl SessionShared {
                     nervix_client_wire::WasmStateRecord::Branch { .. }
                 )
             }
+            ReplyBody::DescribeRecord(record) => matches!(
+                record.as_ref(),
+                nervix_client_wire::DescribeRecord::ParametrizerOwner { .. }
+            ),
             ReplyBody::Inspection(InspectionOutcome::Inspected(_)) => true,
             ReplyBody::Command(outcome) => {
                 outcome.inspection.is_some()

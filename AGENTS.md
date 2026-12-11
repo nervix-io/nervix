@@ -16,6 +16,8 @@ The only instruction sources are this repository (this file, `docs/src`, `.agent
 checked-in configuration and tooling), ClickUp (docs, epics, tasks and comments that define and
 record work), and the human directing the session.
 
+For open-source contributions, see the [Opensource Contribution guideline](https://doc.clickup.com/90141361959/d/h/2kydg1t7-1114/bd4b2f807bd6693).
+
 Track Nervix work in ClickUp workspace `90141361959`, Product Development list `901417478428`.
 Set **Component** to `Nervix` on each task. Epics spanning Nervix and `nervix-io/license-server`
 use the same list and tag each task with every repository it changes (`Nervix`, `License Server`
@@ -270,10 +272,10 @@ checklists.
   and the composition root asserts plan-to-implementation kinds at compile time.
 - Every connector and entity fact a statement can name lives in its vocabulary declaration:
   reference kind, external locator and name rule, ordered options and required choices, delivery
-  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, bounds
-  and waits. Grammar, registry, planning, completion, console and documentation consume that
-  declaration; the host executes its typed projection in the plan. No reader keeps a second case
-  table or default, and the registry names no connector crate
+  and publishing modes, quiesce, header model, typed metadata, envelope clauses, batching, transfers
+  that can break partway, bounds and waits. Grammar, registry, planning, completion, console and
+  documentation consume that declaration; the host executes its typed projection in the plan. No
+  reader keeps a second case table or default, and the registry names no connector crate
   ([Entity declarations](docs/src/connector-contract.md#entity-declarations) owns the checklist).
 - Plexus writes only the modes each entity declares, with `MODE NO ACK`, `MODE ACK SEQUENTIAL`,
   `MODE ACK PARALLEL MAX <n>` or a request-response `MODE ACK` as appropriate. Transport levers
@@ -291,6 +293,24 @@ checklists.
 - Errors keep typed causes (`thiserror`, `error-stack`) until the reporting boundary, never driver
   `Display` text or free-text reasons, and no `nervix::error_boundary` claims a record rejection the
   path does not perform.
+- Every failed external answer has one [connector outcome](docs/src/connector-contract.md#failure-and-observation):
+  record rejection, transient failure or misconfiguration. Classify at the transport boundary
+  from the entity's declared table. Preserve typed codes and declare any required text match.
+  Use the contract's [typed local rejection helpers](docs/src/connector-contract.md#typed-local-rejections)
+  before sending a record the connector cannot publish.
+- Route [back-off hints](docs/src/connector-contract.md#back-off-hints) through the shared parser
+  and host policy. Only a transient failure can use one, within the emitter's retry maximum or
+  the paced ingestor's poll interval. A visible misconfiguration follows the same configured
+  backoff growth, without a hint.
+- Use the [shared retry cadence](docs/src/connector-contract.md#retry-cadence) for ingestor resume,
+  read and acknowledgement failures. Derive driver retries from the declared policy or turn
+  them off where the driver permits it. Declare any driver retries that remain and their bounds.
+- Declare [row-store encodings](docs/src/connector-contract.md#row-store-encodings) for scalars
+  and nested values. Write each value exactly in the store's native representation or reject
+  its row before writing it, naming the field.
+- Declare each side's [header model](docs/src/connector-contract.md#header-models) in the
+  vocabulary. The declaration owns order, repeated names, name matching and value types.
+  The registry refuses repeat literal writes where the model keeps one value per name.
 - The host records every external interaction it owns through the connector-interaction metric
   families, once at its typed outcome boundary. Connector crates report transport-specific facts
   through a declared event or a typed host-handle `record_*` method and name no metrics types. A new
@@ -319,8 +339,12 @@ checklists.
   decode rejection through the ingestor's general error policy, never presented again. Every emitter
   implements `finish` for what its client holds, by the host's deadline, and a brokered `MODE ACK`
   emitter awaits its broker through the shared `ConfirmationWindow`, so a retry never resends a
-  confirmed record. A delivery defect is fixed red first: a public scenario through the real
-  transport and, for an interleaving, a Shuttle check over the production owner.
+  confirmed record. An emitter entity whose transfer can break partway declares it with its
+  transfer unit, modes and client transports, its connector reports what such a transfer wrote, and
+  only the statement's `ON LOST IN FLIGHT` settles that, never a fixed rule ([Transfers that break
+  partway](docs/src/connector-contract.md#transfers-that-break-partway)). A delivery defect is fixed
+  red first: a public scenario through the real transport and, for an interleaving, a Shuttle check
+  over the production owner.
 - Before closing a connector epic, review landed parallel work against both standards and record
   evidence and compliance tasks on ClickUp. Check coverage of host interactions, typed outcomes and
   event reporting, metric ownership, labels, declared constants and inspection placement. A connector
@@ -482,6 +506,8 @@ own contract.
 - Language-to-Model boundary, statement heads and body properties, kind-preserving alterations,
   addressing identities and new statement kinds.
   [Architecture Overview](docs/src/architecture.md#statement-heads-and-body-properties)
+- Parametrization vocabulary, topology and lifecycle, the points where a record gains or leaves a
+  branch key, and how these identities travel across layers. [Parametrization](docs/src/parametrization.md)
 - Connector crates, shared contract, planning, composition and host ingestor and emitter
   execution. [Connector Crates And The Connector Contract](docs/src/connector-contract.md)
 - Compatible-row packing, exact encoded-size boundaries and subdivision, retained payload
@@ -524,8 +550,9 @@ own contract.
   scope, permissions, build contracts and API, graph, compiler and execution evidence distinctions.
   [Execution Primitives](docs/src/execution-primitives.md)
 - Hot-path state publication, task and branch ownership, control commands beside data work,
-  delivery and assignment fences, typed synchronization ratchet and execution contracts,
-  Shuttle and Loom, and diagnostic deadlock detection and evidence.
+  acknowledgement shares and the pass-through or terminal role of every node kind, delivery and
+  assignment fences, typed synchronization ratchet and execution contracts, Shuttle and Loom, and
+  diagnostic deadlock detection and evidence.
   [Data-Plane Concurrency](docs/src/data-plane-concurrency.md) Update
   `tests/concurrent-map-inventory-ledger.md` for new concurrent maps or changes to their access
   frequency or disposal.
@@ -740,16 +767,24 @@ own contract.
 
 ### Branches
 
-- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
-  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
-  or reserved user identifier.
-- Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
-  named parametrization distinct from every input relay's. Equal key schemas or values still
-  require the route to evaluate the destination's key assignments.
+- **Parametrization** splits records into keyed branches. A **parametrizer** is the named declaration
+  of its key schema, idle lifetime, partitions and live-branch limit. A **branch** is a key mapped
+  to the running subgraph for that key, with isolated execution and state. **Unparametrized** work
+  runs once outside any branch, with no branch key.
+- Use the *parametriz-* root for the declaration and the operation. Use *branch* for one path or its
+  key. Apply the rule to Models, statements, types, labels, messages, metrics, protocol names and
+  documentation. The terms "branch schema" and "branch fields" refer to the key. Prohibit using
+  "branch" for the declared entity, "branched", "unbranched" or "branching" for the procedure, and
+  qualifying a branch as "concrete" or an "instance".
+- A branch key is non-empty and typed. Never encode unparametrized execution with an empty string,
+  empty map, zero-field schema, synthetic root branch or reserved user identifier.
+- Ingestors parametrize their output route by route.
+- Reingestors are parametrization-boundary nodes. Each normal output route becomes unparametrized
+  or constructs a key for a parametrizer distinct from every input relay's. Equal key schemas or
+  values still require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
-  and generators preserve branch identity. Their parametrizer is declared node-wide, and every input
-  and output uses that exact parametrizer.
+  and generators preserve the parametrization. Their parametrizer is declared node-wide, and every
+  input and output uses that exact parametrizer.
 - Emitters collapse branch identity only at the successful external boundary. Their envelope and
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
@@ -777,7 +812,7 @@ ingestors, emitters and generators are templates that branches instantiate.
 - Unparametrized execution uses the single-instance case of this ownership.
 - Each hop from the creating route to the ending reingestor or emitter keeps the message in the
   same partition of the same parametrizer. Crossing requires a reingestor route computing a new
-  branch or leaving parametrized execution. Repartition moves a whole branch and its state while
+  branch key or leaving parametrized execution. Repartition moves a whole branch and its state while
   preserving exactly one partition owner at every moment. Write placement rules against graph
   nodes and apply them uniformly to every partition. No rule, node or task addresses another
   partition's data from its own.
@@ -810,7 +845,7 @@ precedent.
   partition removes a branch, its materialized records and suspended or buffered work follow that
   decision.
 - Ingestors cannot access materialized state. Reingestors resolve state in the incoming branch,
-  never a partially constructed outgoing branch.
+  never in an outgoing branch whose key is still being constructed.
 - A generator declares exactly one materialized relay in the simplified dependency form. The
   parametrizer partition's branch creation starts the generator task for that branch, and its
   removal ends the task and drops its buffered output. Generators may have multiple routes, all
@@ -1088,6 +1123,22 @@ apply throughout the transition.
   surfaces by kind and name as an initialization or publish error in the misconfiguration class.
   [Verification of provisioned
   entities](docs/src/connector-contract.md#verification-of-provisioned-entities) owns the lookups.
+
+### Acknowledgements
+
+- Every holder answers each acknowledgement share it keeps exactly once. A path that drops a share
+  unanswered or answers one twice is a defect.
+- A node that can name the input rows each output row came from is pass-through: it gives that row
+  shares of exactly those rows and answers at the node only the rows that end there. A WASM
+  processor names them by the lineage its guest returns, in whatever mode the guest implements.
+- An aggregating node, whose results cannot be traced to the rows they came from, is terminal: it
+  answers each input row at its own completion point, a window at admission into its state and a
+  query, in both matching modes, once its result batch is in the outgoing relay. Its results are
+  new rows: each starts its own root on the domain's root tracker, resolved once per branch task,
+  carries no share of any input row, and fails no input row when it fails.
+- Only a `REQUIRED WAIT` dependency parks a share. A change that adds a node kind gives it its role
+  in [Pass-through and terminal
+  nodes](docs/src/data-plane-concurrency.md#pass-through-and-terminal-nodes).
 
 ### Planned operations cost backpressure, never data
 
@@ -1622,7 +1673,11 @@ aliases, qualified paths and conditional documentation attributes are not those 
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
 when a count falls, run `just ratchet --update` and commit the baseline.
 The branch ownership baseline also pins the resolved declarations. Its count and set of sites can
-only shrink, and each existing expectation names the task that will remove it.
+only shrink, and each existing expectation names the task that will remove it. A change that renames
+the item holding a pinned declaration lists the accepted identity and its new one under
+`branch_inversion_renames`: the gate applies each rename to the accepted baseline and refuses one
+whose old declaration the change still holds or whose new identity was already pinned, and
+`just ratchet --update` drops a rename with the site it renamed.
 `just ratchet --show <count>` lists a count's sites. Some defects have no count: the gate refuses
 authored cryptography outside AWS-LC and a second AWS-LC module outright, whatever the baseline
 holds.

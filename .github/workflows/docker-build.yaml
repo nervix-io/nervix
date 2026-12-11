@@ -65,11 +65,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - image: debian
+          - image: al2023
             platform: linux/amd64
             arch: amd64
             llvm: "23"
-          - image: debian
+          - image: al2023
             platform: linux/arm64
             arch: arm64
             llvm: "23"
@@ -136,8 +136,8 @@ jobs:
             && "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
             push_image="false"
           fi
-          if [[ "${{ matrix.image }}" == "debian" ]]; then
-            just docker-build-debian \
+          if [[ "${{ matrix.image }}" == "al2023" ]]; then
+            just docker-build-al2023 \
               "${{ matrix.llvm }}" \
               "${tag}" \
               "${{ matrix.platform }}" \
@@ -151,13 +151,37 @@ jobs:
               "${push_image}"
           fi
 
+      # The CUDA image copies the binaries the step above compiled in the same builder stage, so it
+      # adds only its CUDA base, ONNX Runtime's GPU build and the upload. It exists only for amd64,
+      # the one platform ONNX Runtime publishes a GPU archive for, so no multi-architecture manifest
+      # follows and its tag names no architecture.
+      - name: Build and push CUDA image
+        if: matrix.arch == 'amd64' && matrix.image == 'al2023'
+        env:
+          KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
+          KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
+          KACHE_S3_ENDPOINT: ${{ secrets.KACHE_EU_BUCKET_ENDPOINT }}
+          KACHE_S3_ACCESS_KEY: ${{ secrets.KACHE_EU_BUCKET_ACCESS_KEY_ID }}
+          KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
+        run: |
+          push_image="true"
+          if [[ "${{ github.event_name }}" == "pull_request" \
+            && "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
+            push_image="false"
+          fi
+          just docker-build-cuda \
+            "${{ matrix.llvm }}" \
+            "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-cuda" \
+            "${{ matrix.platform }}" \
+            "${push_image}"
+
+      # Pushed by every run that can push, not only for a chaos label: its wheel compiles on the
+      # builder stage the arch image filled.
       - name: Build and push Python binding chaos image
         if: >-
-          matrix.arch == 'amd64' && matrix.image == 'debian' &&
-          github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
-          (contains(github.event.pull_request.labels.*.name, 'chaos') ||
-           contains(github.event.pull_request.labels.*.name, 'chaos-soak'))
+          matrix.arch == 'amd64' && matrix.image == 'al2023' &&
+          (github.event_name != 'pull_request' ||
+            github.event.pull_request.head.repo.full_name == github.repository)
         env:
           KACHE_S3_BUCKET: ${{ secrets.KACHE_EU_BUCKET }}
           KACHE_S3_REGION: ${{ vars.KACHE_BUCKET_REGION }}
@@ -228,7 +252,7 @@ jobs:
           KACHE_S3_SECRET_KEY: ${{ secrets.KACHE_EU_BUCKET_SECRET_ACCESS_KEY }}
         run: |
           just docker-build-diagnostic deloxide-order 23 \
-            "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64-deloxide-order" \
+            "ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64-deloxide-order" \
             linux/amd64 true
 
   benchmark:
@@ -247,7 +271,7 @@ jobs:
       CARGO_TERM_COLOR: never
       NO_COLOR: "1"
       RUST_LOG_STYLE: never
-      NERVIX_BENCHMARK_IMAGE: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64
+      NERVIX_BENCHMARK_IMAGE: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -535,7 +559,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/chaos.yaml
     with:
-      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64
+      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64
       binding-image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64
       image-kind: ordinary
       revision: ${{ github.sha }}
@@ -551,7 +575,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/chaos.yaml
     with:
-      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64-deloxide-order
+      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64-deloxide-order
       binding-image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64
       image-kind: deloxide-order
       revision: ${{ github.sha }}
@@ -569,7 +593,7 @@ jobs:
       packages: read
     uses: ./.github/workflows/chaos.yaml
     with:
-      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64
+      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64
       binding-image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64
       image-kind: ordinary
       revision: ${{ github.sha }}
@@ -585,13 +609,13 @@ jobs:
       packages: read
     uses: ./.github/workflows/chaos.yaml
     with:
-      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-amd64-deloxide-order
+      image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-amd64-deloxide-order
       binding-image: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-chaos-client-amd64
       image-kind: deloxide-order
       revision: ${{ github.sha }}
       suite: soak
 
-  # Every revision eligible for debian-latest must start through the deployment we ship. Native
+  # Every revision eligible for al2023-latest must start through the deployment we ship. Native
   # runners exercise both images, with the same image's CLI observing the public bootstrap port.
   # GitHub's free runners of both architectures have the 16 GB that leave host headroom around
   # minikube's 10 GiB.
@@ -656,7 +680,7 @@ jobs:
 
       - name: Deploy and observe the built server image
         env:
-          NERVIX_OPERATOR_SERVER_IMAGE: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-debian-${{ matrix.arch }}
+          NERVIX_OPERATOR_SERVER_IMAGE: ghcr.io/nervix-io/nervix:${{ needs.meta.outputs.build_id }}-al2023-${{ matrix.arch }}
           NERVIX_OPERATOR_REVISION: ${{ github.sha }}
           NERVIX_OPERATOR_ARCHITECTURE: ${{ matrix.arch }}
         run: |
@@ -685,7 +709,7 @@ jobs:
       fail-fast: false
       matrix:
         image:
-          - debian
+          - al2023
           # - alpine
     steps:
       - name: Setup Docker Buildx

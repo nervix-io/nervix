@@ -73,7 +73,7 @@ does not make an AVX2 binary runnable on a CPU below that binary's baseline.
 
 | Build | What the payload guarantees | What runtime selection adds |
 | --- | --- | --- |
-| Debian x86-64 release image | `Dockerfile.debian` defaults cargo-sonic payloads to `x86-64-v3`, including AVX2 | The same payload can select the Ice Lake class AVX-512 arm on a supporting host |
+| Amazon Linux 2023 x86-64 release image | `Dockerfile.al2023` defaults cargo-sonic payloads to `x86-64-v3`, including AVX2 | The same payload can select the Ice Lake class AVX-512 arm on a supporting host |
 | AArch64 release image | The AArch64 target and its NEON capability | NEON execution; x86 levels do not exist in this build |
 | Local `target-cpu=native` build | Features of the machine used to compile it | Selection cannot lower that ambient baseline; a native AVX-512 build can dispatch lower x86 tokens through its AVX-512 backend |
 | Untuned local build | The compiler target's baseline | Host-supported higher levels through multiversion dispatch |
@@ -133,7 +133,7 @@ route errors, ACK attribution, and branch ownership.
 | Operation | Buffer API or library | Caller and retained work |
 | --- | --- | --- |
 | Live schemaful JSON decode | simd-json borrowed values, reusable `Buffers`, pre-resolved `KnownKey` | The open ingest group owns writable payload scratch and parser buffers; connector, endpoint, ingest-group, and lookup-file decoding append directly to typed Arrow builders |
-| Columnar JSON encode | `JsonEscapeClassification` over string values and Arrow-style offsets | `nervix-columnar-json` prepares typed readers per batch and pre-escaped keys per schema; runtime wire codecs and ClickHouse `JSONEachRow` share the writer |
+| Columnar JSON encode | `JsonEscapeClassification` over string values and Arrow-style offsets | `nervix-columnar-json` prepares typed readers per batch and pre-escaped keys per schema; runtime wire codecs share the writer |
 | Delivery latency and latest watermark | `ElapsedHistogram`, `ElapsedLayout`, `latest_instant`, `elapsed_nanos` over `&[i64]` | Relay delivery observations feed retained metrics handles at processor, reingestor, and emitter inputs; HDR bucket scatter and Prometheus local recording remain scalar |
 | Paced-domain admission | `AdmissionKernel::admit` returns packed bytes | `DomainAdmissionWindow::admit_column` supplies reached centers and period; ingest groups select Arrow rows, timestamp metadata, and ACK sidecars together |
 | Window admission and retraction | `RunValidity`, signed/unsigned sums, boolean counts, non-finite masks, compensated sums, moments, co-moments, bucket indexes, typed reverse visits | `ArgumentColumn` resolves type and validity once per run; branch-owned accumulators admit, retract, and rebuild retained rows; deque updates, scatter, and sketches remain irregular |

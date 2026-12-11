@@ -64,7 +64,6 @@ fn discarded_work_kind(kind: DiscardedWorkKind) -> nervix_models::DiscardedWorkK
             nervix_models::DiscardedWorkKind::UndeliveredRecords
         }
         DiscardedWorkKind::HeldRows => nervix_models::DiscardedWorkKind::HeldRows,
-        DiscardedWorkKind::WindowRows => nervix_models::DiscardedWorkKind::WindowRows,
         DiscardedWorkKind::WaitingRecords => nervix_models::DiscardedWorkKind::WaitingRecords,
         DiscardedWorkKind::WaitingMessages => nervix_models::DiscardedWorkKind::WaitingMessages,
         DiscardedWorkKind::RetainedPayloads => nervix_models::DiscardedWorkKind::RetainedPayloads,
@@ -82,7 +81,6 @@ fn stop_cut_kind(kind: StopCutKind) -> nervix_models::StopCutKind {
         StopCutKind::RelayAdmitting => nervix_models::StopCutKind::RelayAdmitting,
         StopCutKind::EmitterRecordsInMotion => nervix_models::StopCutKind::EmitterRecordsInMotion,
         StopCutKind::PublishOnTheWire => nervix_models::StopCutKind::PublishOnTheWire,
-        StopCutKind::WindowAcknowledgements => nervix_models::StopCutKind::WindowAcknowledgements,
         StopCutKind::ReordererRows => nervix_models::StopCutKind::ReordererRows,
         StopCutKind::CorrelatorRecords => nervix_models::StopCutKind::CorrelatorRecords,
         StopCutKind::RequiredWaitMessages => nervix_models::StopCutKind::RequiredWaitMessages,

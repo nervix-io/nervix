@@ -355,8 +355,8 @@ Feature: NATS ingestion
       | 3            | 1             |
 
   # Nervix creates no stream: an ingestor whose stream an operator has not provisioned reports the
-  # stream by name as misconfigured, and keeps reporting it while it retries at its retry policy's
-  # MAX.
+  # stream by name as misconfigured. Retries start at BACKOFF and grow up to MAX while the stream
+  # is missing.
   @nats_stream_ingestion
   Scenario Outline: A NATS STREAM ingestor whose stream does not exist reports the stream by name
     Given NATS is running
@@ -389,10 +389,7 @@ Feature: NATS ingestion
       """
       misconfigured: NATS stream 'absent_{{test_id}}' does not exist
       """
-    And the last command output contains
-      """
-      reconnect backoff: 1s
-      """
+    And the last command output reports a reconnect backoff from "100ms" through "1s"
     And NATS JetStream holds no stream "absent_{{test_id}}"
 
     Examples:

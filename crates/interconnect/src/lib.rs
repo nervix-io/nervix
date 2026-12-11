@@ -101,7 +101,7 @@ pub use partition_transition::{
     PartitionCatalogKey, PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep,
     PartitionClaimSubject, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
-    ReleasedKey, ReleasedRow, UnitPartitionCounts, UnitPartitionHoldings,
+    ReleasedKey, ReleasedRow, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -278,8 +278,8 @@ pub struct RelayPayload {
     pub domain: DomainName,
     pub relay: RelayName,
     /// The unit of `relay` this payload is addressed to: the partition its key lands in for a relay
-    /// of a partitioned branch, and the relay's one `Single` unit otherwise. An owner admits an
-    /// ingress payload only for a unit it owns whose key lands there.
+    /// of a partitioned parametrizer, and the relay's one `Single` unit otherwise. An owner admits
+    /// an ingress payload only for a unit it owns whose key lands there.
     pub unit: Unit,
     pub key: nervix_models::RemoteBranchKey,
     /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
@@ -311,13 +311,19 @@ pub enum RelayAdmissionStatus {
     Retired,
     Unknown,
     Indeterminate,
+    /// The receiver ended the body stream before taking the batch. This position cannot admit it.
+    BodyInterrupted,
 }
 
 impl RelayAdmissionStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Admitted | Self::Rejected(_) | Self::Cancelled | Self::Retired
+            Self::Admitted
+                | Self::Rejected(_)
+                | Self::Cancelled
+                | Self::Retired
+                | Self::BodyInterrupted
         )
     }
 }
@@ -870,7 +876,7 @@ pub struct DomainDrainStatusResponse {
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntityGatePurpose {
     ModelAlteration,
-    /// A change of a branch's partition count. It gates and holds its entities as a model
+    /// A change of a parametrizer's partition count. It gates and holds its entities as a model
     /// alteration does, while every processor unit hands its branches to its next supervisor in
     /// place, so the shares and messages a unit keeps parked travel with them, as in an ownership
     /// handoff.
@@ -1158,6 +1164,54 @@ pub struct Transport {
 pub struct CoordinationIdentityAllocationError;
 
 impl Transport {
+    /// Arm one test transport to reset its next nonempty relay body after the receiver grants it.
+    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one test transport and domain",
+            bound = "one fault arm per test call, consumed by one matching relay body",
+            reason = "the test harness installs one bounded relay body reset"
+        )
+    )]
+    pub fn interrupt_next_relay_body_for_test(&self, domain: DomainName) {
+        *self.inner._relay_body_faults.interrupt_domain.lock() = Some(domain);
+    }
+
+    /// Number of relay body streams this test transport reset after a grant.
+    #[cfg(feature = "testing")]
+    pub fn interrupted_relay_bodies_for_test(&self) -> usize {
+        self.inner
+            ._relay_body_faults
+            .interruptions
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arm one test transport to cancel its next relay grant before sending the body.
+    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one test transport and domain",
+            bound = "one fault arm per test call, consumed by one matching relay grant",
+            reason = "the test harness installs one bounded relay grant cancellation"
+        )
+    )]
+    pub fn cancel_next_relay_body_for_test(&self, domain: DomainName) {
+        *self.inner._relay_body_faults.cancel_domain.lock() = Some(domain);
+    }
+
+    /// Number of relay grants this test transport cancelled before sending their body.
+    #[cfg(feature = "testing")]
+    pub fn cancelled_relay_bodies_for_test(&self) -> usize {
+        self.inner
+            ._relay_body_faults
+            .cancellations
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
     /// `resolver`, which belongs to this node for as long as the transport runs.
     pub async fn bind(
@@ -1489,8 +1543,6 @@ pub enum TransportError {
     InvalidHandshake(String),
     #[error("peer returned HTTP status {status}: {message}")]
     RemoteRejected { status: u16, message: String },
-    #[error("the application ingress queue is full")]
-    IncomingQueueFull,
     #[error("relay transfer grant was refused: {0}")]
     RelayGrant(String),
     #[error("the receiver refused the relay grant: {0}")]
@@ -1503,6 +1555,8 @@ pub enum TransportError {
     RelayIndeterminate,
     #[error("relay delivery was rejected before runtime admission: {0}")]
     RelayRejected(String),
+    #[error("relay body transfer ended before runtime admission")]
+    RelayBodyInterrupted,
     /// The dialed node answered this node's handshake with a refusal. The mismatch is seen from
     /// this node: its own value is the local one.
     #[error("node '{peer}' refused this node at join: {mismatch}")]
@@ -1613,13 +1667,13 @@ impl TransportError {
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
             | Self::RemoteRejected { .. }
-            | Self::IncomingQueueFull
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
             | Self::RelayBoundsRefused(_)
             | Self::RelayCancelled
             | Self::RelayIndeterminate
             | Self::RelayRejected(_)
+            | Self::RelayBodyInterrupted
             | Self::PeerProcessChanged { .. }
             | Self::StaleRoute { .. } => true,
             Self::RelayAckTiming

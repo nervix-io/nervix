@@ -38,11 +38,12 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         metrics,
         session_retirement,
         reason = "the MQTT topic ingestor dials its broker through its node's resolver, records \
                   the publishes its read-ahead has no room for and records the retirement it owes \
-                  the session it resumes"
+                  the session it resumes, and reports owned read-ahead allocations"
     )
 )]
 
@@ -60,14 +61,14 @@ use std::{
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
-use driver::{MqttConnection, SubscriptionGrant};
+use driver::{MqttConnection, ReadAheadReports, SubscriptionGrant};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMetadataRow, IngestRowHeaders,
     IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadAheadOverflow, IngestorReadCancellation, IngestorResult,
-    IngestorResume, SessionRetirement, optional_client_config_value,
+    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, SessionRetirement,
+    optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -1069,9 +1070,8 @@ pub struct MqttTopicIngestor {
     instance_index: u64,
     /// The node resolver the instance resolves its broker host through whenever it connects.
     dns: DnsResolver,
-    /// The host's report of QoS 0 publishes that do not fit ACK-mode read-ahead, which the host
-    /// resolves once for the executing unit. Every connection of the instance keeps a clone.
-    read_ahead_overflow: IngestorReadAheadOverflow,
+    /// The host's read-ahead reports, resolved once for the executing unit.
+    read_ahead_reports: ReadAheadReports,
     connection: MqttIngestorConnection,
     /// The retirement the instance owes its broker session before it first subscribes, as its host
     /// handed it when it opened, absent when it owes none.
@@ -1110,7 +1110,7 @@ impl MqttTopicIngestor {
             self.plan.acknowledgement,
             keep_alive,
             admission,
-            self.read_ahead_overflow.clone(),
+            self.read_ahead_reports.clone(),
             grant,
         )
     }
@@ -1261,7 +1261,10 @@ impl IngestorConnector for MqttTopicIngestor {
             // The instance takes its unit's overflow report and its node's resolver once, here, and
             // keeps both for every connection it opens. A node without its resolver opens no
             // instance.
-            let read_ahead_overflow = host.read_ahead_overflow();
+            let read_ahead_reports = ReadAheadReports {
+                overflow: host.read_ahead_overflow(),
+                memory: host.held_buffer_line(),
+            };
             let dns = host.dns().change_context(IngestorError::Open {
                 connector: ConnectorKind::Mqtt.keyword(),
             })?;
@@ -1279,7 +1282,7 @@ impl IngestorConnector for MqttTopicIngestor {
                 plan,
                 instance_index,
                 dns,
-                read_ahead_overflow,
+                read_ahead_reports,
                 connection,
                 retirement,
                 subscribed: false,
@@ -1880,10 +1883,10 @@ mod tests {
             .expect("an MQTT ingestor opens without connecting");
 
         for _ in 0..3 {
-            first.read_ahead_overflow.record_dropped_payload();
+            first.read_ahead_reports.overflow.record_dropped_payload();
         }
         for _ in 0..7 {
-            second.read_ahead_overflow.record_dropped_payload();
+            second.read_ahead_reports.overflow.record_dropped_payload();
         }
 
         assert_eq!(first_unit.observations().dropped_payloads, 3);

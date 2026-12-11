@@ -27,14 +27,15 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | --- | --- |
 | Domain timing and lifecycle | `Domains And Time` |
 | Detected or overridden node CPU/memory, committed capability rolls, negotiated peer receive bounds and proportional placement | `Node Settings` → `Committed Node Capabilities`, then `Placement` → `Capacity At The Load Tier` |
-| Detected node properties (architecture, CPU model, GPUs, ONNX Runtime and its CUDA provider), operator tags from `--node-tags`, and the node record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
+| Detected node properties, GPU and ONNX Runtime availability, the FIPS image's model library policy, operator tags, and the record `DESCRIBE CLUSTER` prints | `Node Settings` → `The Node Record` |
 | Executor workers/queues, memory ceilings, runtime threads, client node credit and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |
 | Roto language syntax for UDF bodies | `Roto Language Reference` |
-| Branches, relays, capacity, TTL, and materialized state | `Relay` |
+| Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
+| Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
@@ -47,13 +48,13 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Typed batches applications publish through client sessions, producer outcomes, and limits | `Ingestors` → `Client Ingestors`, and `Sessions` → `Producers` |
 | Constructed Arrow output applications receive and explicitly ACK, retry or reject | `Emitters` → `Client emitters`, `Sessions` → `Emitter Consumers`, and `Client Implementation Manual` → `Emitter Consumers` |
 | Junctions, deduplication, ordering, windows, inference, WASM, correlation, reingestion, and error routes | `Runtime Nodes` |
-| Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and branch contracts`, and `Emitters` → `Statement heads and external names` |
+| Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and parametrization contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
 | Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
 | Emitter batching legality, compatible membership, encoded limits, native containers, retained retries and measured sizing | `Emitters` → `Batching`, then [Emitter Batching](../../../../docs/src/emitter-batching.md) and `Metrics And Observability` → `Emitter payload preparation` |
 | Emitter envelope clauses and `PROPERTIES`: timestamps, flags, delays, reply targets and message identities a transport carries beside each payload | `Emitters` → `Envelope clauses`, then `Connector Capabilities` |
-| MongoDB collection names and the collection check before an instance is ready, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
+| MongoDB collection names and implicit creation on the first write, BSON field-name admission, native widths/date precision, conflict filters and upserts, which codes reject a document, which show the emitter as misconfigured and which retry, write-concern outcomes, client URL configuration, the client database, paired TLS identity files, pool waits and driver deadlines | `Emitters` → `MongoDB`, `Database Client Connection Pools`, then `Connector Capabilities` |
 | MySQL table path parts, the prepared-insert check of the table and its columns before the first write, exact value bindings, duplicate-key actions, which error numbers and SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, a login whose authentication method the client cannot use shown as misconfigured, placeholder and packet limits, operation deadlines, TLS verification and identity file formats, the declared checkout budget, connection lifetimes and maintained pool minimums | `Emitters` → `MySQL`, `Database Client Connection Pools`, then `Connector Capabilities` → `MYSQL client` |
 | Postgres table path parts, the table and column check before the first write and the type check in each insert, value bindings and the column types that read them, conflict rules, which SQLSTATEs reject a row, which show the emitter as misconfigured and which retry, the `sslmode` policy and TLS trust, URL options and the node defaults the driver fills in, statement versus checkout deadlines, connection lifetimes, the borrow and return tests, and prepared statements behind a pooler | `Emitters` → `Postgres`, `Database Client Connection Pools`, then `Connector Capabilities` → `POSTGRES client` |
 | Sentry platform options, event defaults and limit, batch transformations, strict DSN/timeout configuration, the inherited HTTP transport, rejected, misconfigured and retried statuses and retry hints | `Emitters` → `Sentry`, then `Connector Capabilities` |
@@ -126,7 +127,7 @@ Capture these decisions before choosing syntax:
 | Domain | Is input paced by event time or admitted on arrival? What are period, skew and restart semantics? |
 | Input contract | What sample payload and wire format arrive? Which fields are optional or sensitive? |
 | Runtime record | What exact internal type and nullability does each field have? |
-| Isolation | Which fields form the branch key? How long should inactive branches live? Is an instance cap required? |
+| Isolation | Which routes are unparametrized? For each parametrizer, which fields form the key, how long can a branch stay idle, and what branch limit and partition policy should apply? |
 | Ingest | Which connector/client, external entity, offset policy, delivery mode, ordering, timestamp source, and headers are required? Or does an application publish typed batches through a client ingestor, and with which acknowledgement window, ACK timeout, and retry backoff? |
 | Processing | Which records are filtered, transformed, deduplicated, reordered, aggregated, correlated, inferred, enriched, or handled by a trusted Roto UDF? |
 | State | Which relays are materialized? Should missing state wait, skip, or use a typed default? |
@@ -183,7 +184,8 @@ Within the graph transaction, declare dependencies before consumers:
 4. clients, protocols, vhosts/endpoints, hash maps, and UDF declarations;
 5. relays, including materialized relays;
 6. ingestors;
-7. branch-preserving processors and generators, plus reingestors at parametrization boundaries;
+7. parametrization-preserving processors and generators, plus reingestors at parametrization
+   boundaries;
 8. emitters;
 9. placement rules, after every runtime-node member they reference, including relays.
 
@@ -194,8 +196,8 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 
 | Desired behavior | Plexus graph element |
 | --- | --- |
-| Decode an external feed and construct initial branches | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
-| Accept typed batches an application publishes and construct initial branches | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
+| Decode an external feed and apply the initial parametrization | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
+| Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
 | Suppress repeated keys for a time bound | `DEDUPLICATOR` |
 | Order records by expressions within a time bound | `REORDERER` |
@@ -205,7 +207,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
 | Match records from left and right relay sets | `CORRELATOR` |
-| Change or remove branch grouping | `REINGESTOR` |
+| Change or remove the parametrization | `REINGESTOR` |
 | Produce timed records from one materialized relay | `GENERATOR` |
 | Publish records outside Nervix | `<CONNECTOR> <ENTITY> EMITTER`, selected from the declared pairs |
 | Deliver constructed Arrow batches to competing application consumers | `CLIENT CONSUMER EMITTER ... TO SCHEMA` |
@@ -240,7 +242,7 @@ does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors an
 current connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
-  rules. Validate connector capability, count addressability, constructing branch structure and
+  rules. Validate connector capability, count addressability, the routes' partition structure and
   Kafka offset ownership; inspect each instance with `DESCRIBE INGESTOR`.
 - Every referenced name is declared in the active domain before use.
 - A corridor rule has non-empty `FROM` and `TO` sets of existing schedulable runtime nodes; a
@@ -310,13 +312,14 @@ current connection, retry and deadline limits.
   `Changing the partition count`.
   For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
-  count while discovery is pending or choose an external partition with a branch expression.
+  count while discovery is pending or choose an external partition with a branch key expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
 - Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
-  node-wide materialized dependencies and message-error relays match every input branch exactly.
+  node-wide materialized dependencies and message-error relays match every input parametrization
+  exactly.
 - Every emitter declares its transport-supported `MODE` in the documented position and
   supplies the complete retry policy plus the confirmation window and timeout when that mode
   confirms asynchronously. No operational mode variable is inferred.
@@ -348,9 +351,11 @@ current connection, retry and deadline limits.
   emitter's codec, and `BATCH MESSAGE` in a batching emitter's protobuf codec. A batching Kafka,
   Pulsar, RabbitMQ, Redis, MQTT, NATS, ZeroMQ, SQS, Sentry or Syslog emitter publishes each run of
   compatible records from successive Arrow carriers in one flush, one source relay and one exact
-  branch (or unparametrized source) as one container (array, TOML `batch` key, XML `batch`
-  root, protobuf `BATCH MESSAGE`, one syslog frame) or as its codec's `ON EMITTING BATCH` value, so
-  consumers must read that container. `MAX SIZE` is the exact encoded payload length, including
+  branch (or unparametrized source) as one payload. For JAQ JSON and CBOR, use `ON INGESTION '.'`
+  to read each object in a value sequence as a message. Use `ON EMITTING BATCH` when the receiver
+  expects one wrapper value. Choose the program for the codec's
+  [batch container](../../../../docs/src/schemas-and-codecs.md#batch-containers).
+  `MAX SIZE` is the exact encoded payload length, including
   escaping, the container and any transformation expansion; an oversize candidate is halved, and a
   record that alone exceeds it goes to the emitter's error arms as a `validation` error, so leave
   headroom for the largest record rather than sizing it to a typical one. A failing `ON EMITTING
@@ -394,9 +399,10 @@ current connection, retry and deadline limits.
   explicit files cannot be combined with `tls=false`. A MongoDB client resolves its database from
   `database` or the `addr` path and is refused with neither; `addr` names its hosts with
   `mongodb://`, never `mongodb+srv://`.
-- Provision a MongoDB collection before its emitter starts: each instance checks for it before it
-  becomes ready, and a missing collection, or one the client's user holds no privilege on, shows
-  the emitter as misconfigured and is checked again after `RETRY POLICY`'s `MAX`. `ON CONFLICT`
+- A MongoDB emitter sends its first write without checking for a collection. MongoDB creates a
+  missing collection when it accepts an insert or upsert. Provision any validator or indexes the
+  collection needs before writing. A write answered with `NamespaceNotFound` (26) remains
+  misconfigured and retries without a lookup, starting at `RETRY POLICY`'s `BACKOFF`. `ON CONFLICT`
   names mapped `VALUES` keys as its target, and `DO UPDATE` also needs one mapped field outside it.
   Both forms upsert by equality with the target values, so back them with a unique index on
   exactly those fields; `DO UPDATE` keeps the document's unmapped fields. See
@@ -578,9 +584,9 @@ current connection, retry and deadline limits.
 - Choose Redis Pub/Sub only where losing and repeating messages is acceptable. Redis keeps nothing
   for a subscription that is closed: a disconnect, an ownership handoff, a graceful shutdown and
   intake that falls behind Redis's Pub/Sub output-buffer limit each lose what is published
-  meanwhile, and an emitter retries a `PUBLISH` answered later than the driver's 500 ms, which a
-  subscriber can then receive twice. The Redis sections of `Ingestors` and `Emitters` state each
-  window.
+  meanwhile. An emitter retries a `PUBLISH` answered after its deadline, so a subscriber can
+  receive it twice. Set `timeout_ms` in the client's `EMITTER` block to change the 500 ms default.
+  The Redis sections of `Ingestors` and `Emitters` state each window.
 - An `SQS QUEUE` ingestor uses `MODE ACK SEQUENTIAL`, or `MODE ACK PARALLEL MAX <n> BATCH TIMEOUT
   ...` with `n` at most 10, with `ON QUIESCE SUSPEND`; a rejected batch returns on its
   `RETRY POLICY`, and a queue visibility timeout shorter than `ACK TIMEOUT` can hand a message still
@@ -857,8 +863,10 @@ Choose checks relevant to the configured graph:
   materialized rows, deduplicator keys and windows. Paced mappings project downtime; normal `START`
   establishes a new generation and clears materialized state. Restored deduplicator keys expire at
   their archived first sighting plus `MAX TIME`; a window whose model or branch incarnation changed
-  starts empty and the restore warns about it. A Kafka ingestor restored with its offsets reads again
-  the rows its windows retained at the cut. `START` remains blocked until the complete state installation
+  starts empty and the restore warns about it. A window confirms each row as it admits it, so a
+  Kafka ingestor restored with its offsets reads none of a quiesced cut's retained rows again; a
+  window restored from a `WITHOUT PAUSE` archive continues without the rows it confirmed after its
+  copy, and the restore reports it. `START` remains blocked until the complete state installation
   succeeds, including after a failed restore or restart. A domain name that exists is
   refused, so copy a domain with `AS`. An archived branch key that is not a key of the branch its
   restored entity declares refuses the restore before anything changes, naming the section, entry

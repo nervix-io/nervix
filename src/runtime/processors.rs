@@ -1,7 +1,7 @@
 //! Prepared processor programs and branch execution.
 //!
 //! Layer: data plane.
-//! - **Owns.** Shared compiled processor artifacts and the state of one concrete processor branch.
+//! - **Owns.** Shared compiled processor artifacts and the state of one processor branch.
 //! - **Depends on.** Typed processor plans, execution units, Arrow and the execution engines.
 //! - **Must not know.** Semantic Models, Plexus parsing or control-plane placement decisions.
 
@@ -39,7 +39,7 @@ use super::{
     RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
     ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
     RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState,
+    WindowAccumulatorPlan, WindowProcessorState, WindowResultRoots,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -144,7 +144,7 @@ pub(super) struct BranchTemplate {
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
-    /// The partition transition this unit's branch is in while keys placed under its previous
+    /// The partition transition this unit's parametrizer is in while keys placed under its previous
     /// count may lie outside their partition; absent for an entity without state per key.
     pub(super) partition_transition: Option<super::partition_claims::UnitPartitionTransition>,
 }
@@ -305,6 +305,10 @@ pub(super) enum RelayProcessorOperationNode {
         compiled_aggregates: Vec<CompiledWindowAggregateProgram>,
         state: WindowProcessorState,
         replicated_state: Arc<ReplicatedWindowProcessorState>,
+        result_roots: WindowResultRoots,
+        /// When the branch continued from a running copy, the domain time it was published at,
+        /// until the restore that built the branch takes it to report the recovery.
+        continued_from: Option<Timestamp>,
     },
     Reorderer {
         output_routes: RelayProcessorOutputsNode,
@@ -554,9 +558,9 @@ impl CompiledInferencerInputProgram {
 }
 
 impl RelayProcessorOperationNode {
-    /// Rows a reorderer holds until their release time, records a correlator holds until their
-    /// partner arrives, or rows a window retains whose acknowledgements stay pending until further
-    /// input fills it; other operations hold none this way.
+    /// Rows a reorderer holds until their release time, or records a correlator holds until their
+    /// partner arrives; other operations hold none this way. A window's rows are state it
+    /// confirmed as it took them in.
     pub(super) fn held_rows(&self) -> usize {
         match self {
             Self::Reorderer { output_buffers, .. } => {
@@ -571,8 +575,8 @@ impl RelayProcessorOperationNode {
                 rows
             }
             Self::Correlator { state, .. } => state.waiting_records(),
-            Self::WindowProcessor { state, .. } => state.rows_with_pending_acknowledgements(),
             Self::Deduplicator { .. }
+            | Self::WindowProcessor { .. }
             | Self::Junction { .. }
             | Self::Inferencer { .. }
             | Self::WasmProcessor { .. } => 0,
@@ -1121,6 +1125,7 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
+    pub(super) result_roots: &'a WindowResultRoots,
     pub(super) execution_now: Timestamp,
 }
 

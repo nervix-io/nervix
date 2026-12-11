@@ -137,11 +137,11 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
-- `nervix_branch_partition_epoch`: the partition epoch a parametrizer executes in on the physical
-  node
-- `nervix_branch_partition_keys_pending`: concrete keys the physical node's units still have to move
-  while their parametrizer changes its partition count
-- `nervix_branch_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
+- `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
+  physical node
+- `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
+  to move while their parametrizer changes its partition count
+- `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
 - `nervix_inferencer_snapshot_failures_total`: failed inferencer snapshot publication or persistence
@@ -150,6 +150,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   tensor generation
 - `nervix_inferencer_reset_branches_total`: branches initialized from their declared `INITIAL`,
   including their first start
+- `nervix_window_state_recoveries_total{domain,window,physical_node_id}`: restores of a window
+  processor's branches in which some continued from a running copy and lost the rows the window
+  confirmed after it, described under [Window State Recoveries](#window-state-recoveries)
 - `nervix_session_subscriptions`: open session subscriptions the node delivers from a relay. The
   node advertises interest in the relay to the cluster exactly while this is above zero, and the
   series stays at `0` once the relay's last subscription on the node closes
@@ -670,8 +673,8 @@ due staged commit, including each retry. It never counts one attempt per record.
 - `transient`: an existing retryable publish failure, a stop deadline or shutdown while stalled,
   or cancellation of an attempt before it has a definitive answer
 - `misconfigured`: the destination refused the write as the emitter is configured, which the host
-  retries at the emitter's retry maximum while `DESCRIBE EMITTER` shows the refusal on its
-  `misconfigured:` line
+  retries from the emitter's `BACKOFF`, growing to `MAX`, while `DESCRIBE EMITTER` shows the
+  refusal on its `misconfigured:` line
 - `violation`: a terminal preparation or connector-contract failure, including an unknown or
   repeated record answer
 
@@ -989,10 +992,10 @@ Below it, `transient error:` shows the failure the emitter is retrying, and `rec
 the destination asked for with that failure and the field it stated it in, such as
 `Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
 `reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
-the operation. The emitter retries that failure at its policy's maximum. The status line that
-does not apply reads `-`. `give up in:` shows how long remains before the
-emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
-milliseconds, or `-` when no unit's clock runs.
+the operation. The first retry waits `BACKOFF`. Further failures grow the delay up to `MAX`, and
+success resets it to `BACKOFF`. The status line that does not apply reads `-`. `give up in:` shows
+how many milliseconds remain before the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up
+the oldest unit it retries, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
 `transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
@@ -1062,6 +1065,22 @@ readiness verdict. Replica progress is the owner's latest confirmed observation;
 progress stays unavailable, and a known revision zero stays zero. No tensor or branch-key value
 is read to produce the summary.
 
+## Window State Recoveries
+
+A window confirms each row as it admits it, so a window branch that continues from a running copy
+of its window, after a crash, a forced recovery, an enforced stop, a power loss or a restore from a
+`WITHOUT PAUSE` backup, has lost the rows it confirmed after that copy, and no source sends them
+again ([Window Acknowledgements And
+Recovery](processors.md#window-acknowledgements-and-recovery)).
+`nervix_window_state_recoveries_total{domain,window,physical_node_id}` counts such restores on the
+physical node: one increment for each restore of a window processor's branches, and for each branch
+a partition move installs, in which a branch continued from a running copy. Each increment matches
+one `info` event, `window branches continued from running copies; rows the window confirmed after a
+copy are lost`, whose `branches`, `oldest_copy_published_at` and `oldest_copy_age` fields say how
+many branches continued from a running copy and how old the oldest copy was in domain time. No label
+or field carries a branch key. A restore whose every branch continues from a final copy, the copy a
+planned ending or a quiesced backup cut leaves, counts nothing.
+
 ## Branch Lifecycle Signals
 
 Prometheus exposes branch lifecycle state without a branch-key label:
@@ -1073,17 +1092,17 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
   the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
-- `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
-  parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
-  each committed change.
-- `nervix_branch_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
+- `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
+  the parametrizer executes in on that physical node: `1` until its first partition count change,
+  then one more for each committed change.
+- `nervix_parametrizer_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
   keys the physical node's units of the parametrizer's deduplicators, window and WASM processors,
   inferencers that declare state and materialized relays still have to move while the parametrizer
   changes its partition count: the keys
   each holds that the current count places in another unit, and the keys each is claiming. It is
   `0` once every key lies in its partition; the summed value across the cluster is what
   `DESCRIBE PARAMETRIZER` reports as `keys pending`.
-- `nervix_branch_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
+- `nervix_parametrizer_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
   physical node's units claimed from the unit the previous count placed it in; within one epoch,
   the summed value across the cluster is what `DESCRIBE PARAMETRIZER` reports as `keys claimed`.
 
@@ -1152,7 +1171,7 @@ the last naming branch-local state whose branch lifecycle no surviving node held
 [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
-identity, while lifecycle metrics retain only the bounded declared branch name. Prometheus
+identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus
 registry values are not snapshotted into Nervix internal metric state and do not migrate during a
 planned handoff or failover.
 

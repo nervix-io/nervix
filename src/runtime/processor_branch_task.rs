@@ -212,8 +212,8 @@ pub(super) enum ProcessorNodeCommand {
     PartitionKey(HolderKeyRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
-    /// The partition transition of the unit's branch retired: every key lies in its partition, so
-    /// the unit stops claiming keys and runs the input it parked.
+    /// The partition transition of the unit's parametrizer retired: every key lies in its
+    /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
 }
 
@@ -276,8 +276,8 @@ pub(super) struct ProcessorNodeChannels {
     pub(super) commands: mpsc::Receiver<ProcessorNodeCommand>,
     /// The unit's reads, which it answers beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Receiver<ProcessorUnitRead>,
-    /// A sender into `commands` the supervisor hands its claim tasks, present while its branch's
-    /// keys move between units.
+    /// A sender into `commands` the supervisor hands its claim tasks, present while its
+    /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
 }
 
@@ -325,8 +325,8 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
-    // While its branch's keys move between units, the supervisor's claim tasks report through its
-    // own command channel. It stops on shutdown or handoff, never on its commands closing.
+    // While its parametrizer's keys move between units, the supervisor's claim tasks report through
+    // its own command channel. It stops on shutdown or handoff, never on its commands closing.
     let claim_reports = if template.partition_transition.is_some() {
         Some(commands.clone())
     } else {
@@ -2087,11 +2087,11 @@ async fn deliver_processor_node_input(
         ..
     } = *context;
     let Some(task) = state.live() else {
-        // The key was released to the unit its branch's partition count places it in, which
+        // The key was released to the unit its parametrizer's partition count places it in, which
         // receives its input from here on; input that still reaches this unit is refused, and
         // its source sends it again.
         for ack in batch.acks.iter() {
-            ack.no_ack("the key moved to the partition its branch's count places it in");
+            ack.no_ack("the key moved to the partition its parametrizer's count places it in");
         }
         drop(dequeued_work);
         return;
@@ -2150,7 +2150,7 @@ async fn deliver_processor_node_input(
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "one concrete processor branch installs its clock, routing and task handles"
+        reason = "one processor branch installs its clock, routing and task handles"
     )
 )]
 pub(super) async fn spawn_processor_branch_task(
@@ -2176,7 +2176,7 @@ pub(super) async fn spawn_processor_branch_task(
     Ok(branch.start(pending_materialized))
 }
 
-/// A concrete processor branch built from its plan and not started yet.
+/// A processor branch built from its plan and not started yet.
 ///
 /// Building a branch opens its retained state and can fail; starting it cannot. A restore builds
 /// every branch it installs before it starts any, so a failed attempt leaves nothing running.
@@ -2188,11 +2188,21 @@ pub(super) struct PreparedProcessorBranch {
 }
 
 impl PreparedProcessorBranch {
+    /// When the window this branch was built for continued from a running copy, the domain time
+    /// the copy was published at, taken once.
+    pub(super) fn take_window_recovery(&mut self, template: &BranchTemplate) -> Option<Timestamp> {
+        if template.owner.node.kind != ModelKind::WindowProcessor {
+            return None;
+        }
+        let processor = ModelName::from(&template.owner.node.identifier);
+        self.branch.take_window_recovery(&processor)
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one concrete processor branch opens its retained state and binds its clock"
+            reason = "one processor branch opens its retained state and binds its clock"
         )
     )]
     pub(super) async fn prepare(
@@ -2260,10 +2270,7 @@ impl PreparedProcessorBranch {
     /// Start the branch's task with the input still pending for it.
     #[cfg_attr(
         nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "one concrete processor branch installs its task handles"
-        )
+        nervix::context(lifecycle, reason = "one processor branch installs its task handles")
     )]
     pub(super) fn start(
         self,
@@ -2335,18 +2342,19 @@ pub(super) async fn stop_processor_snapshot_task(
     }
     // The branch publishes its live state as it stops, whether or not this node persists it: the
     // next task for this branch restores from what was published, and the snapshot task's final
-    // flush persists it. A failed snapshot routes the entries it could not store through the
-    // processor's error policy and clears them, so the second attempt is what publishes that
-    // cleared state: without it a replacement would restore entries this branch has already
-    // failed. The first failure is reported by the error policy; the second one leaves the earlier
-    // publication as the last state anyone can restore, and this is the only place that fact exists.
-    if branch.snapshot_processor_live_state(processor).is_err()
-        && let Err(error) = branch.snapshot_processor_live_state(processor)
+    // flush persists it. It is the branch's final copy: a window's says it confirmed nothing after
+    // it. A failed publication keeps the state it could not publish and reports the failure
+    // through the processor's error policy, so the branch tries once more. If that attempt fails
+    // too, the earlier publication stays the last state anyone can restore, and this is the only
+    // place that fact exists.
+    if branch.publish_final_processor_state(processor).is_err()
+        && let Err(error) = branch.publish_final_processor_state(processor)
     {
         warn!(
             processor = processor.as_str(),
             error = %format_args!("{error:#}"),
-            "processor state snapshot failed again after clearing the entries it could not store"
+            "processor state publication failed again as its branch stopped; the earlier \
+             publication stays the state a restore reads"
         );
     }
     snapshot.shutdown_tx.send_replace(true);

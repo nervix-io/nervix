@@ -48,6 +48,27 @@ const HELD_ROUND_TRIP: Duration = Duration::from_secs(3600);
 /// How long a test waits for the mock broker to answer what the producer sends it.
 const ANSWER_DEADLINE: Duration = Duration::from_secs(30);
 
+#[nervix_primitives::test]
+async fn opening_a_producer_waits_for_a_connector_worker() {
+    let cluster = cluster(1, 1);
+    let executor = single_connector_worker();
+    let host = FakeEmitterHost::on(executor.clone());
+    let config = emitter_config(&cluster, &[], BrokerPublishingMode::NoAck);
+    let mut emitter = KafkaTopicEmitter::open(config, host.host())
+        .await
+        .assured("the emitter accepts the test configuration");
+    let busy = BusyConnectorWorker::fill(&executor).await;
+    let mut opening = emitter.resume();
+
+    let first_poll = poll_fn(|context| Poll::Ready(Pin::new(&mut opening).poll(context))).await;
+    busy.release().await;
+
+    assert!(first_poll.is_pending(), "the only connector worker is busy");
+    opening
+        .await
+        .assured("the producer opens when a worker is available");
+}
+
 /// A `NO ACK` emitter on `executor` whose producer already reached the broker: it delivered one record
 /// and its finish found that record answered.
 async fn connected_emitter(

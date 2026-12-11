@@ -5,16 +5,16 @@
 Processors consume relay records and create one or more route-local outputs. Relay names identify
 graph edges; expressions use language-defined scopes instead of relay-qualified fields.
 
-## Shared input and branch contracts
+## Shared input and parametrization contracts
 
 An internal worker class at capacity backpressures accepted input. The branch keeps its records,
 acknowledgements and processor state while waiting for a place, and takes no more input meanwhile.
 The wait produces no error-policy outcome or retry, including for `NO ACK` sources and detached
 consumers. The same rule covers branch input preparation, expression programs, inference session
 setup and model runs, and WASM input and output processing. Active waits renew the held
-acknowledgements, including other rows retained by a reorderer or correlator; parked window
-acknowledgements and an HTTP endpoint's absolute ACK deadline retain their existing meaning.
-Normal evaluation failures keep their
+acknowledgements, including other rows retained by a reorderer or correlator; an HTTP endpoint's
+absolute ACK deadline retains its existing meaning. A window holds no acknowledgement to renew,
+because it confirms each row as it admits it. Normal evaluation failures keep their
 existing handling. Stop, eviction and ownership teardown bound the wait with their existing
 deadlines; logical timers due during a wait run in order afterwards. See
 [VM Execution Bounds](vm-functions.md#scheduling-and-execution-bounds).
@@ -53,6 +53,13 @@ processors, correlators, inferencers and WASM processors have no `ALTER` stateme
 still select the node kind, and acknowledgement remains a body property; see the
 [statement-head contract](architecture.md#statement-heads-and-body-properties).
 
+An `ATTACHED` processor takes part in its source's acknowledgement. A pass-through processor hands
+each input row's share on with the output rows that come from it, so the source hears the outcome
+once they finish downstream. A terminal processor, such as a window, answers each input row itself
+and starts a new acknowledgement for each result. A `DETACHED` processor receives its input after
+relay fan-out has acknowledged it upstream. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) lists which each kind is.
+
 Without `COLLECT FOR`, each relay batch is executed immediately and Nervix creates no additional
 input buffer. With it, the duration starts when data enters an empty input collector. The node
 executes the accumulated batch when that timer expires or the optional maximum size is reached.
@@ -71,7 +78,7 @@ and any Roto or WASM call made for that execution all see that same instant. A b
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
 bound to the source relay, branch, domain, and `START` generation.
 
-Branch-preserving processors declare one node-wide contract:
+Parametrization-preserving processors declare one node-wide contract:
 
 ```plexus,ignore
 PARAMETRIZED BY <parametrizer>
@@ -90,18 +97,19 @@ construct branch keys.
 `DROP <kind> <processor>` removes a processor at once and waits for nothing it holds. Every node
 that runs it first takes it out of the relays it reads, then destroys each branch with what it
 holds, without a final flush: collected input and output waiting in a route's buffer, `REQUIRED
-WAIT` messages, rows a reorderer or a window holds, records a correlator holds for a partner and
-messages a WASM guest holds. The processor's share of each is counted as done, the answer reports
-them by kind, and the processor's stored state, a deduplicator's keys or a window's rows included,
-is removed on every node, so a processor created later under the same name starts empty.
+WAIT` messages, rows a reorderer holds, records a correlator holds for a partner and messages a
+WASM guest holds. The processor's share of each is counted as done, the answer reports them by
+kind, and the processor's stored state, a deduplicator's keys or a window's rows included, is
+removed on every node, so a processor created later under the same name starts empty. A window
+confirmed its rows as it admitted them, so a dropped window reports nothing it discarded.
 
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the branch.
-Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a parametrized graph.
+owned unit per partition. A branch key selects the same partition index throughout the
+[parametrizer](parametrization.md). Each unit has its own supervisor, branch registry, collection
+and output buffers, retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply
+inside each unit's registry. Account for all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -175,7 +183,7 @@ USING MATERIALIZED STATE preferences DEFAULT {
 ```
 
 State is read as `relay_state.<relay>.<field>`. Each relay must be materialized, in the same domain,
-and exactly branch-compatible. Duplicate dependencies are invalid.
+and share the processor's exact parametrization. Duplicate dependencies are invalid.
 
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
@@ -251,7 +259,7 @@ Filter, per-input `WHERE`, construction, flush, collect, and error arm changes t
 error relays are classified dynamic and hot-applied from the published schedule. Existing input
 collectors, buffered route output, pending materialized-state work, subscriptions, and branch-local
 processor state remain in place. Before publication, the runtime binds a complete typed plan for
-each changed processor against its installed schemas, branch contract, lookups and UDFs. Existing
+each changed processor against its installed schemas, parametrization, lookups and UDFs. Existing
 branches adopt that plan by typed revision identity, and branches that appear later start from the
 same plan. Unchanged processors retain the exact prepared programs they already hold. A flush-policy
 update also forces an immediate convergence pass so buffered output is evaluated against the new
@@ -535,6 +543,55 @@ In a window route, `COUNT`, `SUM`, `FIRST`, `LAST`, `MIN`, and `MAX` always name
 The [array and vector functions](filter-map-functions.md#array-and-vector-functions) with the same
 names apply to one `ARRAY` or `VEC` value everywhere else.
 
+### Window Acknowledgements And Recovery
+
+A window confirms each input row as soon as it admits the row into its state, once the row fits
+`MAX STATE SIZE` and its aggregate arguments have been evaluated. The rows it retains hold no
+acknowledgement: they are state, like a deduplicator's keys, and stepping past a row answers
+nothing. A source therefore never waits for a window to fill or step, and a `MODE ACK SEQUENTIAL`
+source can feed a window that needs several rows. A row the window refuses before admission,
+because it would exceed `MAX STATE SIZE` or an aggregate argument fails, is handled by the node's
+error handling, as [Message errors](#message-errors) describes.
+
+Each window result is a new row with an acknowledgement of its own, as a generator's row is. Nothing
+waits for its outcome, and a domain drain counts it only while it is in motion. A result that fails
+downstream refuses no input row and makes no source send anything again. `ATTACHED` and `DETACHED`
+windows produce results the same way.
+
+No failure after admission empties a window. A publication of the live window that fails keeps
+every row, is reported as an `INTERNAL` error through the processor's general error policy and is
+tried again at the next publication. A single result that fails is handled by its route's error
+rules, as above, and the window steps as after any result. A window that cannot compute its
+results at all reports the failure through the same policy and keeps its rows. Only the eviction
+or expiry of a branch, and a window whose routes are all gone, clear rows the window accepted.
+
+A planned operation carries the window with every row it admitted: `STOP` and `START`, a restart in
+order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partition-count), and a
+quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
+recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
+continues from the newest surviving copy of its window. Rows the window confirmed after that copy
+are lost: no source sends them again, so nothing is counted twice. A crash loses at most the rows
+accepted since the window's newest copy, which is the contract [Inferencer State And
+Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+
+Every copy a window branch publishes records whether it is the branch's final copy, published as the
+branch stopped or handed over or taken by a quiesced backup cut, after which the window confirmed
+nothing, or a running copy with the domain time it was published at. A planned ending always leaves
+a final copy, even when the window has not changed since its last save. The first running copy
+after a final copy, and the first copy of a branch lifetime, is persisted at the next replication
+poll instead of waiting for the snapshot interval, so a crash right after `START` leaves unreported
+at most the loss of the rows taken before that poll; later copies keep the interval.
+
+Each restore of a window processor's branches that continues any of them from a running copy, and
+each branch a partition move installs from one, is reported once at `info`: `window branches
+continued from running copies; rows the window confirmed after a copy are lost`, with the `domain`,
+the `window`, the number of `branches` that continued from a running copy,
+`oldest_copy_published_at`, the domain time of the oldest such copy, and `oldest_copy_age`, its
+age in domain time, left out when the domain's clock cannot be read or stands before the copy. No
+branch key appears. The counter
+[`nervix_window_state_recoveries_total`](metrics-and-observability.md#window-state-recoveries)
+counts these reports.
+
 ### Inspect Retained Window State
 
 ```plexus
@@ -762,9 +819,10 @@ Each admitted batch that advances the state publishes an immutable tensor genera
 persists the newest generation on the runtime state snapshot interval and once more during a
 graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
 model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference releases its input acknowledgement shares after dispatch, but another attached consumer
-can still hold the ingestor's position. A redelivered input invokes the model again, including when
-the restored state already reflects it. A graceful stop
+Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
+an input stays unacknowledged, and holds the ingestor's position, until that row and every other
+attached consumer of the input have finished. A redelivered input invokes the model again,
+including when the restored state already reflects it. A graceful stop
 persists the final generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch
@@ -782,7 +840,7 @@ Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
 declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per concrete key.
+`PARAMETRIZED BY` owns one per branch key.
 
 `REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
 even when the new version contains identical ONNX bytes. Applying the running domain's schedule

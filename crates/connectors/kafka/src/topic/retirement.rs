@@ -1,4 +1,4 @@
-//! Retirement of the Kafka crate's native clients: their destruction, off the async workers.
+//! Creation and destruction of the Kafka crate's native clients off the async workers.
 //!
 //! Layer: engines and infrastructure.
 //!
@@ -20,15 +20,17 @@ use std::{marker::PhantomData, ops::Deref};
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::OptionExt as _;
-use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, ExecutionError, Executor, MemoryClass, Reservation};
+use nervix_models::ConnectorKind;
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Reported as _;
+use rdkafka::error::KafkaResult;
 
 /// A librdkafka client whose destruction is native work that waits, so it is never destroyed on
 /// the thread that lets it go.
 pub(crate) trait NativeClient: Send + Sync + 'static {
-    /// What a report calls the job that destroys this client, should that job fail.
-    const DESTRUCTION: &'static str;
+    /// Whether a report identifies this client as a producer or a consumer.
+    const ROLE: &'static str;
 }
 
 /// The commands charge of the job that will destroy a `C`, taken before the client exists, so
@@ -53,12 +55,38 @@ impl<C: NativeClient> RetirementCharge<C> {
         })
     }
 
-    /// Shares `client`, which this charge was taken for, with whoever its creator hands it to.
-    pub(crate) fn hold(self, client: C) -> Retiring<C> {
+    /// The same charge covers creation and eventual destruction. Wrap the client on the worker:
+    /// if its caller has stopped waiting, even the abandoned result retires on a connector permit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the admitted job invokes its native Kafka client constructor")
+    )]
+    pub(crate) async fn create(
+        self,
+        construct: impl FnOnce() -> KafkaResult<C> + Send + 'static,
+    ) -> Result<KafkaResult<Retiring<C>>, Report<ExecutionError>> {
         let Self {
             executor,
             charge,
-            client: PhantomData,
+            client,
+        } = self;
+        let permit = executor.connector_blocking_permit().await;
+        permit
+            .run(charge, move |charge, _| {
+                let driver = construct()?;
+                Ok(Self {
+                    executor,
+                    charge,
+                    client,
+                }
+                .hold(driver))
+            })
+            .await
+    }
+
+    fn hold(self, client: C) -> Retiring<C> {
+        let Self {
+            executor, charge, ..
         } = self;
         Retiring {
             shared: Arc::new(SharedClient {
@@ -154,7 +182,11 @@ impl<C: NativeClient> OwnedClient<C> {
                     move |_charge, _cancellation| drop(client),
                 )
                 .await;
-            destroyed.reported(C::DESTRUCTION);
+            if destroyed.is_err() {
+                let operation =
+                    format!("destroying a retired {} {}", ConnectorKind::Kafka, C::ROLE);
+                destroyed.reported(&operation);
+            }
         });
     }
 }

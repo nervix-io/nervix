@@ -13,10 +13,11 @@ use nervix_connector::{
     RetainedIngestMetadataValue as Value,
 };
 use nervix_execution::Executor;
-use nervix_models::{ClientConfigEntry, IngestorMetadataType, Timestamp};
+use nervix_models::{ClientConfigEntry, ConnectorKind, IngestorMetadataType, Timestamp};
 use nervix_primitives::time::{Instant, sleep, timeout};
 use rdkafka::{
     config::ClientConfig,
+    consumer::{Consumer as _, RebalanceProtocol},
     error::{KafkaError, RDKafkaErrorCode},
     producer::{FutureProducer, FutureRecord},
     types::{RDKafkaApiKey, RDKafkaRespErr},
@@ -29,9 +30,107 @@ use super::{
     },
     earliest_message_offsets,
 };
+use crate::topic::retirement_tests::{
+    BusyConnectorWorker, connector_workers_reach, single_connector_worker,
+};
 
 /// How long a test lets the consumer fetch before it reads again.
 const FETCH_INTERVAL: Duration = Duration::from_millis(10);
+
+#[nervix_primitives::test]
+async fn a_group_assignment_uses_a_connector_worker_before_the_first_read() {
+    for (strategy, expected_protocol) in [
+        ("range", RebalanceProtocol::Eager),
+        ("cooperative-sticky", RebalanceProtocol::Cooperative),
+    ] {
+        let broker = cluster();
+        publish(&broker).await;
+        let executor = Executor::default();
+        let host = host_on(&executor);
+        let mut plan = plan(&broker, KafkaGroupCommit::EachAcknowledgedBatch);
+        plan.config.push(ClientConfigEntry {
+            key: "partition.assignment.strategy".to_owned(),
+            value: strategy.to_owned(),
+        });
+        let mut ingestor = super::KafkaTopicIngestor::open(plan, &host, 0)
+            .await
+            .assured("the consumer accepts its group strategy");
+        ingestor.resume(&host).await.assured("the group subscribes");
+        let before = executor.connector_blocking();
+
+        let positions = read_positions(&mut ingestor, &host).await;
+
+        assert_eq!(positions.len(), 1);
+        assert_eq!(
+            executor.connector_blocking().completed,
+            before.completed + 1
+        );
+        let protocol = ingestor
+            .control
+            .run(&ingestor.consumer, |consumer, _| {
+                Ok(consumer.rebalance_protocol())
+            })
+            .await
+            .assured("the driver reports the protocol it negotiated");
+        assert!(
+            matches!(
+                (protocol, expected_protocol),
+                (RebalanceProtocol::Eager, RebalanceProtocol::Eager)
+                    | (
+                        RebalanceProtocol::Cooperative,
+                        RebalanceProtocol::Cooperative
+                    )
+            ),
+            "the group uses {strategy}"
+        );
+        ingestor
+            .close()
+            .await
+            .assured("the consumer leaves its group");
+        let before = executor.connector_blocking().completed;
+        drop(ingestor);
+        connector_workers_reach(&executor, "the group consumer retires", |workers| {
+            workers.completed == before + 1
+        })
+        .await;
+    }
+}
+
+#[nervix_primitives::test]
+async fn a_read_cancelled_while_a_rebalance_waits_leaves_the_record_for_the_next_read() {
+    let broker = cluster();
+    publish(&broker).await;
+    let executor = single_connector_worker();
+    let host = host_on(&executor);
+    let mut ingestor =
+        subscribed_ingestor(&broker, &host, KafkaGroupCommit::EachAcknowledgedBatch).await;
+    let busy = BusyConnectorWorker::fill(&executor).await;
+    let cancellation = IngestorReadCancellation::new();
+    let request = IngestorBatchRequest {
+        max_messages: NonZeroUsize::MIN,
+        batch_timeout: None,
+    };
+    let mut reading = Box::pin(ingestor.next_batch(&host, request, &cancellation));
+    nervix_primitives::select! {
+        _ = &mut reading => panic!("the first read waits for its assignment"),
+        () = connector_workers_reach(&executor, "the rebalance waits behind the fixture job", |workers| workers.waiting == 2) => {},
+    }
+
+    cancellation.cancel();
+    let interrupted = reading
+        .await
+        .assured("the host can interrupt the read while it waits");
+    let IngestorBatch::Interrupted { gathered } = interrupted else {
+        panic!("the cancelled read reports its gathered records");
+    };
+    assert!(gathered.is_empty());
+    busy.release().await;
+
+    let before = executor.connector_blocking().completed;
+    let positions = read_positions(&mut ingestor, &host).await;
+    assert_eq!(positions[0].offset, 1, "the first record's next offset");
+    assert_eq!(executor.connector_blocking().completed, before + 1);
+}
 
 #[nervix_primitives::test]
 async fn a_failed_first_fetch_keeps_the_kafka_receive_context_and_driver_error() {
@@ -60,7 +159,9 @@ async fn a_failed_first_fetch_keeps_the_kafka_receive_context_and_driver_error()
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<KafkaError>(),
@@ -124,7 +225,9 @@ async fn a_failed_fetch_after_one_record_returns_the_record_then_reports_the_dri
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert_eq!(
         report.downcast_ref::<KafkaError>(),
@@ -172,7 +275,9 @@ async fn an_unrepresentable_batch_deadline_keeps_the_first_record_and_reports_a_
     };
     assert_eq!(
         report.current_context(),
-        &IngestorError::Read { connector: "kafka" }
+        &IngestorError::Read {
+            connector: ConnectorKind::Kafka.keyword()
+        }
     );
     assert!(report.frames().any(|frame| {
         matches!(frame.kind(), FrameKind::Context(_))
@@ -324,7 +429,7 @@ async fn a_record_whose_timestamp_no_datetime_holds_is_read_between_its_neighbou
                 Value::I64(1),
                 Value::Unrepresentable {
                     ty: IngestorMetadataType::Datetime,
-                    value: "the Kafka timestamp 9223372036854775807 milliseconds after the Unix \
+                    value: "the KAFKA timestamp 9223372036854775807 milliseconds after the Unix \
                             epoch"
                         .to_string(),
                 },

@@ -217,7 +217,6 @@ use crate::common::{
 };
 
 mod backup;
-mod branch_repartition;
 mod cli_outcomes;
 mod cli_reference_completion;
 mod cli_repl;
@@ -284,6 +283,7 @@ mod node_record;
 mod outward_tls_policy;
 mod paced_replication;
 mod paced_simulation;
+mod parametrizer_repartition;
 mod password_credentials;
 mod postgres_fixtures;
 mod postgres_rules;
@@ -750,6 +750,9 @@ struct ScenarioWorld {
     syslog_split_sender: Option<SyslogSplitSender>,
     /// One established Syslog connection kept open across a forced listener accept failure.
     syslog_live_sender: Option<nervix_primitives::net::TcpStream>,
+    /// Syslog stream connections a scenario holds open by name, to fill a listener's
+    /// `max_connections` and observe what it does with one more.
+    syslog_named_connections: BTreeMap<String, nervix_primitives::net::TcpStream>,
     syslog_listener_fault: Option<watch::Receiver<bool>>,
     /// A connection to a Syslog listener that sends nothing, until a step observes its end.
     syslog_silent_client: Option<SilentSyslogClient>,
@@ -969,6 +972,10 @@ impl fmt::Debug for ScenarioWorld {
             .field("mongodb_collection", &self.mongodb_collection)
             .field("syslog_udp_observer", &self.syslog_udp_observer.is_some())
             .field("syslog_split_sender", &self.syslog_split_sender.is_some())
+            .field(
+                "syslog_named_connections",
+                &self.syslog_named_connections.keys().collect::<Vec<_>>(),
+            )
             .field("syslog_silent_client", &self.syslog_silent_client.is_some())
             .field("placeholder_count", &self.placeholders.len())
             .field(
@@ -5042,6 +5049,24 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
 ) {
     let option = ServerProcessOption::Environment { variable, value };
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
+}
+
+#[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
+async fn given_server_enforces_the_fips_model_library_policy(world: &mut ScenarioWorld) {
+    let replacement = std::env::var("ORT_DYLIB_PATH")
+        .assured("the scenario recipe supplies a real ONNX Runtime library outside the image");
+    assert_ne!(replacement, "/usr/local/lib/libonnxruntime.so");
+    let options = [
+        ServerProcessOption::Environment {
+            variable: "NERVIX_TEST_REQUIRE_PACKAGED_ONNX_RUNTIME".to_owned(),
+            value: "1".to_owned(),
+        },
+        ServerProcessOption::Environment {
+            variable: "ORT_DYLIB_PATH".to_owned(),
+            value: replacement,
+        },
+    ];
+    start_ready_server_process(world, &options).await;
 }
 
 /// Starts the scenario's server process without waiting for it to accept commands, for a
@@ -9581,6 +9606,20 @@ async fn given_runtime_state_replica_polling_is_paused(world: &mut ScenarioWorld
     world.fault_injection.pause_state_replica_polling();
 }
 
+/// From now on, no replica learns of, fetches or installs an owner's newer runtime-state
+/// checkpoints, so each keeps the copy it holds, as replicas do when the owner fails before they
+/// catch up. A fetch already in flight is refused at installation.
+#[when("runtime state replicas stop following their owners")]
+async fn when_runtime_state_replicas_stop_following_their_owners(world: &mut ScenarioWorld) {
+    assert!(
+        world.cluster.is_some(),
+        "replicas stop following a running cluster's owners"
+    );
+    world.fault_injection.lose_state_checkpoint_announcements();
+    world.fault_injection.pause_state_replica_polling();
+    world.fault_injection.fail_state_replica_installation();
+}
+
 #[given("runtime state checkpoint announcements are lost")]
 async fn given_runtime_state_checkpoint_announcements_are_lost(world: &mut ScenarioWorld) {
     assert!(
@@ -9962,12 +10001,15 @@ async fn when_unparametrized_wasm_processor_state_is_reset(
         .unwrap_or_else(|error| panic!("WASM processor state reset failed: {error:#}"));
 }
 
-#[given(expr = "a state-counting WASM reset graph with {int} branch partitions is running")]
+#[given(expr = "a state-counting WASM reset graph with {int} parametrizer partitions is running")]
 async fn given_partitioned_state_counting_wasm_reset_graph(
     world: &mut ScenarioWorld,
     partitions: u16,
 ) {
-    assert!(partitions > 0, "the branch partition count is positive");
+    assert!(
+        partitions > 0,
+        "the parametrizer partition count is positive"
+    );
     configure_wasm_state_reset_graph(
         world,
         WasmStateResetGraph {
@@ -17352,6 +17394,15 @@ async fn given_remote_relay_admission_pause(world: &mut ScenarioWorld, domain: S
     world.fault_injection.pause_remote_relay_admission(domain);
 }
 
+#[given(expr = "the next relay body sent by node {string} for domain {string} is interrupted")]
+async fn given_relay_body_interruption(world: &mut ScenarioWorld, sender: String, domain: String) {
+    let sender = expand_placeholders(world, &sender);
+    let domain = expand_placeholders(world, &domain);
+    world
+        .fault_injection
+        .interrupt_next_relay_body(crate::common::cluster::node_name(&sender), domain);
+}
+
 #[given(expr = "remote relay admission for branch {string} in domain {string} is paused")]
 async fn given_remote_relay_branch_admission_pause(
     world: &mut ScenarioWorld,
@@ -24490,6 +24541,38 @@ async fn when_held_window_processor_partition_install_is_released(
         .release_processor_partition_install(&processor);
 }
 
+/// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
+/// than that waits until the scenario releases the hold.
+fn hold_memory_on_every_node(
+    world: &ScenarioWorld,
+    class: nervix_execution::MemoryClass,
+    room: &str,
+) {
+    let room = expand_placeholders(world, room);
+    let room = room.parse::<u64>().unwrap_or_else(|error| {
+        panic!(
+            "the free {} memory '{room}' must be bytes: {error}",
+            class.as_str()
+        )
+    });
+    for node_id in world.cluster().node_ids() {
+        world.fault_injection.hold_memory_leaving_room_on(
+            &crate::common::cluster::node_name(&node_id),
+            class,
+            room,
+        );
+    }
+}
+
+/// Return the `class` memory the scenario held on every node.
+fn release_memory_on_every_node(world: &ScenarioWorld, class: nervix_execution::MemoryClass) {
+    for node_id in world.cluster().node_ids() {
+        world
+            .fault_injection
+            .release_memory_on(&crate::common::cluster::node_name(&node_id), class);
+    }
+}
+
 /// Hold every byte of bulk memory on every node but `room`, so a charge that needs more room than
 /// that waits until the scenario releases the hold.
 #[when(expr = "bulk memory on every node keeps only {string} bytes free")]
@@ -24497,28 +24580,30 @@ async fn when_bulk_memory_on_every_node_keeps_only_bytes_free(
     world: &mut ScenarioWorld,
     room: String,
 ) {
-    let room = expand_placeholders(world, &room);
-    let room = room
-        .parse::<u64>()
-        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
-    for node_id in world.cluster().node_ids() {
-        world.fault_injection.hold_memory_leaving_room_on(
-            &crate::common::cluster::node_name(&node_id),
-            nervix_execution::MemoryClass::Bulk,
-            room,
-        );
-    }
+    hold_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk, &room);
 }
 
 /// Return the bulk memory the scenario held on every node.
 #[when("bulk memory on every node is released")]
 async fn when_bulk_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
-    for node_id in world.cluster().node_ids() {
-        world.fault_injection.release_memory_on(
-            &crate::common::cluster::node_name(&node_id),
-            nervix_execution::MemoryClass::Bulk,
-        );
-    }
+    release_memory_on_every_node(world, nervix_execution::MemoryClass::Bulk);
+}
+
+/// Hold every byte of state-read memory on every node but `room`, the memory a WASM guest's
+/// linear memory and table are charged to, so a guest that needs more room than that waits until
+/// the scenario releases the hold.
+#[when(expr = "state-read memory on every node keeps only {string} bytes free")]
+async fn when_state_read_memory_on_every_node_keeps_only_bytes_free(
+    world: &mut ScenarioWorld,
+    room: String,
+) {
+    hold_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead, &room);
+}
+
+/// Return the state-read memory the scenario held on every node.
+#[when("state-read memory on every node is released")]
+async fn when_state_read_memory_on_every_node_is_released(world: &mut ScenarioWorld) {
+    release_memory_on_every_node(world, nervix_execution::MemoryClass::StateRead);
 }
 
 /// Waits until each node has reported its bulk memory class reserving exactly what the scenario
@@ -25560,6 +25645,30 @@ async fn then_last_command_output_contains(world: &mut ScenarioWorld, #[step] st
         output.contains(expected.trim()),
         "expected command output fragment {} in output, got: {output}",
         expected.trim()
+    );
+}
+
+#[then(expr = "the last command output reports a reconnect backoff from {string} through {string}")]
+fn then_last_command_output_reports_backoff_in_range(
+    world: &mut ScenarioWorld,
+    minimum: String,
+    maximum: String,
+) {
+    let output = world
+        .last_command_output
+        .as_deref()
+        .expect("a command output must exist before assertion");
+    let backoff = output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("reconnect backoff: "))
+        .expect("DESCRIBE must report a reconnect backoff");
+    let backoff = parse_duration_text(backoff)
+        .expect("a misconfigured connector must report a numeric reconnect backoff");
+    let minimum = parse_duration_text(&minimum).expect("step minimum must be a valid duration");
+    let maximum = parse_duration_text(&maximum).expect("step maximum must be a valid duration");
+    assert!(
+        (minimum..=maximum).contains(&backoff),
+        "reconnect backoff {backoff:?} is outside the expected {minimum:?}..={maximum:?} range"
     );
 }
 
@@ -26828,17 +26937,17 @@ async fn then_parallel_graph_edges_are_drawn_apart(
     .await;
 }
 
-#[then(expr = "branch group {string} header shows key fields {string}")]
-async fn then_branch_group_header_shows_key_fields(
+#[then(expr = "parametrizer group {string} header shows key fields {string}")]
+async fn then_parametrizer_group_header_shows_key_fields(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     fields: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let fields = expand_placeholders(world, &fields);
     let expected = fields
         .split(',')
@@ -26848,10 +26957,10 @@ async fn then_branch_group_header_shows_key_fields(
         r#"
         () => {{
             const body = Array
-                .from(document.querySelectorAll("path.graph-branch-body"))
-                .find((element) => element.dataset.branch === {branch:?});
+                .from(document.querySelectorAll("path.graph-parametrizer-body"))
+                .find((element) => element.dataset.parametrizer === {parametrizer:?});
             if (!body) {{
-                return "branch group is not drawn";
+                return "parametrizer group is not drawn";
             }}
             const declared = (body.dataset.keyFields || "")
                 .split(",")
@@ -26866,30 +26975,35 @@ async fn then_branch_group_header_shows_key_fields(
         }}
         "#
     );
-    assert_graph_probe(page, &script, "a branch group names its own key fields").await;
+    assert_graph_probe(
+        page,
+        &script,
+        "a parametrizer group names its own key fields",
+    )
+    .await;
 }
 
-#[then(expr = "branch group {string} contains graph item {string}")]
-async fn then_branch_group_contains_graph_item(
+#[then(expr = "parametrizer group {string} contains graph item {string}")]
+async fn then_parametrizer_group_contains_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_branch_group_containment(world, branch, item, true).await;
+    then_parametrizer_group_containment(world, parametrizer, item, true).await;
 }
 
-#[then(expr = "branch group {string} does not contain graph item {string}")]
-async fn then_branch_group_does_not_contain_graph_item(
+#[then(expr = "parametrizer group {string} does not contain graph item {string}")]
+async fn then_parametrizer_group_does_not_contain_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_branch_group_containment(world, branch, item, false).await;
+    then_parametrizer_group_containment(world, parametrizer, item, false).await;
 }
 
-async fn then_branch_group_containment(
+async fn then_parametrizer_group_containment(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
     expected: bool,
 ) {
@@ -26897,15 +27011,15 @@ async fn then_branch_group_containment(
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
         () => {{
             {GRAPH_GEOMETRY_HELPERS}
             const body = Array
-                .from(document.querySelectorAll("path.graph-branch-body"))
-                .find((element) => element.dataset.branch === {branch:?});
+                .from(document.querySelectorAll("path.graph-parametrizer-body"))
+                .find((element) => element.dataset.parametrizer === {parametrizer:?});
             const entry = itemBoxes().find((candidate) => candidate.label === {item:?});
             if (!body || !entry) {{
                 return `missing group=${{Boolean(body)}} item=${{Boolean(entry)}}`;
@@ -26916,7 +27030,12 @@ async fn then_branch_group_containment(
         }}
         "#
     );
-    assert_graph_probe(page, &script, "a branch group holds exactly its members").await;
+    assert_graph_probe(
+        page,
+        &script,
+        "a parametrizer group holds exactly its members",
+    )
+    .await;
 }
 
 #[then("the whole graph is visible in the graph viewport")]
@@ -27128,27 +27247,27 @@ async fn then_inspector_item_labels_do_not_overlap(world: &mut ScenarioWorld) {
     .await;
 }
 
-#[then(expr = "inspector branch group {string} contains item {string}")]
-async fn then_inspector_branch_group_contains_item(
+#[then(expr = "inspector parametrizer group {string} contains item {string}")]
+async fn then_inspector_parametrizer_group_contains_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_inspector_branch_group_containment(world, branch, item, true).await;
+    then_inspector_parametrizer_group_containment(world, parametrizer, item, true).await;
 }
 
-#[then(expr = "inspector branch group {string} does not contain item {string}")]
-async fn then_inspector_branch_group_does_not_contain_item(
+#[then(expr = "inspector parametrizer group {string} does not contain item {string}")]
+async fn then_inspector_parametrizer_group_does_not_contain_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
-    then_inspector_branch_group_containment(world, branch, item, false).await;
+    then_inspector_parametrizer_group_containment(world, parametrizer, item, false).await;
 }
 
-async fn then_inspector_branch_group_containment(
+async fn then_inspector_parametrizer_group_containment(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
     expected: bool,
 ) {
@@ -27156,12 +27275,12 @@ async fn then_inspector_branch_group_containment(
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before inspector assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
         () => {{
-            const group = document.querySelector(`.transaction-inspector .inspector-branch[data-branch=${{JSON.stringify({branch})}}]`);
+            const group = document.querySelector(`.transaction-inspector .inspector-parametrizer[data-parametrizer=${{JSON.stringify({parametrizer})}}]`);
             const item = Array.from(document.querySelectorAll('.transaction-inspector .inspector-item'))
                 .find((candidate) => candidate.dataset.name === {item});
             if (!group || !item) return `missing group=${{Boolean(group)}} item=${{Boolean(item)}}`;
@@ -27174,13 +27293,14 @@ async fn then_inspector_branch_group_containment(
             return contained === {expected} ? 'OK' : `containment is ${{contained}}`;
         }}
         "#,
-        branch = serde_json::to_string(&branch).assured("a test branch serializes as JSON text"),
+        parametrizer = serde_json::to_string(&parametrizer)
+            .assured("a test parametrizer serializes as JSON text"),
         item = serde_json::to_string(&item).assured("a test item serializes as JSON text"),
     );
     assert_graph_probe(
         page,
         &script,
-        "an inspector branch group to hold exactly its members",
+        "an inspector parametrizer group to hold exactly its members",
     )
     .await;
 }
@@ -27780,12 +27900,15 @@ async fn then_graph_edge_from_to_does_not_intersect_graph_item(
     }
 }
 
-#[then(expr = "graph edge from {string} to {string} does not intersect branch group {string} body")]
-async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
+#[then(
+    expr = "graph edge from {string} to {string} does not intersect parametrizer group {string} \
+            body"
+)]
+async fn then_graph_edge_from_to_does_not_intersect_parametrizer_group_body(
     world: &mut ScenarioWorld,
     source: String,
     target: String,
-    branch: String,
+    parametrizer: String,
 ) {
     let page = world
         .browser_page
@@ -27793,7 +27916,7 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
         .expect("a browser page must be opened before graph assertions");
     let source = expand_placeholders(world, &source);
     let target = expand_placeholders(world, &target);
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let script = format!(
         r#"
         () => {{
@@ -27807,8 +27930,8 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
                     && path.dataset.target.endsWith(`:${{target}}`)
                 );
             const bodies = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!edge || bodies.length === 0) {{
                 return `missing edge=${{Boolean(edge)}} bodies=${{bodies.length}}`;
             }}
@@ -27817,7 +27940,7 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
                 const box = bodyScreenBox(body);
                 if (pathIntersectsScreenBox(edge, box, 2)) {{
                     return `intersects path=${{path}} body=${{JSON.stringify({{
-                        branch: body.dataset.branch,
+                        parametrizer: body.dataset.parametrizer,
                         box,
                     }})}}`;
                 }}
@@ -27865,14 +27988,14 @@ async fn then_graph_edge_from_to_does_not_intersect_branch_group_body(
         let result = page
             .evaluate::<(), String>(&script, None::<&()>)
             .await
-            .expect("graph edge and branch group positions must be readable");
+            .expect("graph edge and parametrizer group positions must be readable");
         if result == "OK" {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected graph edge from '{source}' to '{target}' not to intersect branch group \
-             '{branch}' body: {result}"
+            "expected graph edge from '{source}' to '{target}' not to intersect parametrizer \
+             group '{parametrizer}' body: {result}"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
@@ -28831,17 +28954,17 @@ async fn then_graph_edge_from_to_has_exact_hover_target(
     }
 }
 
-#[then(expr = "branch group {string} body does not overlap graph item {string}")]
-async fn then_branch_group_body_does_not_overlap_graph_item(
+#[then(expr = "parametrizer group {string} body does not overlap graph item {string}")]
+async fn then_parametrizer_group_body_does_not_overlap_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
@@ -28850,8 +28973,8 @@ async fn then_branch_group_body_does_not_overlap_graph_item(
                 .from(document.querySelectorAll(".graph-hit-layer button"))
                 .find((element) => element.dataset.label === {item:?});
             const paths = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!item || paths.length === 0) {{
                 return false;
             }}
@@ -28876,29 +28999,29 @@ async fn then_branch_group_body_does_not_overlap_graph_item(
         let does_not_overlap = page
             .evaluate::<(), bool>(&script, None::<&()>)
             .await
-            .expect("branch group body position must be readable");
+            .expect("parametrizer group body position must be readable");
         if does_not_overlap {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected branch group '{branch}' body not to overlap graph item '{item}'"
+            "expected parametrizer group '{parametrizer}' body not to overlap graph item '{item}'"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-#[then(expr = "branch group {string} body overlaps graph item {string}")]
-async fn then_branch_group_body_overlaps_graph_item(
+#[then(expr = "parametrizer group {string} body overlaps graph item {string}")]
+async fn then_parametrizer_group_body_overlaps_graph_item(
     world: &mut ScenarioWorld,
-    branch: String,
+    parametrizer: String,
     item: String,
 ) {
     let page = world
         .browser_page
         .as_ref()
         .expect("a browser page must be opened before graph assertions");
-    let branch = expand_placeholders(world, &branch);
+    let parametrizer = expand_placeholders(world, &parametrizer);
     let item = expand_placeholders(world, &item);
     let script = format!(
         r#"
@@ -28907,8 +29030,8 @@ async fn then_branch_group_body_overlaps_graph_item(
                 .from(document.querySelectorAll(".graph-hit-layer button"))
                 .find((element) => element.dataset.label === {item:?});
             const bodies = Array
-                .from(document.querySelectorAll(".graph-branch-body"))
-                .filter((path) => path.dataset.branch === {branch:?});
+                .from(document.querySelectorAll(".graph-parametrizer-body"))
+                .filter((path) => path.dataset.parametrizer === {parametrizer:?});
             if (!item || bodies.length === 0) {{
                 return false;
             }}
@@ -28931,13 +29054,13 @@ async fn then_branch_group_body_overlaps_graph_item(
         let overlaps = page
             .evaluate::<(), bool>(&script, None::<&()>)
             .await
-            .expect("branch group body position must be readable");
+            .expect("parametrizer group body position must be readable");
         if overlaps {
             return;
         }
         assert!(
             Instant::now() < deadline,
-            "expected branch group '{branch}' body to overlap graph item '{item}'"
+            "expected parametrizer group '{parametrizer}' body to overlap graph item '{item}'"
         );
         nervix_primitives::time::sleep(Duration::from_millis(50)).await;
     }
@@ -31899,27 +32022,32 @@ async fn given_rabbitmq_queue_is_observed(world: &mut ScenarioWorld, queue: Stri
     );
 }
 
-/// The user is the scenario's own, so no other scenario's access changes. Every command it sends
-/// runs, but the server answers each publish with a `NOPERM` error.
-#[given(expr = "a Redis endpoint at placeholder {string} delays every publish by {string}")]
-async fn given_redis_with_delayed_publishes(
-    world: &mut ScenarioWorld,
-    name: String,
-    delay: String,
-) {
+/// A loopback Redis that answers setup and every `PING` at once and holds the answer to each
+/// `PUBLISH` until the scenario releases it: the first publisher keeps the client's connection, and
+/// every other publisher of the client waits for it, for exactly as long as the scenario needs.
+#[given(expr = "a Redis endpoint at placeholder {string} holds every publish until released")]
+async fn given_redis_holding_publishes(world: &mut ScenarioWorld, name: String) {
     assert!(world.counting_redis.is_none(), "the endpoint starts once");
-    let delay = parse_duration_text(&delay).assured("the step declares a valid response delay");
-    let server = CountingRedis::start_with_publish_delay(delay).await;
+    let server = CountingRedis::start_holding_publishes().await;
     world.placeholders.insert(name, server.url());
     world.counting_redis = Some(server);
 }
 
-#[then(expr = "the delayed Redis endpoint eventually answers {int} publishes")]
-async fn then_delayed_redis_answers_publishes(world: &mut ScenarioWorld, count: usize) {
+#[when("the Redis endpoint releases its held publishes")]
+async fn when_redis_releases_held_publishes(world: &mut ScenarioWorld) {
+    world
+        .counting_redis
+        .as_ref()
+        .verified("the scenario started the Redis endpoint that holds publishes")
+        .release_publishes();
+}
+
+#[then(expr = "the Redis endpoint eventually answers {int} publishes over one connection")]
+async fn then_redis_answers_publishes_over_one_connection(world: &mut ScenarioWorld, count: usize) {
     let server = world
         .counting_redis
         .as_ref()
-        .verified("the scenario started the delayed Redis endpoint");
+        .verified("the scenario started the Redis endpoint that holds publishes");
     let observed = server.wait_for_publishes(count, BROKER_TIMEOUT).await;
     assert_eq!(observed, count, "Redis answers every publish exactly once");
     assert_eq!(
@@ -32795,6 +32923,37 @@ fn mysql_table_definition(table: &str, primary_key: bool) -> String {
 #[given(expr = "MongoDB collection {string} exists")]
 async fn given_mongodb_collection_exists(world: &mut ScenarioWorld, collection: String) {
     prepare_mongodb_collection(world, collection, MongoDbServer::Standalone).await;
+}
+
+#[given(expr = "MongoDB collection {string} is absent")]
+async fn given_mongodb_collection_is_absent(world: &mut ScenarioWorld, collection: String) {
+    let prepared = PreparedMongoDbCollection {
+        name: expand_placeholders(world, &collection),
+        server: MongoDbServer::Standalone,
+    };
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to ensure MongoDB collection is absent");
+    world.mongodb_collection = Some(prepared);
+}
+
+#[when("the MongoDB collection is dropped")]
+async fn when_mongodb_collection_is_dropped(world: &mut ScenarioWorld) {
+    let prepared = world
+        .mongodb_collection
+        .as_ref()
+        .expect("the scenario named the MongoDB collection");
+    let client = prepared.client(world.dependencies.endpoints()).await;
+    client
+        .database("nervix")
+        .collection::<MongoDbDocument>(&prepared.name)
+        .drop()
+        .await
+        .expect("failed to drop MongoDB collection");
 }
 
 #[given(expr = "MongoDB collection {string} with unique user id exists")]
@@ -34251,6 +34410,67 @@ fn node_syslog_ingestor_addr(world: &ScenarioWorld, node_id: &str, configured: &
 }
 
 /// A TCP connection to a Syslog listener, retried while the listener starts.
+#[when(expr = "Syslog TCP connection {string} is opened to {string}")]
+async fn when_syslog_tcp_connection_is_opened(
+    world: &mut ScenarioWorld,
+    name: String,
+    addr: String,
+) {
+    let addr = expand_placeholders(world, &addr);
+    let stream = connect_syslog_tcp(&addr).await;
+    assert!(
+        world
+            .syslog_named_connections
+            .insert(name.clone(), stream)
+            .is_none(),
+        "Syslog TCP connection '{name}' is already open"
+    );
+}
+
+#[when(expr = "Syslog TCP connection {string} sends an octet-counted frame")]
+async fn when_syslog_tcp_connection_sends_frame(
+    world: &mut ScenarioWorld,
+    name: String,
+    #[step] step: &Step,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let message = expand_placeholders(world, docstring(step));
+    let frame = syslog_stream_frame("octet-counted", message.trim());
+    let stream = world
+        .syslog_named_connections
+        .get_mut(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    stream
+        .write_all(&frame)
+        .await
+        .unwrap_or_else(|error| panic!("Syslog TCP connection '{name}' cannot write: {error}"));
+}
+
+/// The listener closes a connection it refuses: a read sees its end or a reset, never data.
+#[then(expr = "within {string} Syslog TCP connection {string} is closed by the listener")]
+async fn then_syslog_tcp_connection_is_closed_by_the_listener(
+    world: &mut ScenarioWorld,
+    within: String,
+    name: String,
+) {
+    use tokio::io::AsyncReadExt as _;
+
+    let within = parse_duration_text(&within).expect("step duration must be a valid duration");
+    let mut stream = world
+        .syslog_named_connections
+        .remove(&name)
+        .unwrap_or_else(|| panic!("Syslog TCP connection '{name}' is not open"));
+    let mut byte = [0_u8; 1];
+    let read = nervix_primitives::time::timeout(within, stream.read(&mut byte))
+        .await
+        .unwrap_or_else(|_| panic!("Syslog TCP connection '{name}' stayed open for {within:?}"));
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "Syslog TCP connection '{name}' read {read:?} instead of its end"
+    );
+}
+
 async fn connect_syslog_tcp(addr: &str) -> nervix_primitives::net::TcpStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -42512,6 +42732,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.syslog_udp_observer = None;
                 world.syslog_split_sender = None;
                 world.syslog_live_sender = None;
+                world.syslog_named_connections.clear();
                 world.syslog_listener_fault = None;
                 world.syslog_silent_client = None;
                 world.producers = client_producers::ScenarioProducers::default();

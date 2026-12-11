@@ -417,18 +417,22 @@ impl Serialize for SchemaJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut output = serializer.serialize_map(Some(2))?;
         output.serialize_entry("fields", &self.0.fields)?;
-        let branch = self.0.branch.as_ref().map(|branch| BranchJson {
-            name: branch.parametrizer(),
-            fields: branch.fields(),
-        });
-        output.serialize_entry("branch", &branch)?;
+        let parametrization =
+            self.0
+                .parametrization
+                .as_ref()
+                .map(|parametrization| ParametrizationJson {
+                    parametrizer: parametrization.parametrizer(),
+                    fields: parametrization.fields(),
+                });
+        output.serialize_entry("parametrization", &parametrization)?;
         output.end()
     }
 }
 
 #[derive(Serialize)]
-struct BranchJson<'a> {
-    name: &'a nervix_models::ParametrizerName,
+struct ParametrizationJson<'a> {
+    parametrizer: &'a nervix_models::ParametrizerName,
     fields: &'a [nervix_models::SchemaField],
 }
 

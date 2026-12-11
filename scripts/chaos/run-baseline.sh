@@ -64,7 +64,7 @@ Options:
                          ${fault}). backup-fault requires one of owner-crash, leader-crash,
                          owner-partition or rolling-restart, and restore-fault one of
                          leader-crash, leader-partition, owner-crash or reclamation-owner-crash.
-  --state-partitions N   Stateful fixture branch partitions: 1 or 4 (default: 1).
+  --state-partitions N   Stateful fixture parametrizer partitions: 1 or 4 (default: 1).
   --inspect-state        Read every state inspection family of the stateful graph, beside a
                          reorderer and a correlator, before, during and after a three-node
                          owner-crash, and judge the owner and origin each report names.
@@ -127,6 +127,7 @@ declare -A scenario_verdict_symptoms=(
         negative-acknowledgements emitter-failures error-events unreported-failures unexpected-message-errors'
     [window-result]='window-totals window-ratios window-error-records
         negative-acknowledgements emitter-failures source-replay source-unread'
+    [window-terminal]='window-results negative-acknowledgements emitter-failures'
 )
 
 # Prints the symptoms the verdict of SCENARIO can name, one per line, or nothing.
@@ -246,6 +247,9 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-result ]]; then
                 record_count=180
                 overall_timeout=600
+            elif [[ "${scenario}" == window-terminal ]]; then
+                record_count=180
+                overall_timeout=1800
             elif [[ "${scenario}" == capability-roll || "${scenario}" == parameter-return \
                 || "${scenario}" == parameter-live || "${scenario}" == prerequisite-refusal ]]; then
                 record_count=1000
@@ -514,7 +518,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result) ;;
+    correlator-comparison | window-result | window-terminal) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -565,7 +569,7 @@ case "${stateful_partitions}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -879,7 +883,7 @@ case "${scenario}" in
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
         ;;
-    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
+    pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
         load_interval_ms=1000
         ;;
@@ -1183,9 +1187,16 @@ helper_request() {
     compose exec -T --interactive=false "${service}" timeout -k 5s "${limit}s" "$@" </dev/null
 }
 
+# Runs COMMAND_TEXT through the packaged CLI in the administration helper, in DOMAIN when one is
+# named, and prints what the CLI printed. Docker carries the CLI's stdout and stderr as two streams
+# and keeps no order between them, so a caller that reads the answer names a STDERR file: only the
+# CLI's stdout, which holds the answer, is then printed, and its stderr is kept in that file.
+# Without one, both streams are printed as they arrived. Fails with the CLI's status, or with 1 when
+# the CLI succeeded but either stream reports an error.
 run_cli() {
     local domain="$1"
     local command_text="$2"
+    local stderr_file="${3:-}"
     local cli_output
     cli_output="$(mktemp "${artifact_dir}/.cli.XXXXXX")"
     local cli_status=0
@@ -1193,16 +1204,19 @@ run_cli() {
     if [[ -n "${domain}" ]]; then
         domain_args=(--domain "${domain}")
     fi
-    helper_request admin \
-        nervix-cli \
-        --server "http://${cli_host}:47391" \
-        "${domain_args[@]}" \
-        --password "${CHAOS_PASSWORD}" \
-        --command "${command_text}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    local client=(nervix-cli --server "http://${cli_host}:47391" "${domain_args[@]}"
+        --password "${CHAOS_PASSWORD}" --command "${command_text}")
+    local transcripts=("${cli_output}")
+    if [[ -n "${stderr_file}" ]]; then
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>"${stderr_file}" || cli_status=$?
+        transcripts+=("${stderr_file}")
+    else
+        helper_request admin "${client[@]}" </dev/null >"${cli_output}" 2>&1 || cli_status=$?
+    fi
     cat "${cli_output}"
     if [[ "${cli_status}" -eq 0 ]] \
-        && ! grep -Fq 'Error:' "${cli_output}" \
-        && ! grep -Eq '^error:' "${cli_output}"; then
+        && ! grep -Fq 'Error:' "${transcripts[@]}" \
+        && ! grep -Eq '^error:' "${transcripts[@]}"; then
         rm -f "${cli_output}"
         return 0
     fi
@@ -1213,17 +1227,21 @@ run_cli() {
     return "${cli_status}"
 }
 
+# Runs COMMAND_TEXT outside any domain, as run_cli does, keeping the CLI's stderr in the optional
+# STDERR file.
 cli_command() {
     local command_text="$1"
-    run_cli "" "${command_text}"
+    run_cli "" "${command_text}" "${2:-}"
 }
 
 # shellcheck source=cluster-parameters.sh
 source "${script_dir}/cluster-parameters.sh"
 
+# Runs COMMAND_TEXT in the baseline domain, as run_cli does, keeping the CLI's stderr in the
+# optional STDERR file.
 domain_cli_command() {
     local command_text="$1"
-    run_cli chaos_baseline "${command_text}"
+    run_cli chaos_baseline "${command_text}" "${2:-}"
 }
 
 broker_admin() {
@@ -1704,8 +1722,9 @@ finish() {
             if [[ "${inspect_state}" == true ]]; then
                 reproducer+=' --inspect-state'
             fi
-        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result ]]; then
-            # These runs take no fault or outage. An expected failure is part of their reproduction.
+        elif [[ "${scenario}" == alteration-handover || "${scenario}" == correlator-comparison || "${scenario}" == window-result || "${scenario}" == window-terminal ]]; then
+            # These runs take no option beyond their records; window-terminal's restart is part of
+            # the scenario. An expected failure is part of their reproduction.
             reproducer="$(printf 'just chaos run %q --image %q --nodes %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${node_count}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -1883,7 +1902,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2677,6 +2696,8 @@ elif [[ "${scenario}" == correlator-comparison ]]; then
 elif [[ "${scenario}" == window-result ]]; then
     scenario_topics=(chaos_window_ack_input chaos_window_no_ack_input chaos_window_totals
         chaos_window_ratios chaos_window_failures)
+elif [[ "${scenario}" == window-terminal ]]; then
+    scenario_topics=(chaos_terminal_ack_input chaos_terminal_no_ack_input chaos_terminal_totals)
 elif [[ "${backup_state_graph}" == true ]]; then
     scenario_topics=(chaos_unique_output chaos_window_output)
     if [[ -n "${restore_guest_bytes}" ]]; then
@@ -3059,6 +3080,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=window-result-scenario.sh
         source "${script_dir}/window-result-scenario.sh"
         run_window_result
+    elif [[ "${scenario}" == window-terminal ]]; then
+        # shellcheck source=window-terminal-scenario.sh
+        source "${script_dir}/window-terminal-scenario.sh"
+        run_window_terminal
     elif [[ "${node_settings_scenario}" == true ]]; then
         # shellcheck source=node-settings-scenario.sh
         source "${script_dir}/node-settings-scenario.sh"

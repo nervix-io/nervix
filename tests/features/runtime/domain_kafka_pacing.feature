@@ -538,7 +538,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     Then the relay subscription does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -629,7 +629,7 @@ Feature: Kafka ingestor domain pacing
       """
     And within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     And the observed broker does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -705,7 +705,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     Then the relay subscription does not receive a payload within "1s"
     When Kafka message is published to topic "notifications_{{test_id}}"
@@ -765,7 +765,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 0
       """
@@ -786,15 +786,19 @@ Feature: Kafka ingestor domain pacing
       """
     Then the last command output contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     And the last command output contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA rebalance epoch:
       """
     And the last command output contains
       """
-      kafka instance 1 partitions: 1
+      KAFKA instance 0 partitions: 0
+      """
+    And the last command output contains
+      """
+      KAFKA instance 1 partitions: 1
       """
 
     Examples:
@@ -845,7 +849,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "5s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 1
       """
@@ -858,7 +862,7 @@ Feature: Kafka ingestor domain pacing
     When Kafka topic "notifications_{{test_id}}" is reset to 1 partitions
     Then within "10s" DESCRIBE INGESTOR "kafka_notifications" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus commands are executed on the leader node
       """
@@ -866,11 +870,11 @@ Feature: Kafka ingestor domain pacing
       """
     Then the last command output contains
       """
-      kafka instance 0 partitions: 0
+      KAFKA instance 0 partitions: 0
       """
     And the last command output contains
       """
-      kafka instance 1 partitions: -
+      KAFKA instance 1 partitions: -
       """
     When Kafka message is published to topic "notifications_{{test_id}}" partition 0
       """
@@ -974,7 +978,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "30s" DESCRIBE INGESTOR "added_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0
+      KAFKA observed partitions: 0
       """
     When these Plexus statements are executed on the leader node
       """
@@ -991,7 +995,7 @@ Feature: Kafka ingestor domain pacing
       """
     Then within "60s" DESCRIBE INGESTOR "added_ingestor" on the leader node contains
       """
-      kafka observed partitions: 0,1
+      KAFKA observed partitions: 0,1
       """
     # The added partition has no domain offset, and an unpaced domain's plain START places it at
     # its earliest record.

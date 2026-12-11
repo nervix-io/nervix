@@ -67,9 +67,9 @@ admitted job behind the node's data-path semaphore, and the job hands it back wi
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
-inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
-partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
+An unparametrized inferencer carries one state sequence. A parametrized inferencer carries one
+sequence for each branch key. The branch belongs to one partition of its
+[parametrizer](./parametrization.md), and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
 the partition count](./relay.md#changing-the-partition-count) and [Branch-Owned
@@ -336,9 +336,10 @@ continues from: the newest snapshot on the node's own storage after a restart, t
 copy after an owner loss, everything admitted before the freeze after a planned handoff, and everything admitted
 before a graceful stop. It is not an exactly-once guarantee:
 
-- inference releases its acknowledgement share of an input after dispatch, so after a restart or
-  an owner loss the inputs admitted after the restored snapshot are not replayed and the state
-  skips them, unless another attached consumer still holds the ingestor's position;
+- inference hands an input's acknowledgement share on with the output row it dispatches for it, so
+  after a restart or an owner loss an input admitted after the restored snapshot is not replayed,
+  and the state skips it, when that row and every other attached consumer of the input had already
+  finished; an input whose work was still in motion is redelivered;
 - an input that is redelivered invokes the model again, even when the restored state already
   reflects it;
 - after a failover, a survivor can refuse the output of a branch whose state already advanced,
@@ -347,15 +348,16 @@ before a graceful stop. It is not an exactly-once guarantee:
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover));
 - an ingestor without acknowledgements redelivers nothing.
 
-This is the window and deduplicator contract, and it suits a derived model state. A model that must
-not count an input twice recognizes it itself, and exactly-once external effects need an emitter
-whose writes are idempotent.
+This is the window and deduplicator contract ([Window Acknowledgements And
+Recovery](./processors.md#window-acknowledgements-and-recovery)), and it suits a derived model
+state. A model that must not count an input twice recognizes it itself, and exactly-once external
+effects need an emitter whose writes are idempotent.
 
 ## Observability
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the branch policy and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then one section per `STATE` entry with its ports, shape and values |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |

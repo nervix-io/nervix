@@ -20,7 +20,9 @@ use nervix_connector::{
     RecordEmitter, RecordEnvelope,
 };
 use nervix_connector_fake::FakeEmitterHost;
-use nervix_models::{ClientConfigEntry, KafkaTopicName, RejectedErrorClass, Timestamp};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, KafkaTopicName, RejectedErrorClass, Timestamp,
+};
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -242,14 +244,17 @@ fn ids(indexes: impl IntoIterator<Item = usize>) -> BTreeSet<EmitterRecordId> {
 
 /// Hands `record` to `emitter`'s producer as a confirmed publish does, and returns the answer that
 /// publish would await for it.
-pub(super) fn awaited_hand_over(emitter: &KafkaTopicEmitter, record: EmitterRecord) -> KafkaAnswer {
+pub(super) fn awaited_hand_over(
+    emitter: &KafkaTopicEmitter,
+    record: EmitterRecord,
+) -> KafkaAnswer<'_> {
     let (answer, report) = oneshot::channel();
     let create_time =
         KafkaCreateTime::of(&record).expect("a test record's timestamp is a Kafka record time");
     emitter
         .hand_over(emitter.producer(), &record, create_time, Some(answer), None)
         .expect("the producer takes the record");
-    KafkaAnswer { report }
+    KafkaAnswer { report, emitter }
 }
 
 /// A record like [`record`]'s, whose envelope's `TIMESTAMP` is the RFC 3339 instant `written`.
@@ -1078,7 +1083,7 @@ async fn finishing_after_its_deadline_counts_the_records_the_producer_still_queu
     assert_eq!(
         *unsent.current_context(),
         EmitterFinishError::Unsent {
-            connector: "kafka",
+            connector: ConnectorKind::Kafka.keyword(),
             records: 3,
         }
     );
@@ -1147,7 +1152,7 @@ async fn finishing_counts_the_queued_records_while_a_served_report_holds_the_pol
     assert_eq!(
         *unsent.current_context(),
         EmitterFinishError::Unsent {
-            connector: "kafka",
+            connector: ConnectorKind::Kafka.keyword(),
             records: 3,
         }
     );
@@ -1237,7 +1242,7 @@ async fn a_record_the_producer_refuses_for_its_own_size_is_never_retained() {
     assert_eq!(
         *unsent.current_context(),
         EmitterFinishError::Unsent {
-            connector: "kafka",
+            connector: ConnectorKind::Kafka.keyword(),
             records: 2,
         }
     );
@@ -1308,7 +1313,7 @@ async fn finishing_counts_a_record_a_confirmed_publish_stopped_waiting_for() {
     assert_eq!(
         *unsent.current_context(),
         EmitterFinishError::Unsent {
-            connector: "kafka",
+            connector: ConnectorKind::Kafka.keyword(),
             records: 1,
         },
         "the record the publish stopped waiting for is still the producer's"
@@ -1545,14 +1550,14 @@ async fn a_confirmed_publish_rejects_a_record_whose_timestamp_precedes_the_first
         vec![
             (
                 EmitterRecordId::new(1),
-                "kafka record timestamp 1970-01-01T00:00:00.000999999Z precedes \
-                 1970-01-01T00:00:00.001Z, the earliest time a kafka record carries"
+                "KAFKA record timestamp 1970-01-01T00:00:00.000999999Z precedes \
+                 1970-01-01T00:00:00.001Z, the earliest time a KAFKA record carries"
                     .to_string()
             ),
             (
                 EmitterRecordId::new(2),
-                "kafka record timestamp 1969-12-31T23:59:59.999Z precedes \
-                 1970-01-01T00:00:00.001Z, the earliest time a kafka record carries"
+                "KAFKA record timestamp 1969-12-31T23:59:59.999Z precedes \
+                 1970-01-01T00:00:00.001Z, the earliest time a KAFKA record carries"
                     .to_string()
             ),
         ]
@@ -1601,8 +1606,8 @@ async fn an_unconfirmed_publish_rejects_a_record_whose_timestamp_precedes_the_fi
         rejected,
         vec![(
             EmitterRecordId::new(0),
-            "kafka record timestamp 1970-01-01T00:00:00Z precedes 1970-01-01T00:00:00.001Z, the \
-             earliest time a kafka record carries"
+            "KAFKA record timestamp 1970-01-01T00:00:00Z precedes 1970-01-01T00:00:00.001Z, the \
+             earliest time a KAFKA record carries"
                 .to_string()
         )]
     );

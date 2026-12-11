@@ -3,6 +3,102 @@ Feature: A moving processor key has one inspection partition
   A key that moves to its new partition is read under exactly one partition, and DESCRIBE
   PARAMETRIZER reports how far each unit has come with the move, by counts and never by key.
 
+  Scenario Outline: DESCRIBE PARAMETRIZER streams ready owners and lets the operator stop a slow read on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And node-1 starts with session-collection-entries = 15
+    And node-1 starts with session-subscription-rows-per-frame = 15
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event (tenant STRING, seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (tenant string, seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY outgoing SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge describe-move-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+        PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
+        PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
+      CREATE PLACEMENT quickest FOR quick REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE PLACEMENT slowest FOR remembered REQUIRE NODES WHERE node.name = '<held_owner>';
+      START;
+      """
+    And http payload is posted to node "node-1" with host "describe-move-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","seq":1}
+      """
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees deduplicator "quick" hold 1 rows
+    And within "30s" client "reader" sees deduplicator "remembered" hold 1 rows
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports these moves, whatever their owners
+      """
+      keys pending: 2
+      """
+    Given node "<held_owner>" has its holdings answer for parametrizer "by_tenant" held
+    When client "reader" runs this DESCRIBE in the background
+      """
+      DESCRIBE PARAMETRIZER by_tenant;
+      """
+    Then node "<held_owner>" reaches the holdings answer hold for parametrizer "by_tenant"
+    And within "30s" the background DESCRIBE has streamed these lines
+      """
+      parametrizer: by_tenant
+      previous partitions: 4
+      """
+    And within "30s" the background DESCRIBE has streamed <ready_units> lines starting with "deduplicator quick partition "
+    And the background DESCRIBE has streamed no line starting with "deduplicator remembered partition "
+    And the background DESCRIBE has streamed no line starting with "keys pending:"
+    When node "<held_owner>" has its holdings answer hold released for parametrizer "by_tenant"
+    Then within "30s" the background DESCRIBE has streamed these lines
+      """
+      keys pending: 2
+      keys claimed: 0
+      """
+    And the background DESCRIBE has streamed node "node-1" in progress groups "<owner_groups>"
+    And within "30s" the background DESCRIBE completes with every unit in order
+      """
+      keys pending: 2
+      keys claimed: 0
+      deduplicator quick partition 0: owner=node-1 held=0 claiming=0 waiting=0 claimed=0
+      deduplicator quick partition 1: owner=node-1 held=1 claiming=0 waiting=0 claimed=0
+      deduplicator remembered partition 0: owner=<held_owner> held=0 claiming=0 waiting=0 claimed=0
+      deduplicator remembered partition 1: owner=<held_owner> held=1 claiming=0 waiting=0 claimed=0
+      """
+    Given node "<held_owner>" has its holdings answer for parametrizer "by_tenant" held
+    When client "reader" runs this DESCRIBE in the background
+      """
+      DESCRIBE PARAMETRIZER by_tenant;
+      """
+    Then node "<held_owner>" reaches the holdings answer hold for parametrizer "by_tenant"
+    When the background DESCRIBE is interrupted
+    Then within "10s" the background DESCRIBE ends as cancelled with nothing changed
+    And within "10s" client "reader" completes these Plexus statements
+      """
+      DESCRIBE RELAY incoming;
+      """
+    When node "<held_owner>" has its holdings answer hold released for parametrizer "by_tenant"
+
+    Examples:
+      | cluster_size | held_owner | ready_units | owner_groups |
+      | 1            | node-1     | 0           | 15,1         |
+      | 3            | node-2     | 8           | 8            |
+
   Scenario Outline: A <kind> lists the holder before installation and the claimant before forget as <before> partitions become <after> on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

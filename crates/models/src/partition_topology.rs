@@ -2,7 +2,8 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Source configuration fingerprints, observed partition sets and inherited layouts.
-//! - **Depends on.** Typed ingestor and branch names, partition counts and execution-unit identity.
+//! - **Depends on.** Typed ingestor and parametrizer names, partition counts and execution-unit
+//!   identity.
 //! - **Must not know.** Broker clients, observation tasks, registry decisions or record handling.
 
 #![cfg_attr(
@@ -79,7 +80,7 @@ impl ExternalPartition {
     }
 }
 
-/// The immutable external coordinate and committed branch epoch that admitted one key.
+/// The immutable external coordinate and committed partition epoch that admitted one key.
 #[derive(
     Debug,
     Clone,
@@ -143,8 +144,8 @@ pub struct SourcePartitionObservation {
     pub epoch: u64,
 }
 
-/// The grouping committed for one inherited branch. The modulo rule is represented once rather
-/// than storing a repeated assignment vector for every source and every intake instance.
+/// The grouping committed for one inherited parametrizer. The modulo rule is represented once
+/// rather than storing a repeated assignment vector for every source and every intake instance.
 #[derive(
     Debug,
     Clone,

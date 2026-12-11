@@ -50,14 +50,14 @@ use nervix_connector::{
     optional_client_config_value,
 };
 use nervix_models::{
-    ClientConfigEntry, ClientDeadline, ClientPoolBounds, ConnectorKind, ConnectorOutcome,
-    EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
-    POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName,
-    Timestamp,
+    ClientConfigEntry, ClientConfigSchemaError, ClientDeadline, ClientPoolBounds, ConnectorKind,
+    ConnectorOutcome, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
+    POSTGRES_ADDRESS_KEY, POSTGRES_DRIVER_URL, POSTGRES_MESSAGE_SIZE_MAXIMUM,
+    POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName, Timestamp,
 };
 use nervix_primitives::{sync::OwnedSemaphorePermit, time::Instant};
 use sqlx::{
-    AssertSqlSafe, Row as _,
+    AssertSqlSafe, ConnectOptions as _, Row as _,
     pool::PoolConnection,
     postgres::{PgBindIterExt, PgConnectOptions, PgPoolOptions, PgRow, PgSslMode, Postgres},
 };
@@ -70,10 +70,7 @@ mod statement_deadline;
 use bindings::{Bindings, BindingsSql, add_bytes, count};
 use statement_deadline::PostgresStatementDeadline;
 
-const POSTGRES: &str = "postgres";
-
-/// What `MAX SIZE` measures on a Postgres write, which an oversized row's rejection names.
-const MEASURED_REQUEST: &str = "Postgres insert";
+const POSTGRES: ConnectorKind = PostgresPool::CONNECTOR;
 
 /// The binary header of a one-dimensional array parameter: its dimension count, flags, element
 /// type, length and lower bound, four bytes each.
@@ -120,6 +117,17 @@ pub struct PostgresConnection {
 pub(crate) struct PostgresConnectionOptions {
     driver: PgConnectOptions,
     statement: Option<PostgresStatementDeadline>,
+}
+
+/// Value-free diagnostics the host may display when the driver's options cannot be prepared.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+enum PostgresConfigurationError {
+    #[error("invalid addr: {0}")]
+    Address(url::ParseError),
+    #[error("invalid addr: the PostgreSQL driver refused a connection option")]
+    DriverOptions,
+    #[error("TLS files require sslmode=verify-full on the client addr")]
+    TlsFilesRequireVerification,
 }
 
 /// Where this emitter checks its connections out: the pool its host leased for it, or the stand-in
@@ -210,37 +218,35 @@ pub struct PostgresTableEmitter {
 enum PostgresWriteError {
     /// The emitter writes only with the column types it read from its table, and it has not read
     /// them since it last had to; its host verifies the table again before the next attempt.
-    #[error("the Postgres emitter has not read its table's columns since they last changed")]
+    #[error("the {POSTGRES} emitter has not read its table's columns since they last changed")]
     Unverified,
     /// An insert's answer names no type for a mapped column, so the table changed after the insert
     /// was planned; the emitter reads its table again before it writes more.
-    #[error("a mapped column of the Postgres table has no type in the insert's answer")]
+    #[error("a mapped column of the {POSTGRES} table has no type in the insert's answer")]
     ColumnGone,
     /// The types of the table's columns changed again while the emitter wrote with the types the
     /// previous change left, so the write is retried with whatever its next attempt reads.
-    #[error("the types of the Postgres table's columns changed twice during one write")]
+    #[error("the types of the {POSTGRES} table's columns changed twice during one write")]
     ColumnTypesChangedAgain,
-    #[error("Postgres ON CONFLICT DO UPDATE requires a conflict target")]
+    #[error("{POSTGRES} ON CONFLICT DO UPDATE requires a conflict target")]
     MissingConflictTarget,
     #[error(
-        "Postgres ON CONFLICT DO UPDATE requires at least one non-conflict VALUES column to update"
+        "{POSTGRES} ON CONFLICT DO UPDATE requires at least one non-conflict VALUES column to \
+         update"
     )]
     MissingUpdateColumn,
-    #[error("Postgres ON CONFLICT target columns must not be empty")]
+    #[error("{POSTGRES} ON CONFLICT target columns must not be empty")]
     EmptyConflictColumn,
-    #[error("Postgres insert failed with SQLSTATE {code:?}")]
+    #[error("{POSTGRES} insert failed with SQLSTATE {code:?}")]
     Server { code: Option<String> },
-    #[error("Postgres insert failed")]
+    #[error("{POSTGRES} insert failed")]
     Execute(#[source] sqlx::Error),
     /// The pool handed no connection over; what it reported is beneath this context.
-    #[error("failed to borrow a Postgres connection")]
+    #[error("failed to borrow a {POSTGRES} connection")]
     Pool,
-    #[error("{} statement response deadline expired", ConnectorKind::Postgres)]
+    #[error("{POSTGRES} statement response deadline expired")]
     Deadline,
-    #[error(
-        "{} statement canceled with SQLSTATE 57014 ({deadline} configured)",
-        ConnectorKind::Postgres
-    )]
+    #[error("{POSTGRES} statement canceled with SQLSTATE 57014 ({deadline} configured)")]
     StatementCanceled { deadline: PostgresStatementDeadline },
 }
 
@@ -248,12 +254,11 @@ enum PostgresWriteError {
 #[derive(Debug, thiserror::Error)]
 enum PostgresLookupError {
     /// The request failed; the driver's cause, or the deadline it ran out of, is beneath.
-    #[error("the lookup of the Postgres table failed")]
+    #[error("the {POSTGRES} table lookup failed")]
     Request,
     /// The server answered with something other than one type for each mapped column.
     #[error(
-        "the lookup of the Postgres table answered {found} column types for {mapped} mapped \
-         columns"
+        "the {POSTGRES} table lookup answered {found} column types for {mapped} mapped columns"
     )]
     Shape { mapped: usize, found: usize },
 }
@@ -433,8 +438,8 @@ impl PostgresWriteError {
             _ => None,
         };
         match code {
-            Some(code) => format!("Postgres rejected record with SQLSTATE {code}"),
-            None => "Postgres rejected record".to_string(),
+            Some(code) => format!("{POSTGRES} rejected record with SQLSTATE {code}"),
+            None => format!("{POSTGRES} rejected record"),
         }
     }
 
@@ -442,17 +447,18 @@ impl PostgresWriteError {
     /// where the server answered, so a write the emitter gives up on names it as
     /// `error.external_code`.
     ///
-    /// A SQLSTATE the emitter declares a misconfiguration fails the write as one, which its host
-    /// shows and retries at the retry policy's maximum delay; every other failure is transient. An
-    /// answer that the table itself is gone keeps the table beneath, by its declared name.
+    /// A SQLSTATE for a declared setup refusal fails the write as `misconfigured:`. The host
+    /// shows this and retries with a delay that grows from `BACKOFF` to `MAX`. Other failures
+    /// reported here are transient. If the server says the table is gone, the report keeps the
+    /// table's declared name.
     fn into_report(report: Report<Self>, table: &PostgresTableName) -> Report<EmitterWriteError> {
         let code = Self::failure_code(&report);
         let reason = match report.current_context() {
             Self::Server { code } => {
                 let code = code.as_deref().unwrap_or("unknown");
-                Some(format!("Postgres request failed with SQLSTATE {code}"))
+                Some(format!("{POSTGRES} request failed with SQLSTATE {code}"))
             }
-            Self::Execute(_) => Some("Postgres request failed with SQLSTATE unknown".to_string()),
+            Self::Execute(_) => Some(format!("{POSTGRES} request failed with SQLSTATE unknown")),
             // The pool describes its own failure beneath this context.
             Self::Pool | Self::Deadline => None,
             error => Some(error.to_string()),
@@ -465,12 +471,12 @@ impl PostgresWriteError {
         }
         let failed = match outcome {
             ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
-                connector: POSTGRES,
+                connector: POSTGRES.keyword(),
             },
             // A row's refusal ends no write: the insert isolates its rows instead.
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
                 EmitterWriteError::Publish {
-                    connector: POSTGRES,
+                    connector: POSTGRES.keyword(),
                 }
             }
         };
@@ -518,7 +524,7 @@ impl PostgresPoolPolicy {
     /// The policy `config` declares, each value held to its rule again before the pool opens.
     fn read(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
         let invalid = || EmitterOpenError::InvalidConfiguration {
-            connector: POSTGRES,
+            connector: POSTGRES.keyword(),
         };
         let effective = ConnectorKind::Postgres
             .client()
@@ -577,11 +583,15 @@ impl PostgresPool {
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
     ) -> EmitterStartResult<Self> {
-        let Some(addr) = optional_client_config_value(config, "addr") else {
-            return Err(Report::new(EmitterOpenError::InvalidConfiguration {
-                connector: POSTGRES,
-            })
-            .attach_printable("missing Postgres client config key 'addr'"));
+        let Some(addr) = optional_client_config_value(config, POSTGRES_ADDRESS_KEY) else {
+            let cause = ClientConfigSchemaError::MissingRequired {
+                key: POSTGRES_ADDRESS_KEY,
+            };
+            return Err(Report::new(cause.clone())
+                .change_context(EmitterOpenError::InvalidConfiguration {
+                    connector: POSTGRES.keyword(),
+                })
+                .attach_printable(cause));
         };
         let PostgresConnectionOptions { driver, statement } = connect_options(addr, config)?;
         let policy = PostgresPoolPolicy::read(config)?;
@@ -596,11 +606,11 @@ impl PostgresPool {
             Err(source) => {
                 let failed = if refuses_setup(&source) {
                     EmitterOpenError::DestinationMisconfigured {
-                        connector: POSTGRES,
+                        connector: POSTGRES.keyword(),
                     }
                 } else {
                     EmitterOpenError::Initialize {
-                        connector: POSTGRES,
+                        connector: POSTGRES.keyword(),
                     }
                 };
                 Err(checkout_failure(source, policy.checkout, failed))
@@ -621,11 +631,11 @@ impl PostgresPool {
             Err(source) => {
                 let failed = if refuses_setup(&source) {
                     EmitterWriteError::Misconfigured {
-                        connector: POSTGRES,
+                        connector: POSTGRES.keyword(),
                     }
                 } else {
                     EmitterWriteError::NotInitialized {
-                        connector: POSTGRES,
+                        connector: POSTGRES.keyword(),
                     }
                 };
                 Err(checkout_failure(source, self.checkout, failed))
@@ -676,28 +686,27 @@ pub(crate) fn connect_options(
     addr: &str,
     config: &[ClientConfigEntry],
 ) -> EmitterStartResult<PostgresConnectionOptions> {
-    let invalid = |reason: String| {
-        Report::new(EmitterOpenError::InvalidConfiguration {
-            connector: POSTGRES,
-        })
-        .attach_printable(reason)
+    let invalid = || EmitterOpenError::InvalidConfiguration {
+        connector: POSTGRES.keyword(),
     };
-    let url = Url::parse(addr).map_err(|source| invalid(format!("invalid addr: {source}")))?;
-    if url.scheme() != "postgres" && url.scheme() != "postgresql" {
-        return Err(invalid(format!(
-            "addr must be a postgres:// or postgresql:// URL, found '{}'",
-            url.scheme()
-        )));
+    let url = match Url::parse(addr) {
+        Ok(url) => url,
+        Err(cause) => {
+            return Err(Report::new(cause)
+                .change_context(invalid())
+                .attach_printable(PostgresConfigurationError::Address(cause)));
+        }
+    };
+    if let Err(report) = POSTGRES_DRIVER_URL.validate_scheme(POSTGRES_ADDRESS_KEY, &url) {
+        let description = report.current_context().clone();
+        return Err(report
+            .change_context(invalid())
+            .attach_printable(description));
     }
-    let mut options: PgConnectOptions = addr
-        .parse()
-        .map_err(|source| invalid(format!("invalid addr: {source}")))?;
-
-    let ssl_mode = PostgresSslMode::of_address(&url).change_context(
-        EmitterOpenError::InvalidConfiguration {
-            connector: POSTGRES,
-        },
-    )?;
+    let ssl_mode = PostgresSslMode::of_address(&url).change_context_lazy(invalid)?;
+    let mut options = PgConnectOptions::from_url(&url)
+        .change_context_lazy(invalid)
+        .attach_printable(PostgresConfigurationError::DriverOptions)?;
     let verify_full = ssl_mode == PostgresSslMode::VerifyFull;
     let driver_mode = match ssl_mode {
         PostgresSslMode::Disable => PgSslMode::Disable,
@@ -707,9 +716,10 @@ pub(crate) fn connect_options(
 
     let tls = client_tls_paths(config);
     if !tls.is_empty() && !verify_full {
-        return Err(invalid(
-            "TLS files require sslmode=verify-full on the client addr".to_string(),
-        ));
+        let cause = PostgresConfigurationError::TlsFilesRequireVerification;
+        return Err(Report::new(cause)
+            .change_context(invalid())
+            .attach_printable(cause));
     }
     match (&tls.cert_file, &tls.key_file) {
         (Some(cert_file), Some(key_file)) => {
@@ -717,20 +727,15 @@ pub(crate) fn connect_options(
         }
         (None, None) => {}
         _ => {
-            return Err(invalid(
-                "TLS client authentication requires both 'tls_cert_file' and 'tls_key_file'"
-                    .to_string(),
-            ));
+            return Err(Report::new(ClientConfigError::IncompleteTlsIdentity)
+                .change_context(invalid())
+                .attach_printable(ClientConfigError::IncompleteTlsIdentity));
         }
     }
     if let Some(ca_file) = &tls.ca_file {
         options = options.ssl_root_cert(ca_file);
     }
-    let statement = PostgresStatementDeadline::read(config).change_context(
-        EmitterOpenError::InvalidConfiguration {
-            connector: POSTGRES,
-        },
-    )?;
+    let statement = PostgresStatementDeadline::read(config).change_context_lazy(invalid)?;
     if let Some(deadline) = statement {
         options = deadline.configure(options);
     }
@@ -757,7 +762,7 @@ impl PostgresTableEmitter {
         let pool = host
             .pool::<PostgresPool>()
             .change_context(EmitterOpenError::Initialize {
-                connector: POSTGRES,
+                connector: POSTGRES.keyword(),
             })?;
         Ok(Self {
             connections: Box::new(pool),
@@ -932,7 +937,7 @@ impl PostgresTableEmitter {
             .look_up_table()
             .await
             .change_context(EmitterWriteError::Publish {
-                connector: POSTGRES,
+                connector: POSTGRES.keyword(),
             })?;
         self.column_types = Some(current.clone());
         Ok(current)
@@ -1119,6 +1124,14 @@ impl PostgresTableEmitter {
 impl PostgresTableEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Postgres(nervix_models::PostgresEmitterEntity::Table);
+
+    /// Use the same lowercase connector namespace as the host's mapped-value diagnostics.
+    fn mapped_field(name: &str) -> FieldPath {
+        let keyword = POSTGRES.keyword();
+        let mut path = format!("{keyword}.{name}");
+        path[..keyword.len()].make_ascii_lowercase();
+        FieldPath::new(path)
+    }
 }
 
 #[async_trait]
@@ -1181,11 +1194,9 @@ impl RowEmitter for PostgresTableEmitter {
         let bindings = match Bindings::new(&rows, &mut outcome) {
             Ok(bindings) => bindings,
             Err(error) => {
-                outcome.fail(
-                    Report::new(error).change_context(EmitterWriteError::Publish {
-                        connector: POSTGRES,
-                    }),
-                );
+                outcome.fail(error.change_context(EmitterWriteError::Publish {
+                    connector: POSTGRES.keyword(),
+                }));
                 return outcome;
             }
         };
@@ -1220,7 +1231,7 @@ impl RowEmitter for PostgresTableEmitter {
                             "{} VALUES column '{name}' requires a Postgres array column",
                             Self::KIND
                         ),
-                        [FieldPath::new(format!("{POSTGRES}.{name}"))],
+                        [Self::mapped_field(name)],
                     ));
                 }
                 return outcome;
@@ -1277,7 +1288,7 @@ impl RowEmitter for PostgresTableEmitter {
                         outcome.reject(oversize.rejected(
                             rows.position(member),
                             rows.occurred_at(member),
-                            MEASURED_REQUEST,
+                            format_args!("{} insert", Self::KIND),
                         ));
                         continue;
                     }

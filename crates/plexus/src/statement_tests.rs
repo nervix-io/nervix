@@ -290,7 +290,7 @@ fn ingestor_bare_by_is_rejected() {
                  1MiB RESPOND IMMEDIATE DECODE USING sch TO s BY u_branch FLUSH EACH 100ms MAX \
                  BATCH SIZE 1MiB ON GENERAL ERROR LOG;";
 
-    let error = parse_statement(input).expect_err("bare BY is not a branch selection mode");
+    let error = parse_statement(input).expect_err("bare BY is not a parametrization mode");
     assert!(!error.current_context().diagnostics().is_empty());
 }
 
@@ -613,8 +613,8 @@ fn creation_heads_beginning_pa_offer_the_paced_domain_and_the_parametrizer() {
 
 #[test]
 fn alter_client_config_patch_parses_completes_and_round_trips() {
-    let statement =
-        "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader', 'linger.ms' = 15 };";
+    let statement = "ALTER CLIENT broker SET CONFIG { 'client.id' = 'new-reader' } EMITTER { \
+                     'linger.ms' = 15 };";
     for (prefix, expected) in [
         ("ALTER CLIENT ", "ref:client"),
         ("ALTER CLIENT broker ", "SET CONFIG"),
@@ -996,7 +996,7 @@ fn parses_describe_relay_statement() {
 }
 
 #[test]
-fn parses_describe_branch_statement() {
+fn parses_describe_parametrizer_statement() {
     let parsed = parse_statement("DESCRIBE PARAMETRIZER by_tenant;").expect("parse should succeed");
     assert_eq!(
         parsed,
@@ -1007,7 +1007,7 @@ fn parses_describe_branch_statement() {
 }
 
 #[test]
-fn describe_branch_suggests_only_a_branch_reference_after_its_keyword() {
+fn describe_parametrizer_suggests_only_a_parametrizer_reference_after_its_keyword() {
     let input = "DESCRIBE PARAMETRIZER ";
     let suggestions = suggest_statement(input, input.len());
     assert_eq!(suggestions, vec!["ref:parametrizer".to_string()]);

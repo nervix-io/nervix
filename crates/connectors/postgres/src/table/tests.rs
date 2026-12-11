@@ -22,6 +22,8 @@ use nervix_primitives::sync::StdArc;
 
 use super::*;
 
+mod live;
+
 fn pool_bounds() -> ClientPoolBounds {
     let maximum = NonZeroU32::new(8).assured("eight is not zero");
     ClientPoolBounds::new(2, maximum).assured("two connections fit a maximum of eight")
@@ -94,7 +96,7 @@ fn a_pool_key_that_breaks_its_rule_fails_the_open_and_is_named_beneath_it() {
         assert_eq!(
             refusal.current_context(),
             &EmitterOpenError::InvalidConfiguration {
-                connector: POSTGRES
+                connector: POSTGRES.keyword()
             },
             "{key}"
         );
@@ -114,7 +116,7 @@ fn a_checkout_that_runs_out_of_its_deadline_reports_the_key_and_its_bound() {
         sqlx::Error::PoolTimedOut,
         checkout,
         EmitterWriteError::NotInitialized {
-            connector: POSTGRES,
+            connector: POSTGRES.keyword(),
         },
     );
     let elapsed = failure
@@ -137,7 +139,7 @@ fn any_other_checkout_failure_keeps_the_driver_cause() {
         sqlx::Error::PoolClosed,
         checkout,
         EmitterOpenError::Initialize {
-            connector: POSTGRES,
+            connector: POSTGRES.keyword(),
         },
     );
     assert!(failure.contains::<sqlx::Error>());
@@ -163,7 +165,7 @@ fn a_driver_failure_names_its_cause_once_and_keeps_it_at_the_host_boundary() {
 
     assert_eq!(
         format!("{execute:#}"),
-        format!("Postgres insert failed: {cause}")
+        format!("POSTGRES insert failed: {cause}")
     );
     let published = PostgresWriteError::into_report(execute, &events());
     let mut descriptions = Vec::new();
@@ -177,7 +179,7 @@ fn a_driver_failure_names_its_cause_once_and_keeps_it_at_the_host_boundary() {
     }
     assert_eq!(
         descriptions,
-        ["Postgres request failed with SQLSTATE unknown"]
+        ["POSTGRES request failed with SQLSTATE unknown"]
     );
     assert!(matches!(
         published.downcast_ref::<PostgresWriteError>(),
@@ -231,10 +233,9 @@ fn every_sqlstate_has_the_outcome_the_emitter_declares_for_it() {
     assert!(!PostgresWriteError::Server { code: None }.is_record_error());
 }
 
-/// A write Postgres refuses as the emitter is configured fails as a misconfiguration, which its
-/// host shows and retries at the policy's maximum delay; one Postgres answers that the table is
-/// gone also keeps the table beneath, by the name its emitter declares; every other failure is
-/// transient.
+/// A declared setup refusal fails the write as `misconfigured:`. The host shows this and retries
+/// with a delay that grows from `BACKOFF` to `MAX`. A reply that the table is gone also keeps the
+/// table's declared name. Other failures reported here are transient.
 #[test]
 fn a_write_fails_with_the_outcome_its_sqlstate_declares() {
     let table = PostgresTableName::parse("sales.Orders").assured("a valid table path");
@@ -250,7 +251,7 @@ fn a_write_fails_with_the_outcome_its_sqlstate_declares() {
         assert_eq!(
             failed(code).current_context(),
             &EmitterWriteError::Misconfigured {
-                connector: POSTGRES
+                connector: POSTGRES.keyword()
             },
             "{code}"
         );
@@ -259,7 +260,7 @@ fn a_write_fails_with_the_outcome_its_sqlstate_declares() {
         assert_eq!(
             failed(code).current_context(),
             &EmitterWriteError::Publish {
-                connector: POSTGRES
+                connector: POSTGRES.keyword()
             },
             "{code}"
         );
@@ -284,7 +285,7 @@ fn a_write_fails_with_the_outcome_its_sqlstate_declares() {
     }
     assert_eq!(
         first_description(&failed("42501")).as_deref(),
-        Some("Postgres request failed with SQLSTATE 42501")
+        Some("POSTGRES request failed with SQLSTATE 42501")
     );
 }
 
@@ -325,7 +326,7 @@ fn a_rejected_record_carries_the_server_sqlstate() {
     assert_eq!(refused.error.external_code, ExternalErrorCode::new("23514"));
     assert_eq!(
         refused.error.message,
-        "Postgres rejected record with SQLSTATE 23514"
+        "POSTGRES rejected record with SQLSTATE 23514"
     );
 
     let unnamed = PostgresWriteError::Server { code: None }.record_rejection(position, at);
@@ -348,7 +349,7 @@ fn a_failure_the_server_answered_keeps_its_sqlstate() {
     );
     assert_eq!(
         first_description(&retried).as_deref(),
-        Some("Postgres request failed with SQLSTATE 40001")
+        Some("POSTGRES request failed with SQLSTATE 40001")
     );
 
     let unanswered = PostgresWriteError::into_report(
@@ -533,6 +534,79 @@ fn connection_options_read_the_declared_tls_policy() {
     assert!(refusal.contains::<nervix_models::ClientConfigSchemaError>());
     connect_options("postgres://127.0.0.1/nervix?ssl-mode=verify-full", &[])
         .expect("the driver's alias spells the same declared option");
+}
+
+#[test]
+fn malformed_addresses_keep_the_url_parsers_refusal() {
+    let Err(report) = connect_options("postgres://[bad]/events?sslmode=disable", &[]) else {
+        panic!("the URL parser must refuse the malformed host");
+    };
+    assert!(matches!(
+        report.current_context(),
+        EmitterOpenError::InvalidConfiguration { .. }
+    ));
+    assert_eq!(
+        report.downcast_ref::<url::ParseError>(),
+        Some(&url::ParseError::InvalidIpv6Address)
+    );
+}
+
+#[test]
+fn invalid_driver_options_keep_the_sqlx_refusal() {
+    let address = "postgres://user:fixture-secret@localhost/events?sslmode=disable&port=invalid";
+    let Err(report) = connect_options(address, &[]) else {
+        panic!("SQLx must refuse the nonnumeric port");
+    };
+    assert!(matches!(
+        report.current_context(),
+        EmitterOpenError::InvalidConfiguration { .. }
+    ));
+    assert!(matches!(
+        report.downcast_ref::<sqlx::Error>(),
+        Some(sqlx::Error::Configuration(cause)) if cause.is::<std::num::ParseIntError>()
+    ));
+    assert!(!format!("{report:#}").contains("fixture-secret"));
+}
+
+#[test]
+fn tls_configuration_refusals_keep_their_typed_causes() {
+    let config = [ClientConfigEntry {
+        key: "tls_cert_file".to_string(),
+        value: "cert.pem".to_string(),
+    }];
+    let Err(verification) = connect_options("postgres://localhost/events?sslmode=disable", &config)
+    else {
+        panic!("a TLS file requires certificate verification");
+    };
+    assert!(matches!(
+        verification.downcast_ref::<PostgresConfigurationError>(),
+        Some(PostgresConfigurationError::TlsFilesRequireVerification)
+    ));
+    let Err(identity) = connect_options("postgres://localhost/events?sslmode=verify-full", &config)
+    else {
+        panic!("a client certificate requires its private key");
+    };
+    assert!(matches!(
+        identity.downcast_ref::<ClientConfigError>(),
+        Some(ClientConfigError::IncompleteTlsIdentity)
+    ));
+}
+
+#[nervix_primitives::test]
+async fn a_pool_with_no_address_names_the_missing_key() {
+    let Err(report) = PostgresPool::open(&[], pool_bounds()).await else {
+        panic!("the address is required before the pool opens");
+    };
+    assert!(matches!(
+        report.downcast_ref::<ClientConfigSchemaError>(),
+        Some(ClientConfigSchemaError::MissingRequired { key }) if *key == POSTGRES_ADDRESS_KEY
+    ));
+}
+
+#[test]
+fn mapped_field_uses_the_connector_namespace_and_preserves_column_spelling() {
+    let path = PostgresTableEmitter::mapped_field("Order ID");
+    assert_eq!(path.as_str(), "postgres.Order ID");
 }
 
 /// The bytes the driver encodes `value` as, one parameter of an insert.
@@ -820,11 +894,11 @@ fn bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert() 
                 let published = PostgresWriteError::into_report(Report::new(failure), &table);
                 let failed = match outcome {
                     ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
-                        connector: POSTGRES,
+                        connector: POSTGRES.keyword(),
                     },
                     ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
                         EmitterWriteError::Publish {
-                            connector: POSTGRES,
+                            connector: POSTGRES.keyword(),
                         }
                     }
                 };
@@ -845,7 +919,7 @@ struct NoConnections;
 impl ConnectionCheckout for NoConnections {
     async fn connection(&self) -> EmitterWriteResult<PostgresConnection> {
         Err(Report::new(EmitterWriteError::NotInitialized {
-            connector: POSTGRES,
+            connector: POSTGRES.keyword(),
         })
         .attach_printable("pool-acquire-detail"))
     }
@@ -923,6 +997,48 @@ async fn a_write_without_a_connection_answers_no_row_and_keeps_the_acquire_diagn
     assert!(format!("{error:?}").contains("pool-acquire-detail"));
 }
 
+#[nervix_primitives::test]
+async fn an_unsupported_mapping_fails_the_publish_with_its_typed_cause() {
+    let mut connector = emitter_without_connections();
+    let data_type = DataType::Duration(arrow_schema::TimeUnit::Nanosecond);
+    let batch = RecordBatch::try_new(
+        StdArc::new(Schema::new(vec![Field::new("seq", data_type, false)])),
+        vec![StdArc::new(arrow_array::DurationNanosecondArray::from(
+            vec![1, 2],
+        ))],
+    )
+    .assured("both rows have the fixture's duration type");
+    let target_columns = ["seq".to_string()];
+    let outcome = connector
+        .publish(MappedEmitterRows {
+            target_columns: &target_columns,
+            carriers: vec![MappedEmitterCarrier {
+                batch_index: 0,
+                batch: &batch,
+                selected_rows: &[0, 1],
+                occurred_at: Timestamp::from_unix_nanos(5),
+                acknowledgements: None,
+            }],
+        })
+        .await
+        .into_parts();
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    assert!(outcome.lost_in_flight.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .assured("the bind failed before writing any row");
+    assert!(matches!(
+        failure.current_context(),
+        EmitterWriteError::Publish { .. }
+    ));
+    assert!(failure.contains::<bindings::UnsupportedMappedColumn>());
+    assert!(
+        !failure.contains::<PostgresWriteError>(),
+        "the emitter never reached the pool"
+    );
+}
+
 /// A pool that opened no connection, whose every checkout the port it names refuses until the
 /// checkout runs out of its deadline.
 fn refused_pool() -> PostgresPool {
@@ -973,7 +1089,7 @@ async fn an_emitter_whose_host_leased_no_pool_fails_to_open_and_names_the_lease(
     assert_eq!(
         *error.current_context(),
         EmitterOpenError::Initialize {
-            connector: POSTGRES
+            connector: POSTGRES.keyword()
         }
     );
     assert_eq!(
@@ -1021,14 +1137,6 @@ async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wai
         "the checkout the pool did not answer at once published one wait and ended it"
     );
     assert_eq!(published.waiting_since, None);
-}
-
-#[test]
-fn a_repeated_conflict_key_in_one_insert_is_isolated_row_by_row() {
-    let repeated = PostgresWriteError::Server {
-        code: Some("21000".to_string()),
-    };
-    assert!(repeated.is_record_error());
 }
 
 /// An emitter that has no column types reads its table before it writes, and one that has them

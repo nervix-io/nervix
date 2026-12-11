@@ -164,10 +164,10 @@ impl ConnectionFailureReason {
             | TransportError::RelayGrantRefused(_)
             | TransportError::RelayCancelled
             | TransportError::RelayIndeterminate
-            | TransportError::RelayRejected(_) => Self::Handshake,
+            | TransportError::RelayRejected(_)
+            | TransportError::RelayBodyInterrupted => Self::Handshake,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::RelayBoundsRefused(_)
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
             TransportError::ShuttingDown => Self::Closed,
@@ -196,7 +196,6 @@ impl StreamResetReason {
             | TransportError::ConnectionSetupTimeout { .. } => Self::Deadline,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
-            | TransportError::IncomingQueueFull
             | TransportError::PayloadTooLarge { .. }
             | TransportError::BulkReceiveWindowRefused { .. }
             | TransportError::RelayBoundsRefused(_)
@@ -229,6 +228,7 @@ impl StreamResetReason {
             | TransportError::RelayCancelled
             | TransportError::RelayIndeterminate
             | TransportError::RelayRejected(_)
+            | TransportError::RelayBodyInterrupted
             | TransportError::RefusedByPeer { .. }
             | TransportError::IncompatiblePeer { .. }
             | TransportError::StaleRoute { .. } => Self::Peer,

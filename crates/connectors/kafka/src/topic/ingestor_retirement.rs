@@ -17,10 +17,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_execution::Executor;
 use rdkafka::config::ClientConfig;
 
-use super::{
-    KafkaTopicIngestorError,
-    rejection::{KafkaConsumer, KafkaConsumerContext},
-};
+use super::{KafkaTopicIngestorError, rejection::KafkaConsumer};
 use crate::topic::retirement::{NativeClient, RetirementCharge, Retiring};
 
 /// A handle to a librdkafka consumer, which the ingestor or partition inspector that created it
@@ -32,24 +29,23 @@ pub(super) type KafkaConsumerHandle = Retiring<KafkaConsumer>;
 /// its group waits there for its coordinator to answer the LeaveGroup request, which librdkafka
 /// gives five seconds. librdkafka then joins its threads.
 impl NativeClient for KafkaConsumer {
-    const DESTRUCTION: &'static str = "destroying a retired Kafka consumer";
+    const ROLE: &'static str = "consumer";
 }
 
 impl Retiring<KafkaConsumer> {
     /// Creates the consumer `config` describes, taking the charge of the job that will destroy it
     /// first.
     pub(super) async fn create(
-        config: &ClientConfig,
+        config: ClientConfig,
         executor: Executor,
     ) -> Result<Self, Report<KafkaTopicIngestorError>> {
         let retirement = RetirementCharge::reserve(executor)
             .await
             .change_context(KafkaTopicIngestorError::RetirementAdmission)?;
-        let driver = config
-            .create_with_context(KafkaConsumerContext::default())
-            .map_err(|source| {
-                Report::new(source).change_context(KafkaTopicIngestorError::Initialize)
-            })?;
-        Ok(retirement.hold(driver))
+        retirement
+            .create(move || KafkaConsumer::new(&config))
+            .await
+            .change_context(KafkaTopicIngestorError::CreateConsumer)?
+            .change_context(KafkaTopicIngestorError::Initialize)
     }
 }

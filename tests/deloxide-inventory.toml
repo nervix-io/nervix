@@ -18,6 +18,64 @@
 # longer acquires one is removed.
 
 [[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-interruption"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay body resets after the receiver grants it. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-interruption"
+invariant = "An interrupted pre-admission body is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-interruption"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+
+[[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-cancellation"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay grant is cancelled before its body is sent. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-cancellation"
+invariant = "A cancelled pre-admission grant is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-cancellation"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+
+[[invocation]]
 bound_seconds = 600
 concurrency = 1
 evidence = true
@@ -463,9 +521,9 @@ coverage = "Production partition supervisors, scoped relay registrations, dispat
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "scenario.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -473,9 +531,9 @@ coverage = "Under scheduling stress: Production partition supervisors, scoped re
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "stress.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "stress-scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -4751,6 +4809,10 @@ workloads = [
 ]
 
 [[owner]]
+path = "crates/interconnect/src/connection/relay.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
+
+[[owner]]
 gap = "The listed workloads reach the peer protocol guard through grants, registrations, cancellations and outcome retirements. They retire an attempt through its channel's next grant or cancellation only when that request overtakes the return of the attempt's terminal outcome delivery, which they leave to scheduling, so that retirement is driven directly only by the interconnect's owner and real-transport tests and the Shuttle check shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position, outside the lane."
 path = "crates/interconnect/src/connection/relay_owner.rs"
 workloads = [
@@ -4761,6 +4823,10 @@ workloads = [
   "stress.remote-ack-loss",
   "stress.remote-ack-restart",
 ]
+
+[[owner]]
+path = "crates/interconnect/src/lib.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
 
 [[owner]]
 path = "crates/nervix-roto/src/lib.rs"
@@ -6794,7 +6860,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "scenario.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -6804,7 +6870,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "stress.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "stress-scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -6888,7 +6954,7 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "On one and three nodes, the SUBJECT and STREAM ingestors and emitters report a refused login as misconfigured when a token, nkey or JWT identity is missing. The STREAM emitter's reported delay is within its configured BACKOFF-to-MAX range. The broker and client I/O are async and untracked. Host lifecycle locks are tracked through teardown."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
@@ -7526,9 +7592,9 @@ coverage = "Archive capture and streamed restore reach the state store installat
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "scenario.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7536,9 +7602,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7546,9 +7612,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch-restore"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-restore-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[owner]]

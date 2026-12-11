@@ -2671,7 +2671,7 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "installs a retained inference state at branch construction"
+            reason = "installs a retained inference state when a branch is created"
         )
     )]
     pub(in crate::runtime) async fn replicated_inferencer_state(
@@ -2890,3 +2890,10 @@ mod transferred_install_tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod unit_restore_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod window_processor_state_tests;

@@ -340,7 +340,7 @@ impl ConnectedTransports {
     }
 }
 
-async fn connected_transports() -> ConnectedTransports {
+pub(crate) async fn connected_transports() -> ConnectedTransports {
     connected_transports_with_options(TransportOptions::default()).await
 }
 
@@ -702,6 +702,7 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
 
 mod coordination;
 mod one_way_control;
+mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;
 mod relay_send_progress;

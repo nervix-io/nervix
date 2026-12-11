@@ -1503,6 +1503,13 @@ scenarios = [
 ]
 
 [[capability]]
+capability = "STALLED PEER timeout_ms"
+entity = "REDIS PUBSUB EMITTER"
+scenarios = [
+  { feature = "tests/features/runtime/stalled_peers.feature", scenario = "A Redis emitter whose server never answers a publish is reported within timeout_ms" },
+]
+
+[[capability]]
 capability = "MODE NO ACK"
 entity = "REDIS PUBSUB INGESTOR"
 scenarios = [
@@ -1991,7 +1998,7 @@ scenarios = [
 capability = "INSTANCES PER TRANSPORT PARTITION"
 entity = "PULSAR TOPIC INGESTOR"
 scenarios = [
-  { feature = "tests/features/runtime/ingestor_instances.feature", scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes" },
+  { feature = "tests/features/runtime/ingestor_instances.feature", scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes" },
 ]
 
 [[capability]]
@@ -2294,7 +2301,7 @@ scenarios = [
 capability = "PARTITION FROM BRANCH"
 entity = "KAFKA TOPIC EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each branch partition modulo its own count on <broker>" },
+  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each parametrizer partition modulo its own count on <broker>" },
 ]
 
 [[capability]]
@@ -2308,7 +2315,7 @@ scenarios = [
 capability = "PARTITION FROM BRANCH"
 entity = "PULSAR TOPIC EMITTER"
 scenarios = [
-  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each branch partition modulo its own count on <broker>" },
+  { feature = "tests/features/runtime/emitter_destinations.feature", scenario = "A broker destination follows each parametrizer partition modulo its own count on <broker>" },
 ]
 
 [[capability]]

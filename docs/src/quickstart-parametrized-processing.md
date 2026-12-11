@@ -1,18 +1,14 @@
 # Parametrized Processing
 
-One external feed usually mixes many tenants, customers, or devices. Branches are how Nervix
-processes those groups independently: when a new group key appears, the parametrized part of the graph
-gets its own relay presence and processor state for that group, fully isolated from every other
-group. See [Streams, Branch Keys, And Branches](relay.md#streams-branch-keys-and-branches).
-
-This step partitions orders per customer and deduplicates them inside each customer's branch, so
-one customer's duplicates can never suppress another customer's orders.
+The orders feed contains records for many customers. This graph uses the customer ID as the key
+and deduplicates orders within each customer's branch. Two customers can use the same order
+number and both orders can pass. See [Parametrization](parametrization.md) for the model.
 
 ## Declare The Parametrizer
 
-A parametrizer names its key schema and a TTL. When a branch goes idle for the TTL, its
-branch-local relay and processor state is dropped as a whole ([TTL](relay.md#ttl)). In an unpaced
-domain the TTL uses wall clock time.
+`by_customer` uses the `customer` field as the key. The example keeps room for 100 live branches
+in its single partition and sets a five-minute idle lifetime. The relay and processor use that
+lifetime for their parts of each branch. See [Relay TTL](relay.md#ttl).
 
 ```plexus
 BEGIN;
@@ -31,8 +27,7 @@ CREATE RELAY orders_deduped SCHEMA order_record PARAMETRIZED BY by_customer;
 ## Construct The Branch Key
 
 Only ingestors and reingestors construct branch keys. Since `orders` is already flowing, a
-[reingestor](processors.md#reingestor) — a branch-boundary node — re-partitions it without
-touching the existing graph:
+[reingestor](processors.md#reingestor) adds a customer key as it sends orders to a new relay.
 
 ```plexus
 CREATE REINGESTOR partition_orders
@@ -43,10 +38,9 @@ CREATE REINGESTOR partition_orders
     FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
-`PARAMETRIZED BY by_customer SET customer = message.customer` builds the concrete key from each
-record. The first order from a customer materializes that customer's branch; every relay and
-processor downstream that declares `PARAMETRIZED BY by_customer` runs per customer
-([Branch Semantics](ingestors.md#branch-semantics)).
+`PARAMETRIZED BY by_customer SET customer = message.customer` builds the key from each order.
+The first order for a customer starts that customer's path through the downstream nodes that use
+`by_customer`. Later orders for the same customer carry the same key.
 
 ## Deduplicate Per Branch
 
@@ -66,8 +60,9 @@ CREATE DEDUPLICATOR dedupe_orders
 
 ## Emit The Deduplicated Stream
 
-An emitter consumes every branch and collapses branch identity at the external boundary
-([Branch Semantics](emitters.md#branch-semantics)) — the Redis channel receives all customers:
+The emitter reads every branch of `orders_deduped` and sends the results to one Redis channel.
+The branch key stays with each record until successful publication. See
+[Emitter branch semantics](emitters.md#branch-semantics).
 
 ```plexus
 CREATE REDIS PUBSUB EMITTER redis_deduped
@@ -99,8 +94,8 @@ docker exec redis redis-cli SUBSCRIBE orders_deduped_out
 
 The first two records pass — `acme` and `globex` each have their own deduplication history. The
 third is dropped as a duplicate inside the `acme` branch only. That is branch isolation: state,
-batching, and routing for one group never interfere with another. For sizing parametrized graphs, see
-[Capacity Planning For Parametrized Graphs](capacity-planning.md).
+batching, and routing for one group never interfere with another. For sizing parametrized graphs,
+see [Capacity Planning For Parametrized Graphs](capacity-planning.md).
 
 Next: [Error Routes](./quickstart-error-routes.md) handles records that fail instead of dropping
 them.

@@ -90,7 +90,8 @@ Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of
 
 ### Selecting branches
 
-An omitted selector reads every branch, and the unparametrized execution when the entity has one.
+The [parametrizer](./parametrization.md) defines the fields of a branch key. An omitted selector
+reads every branch, and the unparametrized execution when the entity has one.
 `FOR UNPARAMETRIZED` is valid only for unparametrized state, and `FOR ALL BRANCHES` and `FOR BRANCH KEY`
 only for parametrized state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
 parametrizer's key schema exactly once, each with a literal of the field's exact declared type, a
@@ -395,6 +396,13 @@ only the final reply sees all of it. A summary changes nothing, so it never admi
 operator's interrupt, a `CancelRequest`, stops it at once and frees its session, and the command is
 reported as cancelled with no effect. [Client Session
 Protocol](./client-session-protocol.md#state-inspection-envelope) owns the records' wire form.
+
+During a repartition, `DESCRIBE PARAMETRIZER` uses the same streaming and cancellation rules.
+It shows the parametrizer's description first, then each owner's unit lines as that owner answers.
+An answer that exceeds the session's record limits arrives in consecutive pieces. The complete
+totals follow the owner updates. The final reply includes every unit in entity and partition
+order. See [Changing the partition count](./relay.md#changing-the-partition-count) for the progress
+counts and refusals.
 
 ## Concurrency
 

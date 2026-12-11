@@ -24,7 +24,7 @@ use super::{
 pub(super) enum AssignmentArea {
     State,
     Output,
-    Branch,
+    Key,
 }
 
 impl AssignmentArea {
@@ -42,7 +42,7 @@ impl AssignmentArea {
                 Some(route) => route.assignments.clone(),
                 None => Vec::new(),
             },
-            Self::Branch => match draft.active_route() {
+            Self::Key => match draft.active_route() {
                 Some(route) => match &route.parametrization {
                     RouteParametrizationDraft::Parametrized { assignments, .. } => {
                         assignments.clone()
@@ -73,7 +73,7 @@ impl AssignmentArea {
                     action(&mut route.assignments);
                 }
             }
-            Self::Branch => {
+            Self::Key => {
                 if let Some(route) = draft.active_route_mut()
                     && let RouteParametrizationDraft::Parametrized { assignments, .. } =
                         &mut route.parametrization
@@ -89,7 +89,7 @@ impl AssignmentArea {
         match self {
             Self::State => "create-processor-state-assignment-expression",
             Self::Output => "create-processor-assignment-expression",
-            Self::Branch => "create-processor-branch-assignment-expression",
+            Self::Key => "create-processor-key-assignment-expression",
         }
     }
 }
@@ -187,8 +187,8 @@ mod tests {
                     "create-processor-assignment-expression",
                 ),
                 (
-                    AssignmentArea::Branch,
-                    "create-processor-branch-assignment-expression",
+                    AssignmentArea::Key,
+                    "create-processor-key-assignment-expression",
                 ),
             ] {
                 assert_eq!(area.expression_class(), class_name);

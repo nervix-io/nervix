@@ -232,8 +232,8 @@ pub enum EmitterPayloadFormat {
     ArrowIpc,
     #[strum(serialize = "OTLP Export request")]
     Otlp,
-    #[strum(serialize = "JSONEachRow insert")]
-    JsonEachRow,
+    #[strum(serialize = "RowBinaryWithNamesAndTypes insert")]
+    ClickHouseRowBinary,
     #[strum(serialize = "binary-array insert")]
     BinaryArrays,
     #[strum(serialize = "parameterized insert")]
