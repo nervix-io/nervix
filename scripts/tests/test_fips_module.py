@@ -3,18 +3,22 @@
 Every fixture below is a manifest, image or host record the release check reads. The positive
 manifest describes a future the repository has not reached: a certificate that lists the pinned
 source, Amazon Linux 2023 images built with the FIPS module and a fresh recheck. Each negative
-fixture changes one fact of it and must lose the claim for the reason it names.
+fixture changes one fact of it and must lose the claim for the reason it names. The inspection,
+build record and image evidence tests read executables, build outputs and images through stand-ins
+for nm, readelf and docker.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tempfile
 import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
@@ -919,6 +923,17 @@ class BuildRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(FipsError, "checksum"):
             fips_module.build_record(manifest(), self.root, self.target, {})
 
+    def test_the_command_writes_the_record_with_the_settings_its_environment_set(self) -> None:
+        (self.root / "tests").mkdir()
+        (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
+        self.build_output("release/build/aws-lc-fips-sys/0a1b/run/stdout", ("AWS_LC_FIPS_SYS_USE_SYSTEM",))
+        output = self.root / "build.toml"
+        arguments = ["--root", str(self.root), "build-record", "--target-dir", str(self.target), "--output", str(output)]
+        with mock.patch.dict(os.environ, {"AWS_LC_FIPS_SYS_USE_SYSTEM": "0"}):
+            self.assertEqual(fips_module.main(arguments), 0)
+        record = tomllib.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(record["module"]["build_settings"], {"AWS_LC_FIPS_SYS_USE_SYSTEM": "0"})
+
 
 PAYLOAD = "/usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server"
 APPROVED = {"mode": "fips", "version": "AWS-LC FIPS 4.2.0", "approved_mode": True}
@@ -1016,6 +1031,155 @@ class ImageEvidenceTests(unittest.TestCase):
             fips_module.image_evidence(manifest(), "cpu-linux-amd64", facts(record='[module]\ncrate_version = "0.14.4"\n'))
         self.assertIsNone(fips_module._last_json("not json\n"))
         self.assertEqual(fips_module._last_json('debug\n{"approved_mode": true}\n'), {"approved_mode": True})
+
+
+APPROVED_REPORT = '{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}'
+REFUSED_REPORT = '{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":false}'
+
+
+class ImageCommandTests(unittest.TestCase):
+    """The image commands read a built image through docker, nm and readelf: stand-ins here serve
+    a fixture image whose server bundle holds two payloads."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
+        (self.root / "tests").mkdir()
+        (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
+        self.image = self.root / "image"
+        files = {
+            "usr/local/bin/nervix-server": b"loader",
+            "usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server": b"module payload",
+            "usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server": b"module payload",
+            "usr/local/bin/nervix-cli": b"module cli",
+            "usr/local/bin/nervix-plexus-format": b"formatter",
+        }
+        for path, content in files.items():
+            self.file(path, fips_module.ELF_MAGIC + content)
+        self.file("etc/os-release", OS_RELEASE.encode())
+        self.file("usr/share/nervix/fips/build.toml", BUILD_RECORD.encode())
+        self.nm = self.script("nm", f"""if grep -q mixed "$2"; then cat <<'EOF'
+{FIPS_SYMBOLS}{nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T"))}EOF
+elif grep -q module "$2"; then cat <<'EOF'
+{FIPS_SYMBOLS}EOF
+else cat <<'EOF'
+{FORMATTER_SYMBOLS}EOF
+fi
+""")
+        self.readelf = self.script("readelf", f"cat <<'EOF'\n{DYNAMIC}EOF\n")
+        self.docker = self.docker_serving(APPROVED_REPORT, 0)
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
+
+    def file(self, path: str, content: bytes) -> None:
+        target = self.image / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    def script(self, name: str, body: str) -> str:
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def docker_serving(self, report: str, status: int) -> str:
+        """A stand-in for docker: the fixture image's metadata and files, and each executable's
+        `crypto-module` report with the given exit status."""
+
+        metadata = json.dumps([{
+            "Id": DIGEST,
+            "Os": "linux",
+            "Architecture": "amd64",
+            "Created": "2027-02-28T12:00:00.123Z",
+            "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
+        }])
+        return self.script("docker", f"""case "$1" in
+image) cat <<'EOF'
+{metadata}
+EOF
+;;
+create) echo container-1 ;;
+cp) cp -R "{self.image}${{2#container-1:}}" "$3" ;;
+rm) ;;
+run)
+    shift
+    while [ "$1" != "--entrypoint" ]; do shift; done
+    case "$2" in
+    rpm) printf 'cuda-cudart-13-2 13.2.86\nlibcudnn9-cuda-13 9.25.1.1\nbash 5.2.15\n' ;;
+    ls) printf 'libonnxruntime.so\nlibonnxruntime.so.1.30.0\nlibonnxruntime_providers_cuda.so\n' ;;
+    *) printf '%s\n' '{report}'; exit {status} ;;
+    esac
+    ;;
+esac
+""")
+
+    def run_main(self, *arguments: str) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        tools = ["--docker", self.docker, "--nm", self.nm, "--readelf", self.readelf]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = fips_module.main(["--root", str(self.root), *arguments, *tools])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_the_evidence_of_a_cpu_image_names_every_payload_and_the_cli(self) -> None:
+        output = self.root / "image.toml"
+        status, _, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64",
+                                       "--output", str(output))
+        self.assertEqual(status, 0, err)
+        record = tomllib.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual((record["digest"], record["revision"], record["platform"]), (DIGEST, REVISION, "linux/amd64"))
+        self.assertEqual((record["os_id"], record["os_version_id"]), ("amzn", "2023"))
+        self.assertEqual(
+            [executable["path"] for executable in record["executable"]],
+            [
+                "/usr/local/bin/nervix-cli",
+                "/usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server",
+                "/usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server",
+            ],
+        )
+        self.assertTrue(all(executable["approved_mode"] for executable in record["executable"]))
+        self.assertNotIn("accelerator", record)
+
+    def test_the_evidence_of_the_cuda_image_reads_its_runtime_libraries(self) -> None:
+        status, out, err = self.run_main("evidence", "--image", "nervix:cuda-fips", "--target", "cuda-linux-amd64")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(tomllib.loads(out)["accelerator"],
+                         {"kind": "cuda", "cuda": "13.2.86", "cudnn": "9.25.1.1", "onnxruntime": "1.30.0"})
+
+    def test_an_executable_that_refuses_its_module_leaves_no_evidence(self) -> None:
+        self.docker = self.docker_serving(REFUSED_REPORT, 1)
+        status, out, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64")
+        self.assertEqual(status, 2)
+        self.assertEqual(out, "")
+        self.assertIn("did not start in approved mode", err)
+
+    def test_an_image_is_inspected_executable_by_executable(self) -> None:
+        status, out, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips", "--json")
+        self.assertEqual(status, 0, err)
+        records = {record["path"]: record for record in json.loads(out)}
+        self.assertEqual(records["/usr/local/bin/nervix-server"]["modules"], [])
+        self.assertEqual(records["/usr/local/bin/nervix-plexus-format"]["modules"], [])
+        self.assertEqual(records["/usr/local/bin/nervix-cli"]["modules"], ["aws-lc-fips-sys 0.14.4"])
+        self.assertEqual(len(records), 5)
+
+    def test_a_mixed_payload_in_an_image_fails_its_inspection(self) -> None:
+        self.file("usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server",
+                  fips_module.ELF_MAGIC + b"mixed payload")
+        status, _, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips")
+        self.assertEqual(status, 1)
+        self.assertIn("x86_2d64_2dv3/nervix-server links 2 AWS-LC modules", err)
+        status, _, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64")
+        self.assertEqual(status, 2)
+        self.assertIn("do not link the FIPS module alone", err)
+
+    def test_an_image_inspection_names_no_paths(self) -> None:
+        status, _, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips", "/usr/local/bin")
+        self.assertEqual(status, 2)
+        self.assertIn("name no paths", err)
+        status, _, err = self.run_main("inspect", "--build", "fips")
+        self.assertEqual(status, 2)
+        self.assertIn("name the executables to inspect", err)
 
 
 class InspectCommandTests(unittest.TestCase):
