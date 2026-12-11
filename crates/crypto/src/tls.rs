@@ -9,8 +9,8 @@ use error_stack::Report;
 use nervix_primitives::{sync::StdArc, unmodeled::sync::LazyLock};
 use nervix_recovery::Discarded as _;
 use rustls::{
-    CipherSuite, NamedGroup,
-    crypto::{CryptoProvider, aws_lc_rs},
+    CipherSuite, NamedGroup, SignatureScheme,
+    crypto::{CryptoProvider, WebPkiSupportedAlgorithms, aws_lc_rs},
 };
 use thiserror::Error;
 
@@ -43,6 +43,19 @@ const INTERCONNECT_GROUPS: [NamedGroup; 3] = [
     NamedGroup::secp384r1,
     NamedGroup::X25519MLKEM768,
 ];
+
+/// The FIPS build requires post-quantum node certificates and a hybrid key exchange.
+pub const fn interconnect_requires_post_quantum_credentials() -> bool {
+    cfg!(feature = "fips")
+}
+
+fn interconnect_group_allowed(group: NamedGroup) -> bool {
+    if interconnect_requires_post_quantum_credentials() {
+        group == NamedGroup::X25519MLKEM768
+    } else {
+        INTERCONNECT_GROUPS.contains(&group)
+    }
+}
 
 /// The outward choice a TLS stack projects into its own provider selector.
 ///
@@ -100,6 +113,11 @@ pub enum InterconnectAlgorithmError {
     CipherSuite { suite: CipherSuite },
     #[error("key exchange group {group:?} is outside the interconnect algorithm policy")]
     KeyExchangeGroup { group: NamedGroup },
+    #[error(
+        "the FIPS interconnect provider must use only ML-DSA-65 for certificates and TLS \
+         signatures"
+    )]
+    FipsSignatureAlgorithms,
 }
 
 /// Check algorithm membership without claiming that an ordinary AWS-LC build is FIPS-certified.
@@ -121,11 +139,25 @@ fn validate_interconnect_algorithms(
         }
     }
     for group in &provider.kx_groups {
-        // The policy has exactly three groups, independent of graph or cluster size.
-        if !INTERCONNECT_GROUPS.contains(&group.name()) {
+        if !interconnect_group_allowed(group.name()) {
             return Err(Report::new(InterconnectAlgorithmError::KeyExchangeGroup {
                 group: group.name(),
             }));
+        }
+    }
+    if interconnect_requires_post_quantum_credentials() {
+        let signatures = provider.signature_verification_algorithms;
+        let [(SignatureScheme::ML_DSA_65, certificate_algorithms)] = signatures.mapping else {
+            return Err(Report::new(
+                InterconnectAlgorithmError::FipsSignatureAlgorithms,
+            ));
+        };
+        if certificate_algorithms.len() != 1
+            || !std::ptr::eq(*certificate_algorithms, signatures.all)
+        {
+            return Err(Report::new(
+                InterconnectAlgorithmError::FipsSignatureAlgorithms,
+            ));
         }
     }
     Ok(())
@@ -138,7 +170,19 @@ static INTERCONNECT_PROVIDER: LazyLock<StdArc<CryptoProvider>> = LazyLock::new(|
         .retain(|suite| INTERCONNECT_SUITES.contains(&suite.suite()));
     provider
         .kx_groups
-        .retain(|group| INTERCONNECT_GROUPS.contains(&group.name()));
+        .retain(|group| interconnect_group_allowed(group.name()));
+    if interconnect_requires_post_quantum_credentials()
+        && let Some(scheme) = provider
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .find(|(scheme, _)| *scheme == SignatureScheme::ML_DSA_65)
+    {
+        provider.signature_verification_algorithms = WebPkiSupportedAlgorithms {
+            all: scheme.1,
+            mapping: std::slice::from_ref(scheme),
+        };
+    }
     StdArc::new(provider)
 });
 
