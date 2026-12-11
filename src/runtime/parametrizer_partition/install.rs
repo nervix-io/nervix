@@ -19,6 +19,13 @@ use super::*;
 use crate::registry::ExecutionNode;
 
 impl Runtime {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a committed schedule moves stale partition services once per installation"
+        )
+    )]
     fn move_stale_partition_services(&self, domain: &DomainName, expected: &[DomainNodeUnitRef]) {
         let stale = self
             .inner
