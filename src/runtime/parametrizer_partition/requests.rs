@@ -310,76 +310,87 @@ impl Runtime {
                 subject,
                 version,
                 offset,
-            } => {
-                let service = self
-                    .branch_partition_service(&subject)
-                    .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;
-                if !self.serves_branch_partition(&subject) {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-                    RemoteOperationFailure::unavailable(subject_failure(&subject))
-                })?;
-                let view = service.view.load_full();
-                if view.owner.as_ref() != Some(dispatcher.local_node_id())
-                    || version.is_some_and(|version| version != view.version)
-                {
-                    return Err(RemoteOperationFailure::not_ready(subject_failure(&subject)));
-                }
-                let start = usize::try_from(offset)
-                    .map_err(|_| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-                if start > view.branches.len() {
-                    return Err(RemoteOperationFailure::rejected(subject_failure(&subject)));
-                }
-                let total = u64::try_from(view.branches.len())
-                    .map_err(|_| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-                // Derive the page budget from the configured command limit. The other half
-                // leaves room for the enclosing interconnect response and its accounting.
-                // Encoded keys vary in length, so measure the actual page and shrink it below.
-                let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
-                let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
-                    / std::mem::size_of::<BranchTableEntryWire>();
-                let mut count = (view.branches.len() - start).min(max_entries.max(1));
-                loop {
-                    let entries = view
-                        .branches
-                        .iter()
-                        .skip(start)
-                        .take(count)
-                        .map(|(key, entry)| BranchTableEntryWire {
-                            key: BranchKey::to_remote_key(&Some(key.clone())),
-                            incarnation: entry.incarnation,
-                            draining: entry.draining,
-                        })
-                        .collect();
-                    let answer = BranchOwnershipAnswer::Table {
-                        version: view.version,
-                        total,
-                        entries,
-                    };
-                    let response = BranchOwnershipResponse {
-                        result: Ok(answer.clone()),
-                    };
-                    let size = rkyv::to_bytes::<rkyv::rancor::Error>(&response)
-                        .map_err(|error| {
-                            RemoteOperationFailure::failed(
-                                subject_failure(&subject),
-                                format!("could not encode a branch table page: {error}"),
-                            )
-                        })?
-                        .len();
-                    if u64::try_from(size).is_ok_and(|size| size <= limit) {
-                        return Ok(answer);
-                    }
-                    if count <= 1 {
-                        return Err(RemoteOperationFailure::failed(
-                            subject_failure(&subject),
-                            "one branch table entry exceeds the command payload limit",
-                        ));
-                    }
-                    count /= 2;
-                }
+            } => self.answer_branch_table_query(&subject, version, offset),
+        }
+    }
+
+    /// Read a page without taking the owner's placement lock. The owner may be waiting for this
+    /// answer while it holds that lock to complete a follower's resynchronization.
+    fn answer_branch_table_query(
+        &self,
+        subject: &BranchPartitionSubject,
+        version: Option<u64>,
+        offset: u64,
+    ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
+        let service = self
+            .branch_partition_service(subject)
+            .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        if !self.serves_branch_partition(subject) {
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        let dispatcher = self
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .ok_or_else(|| RemoteOperationFailure::unavailable(subject_failure(subject)))?;
+        let view = service.view.load_full();
+        if view.owner.as_ref() != Some(dispatcher.local_node_id())
+            || version.is_some_and(|version| version != view.version)
+        {
+            return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
+        }
+        let start = usize::try_from(offset)
+            .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
+        if start > view.branches.len() {
+            return Err(RemoteOperationFailure::rejected(subject_failure(subject)));
+        }
+        let total = u64::try_from(view.branches.len())
+            .map_err(|_| RemoteOperationFailure::rejected(subject_failure(subject)))?;
+        // Derive the page budget from the configured command limit. The other half leaves room
+        // for the enclosing interconnect response and its accounting. Encoded keys vary in
+        // length, so measure the actual page and shrink it below.
+        let limit = PoolClass::Commands.payload_limit(&dispatcher.executor) / 2;
+        let max_entries = usize::try_from(limit).unwrap_or(usize::MAX)
+            / std::mem::size_of::<BranchTableEntryWire>();
+        let mut count = (view.branches.len() - start).min(max_entries.max(1));
+        loop {
+            let entries = view
+                .branches
+                .iter()
+                .skip(start)
+                .take(count)
+                .map(|(key, entry)| BranchTableEntryWire {
+                    key: BranchKey::to_remote_key(&Some(key.clone())),
+                    incarnation: entry.incarnation,
+                    draining: entry.draining,
+                })
+                .collect();
+            let answer = BranchOwnershipAnswer::Table {
+                version: view.version,
+                total,
+                entries,
+            };
+            let response = BranchOwnershipResponse {
+                result: Ok(answer.clone()),
+            };
+            let size = rkyv::to_bytes::<rkyv::rancor::Error>(&response)
+                .map_err(|error| {
+                    RemoteOperationFailure::failed(
+                        subject_failure(subject),
+                        format!("could not encode a branch table page: {error}"),
+                    )
+                })?
+                .len();
+            if u64::try_from(size).is_ok_and(|size| size <= limit) {
+                return Ok(answer);
             }
+            if count <= 1 {
+                return Err(RemoteOperationFailure::failed(
+                    subject_failure(subject),
+                    "one branch table entry exceeds the command payload limit",
+                ));
+            }
+            count /= 2;
         }
     }
 }
