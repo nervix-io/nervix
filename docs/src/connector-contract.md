@@ -3209,9 +3209,17 @@ unavailable partition does not hold the others back.
 The Kafka emitter keeps the producer its first resume created for as long as it takes records.
 librdkafka reconnects to its brokers on its own. After a broker restart, a lost connection or a
 failed publish, the emitter reuses the producer and its identity, such as its idempotent producer
-ID. Before publishing starts or resumes, verification asks for the topic's metadata with
-automatic creation disabled. A missing topic or a refused login becomes a configuration
-diagnostic. The host's retry policy paces the next attempt.
+ID. Before publishing starts or resumes, verification asks for the topic's metadata under the
+producer's `allow.auto.create.topics` setting. A missing topic or a refused login becomes a
+configuration diagnostic. A refused login reaches the emitter on the producer's event queue, not
+as the answer to the lookup it interrupts: a refusal whose code the authentication section of the
+Kafka outcome table declares explains that lookup, and no list beside the table picks those codes.
+A write whose delivery report or refused record says the topic does not exist keeps the topic as
+`MissingExternalEntity` beneath its misconfigured failure, as
+[Verification of provisioned entities](#verification-of-provisioned-entities) requires. Any other
+answer stays as librdkafka gave it, even for a topic deleted under the write, which librdkafka can
+report as an unknown partition (`_UNKNOWN_PARTITION`); the verification before the next attempt
+then names the missing topic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never

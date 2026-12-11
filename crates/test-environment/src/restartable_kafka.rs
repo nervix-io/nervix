@@ -3,7 +3,8 @@
 //! Outside the layer order: a test harness.
 //! - **Owns.** How a container runs its broker, and one ephemeral broker: its address and data, which
 //!   outlast each run of the broker process, ending and starting that process, the topics an operator
-//!   provisions on it, the producers it reports for a partition, and explicit teardown.
+//!   provisions on it or deletes from it, the producers it reports for a partition, and explicit
+//!   teardown.
 //! - **Depends on.** The test environment's Kafka container and cleanup, and Kafka's own tools in it.
 //! - **Must not know.** Nervix graphs, plans or producers.
 
@@ -131,6 +132,14 @@ impl RestartableKafka {
             &["--create", "--topic", topic, "--partitions", "1"],
         )
         .await?;
+        Ok(())
+    }
+
+    /// Deletes `topic`, as an operator does. The broker removes it in the background; read
+    /// [`Self::topic_exists`] for when it is gone.
+    pub async fn delete_topic(&self, topic: &str) -> io::Result<()> {
+        self.tool("kafka-topics.sh", &["--delete", "--topic", topic])
+            .await?;
         Ok(())
     }
 
