@@ -6898,7 +6898,7 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "On one and three nodes, the SUBJECT and STREAM ingestors and emitters report a refused login as misconfigured when a token, nkey or JWT identity is missing. The STREAM emitter's reported delay is within its configured BACKOFF-to-MAX range. The broker and client I/O are async and untracked. Host lifecycle locks are tracked through teardown."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
