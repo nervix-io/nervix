@@ -466,7 +466,7 @@ pub(super) struct ParametrizerDraft {
     /// A changed domain keeps the prior reference visible until it is reselected.
     pub(super) schema: Option<SelectedReference<SchemaName>>,
     pub(super) ttl: String,
-    /// The partition count as typed; a new draft starts at the single partition every branch
+    /// The partition count as typed; a new draft starts at the single partition every parametrizer
     /// has when its declaration writes no count.
     pub(super) partitions: String,
     pub(super) max_branches: String,
@@ -873,7 +873,7 @@ mod tests {
     }
 
     #[test]
-    fn branch_partitions_default_to_one_and_keep_the_typed_count() {
+    fn parametrizer_partitions_default_to_one_and_keep_the_typed_count() {
         let schema = SchemaName::parse("branch_key").assured("the test name is valid");
         let mut parametrizer = ParametrizerDraft {
             name: "by_key".to_string(),

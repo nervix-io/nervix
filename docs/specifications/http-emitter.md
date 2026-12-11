@@ -361,7 +361,7 @@ upstream acknowledgement. Effective recovery also depends on the source's redeli
 ## Errors, lifecycle, and observability
 
 Configuration validation checks the client kind, destination, explicit timeout, required clauses,
-codec direction, the request head, branch contracts, and sensitivity. An invalid method, target, or
+codec direction, the request head, parametrization contracts, and sensitivity. An invalid method, target, or
 header is refused when the statement is validated, so no record can carry one. Validation of a
 complete candidate graph remains atomic.
 
@@ -497,7 +497,7 @@ three-node clusters.
 11. HTTPS trust, hostname verification, and mounted client certificates follow the declared
     configuration. An invalid certificate never produces an acknowledged request.
 12. Interleaved branches and multiple eligible source relays retain independent collection and
-    bodies; error routes obey the exact branch contract.
+    bodies; error routes obey the exact parametrizer contract.
 13. Create, inspect, canonical formatting, and ALTER preserve the request head and body mode, and
     `SET METHOD`, `SET PATH`, `SET HEADERS` and `DROP HEADERS` change the head in place. Invalid
     body-mode replacements leave the active emitter unchanged. A successful replacement drains

@@ -68,8 +68,8 @@ pub(in crate::registry) fn visit_model_expressions(
     }
     fn visit_outputs(outputs: &ProcessorOutputs, visitor: &mut impl FnMut(&Expression)) {
         for output in outputs.outputs() {
-            if let Some(branch) = &output.parametrization {
-                for assignment in branch.assignments() {
+            if let Some(route_parametrization) = &output.parametrization {
+                for assignment in route_parametrization.assignments() {
                     visitor(&assignment.value);
                 }
             }

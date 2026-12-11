@@ -159,7 +159,7 @@ it after a leader change. Its `PACED` state and advancing ticks establish restor
 ## Creating Entities From Forms
 
 The top bar's **Create** menu opens keyboard-accessible forms for domains, placement rules, users,
-resource catalogs, schemas, wire schemas, branches, relays, subscriptions, codecs, signaling
+resource catalogs, schemas, wire schemas, parametrizers, relays, subscriptions, codecs, signaling
 protocols, clients, VHOSTs, endpoints, hash maps, Roto UDFs, ingestors, emitters, junctions,
 deduplicators, reorderers, window processors, correlators, reingestors, generators, inferencers,
 and WASM processors: every current creation statement, as [Creation Coverage](#creation-coverage)
@@ -234,7 +234,7 @@ A successful standalone resource create opens the existing resource version dial
 identity and completion continue to be owned by the upload workflow.
 
 The **Create** menu also opens forms for internal schemas, JSON/CBOR/AVRO wire schemas, and named
-branches. Schema fields are added in declaration order and can be moved or removed. An internal
+parametrizers. Schema fields are added in declaration order and can be moved or removed. An internal
 field selects its exact scalar type, then may wrap it in any sequence of variable vectors and
 fixed arrays; each fixed array needs a positive length. Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
@@ -382,7 +382,7 @@ typed, case and spaces included, and the form refuses a name its entity's rule r
 support decoding. Timestamp behavior must be chosen explicitly: source timestamp, `NOW`, or `AT` a
 typed field from the codec's output schema.
 
-Each ingestor route explicitly chooses an unparametrized or named branch and a relay with that exact
+Each ingestor route explicitly chooses a parametrizer, or none, and a relay with that exact
 parametrization. Routes can be added, removed, and moved in order. They edit inheritance,
 ordered output assignments and function invocations, an optional `WHERE` expression, branch key
 assignments, an explicit flush policy, and the route's error arms, each with its class, an optional
@@ -392,23 +392,23 @@ retains incomplete values and shows the canonical Plexus preview only when every
 expression is valid. It submits through the usual durable command path, including attached
 transactions and reconnect recovery.
 
-A junction form chooses its exact unparametrized or named branch before its input relays. A reingestor
-chooses inputs first and gives each output route an independent branch action: preserve the input
-branch, become unparametrized, or construct a named branch from ordered key assignments. Additional
-inputs are offered only when their declared schema and branch match the first input exactly.
+A junction form chooses its exact parametrizer, or none, before its input relays. A reingestor
+chooses inputs first and gives each output route an independent parametrization: keep the input's
+parametrization, become unparametrized, or parametrize by a named parametrizer with ordered key assignments. Additional
+inputs are offered only when their declared schema and parametrization match the first input exactly.
 Both forms keep input predicates, optional collection bounds, materialized dependencies, and
 output routes in visible order. A materialized dependency resolves against the incoming branch and
 requires `REQUIRED SKIP`, `REQUIRED WAIT`, or `DEFAULT` with ordered assignments. Each transforming
 route has ordered inheritance, output assignments, and invocations, an optional predicate, an
 explicit flush policy, and the route's error arms. Server-backed choices restrict
-output and error relays to the required branch and offer only materialized relays for state. A
-changed domain or dependent reference keeps the draft visible and requires the affected choice to
-be selected again. The preview and durable submission use the completed semantic Model; registry
-validation reports any remaining schema, branch, sensitivity, or graph error inline.
+output and error relays to the required parametrization and offer only materialized relays for
+state. A changed domain or dependent reference keeps the draft visible and requires the affected
+choice to be selected again. The preview and durable submission use the completed semantic Model;
+registry validation reports any remaining schema, branch, sensitivity, or graph error inline.
 
 A deduplicator or reorderer form follows the junction form's contracts: it chooses its exact
-unparametrized or named branch before its input relays, offers additional inputs and its output, error
-and state relays under the same schema and branch rules, and keeps input predicates, collection
+parametrizer, or none, before its input relays, offers additional inputs and its output, error
+and state relays under the same schema and parametrization rules, and keeps input predicates, collection
 bounds, materialized dependencies, and routes in visible order. It also edits its ordered
 `DEDUPLICATE ON` or `BY` expressions and its `MAX TIME` duration. Expressions can be added, removed,
 and moved, and their written order is the key or ordering order the preview and the stored Model
@@ -418,61 +418,61 @@ key or ordering expression that does not compile against the input schema, or a 
 read, inline while the draft stays editable. [Deduplicator](processors.md#deduplicator) and
 [Reorderer](processors.md#reorderer) describe the keyspace, ordering, and holding-time semantics.
 
-A window processor form follows the same branch, input, state, and relay rules. It edits its `WIDTH`
-and `STEP`, each as a message count, a duration, or both, and an optional `MAX STATE SIZE` that caps
-the state of each branch with a byte size such as `1MiB`. Its routes are set-only and emit on the
-window's cadence, so the form offers no inheritance, invocation, or flush policy, and each route
-requires at least one output assignment. Window input is read only inside an aggregate argument:
-beside the output assignments, the operator names an aggregate such as `COUNT` and chooses one of
-the input relay's fields, and the form appends `count(input.<field>)` to the last assignment. Typed
-operators and constants combine aggregates into larger expressions. The form keeps bounds and
-sizes as typed until it builds; the registry reports a step that does not fit its width, an
-aggregate, scope, or function a route cannot read, a nested aggregate, or an unassigned required
+A window processor form follows the same parametrization, input, state, and relay rules. It edits
+its `WIDTH` and `STEP`, each as a message count, a duration, or both, and an optional `MAX STATE
+SIZE` that caps the state of each branch with a byte size such as `1MiB`. Its routes are set-only
+and emit on the window's cadence, so the form offers no inheritance, invocation, or flush policy,
+and each route requires at least one output assignment. Window input is read only inside an
+aggregate argument: beside the output assignments, the operator names an aggregate such as `COUNT`
+and chooses one of the input relay's fields, and the form appends `count(input.<field>)` to the last
+assignment. Typed operators and constants combine aggregates into larger expressions. The form keeps
+bounds and sizes as typed until it builds; the registry reports a step that does not fit its width,
+an aggregate, scope, or function a route cannot read, a nested aggregate, or an unassigned required
 output field inline while the draft stays editable.
 
-A correlator form chooses its exact unparametrized or named branch before its `LEFT FROM` and
+A correlator form chooses its exact parametrizer, or none, before its `LEFT FROM` and
 `RIGHT FROM` relays. The first right relay may use another schema than the left side; each side
-offers additional relays with its own first relay's schema and branch, and keeps its own input
-predicates and collection bounds. The correlation section inserts the left and right relays'
-fields as `left.<field>` and `right.<field>` into `CORRELATE WHERE`, and requires an explicit
-`MATCH EARLIEST` or `MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`,
-or `SEND TO` a relay with that side's schema and branch. A correlator has no node-wide filter and
-no default input scope. Its set-only routes insert left and right fields into their last output
-assignment, require at least one assignment, and require an explicit flush policy. The registry
-reports a scope a correlator does not expose, such as `input`, inline while the draft stays
-editable. [Window processor](processors.md#window-processor) and [Correlator](processors.md#correlator)
-describe the aggregate, cadence, matching, and timeout semantics.
+offers additional relays with its own first relay's schema and parametrization, and keeps its own
+input predicates and collection bounds. The correlation section inserts the left and right relays'
+fields as `left.<field>` and `right.<field>` into `CORRELATE WHERE`, and requires an explicit `MATCH
+EARLIEST` or `MATCH LATEST`, a `MAX TIME` duration, and each side's timeout action: `DROP`, or `SEND
+TO` a relay with that side's schema and branch. A correlator has no node-wide filter and no default
+input scope. Its set-only routes insert left and right fields into their last output assignment,
+require at least one assignment, and require an explicit flush policy. The registry reports a scope
+a correlator does not expose, such as `input`, inline while the draft stays editable. [Window
+processor](processors.md#window-processor) and [Correlator](processors.md#correlator) describe the
+aggregate, cadence, matching, and timeout semantics.
 
 A generator form reads no input relays, so it has no input list, acknowledgement mode, node filter,
-or materialized dependencies. It chooses its exact unparametrized or named branch, then its
-materialized relay: the session offers only relays with materialized state on exactly that branch,
-through the generator-materialized-relay choice, and a changed branch or domain requires the relay
-again. `EACH` is a domain-clock period such as `100ms`, read as the language reads it; the first
-occurrence is immediate and later ones keep that schedule. Its set-only routes are offered relays
-with the materialized relay's branch, require at least one output assignment and an explicit
-flush policy, and insert the materialized relay's fields as `relay_state.<relay>.<field>` and, for
-a named branch, the key's fields as `branch.<field>` into the last assignment. No picker offers a
-live input, which a generator does not have; the registry reports such a scope inline while the
-draft stays editable.
+or materialized dependencies. It chooses whether it is unparametrized or which parametrizer it
+uses, then its materialized relay: the session offers only relays with materialized state under
+exactly that parametrization, through the generator-materialized-relay choice, and a changed
+parametrization or domain requires the relay again. `EACH` is a domain-clock period such as `100ms`,
+read as the language reads it; the first occurrence is immediate and later ones keep that schedule.
+Its set-only routes are offered relays with the materialized relay's parametrization, require at
+least one output assignment and an explicit flush policy, and insert the materialized relay's fields
+as `relay_state.<relay>.<field>` and, for a parametrized generator, the key's fields as
+`branch.<field>` into the last assignment. No picker offers a live input, which a generator does not
+have; the registry reports such a scope inline while the draft stays editable.
 
-An inferencer form follows the junction form's branch, input, filter, acknowledgement, state and
-relay rules. It selects a resource and one of its completed versions or `LATEST`, which stays the
-requested version until the statement is applied, and the model `FILE` inside that version. Its
-tensor section edits the ordered `INPUTS`, the optional `STATE` and the ordered `OUTPUT SCHEMA`.
-Each tensor names its model port and declares its dense `F32` shape axis by axis: a positive
-fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds an expression over the live input,
-into which a picker inserts `input.<field>`; a `STATE` binding names its input and the output it
-comes `FROM` and requires `INITIAL ZEROS` or an `INITIAL` constant. The form shows the execution
+An inferencer form follows the junction form's parametrization, input, filter, acknowledgement,
+state and relay rules. It selects a resource and one of its completed versions or `LATEST`, which
+stays the requested version until the statement is applied, and the model `FILE` inside that
+version. Its tensor section edits the ordered `INPUTS`, the optional `STATE` and the ordered `OUTPUT
+SCHEMA`. Each tensor names its model port and declares its dense `F32` shape axis by axis: a
+positive fixed size, `DYNAMIC`, or `BATCH`. An `INPUTS` mapping holds an expression over the live
+input, into which a picker inserts `input.<field>`; a `STATE` binding names its input and the output
+it comes `FROM` and requires `INITIAL ZEROS` or an `INITIAL` constant. The form shows the execution
 mode the shapes imply, per message or batched, and the refusal of shapes that mix the two or
 give state a `BATCH` axis, by the inferencer Model's own rule; the registry applies it when the
 statement is created. Routes are set-only with an explicit flush policy: they insert each output
-tensor whose name is a field name as that generated field and, for a named branch, the key's
+tensor whose name is a field name as that generated field and, when parametrized, the branch key's
 fields, and never offer the live input. The model file is read when the inferencer is created, so
 a missing or unreadable file, like a mapping the model rejects, is reported inline while the
 draft, its tensors included, stays editable.
 
-A WASM processor form follows the same branch, input, filter, acknowledgement, state and relay
-rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a
+A WASM processor form follows the same parametrization, input, filter, acknowledgement, state and
+relay rules, and the same resource, version and `FILE` choices for its guest module. `MAX FUEL` is a
 positive whole number of fuel units, `MAX MEMORY` a positive byte size such as `64MiB`, and
 `MAX TABLE ELEMENTS` a whole number of table slots, zero for a guest without a table; all three are
 required. `ON REJECTED STATE` starts at `PRESERVE`, and the form states the consequence of each
@@ -481,7 +481,7 @@ operator acts, while `RESET` replaces that branch's state lifetime once through 
 reset, starting it from the guest's initial state. `ON GLOBAL ERROR` requires `LOG` or `IGNORE`.
 The guest owns when its routes emit, so a route declares no flush policy; its set-only
 construction inserts the guest's output fields, one aligned to each field of the route's relay,
-and, for a named branch, the key's fields. The guest module is compiled when the processor is
+and, when parametrized, the branch key's fields. The guest module is compiled when the processor is
 created, so a missing or invalid module, or a route that reads the live input, is reported inline
 while the draft stays editable. [Generator](processors.md#generator),
 [Inferencer](processors.md#inferencer) and [WASM processor](processors.md#wasm-processor) describe
@@ -489,8 +489,8 @@ the cadence, tensor, state and guest semantics.
 
 An emitter form starts with its connector and entity, then selects the configured client or the
 schema a client consumer publishes. Its searchable input list preserves written order and offers
-additional relays with the same payload schema; those relays may have different branch
-declarations. Input predicates, optional collection bounds and attachment are explicit controls.
+additional relays with the same payload schema; those relays may have different
+parametrizations. Input predicates, optional collection bounds and attachment are explicit controls.
 The form offers the publishing modes, envelope clauses, properties and batching choices declared
 by that entity. Acknowledged broker and client modes require a sequential or bounded parallel
 window and an acknowledgement timeout; every mode requires its retry policy. Database emitters
@@ -573,23 +573,25 @@ Edge style carries meaning:
   no rate
 
 A domain's graph never feeds back on itself: Nervix refuses any change that would close a loop
-([Runtime Nodes](processors.md#shared-input-and-branch-contracts)), so every edge of the execution
-graph travels from left to right. Disconnected parts of a graph are stacked as separate bands.
+([Runtime Nodes](processors.md#shared-input-and-parametrization-contracts)), so every edge of the
+execution graph travels from left to right. Disconnected parts of a graph are stacked as separate
+bands.
 
 When traffic is flowing, each edge carries its own rate, with the full messages, bytes, and batches
 per second on hover, and a pulse travelling along the edge. Where a node declares several routes to
 the same relay they are drawn as one edge, and hovering reports how many routes it stands for.
 
-Branch groups are drawn as a tinted region with a stacked outline around the part of the graph that
-runs per branch, containing exactly the items that run per branch and nothing else. Regions of
-different branches never touch, even where they share a column. The region is
-headed with the branch name, its key fields, and how many branches are currently live; the
+Parametrizer groups are drawn as a tinted region with a stacked outline around the part of the
+graph that runs per branch of one parametrizer, containing exactly the items that run per branch
+and nothing else. Regions of different parametrizers never touch, even where they share a column.
+The region is headed with the parametrizer name, its key fields, and how many branches are
+currently live; the
 outline thickens with that count. The count comes from the per-branch statistics of the graph
 snapshot, which name each branch by the lowercase hexadecimal fingerprint of its key, so a
 snapshot never carries key values a branch schema may declare `SENSITIVE`. The ingestors and
-reingestors that construct the branch, and the emitters and reingestors that collapse it, sit on
-the region's border rather than inside it. Clicking the header opens the branch's key schema and
-its live instances.
+reingestors that parametrize rows into its branches, and the emitters and reingestors that collapse
+them, sit on the region's border rather than inside it. Clicking the header opens the parametrizer's
+key schema and its live branches.
 
 The toolbar controls framing. Search highlights matching items, dims the rest, and brings the
 matches into view; the zoom buttons step in tens and `Ctrl`/`Cmd` with the scroll wheel is

@@ -233,10 +233,9 @@ fn every_sqlstate_has_the_outcome_the_emitter_declares_for_it() {
     assert!(!PostgresWriteError::Server { code: None }.is_record_error());
 }
 
-/// A write Postgres refuses as the emitter is configured fails as a misconfiguration, which its
-/// host shows and retries at the policy's maximum delay; one Postgres answers that the table is
-/// gone also keeps the table beneath, by the name its emitter declares; every other failure is
-/// transient.
+/// A declared setup refusal fails the write as `misconfigured:`. The host shows this and retries
+/// with a delay that grows from `BACKOFF` to `MAX`. A reply that the table is gone also keeps the
+/// table's declared name. Other failures reported here are transient.
 #[test]
 fn a_write_fails_with_the_outcome_its_sqlstate_declares() {
     let table = PostgresTableName::parse("sales.Orders").assured("a valid table path");

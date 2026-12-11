@@ -893,18 +893,18 @@ pub(crate) enum RegistryError {
         direction: &'static str,
     },
     #[error(
-        "{} '{node}' route '{route}' error arm sends to relay '{error_relay}', which uses branch \
-         {actual_branch}, expected {expected_branch} in domain '{domain}'",
+        "{} '{node}' route '{route}' error arm sends to relay '{error_relay}', which is \
+         {actual_parametrization}, expected {expected_parametrization} in domain '{domain}'",
         .node_kind.as_str()
     )]
-    MessageErrorBranchMismatch {
+    MessageErrorParametrizationMismatch {
         domain: DomainName,
         node_kind: ModelKind,
         node: ModelName,
         route: RelayName,
         error_relay: RelayName,
-        actual_branch: NodeParametrization,
-        expected_branch: NodeParametrization,
+        actual_parametrization: NodeParametrization,
+        expected_parametrization: NodeParametrization,
     },
     /// The arm no error reaches, and the arm above it that handles every error it covers, are in
     /// the report beneath.

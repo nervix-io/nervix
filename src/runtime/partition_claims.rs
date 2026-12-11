@@ -48,7 +48,7 @@ use crate::registry::ExecutionNode;
 mod shuttle_tests;
 
 /// The partition transition one unit of a branch-keyed processor executes in, as its plan carries
-/// it: present only while keys placed under the branch's previous count may lie outside their
+/// it: present only while keys placed under the parametrizer's previous count may lie outside their
 /// partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnitPartitionTransition {
@@ -63,7 +63,7 @@ pub(super) struct UnitPartitionTransition {
 }
 
 impl UnitPartitionTransition {
-    /// The transition `unit` of `node` executes in, while its branch is in one.
+    /// The transition `unit` of `node` executes in, while its parametrizer is in one.
     pub(super) fn of(node: &ExecutionNode, unit: Unit) -> Option<Self> {
         let transition = node.partition_transition.as_ref()?;
         Some(Self {
@@ -1112,7 +1112,7 @@ mod tests {
         };
         let shrinking = |unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(4)),
             previous: RelayPartitioning::of_partitions(partitions(8)),
@@ -1131,7 +1131,7 @@ mod tests {
         };
         let transition = UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
-                .assured("the test branch name is valid"),
+                .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
             current: RelayPartitioning::of_partitions(partitions(8)),
             previous: RelayPartitioning::of_partitions(partitions(4)),

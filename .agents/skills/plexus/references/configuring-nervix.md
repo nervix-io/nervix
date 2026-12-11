@@ -47,7 +47,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Typed batches applications publish through client sessions, producer outcomes, and limits | `Ingestors` → `Client Ingestors`, and `Sessions` → `Producers` |
 | Constructed Arrow output applications receive and explicitly ACK, retry or reject | `Emitters` → `Client emitters`, `Sessions` → `Emitter Consumers`, and `Client Implementation Manual` → `Emitter Consumers` |
 | Junctions, deduplication, ordering, windows, inference, WASM, correlation, reingestion, and error routes | `Runtime Nodes` |
-| Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and branch contracts`, and `Emitters` → `Statement heads and external names` |
+| Processor and emitter input attachment, its body-clause position and default | `Runtime Nodes` → `Shared input and parametrization contracts`, and `Emitters` → `Statement heads and external names` |
 | Timed generation from materialized state | `Plexus Overview` and `Examples` |
 | Emitter transports, publishing modes, confirmation windows/timeouts, retry pacing, headers, direct values, flush/commit, and ACK behavior | `Emitters` |
 | Concurrent requests shared by emitters of a named HTTP or ClickHouse client, changing `MAX REQUESTS`, and when a deadline starts | `Database Client Connection Pools` → `Limiting active requests` |
@@ -183,7 +183,8 @@ Within the graph transaction, declare dependencies before consumers:
 4. clients, protocols, vhosts/endpoints, hash maps, and UDF declarations;
 5. relays, including materialized relays;
 6. ingestors;
-7. branch-preserving processors and generators, plus reingestors at parametrization boundaries;
+7. parametrization-preserving processors and generators, plus reingestors at parametrization
+   boundaries;
 8. emitters;
 9. placement rules, after every runtime-node member they reference, including relays.
 
@@ -194,8 +195,8 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 
 | Desired behavior | Plexus graph element |
 | --- | --- |
-| Decode an external feed and construct initial branches | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
-| Accept typed batches an application publishes and construct initial branches | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
+| Decode an external feed and apply the initial parametrization | `<CONNECTOR> <ENTITY> INGESTOR`, such as `KAFKA TOPIC INGESTOR` |
+| Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
 | Suppress repeated keys for a time bound | `DEDUPLICATOR` |
 | Order records by expressions within a time bound | `REORDERER` |
@@ -205,7 +206,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
 | Match records from left and right relay sets | `CORRELATOR` |
-| Change or remove branch grouping | `REINGESTOR` |
+| Change or remove the parametrization | `REINGESTOR` |
 | Produce timed records from one materialized relay | `GENERATOR` |
 | Publish records outside Nervix | `<CONNECTOR> <ENTITY> EMITTER`, selected from the declared pairs |
 | Deliver constructed Arrow batches to competing application consumers | `CLIENT CONSUMER EMITTER ... TO SCHEMA` |
@@ -240,7 +241,7 @@ does not detect or recover a lost peer. Read the ZeroMQ sections of Ingestors an
 current connection, retry and deadline limits.
 
 - Check [ingestor instancing](../../../../docs/src/ingestors.md#instancing) before adding placement
-  rules. Validate connector capability, count addressability, constructing branch structure and
+  rules. Validate connector capability, count addressability, the routes' partition structure and
   Kafka offset ownership; inspect each instance with `DESCRIBE INGESTOR`.
 - Every referenced name is declared in the active domain before use.
 - A corridor rule has non-empty `FROM` and `TO` sets of existing schedulable runtime nodes; a
@@ -313,13 +314,14 @@ current connection, retry and deadline limits.
   And State` → `The Branch Maximum`.
   For automatic or grouped external partition inheritance, source agreement and Kafka/Pulsar
   reader placement, read `Inherited Partitions` before choosing a declaration. Do not invent a
-  count while discovery is pending or choose an external partition with a branch expression.
+  count while discovery is pending or choose an external partition with a branch key expression.
   On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
   replicated, and restarted definitions retain the exact accepted capacity.
 - Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
-  node-wide materialized dependencies and message-error relays match every input branch exactly.
+  node-wide materialized dependencies and message-error relays match every input parametrization
+  exactly.
 - Every emitter declares its transport-supported `MODE` in the documented position and
   supplies the complete retry policy plus the confirmation window and timeout when that mode
   confirms asynchronously. No operational mode variable is inferred.

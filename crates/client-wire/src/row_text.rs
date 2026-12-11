@@ -31,9 +31,9 @@ impl RowBatchView<'_> {
         schema: &RowSchema,
     ) -> Result<Vec<String>, Report<RowConformanceError>> {
         self.conform(schema)?;
-        let key = match (self.branch_key(), &schema.branch) {
-            (Some(key), Some(branch)) => {
-                let names = branch
+        let key = match (self.branch_key(), &schema.parametrization) {
+            (Some(key), Some(parametrization)) => {
+                let names = parametrization
                     .fields()
                     .iter()
                     .enumerate()

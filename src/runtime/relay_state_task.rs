@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** The state task's lifetime and stop, applying the unit's batches to its replicated
 //!   materialized state as the latest record by timestamp, expiring and evicting the unit's
-//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's branch changes its
-//!   partition count, the order in which the unit's claims, parked batches and holder steps apply.
+//!   branches by the relay's TTL and `MAX BRANCHES`, and, while the relay's parametrizer changes
+//!   its partition count, the order in which the unit's claims, parked batches and holder steps
+//!   apply.
 //! - **Depends on.** The relay's fan-in, its replicated materialized state, the relay interaction,
 //!   the domain clock, the unit's ownership freeze and its partition moves.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or how a materialized read
@@ -51,7 +52,7 @@ pub(super) struct RelayStateTaskSpec {
     pub(super) state: MaterializedRelayStateOriginator,
     pub(super) retention: RelayRetention,
     pub(super) receiver: RelayRuntimeFanIn,
-    /// The partition transition the unit executes in, while its branch is in one.
+    /// The partition transition the unit executes in, while its parametrizer is in one.
     pub(super) transition: Option<UnitPartitionTransition>,
     /// The `CAPACITY` of the relay's owner buffers, which bounds the batches the unit parks while
     /// their keys' rows are claimed.
@@ -343,7 +344,7 @@ impl RelayStateRun {
         }
     }
 
-    /// Ends the unit's part in its branch's partition transition, which retired. The leader
+    /// Ends the unit's part in its parametrizer's partition transition, which retired. The leader
     /// retires a transition once no unit holds or claims a row outside its partition, so a claim
     /// still in flight finds no row: the batches it parked apply here, in arrival order. A
     /// claimant still in the transition elsewhere is told this unit is not ready until it retires
@@ -454,8 +455,8 @@ impl Runtime {
         let expiration_scan_interval = self.inner.branch_expiration_scan_interval;
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
-        // While its branch's keys move between units, the unit's claim tasks report through its own
-        // command channel. It stops on shutdown, never on its commands closing.
+        // While its parametrizer's keys move between units, the unit's claim tasks report through
+        // its own command channel. It stops on shutdown, never on its commands closing.
         let claim_reports = if transition.is_some() {
             Some(commands.clone())
         } else {
@@ -508,7 +509,7 @@ impl Runtime {
                     return;
                 }
             };
-            let branches = state.read().restored_branch_instances(activated_at);
+            let branches = state.read().restored_branches(activated_at);
             let moves = match (transition, claim_reports) {
                 (Some(transition), Some(reports)) => {
                     let held = branches.snapshot_entries();

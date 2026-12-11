@@ -41,7 +41,7 @@ pub(crate) enum DomainActivationPlanError {
     #[error("relay '{relay}' has no resolved parametrization")]
     MissingRelayParametrization { relay: RelayName },
     #[error("relay '{relay}' references missing parametrizer '{parametrizer}'")]
-    MissingRelayBranch {
+    MissingRelayParametrizer {
         relay: RelayName,
         parametrizer: nervix_models::ParametrizerName,
     },
@@ -309,10 +309,12 @@ impl DomainActivationPlan {
                         Some(parametrizer_name) => {
                             let parametrizer =
                                 parametrizers.get(parametrizer_name).ok_or_else(|| {
-                                    Report::new(DomainActivationPlanError::MissingRelayBranch {
-                                        relay: relay.name.clone(),
-                                        parametrizer: parametrizer_name.clone(),
-                                    })
+                                    Report::new(
+                                        DomainActivationPlanError::MissingRelayParametrizer {
+                                            relay: relay.name.clone(),
+                                            parametrizer: parametrizer_name.clone(),
+                                        },
+                                    )
                                 })?;
                             let branch_ttl = parse_duration_text(&parametrizer.ttl)
                                 .change_context_lazy(|| {
@@ -750,10 +752,10 @@ mod tests {
             nervix_models::ResolvedParametrizerPartitions::ONE,
         ));
         let error = DomainActivationPlan::from_scheduled_nodes(&domain, &parametrized_relay)
-            .expect_err("the named branch must exist");
+            .expect_err("the named parametrizer must exist");
         assert!(matches!(
             error.current_context(),
-            DomainActivationPlanError::MissingRelayBranch { .. }
+            DomainActivationPlanError::MissingRelayParametrizer { .. }
         ));
 
         for (ttl, why) in [

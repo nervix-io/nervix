@@ -3,10 +3,10 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Browser drafts for processor key expressions, node branches, state dependencies,
-//!   routes, and branch-boundary choices, composed with their ordered input lists and family
-//!   stages, the scoped references their pickers insert, and their conversion to current semantic
-//!   Models.
+//! - **Owns.** Browser drafts for processor key expressions, node parametrizations, state
+//!   dependencies, routes, and parametrization choices, composed with their ordered input lists and
+//!   family stages, the scoped references their pickers insert, and their conversion to current
+//!   semantic Models.
 //! - **Depends on.** Typed vocabulary, expression parsing, and the shared input list, window,
 //!   correlator, generator, inferencer, WASM processor and route drafts.
 //! - **Must not know.** Registry state, runtime execution, or session transport.
@@ -148,7 +148,7 @@ impl ProcessorFamily {
         }
     }
 
-    /// The label of the node-wide branch choice, for the families that declare one.
+    /// The label of the node-wide parametrizer choice, for the families that declare one.
     pub(super) fn node_parametrization_label(self) -> Option<&'static str> {
         match self {
             Self::Junction => Some("Junction parametrization"),
@@ -913,7 +913,7 @@ impl ProcessorDraft {
         }
     }
 
-    /// Requires every reference the draft selected again: the branch, the relays, and the
+    /// Requires every reference the draft selected again: the parametrizer, the relays, and the
     /// resource and version an inferencer or WASM processor binds.
     pub(super) fn invalidate_references(&mut self) {
         self.parametrization.invalidate();
@@ -1161,7 +1161,7 @@ impl ProcessorDraft {
     }
 
     /// A generator, whose source is one materialized relay rather than inputs, and whose routes
-    /// keep that relay's branch.
+    /// keep that relay's parametrization.
     fn build_generator(
         &self,
         generator: &GeneratorDraft,

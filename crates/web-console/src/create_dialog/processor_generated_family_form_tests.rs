@@ -282,7 +282,7 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
                 ]
             )
         );
-        // The routes keep the materialized relay's branch, so they wait for that relay.
+        // The routes keep the materialized relay's parametrization, so they wait for that relay.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorRouteRelay),
             "Choose the materialized relay before its output relay"
@@ -310,14 +310,14 @@ fn a_generator_asks_for_materialized_relays_on_exactly_its_branch_and_routes_by_
         assert_eq!(
             question(signals, ChoiceControl::ProcessorRouteRelay),
             (
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![ChoiceValue::Domain(models()), notifications.clone()]
             )
         );
         assert_eq!(
             question(signals, ChoiceControl::ProcessorErrorRelay),
             (
-                ChoiceTarget::ProcessorInputBranchRelay,
+                ChoiceTarget::ProcessorInputParametrizationRelay,
                 vec![ChoiceValue::Domain(models()), notifications.clone()]
             )
         );
@@ -451,7 +451,7 @@ fn inferencer_and_wasm_pickers_ask_for_their_binding_and_the_fields_their_routes
             missing(signals, ChoiceControl::InferencerInputField),
             "Choose an input relay before its fields"
         );
-        // Its input relays are offered by the node-wide branch, which comes first.
+        // Its input relays are offered by the node-wide parametrization, which comes first.
         assert_eq!(
             missing(signals, ChoiceControl::ProcessorInputRelay),
             "Choose the inferencer’s parametrization before its input relays"

@@ -241,14 +241,14 @@ impl std::fmt::Debug for BranchKey {
     }
 }
 
-/// How the concrete keys of one relay are divided among its units, as its branch declares.
+/// How the concrete keys of one relay are divided among its units, as its parametrizer declares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RelayPartitioning {
-    /// An unparametrized relay, or one whose branch declares one partition: its one `Single` unit owns
+    /// An unparametrized relay, or one whose parametrizer declares one partition: its one `Single` unit owns
     /// every key.
     Whole,
     AwaitingTopology,
-    /// A relay whose branch declares several partitions: `Partition(seed mod n)` owns a key.
+    /// A relay whose parametrizer declares several partitions: `Partition(seed mod n)` owns a key.
     Partitioned(ResolvedParametrizerPartitions),
 }
 
@@ -259,7 +259,7 @@ pub(crate) enum RelayPartitionError {
     UnparametrizedBatchOfPartitionedRelay,
     #[error("an inherited branch key has no external partition coordinate")]
     MissingExternalPartition,
-    #[error("the inherited branch has no committed external partition topology")]
+    #[error("the inherited parametrizer has no committed external partition topology")]
     AwaitingTopology,
 }
 
@@ -275,8 +275,8 @@ impl RelayPartitioning {
         }
     }
 
-    /// The partitioning a relay of a branch declaring `partitions` has: one owner for a single
-    /// partition, and one unit per partition otherwise.
+    /// The partitioning a relay of a parametrizer declaring `partitions` has: one owner for a
+    /// single partition, and one unit per partition otherwise.
     pub(crate) fn of_partitions(partitions: ResolvedParametrizerPartitions) -> Self {
         if partitions.is_partitioned() || partitions.is_inherited() {
             Self::Partitioned(partitions)
@@ -720,7 +720,7 @@ impl BranchKey {
     }
 
     /// The seed this key is partitioned by: the first eight bytes of its fingerprint. A key lands
-    /// in partition `seed mod n` of a branch declared with n partitions.
+    /// in partition `seed mod n` of a parametrizer declared with n partitions.
     pub(crate) fn partition_seed(&self) -> PartitionSeed {
         self.inner().fingerprint.partition_seed()
     }

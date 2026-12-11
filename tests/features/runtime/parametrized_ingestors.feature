@@ -1,5 +1,5 @@
-Feature: Ingestor branch consistency
-  Scenario Outline: Ingestors targeting the same relay must use its exact named branch
+Feature: Ingestor parametrization consistency
+  Scenario Outline: Ingestors targeting the same relay must use its exact parametrizer
     Given Redis is running
     And MQTT is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -76,7 +76,7 @@ Feature: Ingestor branch consistency
       | 3            | 0             |
       | 3            | 1             |
 
-  Scenario Outline: Differently named branches with the same schema are incompatible
+  Scenario Outline: Differently named parametrizers with the same schema are incompatible
     Given MQTT is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

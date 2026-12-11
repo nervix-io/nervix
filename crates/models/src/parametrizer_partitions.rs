@@ -1,4 +1,4 @@
-//! Branch partition declarations and the concrete layouts resolved before execution.
+//! Parametrizer partition declarations and the concrete layouts resolved before execution.
 //!
 //! Layer: vocabulary.
 //! - **Owns.** Direct and inherited declarations, resolved nonzero layouts, and the division of
@@ -73,8 +73,8 @@ impl std::fmt::Display for ParametrizerPartitions {
 }
 
 /// A resolved nonzero partition layout. Direct layouts use a key fingerprint seed; inherited
-/// layouts use the external partition coordinate. Every relay of the branch shares this layout.
-/// An inherited declaration awaiting discovery is not a resolved layout.
+/// layouts use the external partition coordinate. Every relay of the parametrizer shares this
+/// layout. An inherited declaration awaiting discovery is not a resolved layout.
 #[derive(
     Debug,
     Clone,
@@ -106,14 +106,14 @@ impl ResolvedParametrizerPartitions {
         }
     }
 
-    /// Whether the branch is divided into several partitions.
+    /// Whether the parametrizer is divided into several partitions.
     pub const fn is_partitioned(self) -> bool {
         self.count().get() > 1
     }
 
-    /// The units a relay of this branch is scheduled as: the one `Single` unit every graph without
-    /// partitions has for a branch of one partition, and one `Partition` unit per partition
-    /// otherwise, in partition order.
+    /// The units a relay of this parametrizer is scheduled as: the one `Single` unit every graph
+    /// without partitions has for a parametrizer of one partition, and one `Partition` unit per
+    /// partition otherwise, in partition order.
     pub fn units(self) -> Vec<Unit> {
         if !self.is_partitioned() {
             return vec![Unit::SINGLE];
@@ -124,8 +124,9 @@ impl ResolvedParametrizerPartitions {
             .collect()
     }
 
-    /// Whether a node this branch branches is scheduled as `unit` under this count: the `Single`
-    /// unit for one partition, and `Partition(0)` through `Partition(n - 1)` for n partitions.
+    /// Whether a node this parametrizer divides is scheduled as `unit` under this count: the
+    /// `Single` unit for one partition, and `Partition(0)` through `Partition(n - 1)` for n
+    /// partitions.
     pub fn schedules(self, unit: Unit) -> bool {
         match unit.kind() {
             crate::UnitKind::Single => !self.is_partitioned(),
@@ -136,10 +137,10 @@ impl ResolvedParametrizerPartitions {
         }
     }
 
-    /// The units of a relay of this branch that instance `instance` of an emitter with `instances`
-    /// instances serves: every partition `p` with `p mod instances = instance`, and the `Single`
-    /// unit of a branch of one partition, which instance 0 serves. An unparametrized relay serves as a
-    /// branch of one partition.
+    /// The units of a relay of this parametrizer that instance `instance` of an emitter with
+    /// `instances` instances serves: every partition `p` with `p mod instances = instance`, and the
+    /// `Single` unit of a parametrizer of one partition, which instance 0 serves. An unparametrized
+    /// relay serves as a relay of a parametrizer of one partition.
     pub fn units_served_by(self, instance: u64, instances: std::num::NonZeroU64) -> Vec<Unit> {
         let mut served = Vec::new();
         for (ordinal, unit) in (0_u64..).zip(self.units()) {
@@ -150,8 +151,8 @@ impl ResolvedParametrizerPartitions {
         served
     }
 
-    /// The unit that owns a key whose seed is `seed`: the `Single` unit of a branch of one
-    /// partition, and `Partition(seed mod n)` of a branch of n partitions.
+    /// The unit that owns a key whose seed is `seed`: the `Single` unit of a parametrizer of one
+    /// partition, and `Partition(seed mod n)` of a parametrizer of n partitions.
     pub fn unit_of(self, seed: PartitionSeed) -> Unit {
         if !self.is_partitioned() {
             return Unit::SINGLE;

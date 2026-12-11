@@ -364,7 +364,7 @@ The VM has no notion of plan activation. The host holds each program as a shared
 `Arc<CompiledProgram>`, the primitive boundary's `nervix_primitives::sync::Arc`, inside a published
 typed processor plan. A prepared artifact lives exactly as long as that plan. An unchanged scheduled
 node reuses the exact plan allocation across a domain revision. A change to its topology, schema
-fingerprint, resolved branch contract or processor specification binds a fresh plan before
+fingerprint, resolved parametrization or processor specification binds a fresh plan before
 publication. Existing branches adopt it by its typed revision identity between batches, while a
 newly appearing branch starts from the same published allocation.
 
@@ -392,7 +392,7 @@ revision and its publication.
 | Subscription `WHERE` | When the subscription is created |
 
 Emitter `KEY` programs and branch-dependent SQS `FIFO GROUP` programs bind separately for each
-input relay against its resolved branch contract. Those source contracts belong to the typed
+input relay against its resolved parametrization. Those source parametrizations belong to the typed
 emitter revision, so a source schema or partition-count change binds fresh programs.
 `PARTITION FROM BRANCH` alone carries that resolved partition contract and needs no value program.
 
@@ -489,7 +489,7 @@ All paths are relative to the repository root.
 | `crates/nervix-roto/src/lib.rs` | The UDF injector and its watchdog |
 | `src/registry/validation/` | Apply-time compilation, including `window_route.rs` and the sketch budget in `processor/sketch.rs` |
 | `src/registry/entrypoint_plan.rs` | Lowering ingestor and reingestor filters, routes, and parametrizations before a node binds them |
-| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, branch contracts and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
+| `src/registry/message_error_plan.rs` | Resolving the scopes error arms read and the schemas, parametrizations and flush policies of what they send, and lowering their conditions and ordered assignments from scheduled Models |
 | `src/runtime/entrypoint_routes.rs` | Binding lowered ingestor and reingestor programs to a node's schemas, state, lookups, and UDFs |
 | `src/runtime/message_error_plan.rs` | Binding each error-route VM program once to installed relay services and node-local capabilities |
 | `src/runtime/vm_compile.rs` | Runtime compilation and message-error sites |

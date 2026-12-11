@@ -49,7 +49,7 @@ async fn a_retired_transition_applies_the_batch_its_materialized_unit_parked() {
     install_unpaced_test_domain(&runtime, &domain);
     let relay = named::<RelayName>("profiles");
     let unit = Unit::partition(5);
-    // Unit 5 of a branch growing from four partitions to eight: four placed `beta` in unit 1.
+    // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = UnitPartitionTransition {
         parametrizer: named("by_tenant"),
         epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
@@ -463,7 +463,7 @@ async fn model_a_materialized_release_during_partition_eviction() {
         .bind_domain_clock(&domain)
         .assured("the test clock is installed");
     let activated_at = clock.snapshot().assured("the test clock is running").now();
-    let branches = state.read().restored_branch_instances(activated_at);
+    let branches = state.read().restored_branches(activated_at);
     let held = branches.snapshot_entries();
     // The fixture has no catalog peers. Drive the owner events for a key that stays in this unit
     // and let the unrelated catalog result queue without scheduling its retry timer.

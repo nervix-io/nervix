@@ -447,9 +447,10 @@ impl PostgresWriteError {
     /// where the server answered, so a write the emitter gives up on names it as
     /// `error.external_code`.
     ///
-    /// A SQLSTATE the emitter declares a misconfiguration fails the write as one, which its host
-    /// shows and retries at the retry policy's maximum delay; every other failure is transient. An
-    /// answer that the table itself is gone keeps the table beneath, by its declared name.
+    /// A SQLSTATE for a declared setup refusal fails the write as `misconfigured:`. The host
+    /// shows this and retries with a delay that grows from `BACKOFF` to `MAX`. Other failures
+    /// reported here are transient. If the server says the table is gone, the report keeps the
+    /// table's declared name.
     fn into_report(report: Report<Self>, table: &PostgresTableName) -> Report<EmitterWriteError> {
         let code = Self::failure_code(&report);
         let reason = match report.current_context() {

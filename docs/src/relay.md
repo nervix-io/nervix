@@ -268,11 +268,11 @@ every key has one partition that may hold it outside its own:
 parametrizer 'by_tenant' in domain 'payments' is still moving keys placed under its previous partition count 4 to its current count 8; change its partition count again once DESCRIBE PARAMETRIZER reports no previous partitions
 ```
 
-Each node also reports its own part: `nervix_branch_partition_epoch`,
-`nervix_branch_partition_keys_pending` and `nervix_branch_partition_keys_claimed_total`, described
-in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move restores
-every key into the partition the restored count places it in, and the restored parametrizer begins
-its first partition epoch with no keys pending.
+Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
+`nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`,
+described in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move
+restores every key into the partition the restored count places it in, and the restored parametrizer
+begins its first partition epoch with no keys pending.
 
 A parametrizer none of whose entities keeps state per key, no deduplicator, window or WASM processor, no
 inferencer that declares state and no materialized relay, has nothing to move: its new count applies at once and its epoch has no
@@ -300,7 +300,7 @@ change needed to make the candidate graph valid.
 
 Capacity changes are dynamically applied to a running domain without replacing the owner buffer
 or its buffered batches. Schema and parametrization changes use domain pause because Arrow schemas and
-branch identity are compiled into producers and consumers. Materialized-state add/drop uses entity
+parametrizations are compiled into producers and consumers. Materialized-state add/drop uses entity
 pause: Nervix gates and drains the relay, changes the relay's state-replica membership without
 replacing its owner buffer, advances the state epoch observed by readers, and releases the gate.
 Adding state therefore has no interval in which post-commit records can bypass materialization.
@@ -436,14 +436,14 @@ across every branch. If omitted, Nervix uses the default relay buffer.
 
 ## TTL
 
-TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNPARAMETRIZED` branch roots do not declare TTL because there are no branches to expire.
+TTL is a branch contract, not a relay-local setting. `CREATE PARAMETRIZER` declares `TTL <duration>` after `SCHEMA <schema>`. `UNPARAMETRIZED` relays do not declare TTL because there are no branches to expire.
 
 TTL controls:
 
 - concrete relay-branch presence on the owner
 - materialized-state cleanup when the relay is materialized
 - downstream processor state cleanup for the same branch
-- cleanup of an emitter's held work for each concrete source branch
+- cleanup of an emitter's held work for each source branch
 
 Expiration semantics:
 

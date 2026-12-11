@@ -212,14 +212,14 @@ affected subgraph, so moving one partition gates its relay. A schedule rebuild c
 model change to `DOMAIN_PAUSE`. `ALTER PARAMETRIZER ... SET MAX BRANCHES` is a `ParametrizerLifecycle`
 change, as a changed `TTL` is, and pauses the domain while its execution is rebuilt around the new
 shares. `ALTER PARAMETRIZER ... SET PARTITIONS` is a `ParametrizerPartitions` change,
-which pauses only the entities its branch reaches: the schedule's next partition epoch replaces the
-branch's relays, the processors and generators it divides into partitions and every producer into
-and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain plans it as `DYNAMIC`;
-see [Relay Partitions](./relay.md#changing-the-partition-count). The leader's retirement of a
-transition is an automatic `DYNAMIC` schedule change: every unit that keeps running ends its claims
-in place, and the holding units, which hold nothing by then, end without pausing anything. In a
-stopped domain, a model or resource rebinding has no running work to pause and reports
-`DYNAMIC`, although the changed configuration still matters at the next start. A transaction
+which pauses only the entities its parametrizer reaches: the schedule's next partition epoch
+replaces the parametrizer's relays, the processors and generators it divides into partitions and
+every producer into and consumer of those relays in an `ENTITY_PAUSE` swap, and a stopped domain
+plans it as `DYNAMIC`; see [Relay Partitions](./relay.md#changing-the-partition-count). The leader's
+retirement of a transition is an automatic `DYNAMIC` schedule change: every unit that keeps running
+ends its claims in place, and the holding units, which hold nothing by then, end without pausing
+anything. In a stopped domain, a model or resource rebinding has no running work to pause and
+reports `DYNAMIC`, although the changed configuration still matters at the next start. A transaction
 holds no `START` or `STOP`, so whether its model steps plan against a running or stopped domain is
 the domain's committed state, not a step of the same transaction. [Resource Versions And
 Bindings](./resource-versions.md#classification-and-state-effects) owns what each pinned resource
@@ -238,7 +238,7 @@ revision; it does not change the committed step's impact report.
 | On a running graph, change a relay's capacity, then add an optional field to its schema in the same consecutive model run. | Capacity alone is dynamic, but the run changes a schema. Its single step is `DOMAIN_PAUSE`, with both operations attributed to the affected result. |
 | Add an optional schema field, then drop that field in the same model run. | The base and final graph match. The run is a `DYNAMIC` no-op even though the operations keep their individual contributions and ordered reasons. |
 | Change the keys of two deduplicators on independent relay paths in one run. | Both contribute `ENTITY_PAUSE`; the step's subgraph is the union of the two path scopes. If both paths share an admission relay, that gate appears once with both operation numbers. Unrelated paths stay outside the paused subgraph. |
-| Reset one branch of a WASM processor, then change an unrelated deduplicator key across its declared branch. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
+| Reset one branch of a WASM processor, then change an unrelated deduplicator key across every branch of its parametrizer. | These are separate `ENTITY_PAUSE` steps. The reset retains selected-key coverage while the model step covers every key of its own branch; the transaction summary unions their two subgraphs without broadening the reset to all branches. |
 
 The qualification scenarios in `tests/features/runtime/plexus_transactions.feature` and the
 planner checks in `src/registry/transaction/tests.rs` exercise the first and second patterns. The

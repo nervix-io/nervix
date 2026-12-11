@@ -765,7 +765,7 @@ pub(in crate::runtime) async fn bound_test_template(
         ProcessorUnitBinding {
             unit: Unit::SINGLE,
             revision: &ProcessorUnitRevision::Stateless,
-            // The one unit of a branch of one partition keeps the whole maximum.
+            // The one unit of a parametrizer of one partition keeps the whole maximum.
             branch_share: node
                 .branch_policy
                 .as_ref()

@@ -126,10 +126,12 @@ pub fn relay_width(label: &str) -> i32 {
 
 pub fn graph_layout_item(node: &DataflowNode) -> LayoutItem<String, String> {
     let relay = node.role.is_relay();
-    let branch = if node.role.constructs_branches() || node.role.collapses_branches() {
+    let group = if node.role.parametrizes_output() || node.role.collapses_branches() {
         None
     } else {
-        node.branch.as_ref().map(|branch| branch.name.clone())
+        node.parametrization
+            .as_ref()
+            .map(|parametrization| parametrization.parametrizer.clone())
     };
     LayoutItem {
         id: node.id.clone(),
@@ -140,9 +142,9 @@ pub fn graph_layout_item(node: &DataflowNode) -> LayoutItem<String, String> {
         },
         height: if relay { RELAY_HEIGHT } else { NODE_HEIGHT },
         relay,
-        // Only items that run per branch belong to a group. The ingestors, reingestors and
-        // emitters that construct or collapse a branch sit outside it, on its border.
-        branch,
+        // Only items that run per branch belong to a parametrizer group. The ingestors, reingestors
+        // and emitters that construct or collapse branches sit outside it, on its border.
+        group,
     }
 }
 
@@ -164,14 +166,14 @@ pub fn graph_layout_edge(edge: &DataflowEdge) -> LayoutEdge<String, GraphEdgeId>
 #[cfg(test)]
 mod tests {
     use nervix_dataflow_graph::{
-        DataflowBranch, DataflowEdgeKind, DataflowNodeRole, DataflowProcessorKind,
+        DataflowEdgeKind, DataflowNodeRole, DataflowParametrization, DataflowProcessorKind,
     };
 
     use super::*;
 
     fn parametrized(role: DataflowNodeRole) -> DataflowNode {
-        DataflowNode::new("id", "label", role).with_branch(Some(DataflowBranch {
-            name: "by_tenant".to_string(),
+        DataflowNode::new("id", "label", role).with_parametrization(Some(DataflowParametrization {
+            parametrizer: "by_tenant".to_string(),
             key_schema: "tenant_key".to_string(),
             key_fields: vec!["tenant".to_string()],
         }))
@@ -183,19 +185,19 @@ mod tests {
             processor: DataflowProcessorKind::Junction,
         });
         assert_eq!(
-            graph_layout_item(&junction).branch.as_deref(),
+            graph_layout_item(&junction).group.as_deref(),
             Some("by_tenant")
         );
 
         let reingestor = parametrized(DataflowNodeRole::Processor {
             processor: DataflowProcessorKind::Reingestor,
         });
-        assert_eq!(graph_layout_item(&reingestor).branch, None);
+        assert_eq!(graph_layout_item(&reingestor).group, None);
 
         let ingestor = parametrized(DataflowNodeRole::Ingestor {
             transport: "KAFKA".to_string(),
         });
-        assert_eq!(graph_layout_item(&ingestor).branch, None);
+        assert_eq!(graph_layout_item(&ingestor).group, None);
     }
 
     #[test]
