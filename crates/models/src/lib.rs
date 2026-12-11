@@ -493,9 +493,10 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_inspection::{
-    PartitionTransitionTotals, ProcessorStateSection, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
+    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
+    StateInspectionBranchSelection, StateInspectionCounts, StateInspectionEntity,
+    StateInspectionOrigin, StateInspectionPosition, StateInspectionRejection, StateInspectionStage,
+    UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

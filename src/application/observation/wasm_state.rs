@@ -570,6 +570,7 @@ impl SessionServiceImpl {
                 },
                 rows: 0,
                 bytes: 0,
+                resident_memory: None,
             };
             add_counts(&mut counts, unit_counts)?;
             output(

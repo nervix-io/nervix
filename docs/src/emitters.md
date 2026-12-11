@@ -4009,7 +4009,10 @@ the next connection resolves again.
 ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
 `MAX MESSAGES` rows. The binary body, including the column names and types on each insert, fits
 within `MAX SIZE` bytes. Each successful insert is an acknowledgment.
-[Database writes](#database-writes) describes how the emitter divides a flush.
+[Database writes](#database-writes) describes how the emitter divides a flush. A row whose own
+insert still measures more than `MAX SIZE` is rejected naming the body it measured, such as
+`CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row measures 1219 bytes, above MAX SIZE
+600B`.
 The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's compressed-block format,
 and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
 neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
@@ -4051,7 +4054,9 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
+UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
 include null-only, decimal, structured and dictionary values, large strings and binaries,
 timestamps of other units, and lists of refused element types. Each `VALUES` target column name
@@ -4068,16 +4073,18 @@ its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DAT
 `CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
 the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
 as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
-`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
-and a row of a request refused as too large is `destination_limit` with no code, since that answer
-names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
+`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`
+and a message such as `CLICKHOUSE rejected record with VIOLATED_CONSTRAINT`, and a row of a request
+refused as too large is `destination_limit` with no code, since that answer names no ClickHouse
+exception. A setup only the operator can repair is a misconfiguration:
 `AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
 `default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
 `NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
-exception in `DESCRIBE` and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other ClickHouse answers
-are transient. The insert's rows stay unresolved and the emitter retries them on its
-`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
-broke or timed out without an answer.
+exception in `DESCRIBE`, such as `misconfigured: CLICKHOUSE insert request failed with
+ACCESS_DENIED`, and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other
+ClickHouse answers are transient. The insert's rows stay unresolved and the emitter retries them
+on its `RETRY POLICY`. The lost-in-flight action applies when the upload started and the
+connection broke or timed out without an answer.
 
 The insert names every mapped column, so ClickHouse refuses a missing `VALUES` column with
 `NO_SUCH_COLUMN_IN_TABLE`. Before its first insert, the emitter reads the table's column types with

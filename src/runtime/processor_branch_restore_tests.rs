@@ -293,6 +293,9 @@ impl OpenWindowFixture {
         let arguments = RuntimeRow::new(Arc::new(arguments), 0, metadata)
             .expect("the argument batch has one row");
         let window = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries: vec![WindowEntrySnapshot {
                 sequence: 0,
                 timestamp: at,

@@ -27,6 +27,10 @@ use super::lsm_sequence::LsmSequence;
 pub(super) struct Generation<T> {
     pub(super) revision: u64,
     pub(super) value: T,
+    /// Private live storage that cannot be read from the immutable value itself.
+    pub(super) owner_bytes: u64,
+    /// Kept by every reader sharing the allocation of this generation.
+    pub(super) _private: Option<nervix_execution::HeldBytes>,
 }
 
 /// The generations one branch task publishes for branch-local state that only it changes.
@@ -37,7 +41,7 @@ pub(super) struct Generation<T> {
 /// that task goes on changing its live state.
 #[derive(Debug)]
 pub(super) struct PublishedGenerations<T> {
-    published: ArcSwap<Generation<T>>,
+    published: StdArc<ArcSwap<Generation<T>>>,
     /// Allocates the revision each published generation is stamped with.
     revisions: LsmSequence,
     last_persisted_lsm: AtomicU64,
@@ -48,8 +52,21 @@ pub(super) struct PublishedGenerations<T> {
 impl<T> PublishedGenerations<T> {
     /// Start from `value` as the generation at `revision`, which is taken as already persisted.
     pub(super) fn restored(revision: u64, value: T) -> Self {
+        Self::restored_with_memory(revision, value, None)
+    }
+
+    pub(super) fn restored_with_memory(
+        revision: u64,
+        value: T,
+        private: Option<nervix_execution::HeldBytes>,
+    ) -> Self {
         Self {
-            published: ArcSwap::from_pointee(Generation { revision, value }),
+            published: StdArc::new(ArcSwap::from_pointee(Generation {
+                revision,
+                value,
+                _private: private,
+                owner_bytes: 0,
+            })),
             revisions: LsmSequence::restored(revision),
             last_persisted_lsm: AtomicU64::new(revision),
             live_dirty: AtomicBool::new(false),
@@ -71,12 +88,43 @@ impl<T> PublishedGenerations<T> {
     ///
     /// Only the owning task publishes and marks its live state dirty, so no change can land between
     /// stamping this generation and clearing the mark.
+    #[cfg(test)]
     pub(super) fn publish(&self, value: T) -> u64 {
+        self.publish_accounted(value, None, 0)
+    }
+
+    pub(super) fn publish_accounted(
+        &self,
+        value: T,
+        private: Option<nervix_execution::HeldBytes>,
+        owner_bytes: u64,
+    ) -> u64 {
         let revision = self.revisions.advance();
-        self.published
-            .store(StdArc::new(Generation { revision, value }));
+        self.published.store(StdArc::new(Generation {
+            revision,
+            value,
+            _private: private,
+            owner_bytes,
+        }));
         self.live_dirty.store(false, Ordering::SeqCst);
         revision
+    }
+
+    /// Replace a restored generation with an updated representation at the same revision. The
+    /// persisted revision stands, and a later publication always wins.
+    pub(super) fn update_restored(&self, restored: &StdArc<Generation<T>>, value: T) {
+        let opened = StdArc::new(Generation {
+            revision: restored.revision,
+            value,
+            _private: None,
+            owner_bytes: restored.owner_bytes,
+        });
+        self.published.compare_and_swap(restored, opened);
+    }
+
+    /// A read handle for an observer that never changes this publication.
+    pub(super) fn reader(&self) -> StdArc<ArcSwap<Generation<T>>> {
+        self.published.clone()
     }
 
     /// The generation published last.

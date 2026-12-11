@@ -475,6 +475,16 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// An optional resident reading with both byte counts across their full wire width.
+    pub fn resident_state_memory(&mut self) -> Option<nervix_models::ResidentStateMemory> {
+        self.entropy
+            .flag()
+            .then(|| nervix_models::ResidentStateMemory {
+                private_bytes: self.entropy.any_u64(),
+                shared_input_bytes: self.entropy.any_u64(),
+            })
+    }
+
     /// What an inspection shows of a live node's held memory: its report, or why it has none.
     pub fn node_held_memory(&mut self) -> nervix_models::NodeHeldMemory {
         if self.entropy.flag() {

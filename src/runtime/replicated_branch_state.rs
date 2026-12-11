@@ -30,7 +30,7 @@
 use std::{fmt::Debug, future::Future};
 
 use nervix_checkpoint_replication::CheckpointReplication;
-use nervix_execution::Executor;
+use nervix_execution::{Executor, HeldBytes, HeldLine};
 use nervix_primitives::sync::{mpsc, oneshot};
 
 use super::{
@@ -77,6 +77,9 @@ pub(super) struct ReplicatedBranchState<C: BranchSnapshotCodec> {
     replication: CheckpointReplication,
     /// Absent for a state that only encodes or checks a checkpoint.
     catalog: Option<CatalogRegistration>,
+    pub(super) held_state: Option<HeldLine>,
+    state_memory: Option<super::state_memory::ObserveStateMemory>,
+    pub(super) state_observations: Option<super::state_memory::StateMemoryObservations>,
 }
 
 impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
@@ -97,6 +100,9 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
             generations,
             replication: CheckpointReplication::new(),
             catalog: None,
+            held_state: None,
+            state_memory: None,
+            state_observations: None,
         }
     }
 
@@ -111,13 +117,50 @@ impl<C: BranchSnapshotCodec> ReplicatedBranchState<C> {
         self
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the reader measures one immutable, published branch generation")
+    )]
+    pub(super) fn account(
+        mut self,
+        runtime: &super::Runtime,
+        measure: fn(
+            &super::published_generation::Generation<C::Published>,
+            &mut super::state_memory::StateMemoryMeasure,
+        ),
+    ) -> Self {
+        let read = self.generations.reader();
+        self.state_memory = Some(
+            runtime
+                .inner
+                .state_memory
+                .observe(Some(self.placement.entity()), move |memory| {
+                    measure(&read.load_full(), memory)
+                }),
+        );
+        self.held_state = Some(super::state_memory::line(runtime.executor()));
+        self.state_observations = Some(runtime.state_memory_observations());
+        self
+    }
+
     pub(super) fn replication(&self) -> &CheckpointReplication {
         &self.replication
     }
 
     /// Publish the branch task's current value before recording its revision in the catalog.
     pub(super) fn publish(&self, value: C::Published) {
-        let revision = self.generations.publish(value);
+        self.publish_with_memory(value, None, 0);
+    }
+
+    pub(super) fn publish_with_memory(
+        &self,
+        value: C::Published,
+        private: Option<HeldBytes>,
+        owner_bytes: u64,
+    ) {
+        let revision = self
+            .generations
+            .publish_accounted(value, private, owner_bytes);
         if let Some(catalog) = &self.catalog {
             catalog.record(revision);
         }

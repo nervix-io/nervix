@@ -3324,6 +3324,11 @@ partition over the real transport, without claiming whole-node Raft or Fjall cra
 [State Inspection](./state-inspection.md) describes the read these three page operations serve:
 the coordinator, its routing to unit owners, the envelope it assembles and its refusals.
 
+The native owner-page descriptor carries the typed resident-state counts alongside the logical
+row and byte counts. It sends two byte totals for each unit. The owner measures full Arrow
+backing allocations before the page crosses the wire, so row slicing or the page limit leaves
+these totals unchanged.
+
 `read_materialized_state_page` is a process-targeted Bulk stream request using the Snapshot
 subquota. It names domain, relay, execution unit, committed control revision, schema fingerprint,
 resolved branch selector, optional branch/offset position, row/byte limits and exact owner process.
