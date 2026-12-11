@@ -1,7 +1,7 @@
 //! Exact fixed structures, original signing bytes and operation-specific request shapes.
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{document::*, documents::*, requests::*, test_fixture::*, trust::*};
 
@@ -36,6 +36,49 @@ fn licensed_decisions_use_the_ml_dsa_65_jose_profile() {
     let verified: Decision = verify(&compact, fixture.working.public_key(), limits())
         .assured("the declared public key verifies the original decision");
     assert_eq!(verified, decision);
+}
+
+#[test]
+fn an_external_custodian_signs_the_exact_trust_document_input() {
+    let fixture = Fixture::new();
+    let authorization = fixture.authorization();
+    let root = &fixture.roots[0];
+    let input = external_signing_input(&authorization, root.public_key(), limits())
+        .assured("the public root prepares a bounded signing input");
+    let signed = root
+        .sign(&authorization, limits())
+        .assured("the independent signer signs the same document");
+    let (signed_input, _) = signed
+        .rsplit_once('.')
+        .assured("a compact JWS has a signature");
+    assert_eq!(input, signed_input);
+    let signature = nervix_crypto::jws::CompactJws::parse(signed.as_bytes())
+        .assured("the signer made a compact JWS")
+        .decode_signature()
+        .assured("the signature is raw ML-DSA-65");
+    let completed =
+        complete_external_signature(&authorization, root.public_key(), &signature, limits())
+            .assured("the external signature verifies under its public root");
+    assert_eq!(completed, signed);
+
+    let mut changed = signature.clone();
+    changed[0] ^= 1;
+    assert!(
+        complete_external_signature(&authorization, root.public_key(), &changed, limits()).is_err()
+    );
+    assert!(
+        complete_external_signature(
+            &authorization,
+            fixture.roots[1].public_key(),
+            &signature,
+            limits()
+        )
+        .is_err()
+    );
+    assert!(
+        complete_external_signature(&authorization, root.public_key(), &signature[..1], limits())
+            .is_err()
+    );
 }
 
 #[test]

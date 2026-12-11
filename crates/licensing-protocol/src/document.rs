@@ -7,6 +7,7 @@
 
 use std::num::NonZeroUsize;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use error_stack::{Report, ResultExt as _};
 use nervix_bounded_write::{BoundedWrite, BoundedWriter};
 use nervix_crypto::{jws, ml_dsa::SIGNATURE_BYTES};
@@ -93,18 +94,18 @@ pub enum DocumentError {
     RepeatedSigner,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 enum Algorithm {
     #[serde(rename = "ML-DSA-65")]
     MlDsa65,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ProtectedHeader {
+    typ: DocumentType,
     #[serde(rename = "alg")]
     _algorithm: Algorithm,
-    typ: DocumentType,
     kid: KeyId,
 }
 
@@ -325,6 +326,48 @@ impl DocumentSigner {
         }
         Ok(compact)
     }
+}
+
+/// The exact JWS signing input a custodian gives an external ML-DSA-65 signer. The private root
+/// stays in the custodian's own account; the service receives only the public key and signature.
+pub fn external_signing_input<T: Document>(
+    document: &T,
+    public: &PublicKey,
+    limits: DocumentLimits,
+) -> Result<String, Report<DocumentError>> {
+    let header = ProtectedHeader {
+        typ: T::TYPE,
+        _algorithm: Algorithm::MlDsa65,
+        kid: public.key_id().change_context(DocumentError::KeyIdentity)?,
+    };
+    let header = encode_json(&header, limits.bytes)?;
+    let payload = Zeroizing::new(encode_json(document, limits.bytes)?);
+    let input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header),
+        URL_SAFE_NO_PAD.encode(payload.as_slice())
+    );
+    let signature_chars = base64::encoded_len(SIGNATURE_BYTES, false)
+        .ok_or_else(|| Report::new(DocumentError::Encoding))?;
+    admit_bytes(input.len(), signature_chars + 1, limits.bytes)?;
+    Ok(input)
+}
+
+/// Assemble an external signer's raw signature with the exact typed payload and check it through
+/// the same verifier used by clusters before returning a compact JWS for a trust document.
+pub fn complete_external_signature<T: Document>(
+    document: &T,
+    public: &PublicKey,
+    signature: &[u8],
+    limits: DocumentLimits,
+) -> Result<String, Report<DocumentError>> {
+    if signature.len() != SIGNATURE_BYTES {
+        return Err(Report::new(DocumentError::Verification));
+    }
+    let input = external_signing_input(document, public, limits)?;
+    let compact = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature));
+    verify::<T>(&compact, public, limits)?;
+    Ok(compact)
 }
 
 pub fn verify<T: Document>(
