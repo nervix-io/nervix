@@ -1593,6 +1593,20 @@ async fn configure_stallable_tcp_endpoint(
     endpoint_key: &str,
     placeholder: &str,
 ) {
+    configure_stallable_tcp_endpoint_sending_through(world, name, endpoint_key, placeholder, None)
+        .await;
+}
+
+/// A stallable endpoint named `name` in front of `endpoint_key`, whose address replaces the
+/// dependency's in `placeholder`. With `send_buffer`, its connections to its clients send through
+/// a socket buffer of that many bytes.
+async fn configure_stallable_tcp_endpoint_sending_through(
+    world: &mut ScenarioWorld,
+    name: &str,
+    endpoint_key: &str,
+    placeholder: &str,
+    send_buffer: Option<u32>,
+) {
     let endpoint = world
         .dependencies
         .endpoints()
@@ -1607,9 +1621,12 @@ async fn configure_stallable_tcp_endpoint(
     let target_port = endpoint_url
         .port()
         .unwrap_or_else(|| panic!("{name} endpoint '{endpoint}' has no explicit port"));
-    let proxy = match name {
-        "pulsar" => StallableTcpProxy::start_pulsar(target_host, target_port).await,
-        _ => StallableTcpProxy::start(target_host, target_port).await,
+    let proxy = match (name, send_buffer) {
+        ("pulsar", _) => StallableTcpProxy::start_pulsar(target_host, target_port).await,
+        (_, Some(bytes)) => {
+            StallableTcpProxy::start_with_send_buffer(target_host, target_port, bytes).await
+        }
+        (_, None) => StallableTcpProxy::start(target_host, target_port).await,
     }
     .unwrap_or_else(|error| panic!("failed to start {name} stallable TCP endpoint: {error}"));
     endpoint_url

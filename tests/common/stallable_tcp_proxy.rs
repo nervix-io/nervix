@@ -32,8 +32,9 @@ use std::{
 };
 
 use futures_util::SinkExt;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::{
-    net::{TcpListener as TokioTcpListener, TcpStream},
+    net::{TcpListener as TokioTcpListener, TcpSocket, TcpStream},
     stream::StreamExt,
     sync::{CancellationToken, watch},
     task::JoinHandle,
@@ -47,6 +48,10 @@ use tokio_util::codec::{FramedRead, FramedWrite};
 use super::port_pool::{next_port, release_test_ports};
 
 const HOST: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+/// The pending connections a listener whose send buffer the proxy sizes keeps, Tokio's own
+/// listener backlog.
+const LISTEN_BACKLOG: u32 = 1024;
 
 /// A loopback TCP proxy in front of one dependency that a scenario can pause, and whose forwarded
 /// connections it can reset, without touching the dependency other scenarios share. A silent one has
@@ -68,6 +73,9 @@ pub(crate) struct StallableTcpProxy {
     /// The maximum message size each Pulsar handshake the proxy forwards from now on announces in
     /// place of the broker's, when a scenario set one.
     announced_max_message_size: watch::Sender<Option<i32>>,
+    /// The bytes the proxy handed its clients' connections from the dependency, across every
+    /// connection it forwards as plain TCP.
+    delivered: watch::Sender<u64>,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -249,13 +257,36 @@ enum ProxyTarget {
 }
 
 impl StallableTcpProxy {
+    /// A plain TCP proxy whose connections to its clients send through a socket buffer of
+    /// `send_buffer` bytes, so that a client that stops reading holds the dependency back after
+    /// little more than that, and what the proxy delivered is what the client could take.
+    pub(crate) async fn start_with_send_buffer(
+        target_host: String,
+        target_port: u16,
+        send_buffer: u32,
+    ) -> io::Result<Self> {
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: None,
+            },
+            Some(send_buffer),
+        )
+        .await
+    }
+
     pub(crate) async fn start(target_host: String, target_port: u16) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Tcp,
-            refused_within: None,
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: None,
+            },
+            None,
+        )
         .await
     }
 
@@ -267,35 +298,54 @@ impl StallableTcpProxy {
         target_port: u16,
         refused_within: Duration,
     ) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Tcp,
-            refused_within: Some(refused_within),
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Tcp,
+                refused_within: Some(refused_within),
+            },
+            None,
+        )
         .await
     }
 
     /// Topic discovery must keep producer and consumer connections behind the same fault gate.
     pub(crate) async fn start_pulsar(target_host: String, target_port: u16) -> io::Result<Self> {
-        Self::listen(ProxyTarget::Dependency {
-            host: target_host,
-            port: target_port,
-            protocol: ForwardingProtocol::Pulsar,
-            refused_within: None,
-        })
+        Self::listen(
+            ProxyTarget::Dependency {
+                host: target_host,
+                port: target_port,
+                protocol: ForwardingProtocol::Pulsar,
+                refused_within: None,
+            },
+            None,
+        )
         .await
     }
 
     /// A loopback endpoint that accepts every connection and never answers on it, as a host whose
     /// service stopped reading: a client completes its TCP handshake and then waits.
     pub(crate) async fn silent() -> io::Result<Self> {
-        Self::listen(ProxyTarget::Silent).await
+        Self::listen(ProxyTarget::Silent, None).await
     }
 
-    async fn listen(target: ProxyTarget) -> io::Result<Self> {
+    /// A listener on `port`. Connections it accepts keep the send buffer its socket was given,
+    /// where the proxy sizes one.
+    async fn bind(port: u16, send_buffer: Option<u32>) -> io::Result<TokioTcpListener> {
+        let Some(bytes) = send_buffer else {
+            return TokioTcpListener::bind((HOST, port)).await;
+        };
+        let socket = TcpSocket::new_v4()?;
+        socket.set_reuseaddr(true)?;
+        socket.set_send_buffer_size(bytes)?;
+        socket.bind(SocketAddr::new(HOST, port))?;
+        socket.listen(LISTEN_BACKLOG)
+    }
+
+    async fn listen(target: ProxyTarget, send_buffer: Option<u32>) -> io::Result<Self> {
         let listening_port = next_port()?;
-        let listener = match TokioTcpListener::bind((HOST, listening_port)).await {
+        let listener = match Self::bind(listening_port, send_buffer).await {
             Ok(listener) => listener,
             Err(error) => {
                 release_test_ports(&[listening_port]);
@@ -309,10 +359,12 @@ impl StallableTcpProxy {
         let (stall, stall_rx) = watch::channel(Stall::default());
         let (cut, _) = watch::channel(CutState::Unarmed);
         let (announced_max_message_size, announced_rx) = watch::channel(None);
+        let (delivered, _) = watch::channel(0_u64);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let task_accepted = accepted.clone();
         let task_cut = cut.clone();
+        let task_delivered = delivered.clone();
         let task = nervix_primitives::task::spawn(async move {
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -355,6 +407,7 @@ impl StallableTcpProxy {
                         refused_within,
                     } => {
                         let cut = task_cut.clone();
+                        let delivered = task_delivered.clone();
                         let announced_max_message_size = announced_rx.clone();
                         nervix_primitives::task::spawn(async move {
                             let mut upstream = match connect_dependency(&host, port, refused_within)
@@ -377,6 +430,7 @@ impl StallableTcpProxy {
                                     gate,
                                     resets,
                                     cut,
+                                    delivered,
                                     cancellation: connection_cancellation,
                                 },
                                 ForwardingContext {
@@ -430,6 +484,7 @@ impl StallableTcpProxy {
             stall,
             cut,
             announced_max_message_size,
+            delivered,
             cancellation,
             task,
         })
@@ -441,6 +496,11 @@ impl StallableTcpProxy {
     /// told.
     pub(crate) fn announce_pulsar_max_message_size(&self, bytes: Option<i32>) {
         self.announced_max_message_size.send_replace(bytes);
+    }
+
+    /// The bytes the proxy has handed its clients' connections from the dependency so far.
+    pub(crate) fn delivered_bytes(&self) -> u64 {
+        *self.delivered.borrow()
     }
 
     /// The loopback address clients connect to.
@@ -735,6 +795,7 @@ struct ForwardingGates {
     gate: StallGate,
     resets: watch::Receiver<()>,
     cut: watch::Sender<CutState>,
+    delivered: watch::Sender<u64>,
     cancellation: CancellationToken,
 }
 
@@ -750,6 +811,7 @@ async fn forward_through_stall_gate(
         gate,
         mut resets,
         cut,
+        delivered,
         cancellation,
     } = gates;
     // Cancelled once the client writes past the armed cut, which ends both directions at once.
@@ -764,7 +826,10 @@ async fn forward_through_stall_gate(
             upstream_write,
             upstream_gate,
             upstream_cancellation,
-            Some(&cut),
+            CopyAccounting {
+                cut: Some(&cut),
+                delivered: None,
+            },
         )
         .await;
         if let Ok(CopyEnd::Cut) = copied {
@@ -775,8 +840,17 @@ async fn forward_through_stall_gate(
     let downstream_copy = async {
         match context.protocol {
             ForwardingProtocol::Tcp => {
-                copy_through_stall_gate(upstream_read, downstream_write, gate, cancellation, None)
-                    .await
+                copy_through_stall_gate(
+                    upstream_read,
+                    downstream_write,
+                    gate,
+                    cancellation,
+                    CopyAccounting {
+                        cut: None,
+                        delivered: Some(&delivered),
+                    },
+                )
+                .await
             }
             ForwardingProtocol::Pulsar => forward_pulsar_responses(
                 upstream_read,
@@ -851,12 +925,20 @@ impl Drop for StallableTcpProxy {
 
 /// Copy one direction of a forwarded connection. Only the client's direction passes `cut`, so
 /// only bytes a client writes count against an armed cut.
+/// What one direction of a forwarded connection counts as it copies.
+struct CopyAccounting<'a> {
+    /// The armed cut the client's bytes count toward, in the client-to-dependency direction.
+    cut: Option<&'a watch::Sender<CutState>>,
+    /// The bytes handed to the client, in the dependency-to-client direction.
+    delivered: Option<&'a watch::Sender<u64>>,
+}
+
 async fn copy_through_stall_gate<Reader, Writer>(
     mut reader: Reader,
     mut writer: Writer,
     mut gate: StallGate,
     cancellation: CancellationToken,
-    cut: Option<&watch::Sender<CutState>>,
+    accounting: CopyAccounting<'_>,
 ) -> io::Result<CopyEnd>
 where
     Reader: AsyncRead + Unpin,
@@ -881,7 +963,7 @@ where
         }
         wait_for_proxy_resume(&mut gate, &cancellation).await?;
         let mut admission = CutAdmission::Forward;
-        if let Some(cut) = cut {
+        if let Some(cut) = accounting.cut {
             cut.send_if_modified(|state| {
                 let before = *state;
                 admission = state.admit(read);
@@ -889,7 +971,17 @@ where
             });
         }
         match admission {
-            CutAdmission::Forward => writer.write_all(&buffer[..read]).await?,
+            CutAdmission::Forward => {
+                writer.write_all(&buffer[..read]).await?;
+                if let Some(delivered) = accounting.delivered {
+                    let read = u64::try_from(read).assured("a 16 KiB read fits u64");
+                    delivered.send_modify(|bytes| {
+                        *bytes = bytes
+                            .checked_add(read)
+                            .assured("a test forwards far fewer than 2^64 bytes");
+                    });
+                }
+            }
             CutAdmission::Cut { forwarded } => {
                 writer.write_all(&buffer[..forwarded]).await?;
                 // The dependency reads every forwarded byte, then the end of the stream.

@@ -1,9 +1,10 @@
-//! Public checks of what a RabbitMQ ingestor in `MODE NO ACK` leaves in its broker's queue while it
+//! Public checks of how much a RabbitMQ ingestor in `MODE NO ACK` reads from its broker while it
 //! waits, and of every message reaching its graph once.
 //!
 //! Outside the layer order: a scenario harness.
-//! - **Owns.** Publishing a numbered backlog the broker confirms, sampling how many messages the
-//!   queue keeps over a while, and counting numbered subscription payloads exactly once.
+//! - **Owns.** Publishing a numbered backlog the broker confirms, an endpoint in front of the broker
+//!   that counts what it delivered, sampling that count over a while, and counting numbered
+//!   subscription payloads exactly once.
 //! - **Depends on.** The public broker protocol, the scenario's session and Plexus steps.
 //! - **Must not know.** The connector, its driver or how the node holds back its reads.
 
@@ -14,8 +15,8 @@
 
 use super::*;
 
-/// How often the queue's depth is sampled while it has to stay at least as deep as required.
-const QUEUE_SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+/// How often a held state is sampled while it has to stay within its bound.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How many of the numbers that never arrived a failure names.
 const MISSING_REPORTED: usize = 10;
@@ -30,6 +31,59 @@ fn numbered_payload(field: &str, number: usize, bytes: usize) -> Vec<u8> {
     payload.resize(payload.len() + padding, b' ');
     payload.push(b'}');
     payload
+}
+
+/// The stallable endpoint `rabbitmq` in front of the shared broker, at `{{rabbitmq_stallable_addr}}`,
+/// whose connections to its clients send through a socket buffer of `kib` KiB. A client that stops
+/// reading then holds the broker back after little more than that and its own receive buffer, so
+/// what the endpoint delivered is what the client took, whatever buffers the host gives the broker.
+#[given(expr = "a RabbitMQ endpoint sending through a {int} KiB socket buffer is configured")]
+async fn given_rabbitmq_endpoint_sending_through(world: &mut ScenarioWorld, kib: u32) {
+    let bytes = kib
+        .checked_mul(1024)
+        .unwrap_or_else(|| panic!("{kib} KiB fits no socket buffer"));
+    configure_stallable_tcp_endpoint_sending_through(
+        world,
+        "rabbitmq",
+        RABBITMQ_ADDR,
+        "rabbitmq_stallable_addr",
+        Some(bytes),
+    )
+    .await;
+}
+
+/// Every sample over `duration` finds the endpoint has delivered at most `mib` MiB to its clients.
+#[then(
+    expr = "the stallable endpoint {string} delivers at most {int} MiB to its clients for {string}"
+)]
+async fn then_stallable_endpoint_delivers_at_most(
+    world: &mut ScenarioWorld,
+    name: String,
+    mib: u64,
+    duration: String,
+) {
+    let limit = mib
+        .checked_mul(1024 * 1024)
+        .unwrap_or_else(|| panic!("{mib} MiB fits no byte count"));
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let started = Instant::now();
+    loop {
+        let delivered = world
+            .stallable_tcp_proxies
+            .get(&name)
+            .unwrap_or_else(|| panic!("stallable endpoint '{name}' is not configured"))
+            .delivered_bytes();
+        let elapsed = started.elapsed();
+        assert!(
+            delivered <= limit,
+            "the stallable endpoint '{name}' delivered {delivered} bytes {elapsed:?} into the \
+             {duration:?} window, more than {mib} MiB"
+        );
+        if elapsed >= duration {
+            return;
+        }
+        nervix_primitives::time::sleep(SAMPLE_INTERVAL).await;
+    }
 }
 
 #[when(
@@ -50,37 +104,6 @@ async fn when_numbered_rabbitmq_messages_are_published(
         .publish_rabbitmq_confirmed(&queue, payloads)
         .await
         .unwrap_or_else(|error| panic!("RabbitMQ did not confirm the numbered backlog: {error}"));
-}
-
-/// Every sample of the queue's ready messages over `duration` counts at least `minimum`: what the
-/// broker has not sent stays in its queue.
-#[then(expr = "RabbitMQ queue {string} keeps at least {int} messages for {string}")]
-async fn then_rabbitmq_queue_keeps_at_least(
-    world: &mut ScenarioWorld,
-    queue: String,
-    minimum: usize,
-    duration: String,
-) {
-    let queue = expand_placeholders(world, &queue);
-    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let started = Instant::now();
-    loop {
-        let ready = world
-            .cluster()
-            .rabbitmq_queue_messages(&queue)
-            .await
-            .unwrap_or_else(|error| panic!("RabbitMQ queue '{queue}' cannot be read: {error}"));
-        let elapsed = started.elapsed();
-        assert!(
-            ready >= minimum,
-            "RabbitMQ queue '{queue}' kept {ready} messages {elapsed:?} into the {duration:?} \
-             window, fewer than {minimum}"
-        );
-        if elapsed >= duration {
-            return;
-        }
-        nervix_primitives::time::sleep(QUEUE_SAMPLE_INTERVAL).await;
-    }
 }
 
 /// The number an unparametrized subscription payload carries in `field`, such as 7 in
