@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 
 ARG RUST_VERSION=1.100
-ARG KACHE_VERSION=2.0.0
+ARG KACHE_VERSION=2.5.1
 # The checksums of the pinned version's release archive for each build architecture.
-ARG KACHE_SHA256_AMD64=6c59665faf1b14d0944391e6f2a1b510195e6be92c63060a9d1770ed00676824
-ARG KACHE_SHA256_ARM64=8c5ca4d1d4b6fc66e5175c8a1150e1daa85099080646322058d9083c72986bba
+ARG KACHE_SHA256_AMD64=af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1
+ARG KACHE_SHA256_ARM64=183f6c69006fe37741bd0c2deb56747815349f7760695262dbca71b1bb83de93
 ARG TRUNK_VERSION=0.21.14
 # Trunk's musl archives, statically linked as kache's are: its GNU archives need glibc 2.35, and
 # Amazon Linux 2023 has 2.34.
