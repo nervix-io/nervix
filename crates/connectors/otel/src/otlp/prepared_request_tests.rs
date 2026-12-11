@@ -1,5 +1,5 @@
-//! Preparing Export requests from mapped rows, and sending prepared requests unchanged over both
-//! OTLP transports.
+//! Preparing Export requests from mapped rows, sending prepared requests unchanged over both OTLP
+//! transports, and reading their answers within the Export response bound.
 
 use std::{collections::VecDeque, num::NonZeroUsize};
 
@@ -10,7 +10,7 @@ use nervix_connector::{
 };
 use nervix_models::{
     ConnectorOutcome, ExternalErrorCode, FailedErrorClass, MessageErrorOperation,
-    RejectedErrorClass,
+    OTEL_EXPORT_RESPONSE_BYTES, RejectedErrorClass,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsPartialSuccess;
 use otel_tonic::{
@@ -18,7 +18,12 @@ use otel_tonic::{
 };
 use reqwest::StatusCode;
 
-use super::{grpc_response::CollectorStatus, refusal::OtlpStatus, *};
+use super::{
+    grpc_response::CollectorStatus,
+    refusal::OtlpStatus,
+    transport::{HttpAnswer, HttpAnswerError},
+    *,
+};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -475,6 +480,70 @@ struct ReceivedHttpExport {
     body: Vec<u8>,
 }
 
+/// Reads the next request on `stream` whole, keeping in `buffer` what arrived after it, or `None`
+/// when the client closed the connection before it began another request.
+async fn read_http_request(
+    stream: &mut nervix_primitives::net::TcpStream,
+    buffer: &mut Vec<u8>,
+) -> Option<ReceivedHttpExport> {
+    use tokio::io::AsyncReadExt as _;
+
+    let head_end = loop {
+        if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            break end + 4;
+        }
+        let mut chunk = [0_u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .assured("the test client writes");
+        if read == 0 {
+            assert!(
+                buffer.is_empty(),
+                "the client closed before its request ended"
+            );
+            return None;
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    };
+    let head = String::from_utf8(buffer[..head_end].to_vec()).assured("ASCII head");
+    let mut lines = head.split("\r\n");
+    let target = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .assured("a request line names its target")
+        .to_string();
+    let mut length = 0;
+    let mut content_encoding = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if name.eq_ignore_ascii_case("content-length") {
+            length = value.trim().parse::<usize>().assured("a length");
+        }
+        if name.eq_ignore_ascii_case("content-encoding") {
+            content_encoding = Some(value.trim().to_string());
+        }
+    }
+    buffer.drain(..head_end);
+    while buffer.len() < length {
+        let mut chunk = [0_u8; 4096];
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .assured("the test client writes");
+        assert!(read > 0, "the client closed before its body ended");
+        buffer.extend_from_slice(&chunk[..read]);
+    }
+    let body = buffer.drain(..length).collect::<Vec<_>>();
+    Some(ReceivedHttpExport {
+        target,
+        content_encoding,
+        body,
+    })
+}
+
 /// An HTTP/1.1 receiver on one loopback connection that captures every request and answers each
 /// with the next of `answers`: a status and a body.
 async fn http_receiver(
@@ -483,7 +552,7 @@ async fn http_receiver(
     String,
     StdArc<nervix_primitives::sync::blocking::Mutex<Vec<ReceivedHttpExport>>>,
 ) {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::io::AsyncWriteExt as _;
 
     let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -503,54 +572,10 @@ async fn http_receiver(
             .assured("the emitter under test connects once");
         let mut buffer = Vec::new();
         for (status, answer) in answers {
-            let head_end = loop {
-                if let Some(end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break end + 4;
-                }
-                let mut chunk = [0_u8; 4096];
-                let read = stream
-                    .read(&mut chunk)
-                    .await
-                    .assured("the test client writes");
-                assert!(read > 0, "the client closed before its request ended");
-                buffer.extend_from_slice(&chunk[..read]);
-            };
-            let head = String::from_utf8(buffer[..head_end].to_vec()).assured("ASCII head");
-            let mut lines = head.split("\r\n");
-            let target = lines
-                .next()
-                .and_then(|line| line.split(' ').nth(1))
-                .assured("a request line names its target")
-                .to_string();
-            let mut length = 0;
-            let mut content_encoding = None;
-            for line in lines {
-                let Some((name, value)) = line.split_once(':') else {
-                    continue;
-                };
-                if name.eq_ignore_ascii_case("content-length") {
-                    length = value.trim().parse::<usize>().assured("a length");
-                }
-                if name.eq_ignore_ascii_case("content-encoding") {
-                    content_encoding = Some(value.trim().to_string());
-                }
-            }
-            buffer.drain(..head_end);
-            while buffer.len() < length {
-                let mut chunk = [0_u8; 4096];
-                let read = stream
-                    .read(&mut chunk)
-                    .await
-                    .assured("the test client writes");
-                assert!(read > 0, "the client closed before its body ended");
-                buffer.extend_from_slice(&chunk[..read]);
-            }
-            let body = buffer.drain(..length).collect::<Vec<_>>();
-            captured.lock().push(ReceivedHttpExport {
-                target,
-                content_encoding,
-                body,
-            });
+            let request = read_http_request(&mut stream, &mut buffer)
+                .await
+                .assured("the client sends each request it is answered for");
+            captured.lock().push(request);
             let mut response = format!(
                 "HTTP/1.1 {status} Test\r\ncontent-type: \
                  application/x-protobuf\r\ncontent-length: {}\r\n\r\n",
@@ -820,6 +845,461 @@ async fn an_oversized_grpc_export_response_does_not_leave_the_request_for_retry(
     for (request, original) in received.iter().zip(&preparation.requests) {
         assert_eq!(request.encode_to_vec(), original.body);
     }
+}
+
+/// How the scripted receiver writes the body of one `200` answer.
+enum ScriptedHttpBody {
+    /// Exactly these bytes, after a head that declares their length and, when given, the
+    /// `content-encoding` they are compressed with.
+    Exact {
+        bytes: Vec<u8>,
+        encoding: Option<&'static str>,
+    },
+    /// This many generated bytes, after a head that declares them.
+    Declared(usize),
+    /// This many generated bytes in chunked transfer coding, which declares no length.
+    Chunked(usize),
+}
+
+/// Whether the scripted receiver wrote an answer whole before the client closed its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WrittenAnswer {
+    Whole,
+    CutShort,
+}
+
+/// The bytes a generated body is written from, one piece at a time, so the receiver never holds
+/// a body it generates.
+static GENERATED_PIECE: [u8; 64 * 1024] = [b'x'; 64 * 1024];
+
+impl ScriptedHttpBody {
+    /// Writes this answer on `stream`, as far as the client reads it.
+    async fn write_to(self, stream: &mut nervix_primitives::net::TcpStream) -> WrittenAnswer {
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/x-protobuf\r\n";
+        let whole = match self {
+            Self::Exact { bytes, encoding } => {
+                let encoding = match encoding {
+                    Some(encoding) => format!("content-encoding: {encoding}\r\n"),
+                    None => String::new(),
+                };
+                let length = bytes.len();
+                let head = format!("{head}{encoding}content-length: {length}\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await && Self::write(stream, &bytes).await
+            }
+            Self::Declared(length) => {
+                let head = format!("{head}content-length: {length}\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await
+                    && Self::generate(stream, length, false).await
+            }
+            Self::Chunked(length) => {
+                let head = format!("{head}transfer-encoding: chunked\r\n\r\n");
+                Self::write(stream, head.as_bytes()).await
+                    && Self::generate(stream, length, true).await
+                    && Self::write(stream, b"0\r\n\r\n").await
+            }
+        };
+        match whole {
+            true => WrittenAnswer::Whole,
+            false => WrittenAnswer::CutShort,
+        }
+    }
+
+    /// Writes `length` generated bytes, each piece framed as a chunk when `chunked`, or stops at
+    /// the first write the closed connection refuses.
+    async fn generate(
+        stream: &mut nervix_primitives::net::TcpStream,
+        length: usize,
+        chunked: bool,
+    ) -> bool {
+        let mut remaining = length;
+        while remaining > 0 {
+            let piece = &GENERATED_PIECE[..remaining.min(GENERATED_PIECE.len())];
+            let framed = match chunked {
+                true => {
+                    Self::write(stream, format!("{:x}\r\n", piece.len()).as_bytes()).await
+                        && Self::write(stream, piece).await
+                        && Self::write(stream, b"\r\n").await
+                }
+                false => Self::write(stream, piece).await,
+            };
+            if !framed {
+                return false;
+            }
+            remaining -= piece.len();
+        }
+        true
+    }
+
+    async fn write(stream: &mut nervix_primitives::net::TcpStream, bytes: &[u8]) -> bool {
+        use tokio::io::AsyncWriteExt as _;
+
+        stream.write_all(bytes).await.is_ok()
+    }
+}
+
+/// An HTTP/1.1 receiver on loopback that reads each request whole and answers it `200` with the
+/// next of `script`, or with an empty Export response once the script has ended. A client that
+/// stops reading an answer closes its connection, so the receiver serves one connection after
+/// another, and it records whether it wrote each answer whole.
+async fn scripted_http_receiver(
+    script: Vec<ScriptedHttpBody>,
+) -> (
+    String,
+    StdArc<nervix_primitives::sync::blocking::Mutex<Vec<WrittenAnswer>>>,
+) {
+    let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .assured("the loopback interface accepts a test listener");
+    let endpoint = format!(
+        "http://{}",
+        listener
+            .local_addr()
+            .assured("a bound listener has an address")
+    );
+    let written = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
+    let recorded = written.clone();
+    nervix_primitives::task::spawn(async move {
+        let mut script = VecDeque::from(script);
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut buffer = Vec::new();
+            while read_http_request(&mut stream, &mut buffer).await.is_some() {
+                let answer = script.pop_front().unwrap_or(ScriptedHttpBody::Exact {
+                    bytes: Vec::new(),
+                    encoding: None,
+                });
+                let written = answer.write_to(&mut stream).await;
+                recorded.lock().push(written);
+                if written == WrittenAnswer::CutShort {
+                    break;
+                }
+            }
+        }
+    });
+    (endpoint, written)
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder
+        .write_all(bytes)
+        .assured("a gzip stream into memory takes every byte");
+    encoder
+        .finish()
+        .assured("a gzip stream into memory finishes")
+}
+
+/// The Export response bound as a length in memory.
+fn response_bound() -> usize {
+    usize::try_from(OTEL_EXPORT_RESPONSE_BYTES).assured("the 4 MiB bound fits usize")
+}
+
+/// A logs Export response of exactly the bound's protobuf bytes: a partial success whose message
+/// fills it, after the two tags and two four-byte lengths that frame the message.
+fn logs_export_response_of_the_bound() -> Vec<u8> {
+    let response = ExportLogsServiceResponse {
+        partial_success: Some(ExportLogsPartialSuccess {
+            rejected_log_records: 0,
+            error_message: "x".repeat(response_bound() - 10),
+        }),
+    };
+    assert_eq!(response.encoded_len(), response_bound());
+    response.encode_to_vec()
+}
+
+/// What one write did, and every total the emitter's held memory showed whenever the write waited.
+struct ObservedPublish {
+    outcome: RowRequestOutcome,
+    held_totals: Vec<u64>,
+}
+
+/// Publishes `requests` through `connector`, sampling `held_total`, the total of the held memory
+/// the connector counts on, each time the write waits: for the answer's next bytes, or for its
+/// turn on the task's budget.
+async fn publish_observing_held_memory(
+    connector: &mut OtlpEncoder,
+    requests: Vec<EmitterRowRequest>,
+    held_total: impl Fn() -> u64,
+) -> ObservedPublish {
+    use std::{
+        future::{Future as _, poll_fn},
+        pin::pin,
+    };
+
+    let mut held_totals = Vec::new();
+    let mut publish = pin!(connector.publish(requests));
+    let outcome = poll_fn(|context| {
+        let published = publish.as_mut().poll(context);
+        if published.is_pending() {
+            held_totals.push(held_total());
+        }
+        published
+    })
+    .await;
+    ObservedPublish {
+        outcome,
+        held_totals,
+    }
+}
+
+/// The OTLP specification makes a client limit an Export response, including after decompression,
+/// and recommends 4 MiB: an answer of exactly the bound is read whole and acknowledges its export,
+/// compressed or not, and the emitter counts what it holds of it while it reads it.
+#[nervix_primitives::test]
+async fn an_http_export_response_of_exactly_the_bound_is_read_whole_compressed_or_not() {
+    let response = logs_export_response_of_the_bound();
+    for encoding in [None, Some("gzip")] {
+        let bytes = match encoding {
+            Some(_) => gzip(&response),
+            None => response.clone(),
+        };
+        let (endpoint, written) =
+            scripted_http_receiver(vec![ScriptedHttpBody::Exact { bytes, encoding }]).await;
+        let mut connector = logs_emitter(
+            &endpoint,
+            "http/protobuf",
+            None,
+            batch_limits(1, 1024 * 1024),
+        )
+        .await;
+        let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+        let memory = host.executor().held_memory().clone();
+        connector.buffer_memory = host.held_buffer_line();
+        let batch = mapped_logs(&[Some("answered at the bound")]);
+        let preparation = prepare_all(&mut connector, &batch).await;
+        let request_bytes = u64::try_from(preparation.requests[0].body.capacity())
+            .assured("a request allocation fits u64");
+
+        let observed =
+            publish_observing_held_memory(&mut connector, handed_over(&preparation), || {
+                memory.report().total_bytes
+            })
+            .await;
+
+        let outcome = undivided(observed.outcome);
+        assert_eq!(
+            outcome.delivered,
+            [EmitterRecordId::new(0)],
+            "a {encoding:?} answer of exactly the bound acknowledges its export"
+        );
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .any(|total| *total > request_bytes),
+            "the emitter counts the answer while it reads it: {:?}",
+            observed.held_totals
+        );
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .all(|total| *total <= request_bytes + OTEL_EXPORT_RESPONSE_BYTES),
+            "the emitter never holds more of an answer than the bound: {:?}",
+            observed.held_totals
+        );
+        assert_eq!(memory.report().total_bytes, 0);
+        assert_eq!(*written.lock(), [WrittenAnswer::Whole]);
+    }
+}
+
+/// An answer past the bound followed an export the collector may have accepted. Whether its body
+/// declares a longer length, grows past the bound without declaring one, or passes it only once
+/// decompressed, the emitter stops reading it, reports its records as unavailable and does not
+/// send the export again; the next export goes on.
+#[nervix_primitives::test]
+async fn an_http_export_response_past_the_bound_fails_its_export_without_a_resend() {
+    /// One way an answer passes the bound, and whether the receiver must see it cut short.
+    struct Oversized {
+        answer: ScriptedHttpBody,
+        cut_short: bool,
+    }
+
+    let generated = 64 * 1024 * 1024;
+    let past_the_bound = response_bound() + 1;
+    let cases = [
+        Oversized {
+            answer: ScriptedHttpBody::Declared(generated),
+            cut_short: true,
+        },
+        Oversized {
+            answer: ScriptedHttpBody::Chunked(generated),
+            cut_short: true,
+        },
+        Oversized {
+            answer: ScriptedHttpBody::Exact {
+                bytes: gzip(&vec![b'x'; past_the_bound]),
+                encoding: Some("gzip"),
+            },
+            // A gzip body this repetitive is a few kilobytes, which the connection takes whole.
+            cut_short: false,
+        },
+    ];
+    for Oversized { answer, cut_short } in cases {
+        let (endpoint, written) = scripted_http_receiver(vec![answer]).await;
+        let mut connector = logs_emitter(
+            &endpoint,
+            "http/protobuf",
+            None,
+            batch_limits(1, 1024 * 1024),
+        )
+        .await;
+        let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+        let memory = host.executor().held_memory().clone();
+        connector.buffer_memory = host.held_buffer_line();
+        let batch = mapped_logs(&[Some("accepted with an oversized answer"), Some("next")]);
+        let preparation = prepare_all(&mut connector, &batch).await;
+        let request_bytes = preparation
+            .requests
+            .iter()
+            .map(|request| request.body.capacity())
+            .sum::<usize>();
+        let request_bytes = u64::try_from(request_bytes).assured("the requests fit u64");
+
+        let observed =
+            publish_observing_held_memory(&mut connector, handed_over(&preparation), || {
+                memory.report().total_bytes
+            })
+            .await;
+
+        let RowRequestOutcomeParts { answers, end } = observed.outcome.into_parts();
+        let Some(RowRequestWriteEnd::Unavailable(unavailable)) = end else {
+            panic!("an answer past the bound must end its export without a resend: {end:?}");
+        };
+        assert_eq!(unavailable.id, EmitterRecordId::new(0));
+        let error = (*unavailable).into_error();
+        assert_eq!(error.class, FailedErrorClass::Unavailable);
+        assert_eq!(error.operation, MessageErrorOperation::Publish);
+        assert!(error.external_code.is_none());
+        assert!(
+            error
+                .message
+                .contains("OTEL HTTP export response exceeded Nervix's 4 MiB receive limit"),
+            "{}",
+            error.message
+        );
+        let answers = answers.into_parts();
+        assert!(answers.infrastructure_error.is_none());
+        assert!(answers.rejected.is_empty());
+        assert!(answers.delivered.is_empty());
+        assert!(
+            observed
+                .held_totals
+                .iter()
+                .all(|total| *total <= request_bytes + OTEL_EXPORT_RESPONSE_BYTES),
+            "the emitter never holds more of an answer than the bound: {:?}",
+            observed.held_totals
+        );
+
+        let next = handed_over(&preparation).into_iter().skip(1).collect();
+        let next_outcome = undivided(connector.publish(next).await);
+        assert_eq!(next_outcome.delivered, [EmitterRecordId::new(1)]);
+        assert_eq!(memory.report().total_bytes, 0);
+        let written = written.lock();
+        assert_eq!(
+            written.len(),
+            2,
+            "the export the oversized answer followed is never sent again: {written:?}"
+        );
+        if cut_short {
+            assert_eq!(
+                written[0],
+                WrittenAnswer::CutShort,
+                "the emitter stops reading an answer once it passes the bound"
+            );
+        }
+    }
+}
+
+/// An answer whose body cannot be read, here a body its `content-encoding` calls gzip that is no
+/// gzip stream, says nothing about the export: the write fails as the host's retry expects, with
+/// the read's typed cause, holds nothing afterwards, and the export is delivered when it is sent
+/// again.
+#[nervix_primitives::test]
+async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_retry() {
+    let (endpoint, written) = scripted_http_receiver(vec![ScriptedHttpBody::Exact {
+        bytes: b"this is no gzip stream".to_vec(),
+        encoding: Some("gzip"),
+    }])
+    .await;
+    let mut connector = logs_emitter(
+        &endpoint,
+        "http/protobuf",
+        None,
+        batch_limits(1, 1024 * 1024),
+    )
+    .await;
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let memory = host.executor().held_memory().clone();
+    connector.buffer_memory = host.held_buffer_line();
+    let batch = mapped_logs(&[Some("answered with an unreadable body")]);
+    let preparation = prepare_all(&mut connector, &batch).await;
+
+    let outcome = undivided(connector.publish(handed_over(&preparation)).await);
+
+    assert!(outcome.delivered.is_empty());
+    assert!(outcome.rejected.is_empty());
+    let failure = outcome
+        .infrastructure_error
+        .expect("an unreadable answer leaves the export unanswered for a retry");
+    assert_eq!(
+        failure.current_context(),
+        &EmitterWriteError::Publish { connector: OTEL }
+    );
+    assert!(
+        matches!(
+            failure.downcast_ref::<HttpAnswerError>(),
+            Some(HttpAnswerError::Read)
+        ),
+        "the failure keeps the read's typed cause: {failure:?}"
+    );
+    assert_eq!(memory.report().total_bytes, 0);
+
+    let retried = undivided(connector.publish(handed_over(&preparation)).await);
+    assert_eq!(retried.delivered, [EmitterRecordId::new(0)]);
+    assert_eq!(
+        *written.lock(),
+        [WrittenAnswer::Whole, WrittenAnswer::Whole],
+        "the export is sent again once, and its second answer is read"
+    );
+}
+
+/// An answer's allocation grows as its chunks arrive but never past the bound, a chunk that
+/// would take the body past it is refused and changes nothing, and everything the answer holds
+/// counts on the emitter's held-memory line until it is dropped.
+#[nervix_primitives::test]
+async fn an_http_answer_holds_no_more_than_the_bound_however_its_chunks_arrive() {
+    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
+    let memory = host.executor().held_memory().clone();
+    let line = host.held_buffer_line();
+    let mut answer = HttpAnswer::empty(line.as_ref());
+    let limit = 100;
+    for (chunk, held) in [([1_u8; 30], 30), ([2; 30], 60), ([3; 30], 100)] {
+        answer
+            .take(&chunk, limit)
+            .assured("the body stays within the limit");
+        assert_eq!(
+            memory.report().total_bytes,
+            held,
+            "the allocation doubles, but never past the limit"
+        );
+    }
+    let refused = answer
+        .take(&[4; 11], limit)
+        .expect_err("a chunk that takes the body past the limit is refused");
+    assert!(matches!(
+        refused.current_context(),
+        HttpAnswerError::Oversized { limit: 100 }
+    ));
+    assert_eq!(answer.body().len(), 90);
+    answer
+        .take(&[5; 10], limit)
+        .assured("a chunk that reaches the limit exactly is taken");
+    assert_eq!(answer.body().len(), 100);
+    assert_eq!(memory.report().total_bytes, 100);
+    drop(answer);
+    assert_eq!(memory.report().total_bytes, 0);
 }
 
 #[nervix_primitives::test]
