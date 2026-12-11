@@ -15,7 +15,7 @@
     )
 )]
 
-use std::num::NonZeroU32;
+use std::{fmt, num::NonZeroU32};
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use error_stack::{Report, ResultExt as _};
@@ -122,10 +122,18 @@ pub(in crate::application) fn busy_authentication_response() -> HyperResponse<Fu
         .assured("the status is a typed constant, which the http builder always accepts")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(in crate::application) struct BasicAuthCredentials {
     pub(in crate::application) username: String,
     pub(in crate::application) password: String,
+}
+
+impl fmt::Debug for BasicAuthCredentials {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BasicAuthCredentials")
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Error)]
@@ -252,10 +260,41 @@ async fn hash_password(
     }
 }
 
-/// Replay compares only the admitted credential; public authentication performs uniform work.
+/// Random salts for this node's dummy verification and padding. They never enter a credential.
+#[derive(Clone, Copy)]
+pub(in crate::application) struct AuthenticationSalts {
+    missing_user: [u8; 16],
+    padding: [u8; 16],
+}
+
+impl AuthenticationSalts {
+    pub(in crate::application) fn generate() -> Self {
+        Self {
+            missing_user: nervix_crypto::random::bytes(),
+            padding: nervix_crypto::random::bytes(),
+        }
+    }
+}
+
+/// Replay compares only the admitted credential. Public authentication performs uniform work.
 enum PasswordVerification {
     Admitted(PasswordCredential),
-    Authentication(nervix_consensus::AuthenticationInput),
+    Authentication {
+        input: nervix_consensus::AuthenticationInput,
+        salts: AuthenticationSalts,
+    },
+}
+
+/// Every authentication spends one padding iteration plus the work that verification saved.
+fn authentication_padding(work: PasswordCost, verification: PasswordCost) -> NonZeroU32 {
+    let padding = work
+        .get()
+        .get()
+        .checked_sub(verification.get().get())
+        .assured("the captured work count covers every credential in its publication")
+        .checked_add(1)
+        .assured("subtracting a positive cost leaves room for one iteration");
+    NonZeroU32::new(padding).assured("one padding iteration is always included")
 }
 
 impl PasswordVerification {
@@ -271,7 +310,7 @@ impl PasswordVerification {
                 password,
                 credential.digest(),
             )),
-            Self::Authentication(input) => {
+            Self::Authentication { input, salts } => {
                 let work = input.work();
                 let (matched, cost) = match input.into_credential() {
                     Some(credential) => {
@@ -287,7 +326,7 @@ impl PasswordVerification {
                         // No user is fabricated: this is only the same cryptographic workload.
                         std::hint::black_box(nervix_crypto::password::verify(
                             work.get(),
-                            &[0; 16],
+                            &salts.missing_user,
                             password,
                             &[0; 64],
                         ));
@@ -297,18 +336,12 @@ impl PasswordVerification {
                 cancellation
                     .check()
                     .change_context(PasswordHashError::Cancelled)?;
-                // Every authentication does two native calls and the same total iteration work,
-                // including a credential written before the creation policy increased.
-                let padding = work
-                    .get()
-                    .get()
-                    .checked_sub(cost.get().get())
-                    .assured("the captured work count covers every credential in its publication")
-                    .checked_add(1)
-                    .assured("subtracting a positive cost leaves room for one iteration");
-                let padding =
-                    NonZeroU32::new(padding).assured("one padding iteration is always included");
-                std::hint::black_box(nervix_crypto::password::derive(padding, &[0; 16], password));
+                let padding = authentication_padding(work, cost);
+                std::hint::black_box(nervix_crypto::password::derive(
+                    padding,
+                    &salts.padding,
+                    password,
+                ));
                 Ok(matched)
             }
         }
@@ -447,7 +480,10 @@ impl SessionServiceImpl {
         };
         let verified = verify_password(
             self.inner.runtime.executor(),
-            PasswordVerification::Authentication(input),
+            PasswordVerification::Authentication {
+                input,
+                salts: self.inner.authentication_salts,
+            },
             credentials.password.clone(),
         )
         .await;
@@ -876,6 +912,30 @@ mod tests {
                     .charges
                     .checked_add(1)
                     .assured("a test grants few charges"),
+            }
+        }
+    }
+
+    #[test]
+    fn diagnostic_format_omits_the_presented_password() {
+        let credentials = BasicAuthCredentials {
+            username: "known_user".to_string(),
+            password: "diagnostic-password-marker".to_string(),
+        };
+        assert!(
+            !format!("{credentials:?}").contains(&credentials.password),
+            "diagnostic formatting exposed the password"
+        );
+    }
+
+    #[test]
+    fn password_padding_preserves_total_work_at_the_cost_boundaries() {
+        for captured in [1_u64, 210_000, 1_000_000] {
+            let work = PasswordCost::try_from(captured).expect("valid published cost");
+            for cost in [1, captured] {
+                let verification = PasswordCost::try_from(cost).expect("valid admitted cost");
+                let padding = authentication_padding(work, verification);
+                assert_eq!(cost + u64::from(padding.get()), captured + 1);
             }
         }
     }

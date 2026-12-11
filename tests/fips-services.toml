@@ -26,6 +26,7 @@ parameters = [
   "iterations",
   "equal_work_parameters",
 ]
+qualification_blocker = "Written coverage is required for the exact verifier and its use for Nervix sign-in. See https://app.clickup.com/t/86bd9khk8."
 reason = "A login must verify a password without revealing whether an account exists."
 scope = "Credential creation, successful and failed login, and the equal-work path for an account that cannot authenticate."
 service = "Key derivation with PBKDF"

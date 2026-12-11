@@ -257,6 +257,20 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
     def test_all_exact_candidates_qualify_and_non_security_hash_needs_no_indicator(self) -> None:
         self.assertEqual(self.run_release(), (0, {target: [] for target in TARGETS}, ""))
 
+    def test_pending_login_qualification_refuses_every_candidate_with_passing_observations(self) -> None:
+        reason = "Written evidence of coverage for application sign-in is pending."
+        self.inventory.write_text(
+            INVENTORY.replace('id = "login"\n', f'id = "login"\nqualification_blocker = "{reason}"\n'),
+            encoding="utf-8",
+        )
+        for target in TARGETS:
+            self.review(target)
+        status, problems, errors = self.run_release()
+        self.assertEqual(status, 1, errors)
+        self.assertEqual(
+            problems, {target: [f"login: qualification pending. {reason}"] for target in TARGETS}
+        )
+
     def test_the_review_recipe_prints_the_exact_candidate_fingerprints(self) -> None:
         output = io.StringIO()
         with redirect_stdout(output):

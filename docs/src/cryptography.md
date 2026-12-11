@@ -263,9 +263,11 @@ excludes salt and digest. Passwords themselves are never persisted.
 The consensus publication retains the largest admitted verification cost. Creation-policy changes,
 new users and restored users raise it; lowering the creation policy does not lower verification
 work. An authentication captures that count and its optional user from one immutable publication.
-Known, unknown and invalid names perform two native calls with the same total iteration work:
-verification followed by padding, including one padding iteration. Padding protects users created
-at a smaller cost. Command replay compares the exact credential admitted with its CREATE USER,
+Known, unknown and invalid names perform two native calls: verification followed by padding.
+Their combined iteration count is the published work count plus one. Padding protects users
+created at a smaller cost. At startup each node draws separate secure random salts for dummy
+verification and padding. They stay with that running node and are never persisted or included
+in diagnostics. Command replay compares the exact credential admitted with its CREATE USER,
 without replacing its salt or digest. Credential work runs behind its own password semaphore and
 reserves the 64-byte allocation of the maintained verifier; native HMAC scratch lives on the
 blocking thread's bounded stack. Cancellation is checked before work and between the two authentication operations.
@@ -274,8 +276,9 @@ The Credentials memory class has 19 MiB shared by password work and mounted NATS
 files. Each password operation charges its 64-byte verifier buffer; a file charges its complete
 length until the temporary contents are cleared.
 
-The ordinary build remains preparation for FIPS, not a validated FIPS module. The cryptographic
-profile does not impose a new minimum password length.
+The ordinary password profile accepts the existing password lengths and creation costs. FIPS
+image promotion requires separate coverage for the exact password verifier and its inputs.
+See [FIPS Release Security Services](#fips-release-security-services).
 
 ## NATS Signing And The Preparation Boundary
 
@@ -833,6 +836,12 @@ A qualifying image needs evidence for the operations it can actually perform. Th
 entry names the owner, the relevant sources, the scope to exercise and the reason for the
 disposition. This covers native and indirect operations as well as calls through
 `nervix-crypto`.
+
+An approved outcome may also name a `qualification_blocker`. It records a gap in service
+coverage that refuses promotion even when the candidate's observations and evidence pass.
+Password sign-in carries this blocker until written coverage establishes that the exact
+module and verifier in the image cover application sign-in. Operational password tests
+and a module service indicator support that review.
 
 During qualification, the reviewer traces every enabled configuration from the source and the
 locked build graph to the packaged executables, every server dispatch payload, linked native
