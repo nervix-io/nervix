@@ -36,8 +36,7 @@ Feature: Conditional expressions
         TO calculations
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION calculate
         FROM calculations
         UNPARAMETRIZED
@@ -106,8 +105,7 @@ Feature: Conditional expressions
         TO conditional_samples
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR conditional_window
         FROM conditional_samples
         WIDTH 2 MESSAGES
@@ -183,8 +181,7 @@ Feature: Conditional expressions
         TO conditional_inputs
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION project_conditionals
         FROM conditional_inputs
         UNPARAMETRIZED
@@ -275,8 +272,7 @@ Feature: Conditional expressions
         TO routed_texts
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION route_texts
         FROM routed_texts
         UNPARAMETRIZED
@@ -399,8 +395,7 @@ Feature: Conditional expressions
         TO support_requests
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION decide_support
         FROM support_requests
         UNPARAMETRIZED
@@ -479,8 +474,7 @@ Feature: Conditional expressions
                 'absent'
               )
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION routed_notes_subscription TO routed_notes;
       START;
       """

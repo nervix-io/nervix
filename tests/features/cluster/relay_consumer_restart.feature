@@ -28,10 +28,10 @@ Feature: Relay deliveries to a node that restarts
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER forward FROM events TO kafka_main TOPIC 'restart_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY events ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE EMITTER forward ONTO NODE node-3 IGNORE PREFERENCES;
@@ -97,10 +97,10 @@ Feature: Relay deliveries to a node that restarts
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER forward FROM events TO kafka_main TOPIC 'restart_out_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY events ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE EMITTER forward ONTO NODE node-3 IGNORE PREFERENCES;

@@ -15,7 +15,7 @@ Feature: WebSockets connection declarations
         FROM socket HEADERS { 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO received INHERIT ALL SET frame_type = metadata.frame_type, upgraded = read_header('x-upgrade')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -56,7 +56,7 @@ Feature: WebSockets connection declarations
         FROM socket HEADERS { 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
         TO received INHERIT ALL SET frame_type = metadata.frame_type, upgraded = read_header('x-upgrade')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -109,7 +109,7 @@ Feature: WebSockets connection declarations
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM unsignaled MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -151,7 +151,7 @@ Feature: WebSockets connection declarations
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM unsignaled MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -191,7 +191,7 @@ Feature: WebSockets connection declarations
         FROM socket HEADERS { 'Sec-WebSocket-Protocol' = 'v2.events, v1.events', 'authorization' = 'Bearer fixture' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO received INHERIT ALL SET subprotocol = read_header('sec-websocket-protocol')
-        UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION received_subscription TO received;
       START;
       """
@@ -221,7 +221,7 @@ Feature: WebSockets connection declarations
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events
         FROM socket <headers>
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE INGESTOR "socket_events" on the leader node contains
@@ -356,37 +356,37 @@ Feature: WebSockets connection declarations
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'Host' = 'example.test' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'socket_events' in domain '{{domain}}' cannot use its HEADERS: upgrade header 'x-event' is set more than once"
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'X-Event' = 'one', 'x-event' = 'two' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'socket_events' in domain '{{domain}}' cannot use its HEADERS: upgrade header 'Sec-WebSocket-Key' is invalid or reserved"
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'Sec-WebSocket-Key' = 'dGhlIHNhbXBsZSBub25jZQ==' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'socket_events' in domain '{{domain}}' cannot use its HEADERS: upgrade header 'sec-websocket-protocol' element 1 is not a subprotocol token"
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'Sec-WebSocket-Protocol' = 'v1 events' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'socket_events' in domain '{{domain}}' cannot use its HEADERS: upgrade header 'sec-websocket-protocol' has an empty element 2"
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'sec-websocket-protocol' = 'v1.events,,v2.events' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "ingestor 'socket_events' in domain '{{domain}}' cannot use its HEADERS: upgrade header 'sec-websocket-protocol' element 2 repeats an earlier subprotocol"
       """
       CREATE WEBSOCKETS CONNECTION INGESTOR socket_events FROM socket HEADERS { 'sec-websocket-protocol' = 'chat, chat' }
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
-        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO received INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
 
     Examples:

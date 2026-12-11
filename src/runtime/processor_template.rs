@@ -523,7 +523,6 @@ impl RelayProcessorTemplate {
                     )
                 })
                 .collect(),
-            general_error_policy: self.general_error_policy.clone(),
             from_where: self.from_where.clone(),
             compiled_from_where: self.compiled_from_where.clone(),
             filter_where: self.filter_where.clone(),
@@ -1071,7 +1070,6 @@ impl BranchTemplate {
             materialized_states,
             relay_state_epoch: None,
             processors,
-            general_error_policy: self.general_error_policy.clone(),
             metrics: BranchRuntimeMetrics {
                 source_dirty: runtime.unit_branch_metrics_mark(domain, &self.owner),
                 processor_dirty,
@@ -1102,8 +1100,8 @@ mod tests {
 
     use ahash::HashMap;
     use nervix_models::{
-        GeneralErrorPolicy, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName,
-        ResourceName, WasmProcessorLimits, WasmRejectedStatePolicy,
+        ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, ResourceName,
+        WasmProcessorLimits, WasmRejectedStatePolicy,
     };
     use nervix_primitives::time::timeout;
     use nonzero_ext::nonzero;
@@ -1132,7 +1130,6 @@ mod tests {
             processor: processor.clone(),
             input_relays: vec![input.clone()],
             input_collect_policies: [(input.clone(), collect_policy)].into_iter().collect(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1228,7 +1225,6 @@ mod tests {
             processor,
             input_relays: vec![named::<RelayName>("events")],
             input_collect_policies: HashMap::default(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,
@@ -1388,7 +1384,6 @@ mod tests {
             parametrizer: None,
             branch_ttl: None,
             branch_max_branches: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             relays: HashMap::default(),
             processors: [(processor.clone(), template)].into_iter().collect(),
             wasm_state_reset: None,
@@ -1499,7 +1494,6 @@ mod tests {
             )]
             .into_iter()
             .collect(),
-            general_error_policy: GeneralErrorPolicy::Log,
             from_where: HashMap::default(),
             compiled_from_where: HashMap::default(),
             filter_where: None,

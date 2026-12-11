@@ -28,7 +28,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_out CONFIG {
         'addr' = '{{clickhouse_cut}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000'
       };
@@ -45,8 +45,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
           SET record = input.record, error_class = error.class, operation = error.operation,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
       """
@@ -99,7 +98,7 @@ Feature: A ClickHouse emitter chooses what to do when it loses an insert's answe
       """
       CREATE CLICKHOUSE TABLE EMITTER unsaid FROM events TO clickhouse_out TABLE 'events'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'value' = input.value }
-        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

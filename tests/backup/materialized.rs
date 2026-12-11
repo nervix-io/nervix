@@ -50,7 +50,7 @@ async fn when_materialized_workload_is_created(world: &mut ScenarioWorld, relays
              FLUSH IMMEDIATE "
         ));
     }
-    commands.push_str("ON GENERAL ERROR LOG; START;");
+    commands.push_str("; START;");
     let leader = current_leader_node(world).await;
     let grpc_uri = world
         .cluster()

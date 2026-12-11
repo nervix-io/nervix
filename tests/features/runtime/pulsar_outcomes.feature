@@ -32,16 +32,14 @@ Feature: Pulsar outcomes
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG { 'addr' = '{{pulsar_addr}}', 'namespace' = 'public/strict_{{test_id}}' };
       CREATE PULSAR TOPIC EMITTER orders FROM events
         TO pulsar_sink TOPIC 'orders'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 50ms MAX 1s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "60s" DESCRIBE EMITTER "orders" on the leader node contains
@@ -91,8 +89,7 @@ Feature: Pulsar outcomes
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -153,8 +150,7 @@ Feature: Pulsar outcomes
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_main CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER shadowed FROM events
         TO pulsar_main TOPIC 'shadow_{{test_id}}'
@@ -164,8 +160,7 @@ Feature: Pulsar outcomes
         FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
-              error_code = error.class
-        ON GENERAL ERROR LOG;
+              error_code = error.class;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

@@ -33,7 +33,7 @@ Feature: Header models
         INVOKE write_header('route', 'a'),
                write_header('tenant', input.tenant),
                write_header('route', 'b')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -44,7 +44,7 @@ Feature: Header models
         INHERIT ALL
         INVOKE write_header('route', 'a'),
                write_header('route', 'b')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       DESCRIBE EMITTER repeated;
       """
     Then the last command output contains
@@ -61,7 +61,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('route', 'a'), write_header('route', 'b')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       COMMIT;
       """
     When these Plexus statements are executed on the leader node
@@ -73,7 +73,7 @@ Feature: Header models
         INHERIT ALL
         INVOKE write_header(input.tenant, 'a'),
                write_header(input.tenant, 'b')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       DESCRIBE EMITTER computed;
       """
     Then the last command output contains
@@ -108,8 +108,7 @@ Feature: Header models
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT pushes CONFIG {
         'addr' = 'tcp://127.0.0.1:63001', 'bind' = 'false',
         'max_message_size' = '16777216'
@@ -119,7 +118,7 @@ Feature: Header models
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       DESCRIBE INGESTOR events_ingestor;
       """
     Then the last command output contains
@@ -170,7 +169,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('attempt', input.attempt)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements are executed on the leader node
       """
@@ -180,7 +179,7 @@ Feature: Header models
           ENCODE USING event_codec
         INHERIT ALL
         INVOKE write_header('attempt', input.attempt)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       DESCRIBE EMITTER attempts;
       """
     Then the last command output contains

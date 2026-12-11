@@ -22,7 +22,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_addr}}', 'client_id' = 'properties-out-{{test_id}}'
       };
@@ -38,7 +38,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And MQTT message is published to topic "mqtt_properties_in_{{test_id}}"
@@ -89,7 +89,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING notification_codec
         PROPERTIES {'<property>' = <value>}
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -124,7 +124,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'retry-out-{{test_id}}'
       };
@@ -140,7 +140,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         }
         INHERIT ALL
         INVOKE write_header('trace', 'first'), write_header('trace', 'second')
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And MQTT message is published to topic "mqtt_properties_in_{{test_id}}"
@@ -179,7 +179,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         FROM mqtt_input TOPIC 'mqtt_properties_in_{{test_id}}'
         SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE DROP
         DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MQTT CLIENT mqtt_output CONFIG {
         'addr' = '{{mqtt_publication_addr}}', 'client_id' = 'size-out-{{test_id}}'
       };
@@ -192,8 +192,7 @@ Feature: MQTT publications carry the envelope the statement prepares
         }
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO rejections
-          SET user_id = input.user_id, error_code = error.class, error_message = error.message
-        ON GENERAL ERROR LOG;
+          SET user_id = input.user_id, error_code = error.class, error_message = error.message;
       CREATE SUBSCRIPTION rejections_subscription TO rejections;
       START;
       """

@@ -25,16 +25,14 @@ Feature: Redis command pool minimum
         FROM metrics_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN <minimum> MAX 4 CONFIG {
         'addr' = '{{redis_counted}}'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM metrics
         TO redis_main CHANNEL 'pool_minimum_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the stallable endpoint "redis_counted" eventually accepts <minimum> connections

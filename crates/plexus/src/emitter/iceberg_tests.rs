@@ -22,7 +22,7 @@ fn statement(namespace: &str, size: &str) -> String {
         "CREATE ICEBERG TABLE EMITTER output FROM events TO storage TABLE 'Orders' NAMESPACE \
          '{namespace}' LOCATION 's3://warehouse/orders' CATALOG catalog COMMIT EACH 1s MAX SIZE \
          {size} MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES {{ 'id' = input.id }} FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;"
+         IMMEDIATE;"
     )
 }
 

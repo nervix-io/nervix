@@ -28,8 +28,7 @@ Feature: Stalled peers
         FROM redis_main CHANNEL 'stalled_{{test_id}}' MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "redis_peer" eventually accepts a connection
@@ -62,8 +61,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = 'redis://{{redis_peer}}',
         'connect_timeout_ms' = '1000',
@@ -73,8 +71,7 @@ Feature: Stalled peers
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'stalled_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-redis-{{test_id}}.example.com" path "/notifications"
@@ -111,8 +108,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
         'addr' = '{{redis_peer}}'
       } EMITTER {
@@ -121,8 +117,7 @@ Feature: Stalled peers
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
         TO redis_main CHANNEL 'unanswered_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "unanswered-redis-{{test_id}}.example.com" path "/notifications"
@@ -161,8 +156,7 @@ Feature: Stalled peers
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
@@ -197,8 +191,7 @@ Feature: Stalled peers
         TO rabbit_main <destination>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
@@ -236,8 +229,7 @@ Feature: Stalled peers
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 5s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
@@ -272,8 +264,7 @@ Feature: Stalled peers
         TO rabbit_main <destination>
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "rabbitmq_peer" eventually accepts a connection
@@ -313,8 +304,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG {
         'addr' = '{{rabbitmq_stallable_addr}}',
         'timeout_ms' = '1000'
@@ -322,8 +312,7 @@ Feature: Stalled peers
       CREATE RABBITMQ <entity> EMITTER rabbit_out FROM notifications
         TO rabbit_main <destination>
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-rabbitmq-{{test_id}}.example.com" path "/notifications"
@@ -386,7 +375,7 @@ Feature: Stalled peers
       };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "syslog_peer" eventually accepts a connection
@@ -426,15 +415,14 @@ Feature: Stalled peers
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 32MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_peer}}'
       } EMITTER { 'timeout_ms' = '1000' };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-syslog-{{test_id}}.example.com" path "/events"
@@ -473,8 +461,7 @@ Feature: Stalled peers
         FROM ws_main MODE NO ACK
         ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "websocket_peer" eventually accepts a connection
@@ -509,8 +496,7 @@ Feature: Stalled peers
         FROM poll_source METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "http_peer" eventually accepts a connection
@@ -545,8 +531,7 @@ Feature: Stalled peers
         FROM prom_main QUERY 'vector(1)' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING sample_codec
         TO samples INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "prometheus_peer" eventually accepts a connection
@@ -579,16 +564,14 @@ Feature: Stalled peers
         FROM error_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING error_event_codec
         TO errors INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SENTRY CLIENT sentry_main CONFIG {
         'dsn' = 'http://public@{{sentry_peer}}/private-project-route/1',
         'timeout_ms' = 1000
       };
       CREATE SENTRY EVENT EMITTER sentry_errors FROM errors
         TO sentry_main MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING error_event_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-sentry-{{test_id}}.example.com" path "/errors"
@@ -629,8 +612,7 @@ Feature: Stalled peers
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = 'http://{{otel_peer}}',
         'protocol' = '<protocol>',
@@ -641,8 +623,7 @@ Feature: Stalled peers
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           <signal_body>
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "stalled-otel-{{test_id}}.example.com" path "/events"
@@ -683,8 +664,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CLICKHOUSE CLIENT clickhouse_main CONFIG {
         'addr' = 'http://{{clickhouse_peer}}',
         'timeout_ms' = 1000
@@ -692,8 +672,7 @@ Feature: Stalled peers
       CREATE CLICKHOUSE TABLE EMITTER to_clickhouse FROM notifications
         TO clickhouse_main TABLE 'stalled_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND VALUES { "user_id" = input.user_id } BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "stalled-clickhouse-{{test_id}}.example.com" path "/notifications"
@@ -731,7 +710,7 @@ Feature: Stalled peers
       CREATE POSTGRES TABLE EMITTER outgoing FROM notifications TO db TABLE 'notifications'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { 'postgres_user_id' = input.user_id }
-        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "postgres_peer" eventually accepts a connection
@@ -766,8 +745,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT sqs_main CONFIG {
         'endpoint' = '{{sqs_peer}}',
         'region' = 'us-east-1',
@@ -778,8 +756,7 @@ Feature: Stalled peers
       CREATE SQS QUEUE EMITTER sqs_out FROM notifications
         TO sqs_main QUEUE 'stalled_{{test_id}}'
         SEND SINGLE MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-sqs-{{test_id}}.example.com" path "/notifications"
@@ -833,8 +810,7 @@ Feature: Stalled peers
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 250ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -887,8 +863,7 @@ Feature: Stalled peers
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "zeromq_peer" eventually accepts a connection
@@ -925,8 +900,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 32MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT zeromq_main CONFIG {
         'addr' = '{{zeromq_peer}}',
         'timeout_ms' = '1000',
@@ -935,8 +909,7 @@ Feature: Stalled peers
       CREATE ZEROMQ PUSH EMITTER zeromq_out FROM notifications
         TO zeromq_main MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 2s
         ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-zeromq-{{test_id}}.example.com" path "/notifications"
@@ -994,8 +967,7 @@ Feature: Stalled peers
         FROM notifications_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE NATS CLIENT nats_main CONFIG {
         'addr' = '{{nats_controlled_addr}}',
         'timeout_ms' = '1000'
@@ -1003,8 +975,7 @@ Feature: Stalled peers
       CREATE NATS SUBJECT EMITTER nats_out FROM notifications
         TO nats_main SUBJECT 'stalled_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
-        INHERIT ALL FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "stalled-nats-{{test_id}}.example.com" path "/notifications"

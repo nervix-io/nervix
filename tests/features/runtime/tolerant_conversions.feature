@@ -48,8 +48,7 @@ Feature: Tolerant conversions
         TO raw_readings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION convert_readings
         FROM raw_readings
         UNPARAMETRIZED
@@ -151,8 +150,7 @@ Feature: Tolerant conversions
         TO conversion_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION convert
         FROM conversion_inputs
         UNPARAMETRIZED
@@ -226,8 +224,7 @@ Feature: Tolerant conversions
         TO routed_values
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION route_values
         FROM routed_values
         UNPARAMETRIZED
@@ -334,8 +331,7 @@ Feature: Tolerant conversions
         TO raw_measurements
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE INFERENCER convert_measurements FROM raw_measurements
         USING RESOURCE inference VERSION 1
         FILE 'models/scalar_identity.onnx' WORKING MEMORY RELEASED

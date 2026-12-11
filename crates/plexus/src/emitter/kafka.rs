@@ -76,8 +76,7 @@ mod tests {
     /// A `KAFKA TOPIC` emitter statement producing to `topic` in the publishing mode `mode`.
     fn statement(topic: &str, mode: &str) -> String {
         format!(
-            "{HEAD} '{topic}' MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+            "{HEAD} '{topic}' MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 

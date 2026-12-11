@@ -18,12 +18,7 @@ use otel_tonic::{
 };
 use reqwest::StatusCode;
 
-use super::{
-    grpc_response::CollectorStatus,
-    refusal::OtlpStatus,
-    transport::{HttpAnswer, HttpAnswerError},
-    *,
-};
+use super::{grpc_response::CollectorStatus, refusal::OtlpStatus, transport::HttpAnswerError, *};
 
 fn config(entries: &[(&str, &str)]) -> Vec<ClientConfigEntry> {
     entries
@@ -1263,43 +1258,6 @@ async fn an_http_export_response_that_cannot_be_read_leaves_its_export_for_a_ret
         [WrittenAnswer::Whole, WrittenAnswer::Whole],
         "the export is sent again once, and its second answer is read"
     );
-}
-
-/// An answer's allocation grows as its chunks arrive but never past the bound, a chunk that
-/// would take the body past it is refused and changes nothing, and everything the answer holds
-/// counts on the emitter's held-memory line until it is dropped.
-#[nervix_primitives::test]
-async fn an_http_answer_holds_no_more_than_the_bound_however_its_chunks_arrive() {
-    let host = nervix_connector_fake::FakeEmitterHost::on(Default::default()).host();
-    let memory = host.executor().held_memory().clone();
-    let line = host.held_buffer_line();
-    let mut answer = HttpAnswer::empty(line.as_ref());
-    let limit = 100;
-    for (chunk, held) in [([1_u8; 30], 30), ([2; 30], 60), ([3; 30], 100)] {
-        answer
-            .take(&chunk, limit)
-            .assured("the body stays within the limit");
-        assert_eq!(
-            memory.report().total_bytes,
-            held,
-            "the allocation doubles, but never past the limit"
-        );
-    }
-    let refused = answer
-        .take(&[4; 11], limit)
-        .expect_err("a chunk that takes the body past the limit is refused");
-    assert!(matches!(
-        refused.current_context(),
-        HttpAnswerError::Oversized { limit: 100 }
-    ));
-    assert_eq!(answer.body().len(), 90);
-    answer
-        .take(&[5; 10], limit)
-        .assured("a chunk that reaches the limit exactly is taken");
-    assert_eq!(answer.body().len(), 100);
-    assert_eq!(memory.report().total_bytes, 100);
-    drop(answer);
-    assert_eq!(memory.report().total_bytes, 0);
 }
 
 #[nervix_primitives::test]

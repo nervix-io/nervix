@@ -33,8 +33,7 @@ Feature: Exact decimal rounding in Plexus
         FROM rounding_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING rounding_codec
         TO rounding_inputs
-          INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION round_values
         FROM rounding_inputs UNPARAMETRIZED
         TO rounding_results

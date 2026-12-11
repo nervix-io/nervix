@@ -27,13 +27,12 @@ Feature: Forced ownership recovery while a former owner holds relay deliveries
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND DECODE USING forced_codec
         TO forced_records INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER forced_emitter FROM forced_records
         TO forced_kafka TOPIC 'forced_delivery_out_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING forced_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       UNCORDON NODE node-3;
       START;
       RELOCATE EMITTER forced_emitter ONTO NODE node-3 IGNORE PREFERENCES;

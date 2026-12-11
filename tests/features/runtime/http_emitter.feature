@@ -28,12 +28,12 @@ Feature: HTTP REQUEST emitter
         HEADERS { 'content-type' = 'application/json', 'authorization' = CLIENT SECRET 'secret.api_token' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER empty FROM outgoing TO api
         METHOD 'DELETE' PATH '/v1/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
         WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then SHOW CREATE EMITTER on the leader node renders these clauses
       | emitter | clause                                                                                              |
@@ -59,7 +59,6 @@ Feature: HTTP REQUEST emitter
       batch container: JSON record
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: event_codec
       body: codec
@@ -83,7 +82,6 @@ Feature: HTTP REQUEST emitter
       batch container: no body
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: none
       body: without body
@@ -159,7 +157,6 @@ Feature: HTTP REQUEST emitter
       batch container: no body
       flush: FLUSH IMMEDIATE
       error arms: none
-      errors: ON GENERAL ERROR LOG
       from: outgoing
       codec: none
       body: without body
@@ -218,7 +215,7 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO other
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "sensitive"
       """
@@ -226,7 +223,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING sensitive_body_codec
         INHERIT id, secret
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # CONNECT and TRACE are refused in any ASCII case, and a method is one HTTP token.
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
@@ -234,28 +231,28 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'TRACE' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'connect' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST NOW' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD '' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # GET and HEAD send no body, in any ASCII case.
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: GET and HEAD require WITHOUT BODY"
@@ -264,7 +261,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'GET' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish method is invalid: GET and HEAD require WITHOUT BODY"
       """
@@ -272,14 +269,14 @@ Feature: HTTP REQUEST emitter
         METHOD 'head' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'invalid' in domain '{{domain}}' is invalid: HTTP publish path is invalid: path is not a valid origin-relative request target"
       """
       CREATE HTTP REQUEST EMITTER invalid FROM outgoing TO api
         METHOD 'POST' PATH '//other.example/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # A refusal names the emitter and never quotes the path.
     Then the last command error does not contain
@@ -291,16 +288,16 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER allowed FROM outgoing TO api
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER encoded FROM outgoing TO api
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING body_codec
         INHERIT id
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER extension FROM outgoing TO api
         METHOD 'PURGE' PATH '/'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT unsafe_endpoint CONFIG {
         'endpoint' = 'http://key@api.example.com', 'timeout_ms' = 5000
       };
@@ -308,7 +305,7 @@ Feature: HTTP REQUEST emitter
         METHOD 'POST' PATH '/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING sensitive_body_codec
         INHERIT id SET secret = leak_sensitive(input.secret)
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # ALTER holds a new method or path to the same rules, and a refused ALTER changes nothing.
     When these Plexus commands fail with "model 'allowed' in domain '{{domain}}' is invalid: HTTP publish method is invalid: method is not a supported HTTP token"
@@ -384,42 +381,42 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'host' = 'other.example' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'x-reason' has an invalid value"
       """
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'x-reason' = ' bad' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'X-Route' is set more than once"
       """
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'x-route' = 'a', 'X-Route' = CLIENT SECRET 'secret.api_token' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'authorization' reads client secret 'secret.absent', which client 'api' does not declare"
       """
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.absent' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'authorization' reads client key 'timeout_ms', which is not a secret"
       """
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'timeout_ms' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: client secret 'secret.padded' of header 'authorization' is not a valid header value"
       """
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.padded' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # A refusal names the header and never quotes a value.
     Then the last command error does not contain
@@ -431,7 +428,7 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER deliver FROM outgoing TO api
         METHOD 'POST' PATH '/events' HEADERS { 'authorization' = CLIENT SECRET 'secret.api_token' }
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "emitter 'deliver' in domain '{{domain}}' cannot use its HEADERS: header 'x-reason' has an invalid value"
       """
@@ -497,8 +494,7 @@ Feature: HTTP REQUEST emitter
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api
         CONFIG {
           'endpoint' = '{{http_receiver.api}}',
@@ -522,8 +518,7 @@ Feature: HTTP REQUEST emitter
           ENCODE USING event_body_codec
         INHERIT event_id, payload
         WHERE input.tenant != 'skipped'
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -610,8 +605,7 @@ Feature: HTTP REQUEST emitter
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api
         CONFIG {
           'endpoint' = '{{http_receiver.api}}',
@@ -625,8 +619,7 @@ Feature: HTTP REQUEST emitter
           HEADERS { 'x-tenant' = 'north' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -679,7 +672,7 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -689,19 +682,19 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER post_event FROM outgoing
         TO api METHOD 'POST' PATH '/post'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER put_event FROM outgoing
         TO api METHOD 'PUT' PATH '/put'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER patch_event FROM outgoing
         TO api METHOD 'PATCH' PATH '/patch'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER delete_event FROM outgoing
         TO deletes_api METHOD 'DELETE' PATH '/delete'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -768,8 +761,7 @@ Feature: HTTP REQUEST emitter
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT posted_api CONFIG {
         'endpoint' = '{{http_receiver.posted}}', 'timeout_ms' = 5000
       };
@@ -783,16 +775,14 @@ Feature: HTTP REQUEST emitter
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER get_event FROM outgoing
         TO probed_api
           METHOD 'GET'
           PATH '/v1/probe'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER head_event FROM outgoing
         TO probed_api
           METHOD 'HEAD'
@@ -800,7 +790,7 @@ Feature: HTTP REQUEST emitter
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
         FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+       ;
       START;
       """
     # Every record sends the same request to each emitter's destination; only the emitter with a
@@ -882,16 +872,14 @@ Feature: HTTP REQUEST emitter
         TO routes
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -912,8 +900,7 @@ Feature: HTTP REQUEST emitter
               error_message = error.message,
               operation = error.operation,
               state_prefix = relay_state.routes.prefix,
-              attempted_payload = partial_output.payload
-        ON GENERAL ERROR LOG;
+              attempted_payload = partial_output.payload;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -979,8 +966,7 @@ Feature: HTTP REQUEST emitter
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -993,86 +979,86 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '//other.example/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/a/..//events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/events?value=%ZZ'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/events#fragment'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/objects\a'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH 'https://other.example/events'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/events with space'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '*'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail with "model 'refused' in domain '{{domain}}' is invalid: HTTP publish path is invalid"
       """
       CREATE HTTP REQUEST EMITTER refused FROM outgoing TO api
         METHOD 'POST' PATH '/{{long_segment}}'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
       CREATE HTTP REQUEST EMITTER dotted FROM outgoing TO api
         METHOD 'POST' PATH '/v1/a/../events?tag=a&tag=b&q=a+b'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER escaped FROM outgoing TO api
         METHOD 'POST' PATH '/objects/a%2Fb'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER accented FROM outgoing TO api
         METHOD 'POST' PATH '/café'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER empty_query FROM outgoing TO api
         METHOD 'POST' PATH '/events?'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER accented_query FROM outgoing TO api
         METHOD 'POST' PATH '/v1/café?city=Zürich&city=Bern'
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # The statement keeps the path as written; every request sends it normalized on the origin.
@@ -1133,7 +1119,7 @@ Feature: HTTP REQUEST emitter
       CREATE HTTP ENDPOINT INGESTOR outgoing_ingestor
         FROM outgoing_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000,
         'secret.api_token' = 'Bearer s3cr3t'
@@ -1142,7 +1128,7 @@ Feature: HTTP REQUEST emitter
         TO api METHOD 'POST' PATH '/v1/events' HEADERS { 'x-version' = '1' }
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING outbound_events_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/events"
@@ -1240,8 +1226,7 @@ Feature: HTTP REQUEST emitter
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -1255,8 +1240,7 @@ Feature: HTTP REQUEST emitter
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
-              operation = error.operation
-        ON GENERAL ERROR LOG;
+              operation = error.operation;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -1333,8 +1317,7 @@ Feature: HTTP REQUEST emitter
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR from_b
         FROM ingress_b MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING outbound_events_codec
@@ -1342,8 +1325,7 @@ Feature: HTTP REQUEST emitter
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -1360,8 +1342,7 @@ Feature: HTTP REQUEST emitter
         ON ANY ERROR SEND TO rejected_requests
           SET event_id = input.event_id,
               source = input.source,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_requests_subscription TO rejected_requests;
       START;
       """
@@ -1456,8 +1437,7 @@ Feature: HTTP REQUEST emitter
         TO outgoing
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -1470,8 +1450,7 @@ Feature: HTTP REQUEST emitter
           ENCODE USING stamped_body_codec
         INHERIT event_id, payload
         SET nonce = uuid_v4()
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # The receiver reads the first request in full and closes the connection without answering,
@@ -1517,8 +1496,7 @@ Feature: HTTP REQUEST emitter
         TO accounts
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 5000
       };
@@ -1530,8 +1508,7 @@ Feature: HTTP REQUEST emitter
           ENCODE USING account_body_codec
         SET account_id = leak_sensitive(input.account_id),
             note = input.note
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-emitter-{{test_id}}.example.com" path "/accounts"

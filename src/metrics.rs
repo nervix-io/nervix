@@ -2284,8 +2284,8 @@ impl PrometheusMetrics {
         let ingestor_decode_rejections_total = IntCounterVec::new(
             Opts::new(
                 INGESTOR_DECODE_REJECTIONS_TOTAL,
-                "Total payloads an ingestor consumed because its codec refused them, each \
-                 reported as a decode rejection under its general error policy.",
+                "Total payloads an ingestor consumed because its codec refused them, each offered \
+                 as a decode rejection to the ingestor's own error arms.",
             )
             .namespace("nervix"),
             INGESTOR_QUIESCE_PROMETHEUS_LABELS,

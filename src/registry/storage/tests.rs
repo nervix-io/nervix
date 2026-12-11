@@ -669,6 +669,7 @@ fn junction_alter_is_applied_before_diff_based_quiesce_classification() {
                     mode: AckMode::Attached,
                     filter_where: None,
                     materialized_state: Vec::new(),
+                    error_arms: nervix_models::ErrorArms::NONE,
                 }),
             ],
         )

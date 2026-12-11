@@ -242,6 +242,17 @@ impl ErrorArmsDraft {
     }
 }
 
+/// Which list of a node with routes the form edits: the node's own, whose arms handle the
+/// failures before its routes, or that of the route being edited.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ErrorArmsList {
+    /// The node's own list.
+    Node,
+    /// The list of the route being edited.
+    #[default]
+    Route,
+}
+
 #[cfg(test)]
 impl ErrorArmsDraft {
     /// Adds an arm for every error and starts the record its `SEND TO` constructs.

@@ -12,7 +12,11 @@
 //! position, since an error message could quote a value, and every other refusal names only the
 //! section, key and generation it concerns.
 
-use std::{collections::BTreeMap, fmt, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
 
 use error_stack::{Report, Result};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -217,6 +221,23 @@ pub struct Document {
 }
 
 impl Document {
+    /// The files that supply this document's secrets.
+    pub(crate) async fn secret_files(&self) -> BTreeSet<PathBuf> {
+        let mut files = BTreeSet::new();
+        if let Some(SecretSource::File(path)) = &self.metadata {
+            files.insert(path.clone());
+        }
+        for key in self.keys.values() {
+            for source in key.generations.values() {
+                nervix_primitives::task::consume_budget().await;
+                if let SecretSource::File(path) = source {
+                    files.insert(path.clone());
+                }
+            }
+        }
+        files
+    }
+
     /// Decode and validate one document's complete bytes against the node's limits.
     pub fn parse(bytes: &[u8], limits: &DocumentLimits) -> Result<Self, DocumentError> {
         let length = u64::try_from(bytes.len())
