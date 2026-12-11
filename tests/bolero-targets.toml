@@ -4692,6 +4692,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/pulsar/src/topic/__fuzz__/topic__frame_limit_tests__bolero_a_frame_is_read_only_within_the_size_its_broker_announced/corpus"
+domain_version = 1
+features = []
+id = "pulsar-frame-limit"
+invariant = "The driver's decoder, which every Pulsar connection reads with, takes a frame only within the maximum message size its broker announced plus the 10 KiB a frame's command and metadata may add: it refuses a larger frame from its four-byte size alone, naming that size and the limit, however much of the frame has arrived; it takes nothing while it holds less than a frame within the limit; it takes exactly one whole frame at a time; and whatever bytes a broken or tampered link sends, it never refuses a frame within the limit for its size and never panics."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-connector-pulsar"
+random_iterations = 256
+source = "crates/connectors/pulsar/src/topic/frame_limit_tests.rs"
+test = "topic::frame_limit_tests::bolero_a_frame_is_read_only_within_the_size_its_broker_announced"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_subdivision_follows_the_documented_rule_for_any_encoding_size/corpus"
 domain_version = 3
 features = []

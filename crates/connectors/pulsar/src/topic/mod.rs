@@ -48,6 +48,8 @@ impl nervix_connector::EmitterConnector for PulsarTopicEmitter {
 }
 
 #[cfg(test)]
+mod frame_limit_tests;
+#[cfg(test)]
 mod message_times_tests;
 #[cfg(test)]
 mod outcome_tests;
