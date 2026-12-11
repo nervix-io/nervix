@@ -1079,8 +1079,8 @@ executor queueing, metadata and partition inspection, offset lookups, watermarks
 native default is 60 seconds, and librdkafka accepts 10 through 300000 milliseconds. The job's
 native waits share its remaining budget rather than restarting the timeout per partition.
 Exhausted executor admission and an expired budget become transient ingestor failures and follow
-its [retry cadence](#retry-cadence). Kafka control jobs have their own bounded workers, so a slow
-broker cannot take filesystem or consensus worker permits. This does not bound a consumer-group
+its [retry cadence](#retry-cadence). Kafka control jobs take the node's connector semaphore, so a slow
+broker cannot take the threads of ordinary file calls or the consensus lane. This does not bound a consumer-group
 commit's native retry lifetime: the caller waits at most 30 seconds and retains that one commit
 until its exact answer arrives before submitting another. Native subscribe, assign and unsubscribe
 cannot be cancelled; their caller's budget limits waiting while an already-running call keeps its
@@ -1943,7 +1943,7 @@ leaves the group first, so its partitions move without that wait. `OFFSET BY DOM
 partitions through the domain schedule and waits for no group session.
 
 Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed.
-The node destroys each one on its connector control workers, where a consumer that joined its group
+The node destroys each one in a blocking call behind its connector semaphore, where a consumer that joined its group
 waits up to five seconds for the coordinator to answer its LeaveGroup request; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
 

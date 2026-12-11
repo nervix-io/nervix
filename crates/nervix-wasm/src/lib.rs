@@ -38,7 +38,7 @@ use flatbuffers::{Allocator, FlatBufferBuilder};
 use guest_proposals::{GUEST_WASM_FEATURES, RELAXED_SIMD_DETERMINISTIC};
 pub use guest_proposals::{RefusedWasmProposal, RefusedWasmProposals};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{ParseAsType, Timestamp, WasmProcessorLimits};
 #[cfg(test)]
 use nervix_primitives::sync::Arc;
@@ -893,7 +893,7 @@ impl WasmRuntime {
         engine_contract::configure(&mut wasmtime_config);
         wasmtime_config.consume_fuel(true);
         wasmtime_config.epoch_interruption(true);
-        // Modules already compile independently on the node's bulk workers. Letting each
+        // Modules already compile one at a time behind the node's control semaphore. Letting each
         // Cranelift invocation fan out across the global CPU pool can starve Raft and Tokio
         // executor threads when several nodes or branches initialize together.
         wasmtime_config.parallel_compilation(config.engine.parallel_compilation());
@@ -923,8 +923,9 @@ impl WasmRuntime {
         })
     }
 
-    /// Compile and link `wasm` on the node's bulk workers: Cranelift compiles the whole module in
-    /// one bounded unit that must not hold a data or control worker.
+    /// Compile and link `wasm` behind the node's control semaphore: Cranelift compiles the whole
+    /// module in one unit that cannot yield and must not hold an async worker or a data-path
+    /// permit.
     pub async fn compile_processor(
         &self,
         executor: &Executor,
@@ -934,33 +935,37 @@ impl WasmRuntime {
         let wasm = wasm.as_ref().to_vec();
         // Wasmtime allocates the code it generates itself and keeps it for as long as the
         // processor holds the module, which no transient budget can stand for, so the compilation
-        // takes only the admission token onto the bulk workers.
+        // takes only the admission token behind the control semaphore.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(WasmProcessorError::CompileExecution)?;
         let compiled = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(WasmProcessorError::CompileExecution)?;
-                let module = match Module::new(&engine, &wasm) {
-                    Ok(module) => module,
-                    Err(source) => {
-                        return Err(WasmProcessorError::compile_failure(
-                            &wasm,
-                            source,
-                            cancellation,
-                        ));
-                    }
-                };
-                refuse_module_beyond_guest_contract(&module)?;
-                let mut linker = Linker::<BranchStore>::new(&engine);
-                define_host_functions(&mut linker)?;
-                linker
-                    .instantiate_pre(&module)
-                    .map_err(|source| Report::new(WasmProcessorError::Link(source)))
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(WasmProcessorError::CompileExecution)?;
+                    let module = match Module::new(&engine, &wasm) {
+                        Ok(module) => module,
+                        Err(source) => {
+                            return Err(WasmProcessorError::compile_failure(
+                                &wasm,
+                                source,
+                                cancellation,
+                            ));
+                        }
+                    };
+                    refuse_module_beyond_guest_contract(&module)?;
+                    let mut linker = Linker::<BranchStore>::new(&engine);
+                    define_host_functions(&mut linker)?;
+                    linker
+                        .instantiate_pre(&module)
+                        .map_err(|source| Report::new(WasmProcessorError::Link(source)))
+                },
+            )
             .await
             .change_context(WasmProcessorError::CompileExecution)?;
         let instance_pre = compiled?;
@@ -7004,11 +7009,11 @@ mod tests {
         runtime()
             .compile_processor(&executor, TEST_WASM)
             .await
-            .expect("the bulk workers compile the module");
+            .expect("the control semaphore admits the module's compilation");
 
         let snapshot = executor.snapshot();
-        assert_eq!(snapshot.bulk_cpu.admitted, 1);
-        assert_eq!(snapshot.bulk_cpu.completed, 1);
+        assert_eq!(snapshot.control.admitted, 1);
+        assert_eq!(snapshot.control.completed, 1);
         assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);
     }
 

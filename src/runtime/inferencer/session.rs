@@ -35,7 +35,7 @@ use ahash::{HashMap, HashMapExt};
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, CpuClass, CpuSemaphore, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     InferencerExecutionMode, InferencerTensorDeclaration, InferencerTensorMapping,
     InferencerWorkingMemory,
@@ -322,9 +322,9 @@ impl InferenceSession {
         self.carried.as_ref()
     }
 
-    /// Load the model at `path` on the node's bulk workers and resolve each of its ports to the
-    /// declaration it serves. A full bulk class waits, because the branch already holds the batch
-    /// that needs the session.
+    /// Load the model at `path` behind the node's data-path semaphore and resolve each of its ports
+    /// to the declaration it serves. A held permit or a full bulk memory class waits, because the
+    /// branch already holds the batch that needs the session.
     pub(in crate::runtime) async fn load(
         &mut self,
         executor: &Executor,
@@ -335,15 +335,17 @@ impl InferenceSession {
         let definition = prepared.clone();
         // ONNX Runtime allocates a session's memory itself and keeps it for as long as the
         // inferencer holds the session, which no transient budget can stand for, so the load takes
-        // only the admission token onto the bulk workers.
+        // only the admission token behind the data-path semaphore.
         let reservation = executor
             .reserve_admission(MemoryClass::Bulk)
             .await
             .change_context(InferencerError::LoadExecution)?;
         let bound = executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                BoundSession::load(&path, &definition, cancellation)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                reservation,
+                move |_charge, cancellation| BoundSession::load(&path, &definition, cancellation),
+            )
             .await
             .change_context(InferencerError::LoadExecution)??;
         self.bound = Some(bound);

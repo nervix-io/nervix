@@ -50,7 +50,8 @@ use container_memory::{
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
-    AdmissionError, BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass,
+    Reservation,
 };
 use nervix_models::RemoteRuntimeRecordMetadata;
 use nervix_primitives::sync::{Arc, StdArc};
@@ -597,8 +598,8 @@ impl MaterializedGeneration {
     /// Seal this generation into one container: a header, then a bounded identity record and a
     /// bounded Arrow section for each group of records.
     ///
-    /// The encoding runs on the bulk workers and holds no mutation lock, so updates and deletions
-    /// continue against the live state while this immutable generation is written out.
+    /// The encoding runs behind the data-path semaphore and holds no mutation lock, so updates and
+    /// deletions continue against the live state while this immutable generation is written out.
     pub(in crate::runtime) async fn seal(
         &self,
         executor: &Executor,
@@ -641,13 +642,18 @@ impl MaterializedGeneration {
     /// every step drawing on `memory`, which the page another node reads set aside for its
     /// container as it selected these records: what [`ResidentEncodingPlan`] names for them. A
     /// section that came out larger than the plan's bound for it tops its container up from the
-    /// bulk pool at once, or the encoding is refused.
+    /// bulk pool at once, or the encoding is refused. A step that cannot yield and is larger than an
+    /// inline job waits for a permit of `semaphore`, the semaphore of the work the page serves.
     pub(in crate::runtime) async fn encode_resident_container_within(
         &self,
         executor: &Executor,
+        semaphore: CpuSemaphore,
         memory: Reservation,
     ) -> Result<ResidentContainer, Report<MaterializedSnapshotError>> {
-        let mut charges = EncodingCharges::SetAside(Some(memory));
+        let mut charges = EncodingCharges::SetAside {
+            memory: Some(memory),
+            semaphore,
+        };
         self.encode_resident_container_with(executor, &mut charges)
             .await
     }
@@ -799,38 +805,43 @@ impl MaterializedGeneration {
         let records = Arc::clone(&self.records);
         let group = group.clone();
         let (bytes, working) = executor
-            .run_cpu(CpuClass::Bulk, job, move |charge, cancellation| {
-                // The section takes its bound of the job, and the rest covers the identities and
-                // the arena while they exist.
-                let (output, working) = charge
-                    .split(seal.section)
-                    .change_context(MaterializedSnapshotError::Admission)?;
-                let mut identities = Vec::with_capacity(group.len());
-                for record in &records[group] {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    identities.push(SealedRecordIdentity {
-                        branch: BranchKey::to_remote_key(&record.branch),
-                        watermarks: record.row.metadata().to_remote(),
-                    });
-                }
-                let section = archive_identities(
-                    SealedRecordIdentities { identities },
-                    seal.arena,
-                    BudgetedBuffer::with_limit(output, limit),
-                )?;
-                let written: u64 = section.len().arch_into();
-                debug_assert!(
-                    written <= seal.section,
-                    "an identity section of {written} bytes outgrew the {} bytes it was charged",
-                    seal.section
-                );
-                Ok::<_, Report<MaterializedSnapshotError>>((
-                    ChargedBytes::from_buffer(section),
-                    working,
-                ))
-            })
+            .run(
+                CpuForm::Behind(charges.semaphore()),
+                job,
+                move |charge, cancellation| {
+                    // The section takes its bound of the job, and the rest covers the identities and
+                    // the arena while they exist.
+                    let (output, working) = charge
+                        .split(seal.section)
+                        .change_context(MaterializedSnapshotError::Admission)?;
+                    let mut identities = Vec::with_capacity(group.len());
+                    for record in &records[group] {
+                        cancellation
+                            .check()
+                            .change_context(MaterializedSnapshotError::Execution)?;
+                        identities.push(SealedRecordIdentity {
+                            branch: BranchKey::to_remote_key(&record.branch),
+                            watermarks: record.row.metadata().to_remote(),
+                        });
+                    }
+                    let section = archive_identities(
+                        SealedRecordIdentities { identities },
+                        seal.arena,
+                        BudgetedBuffer::with_limit(output, limit),
+                    )?;
+                    let written: u64 = section.len().arch_into();
+                    debug_assert!(
+                        written <= seal.section,
+                        "an identity section of {written} bytes outgrew the {} bytes it was \
+                         charged",
+                        seal.section
+                    );
+                    Ok::<_, Report<MaterializedSnapshotError>>((
+                        ChargedBytes::from_buffer(section),
+                        working,
+                    ))
+                },
+            )
             .await
             .change_context(MaterializedSnapshotError::Execution)??;
         charges.give_back(working)?;
@@ -1273,7 +1284,7 @@ impl RestoredMaterializedSnapshot {
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let snapshot = match source {
             // A relay's sealed state is opened for a transfer, a replication stream or a stored
-            // read, none of which answers a caller that waits on it, so a full bulk queue holds
+            // read, none of which answers a caller that waits on it, so a full memory class holds
             // it back.
             RelayContainerSource::Sealed(source) => {
                 Self::open_sealed_relay(executor, schema, source).await?
@@ -1282,35 +1293,44 @@ impl RestoredMaterializedSnapshot {
                 sealed,
                 layout,
                 memory,
-            } => Self::open_received_relay(executor, schema, sealed, layout, memory).await?,
+                semaphore,
+            } => {
+                Self::open_received_relay(executor, semaphore, schema, sealed, layout, memory)
+                    .await?
+            }
         };
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut branches = ahash::HashSet::with_capacity_and_hasher(
-                    snapshot.records.len(),
-                    ahash::RandomState::default(),
-                );
-                for record in &snapshot.records {
-                    cancellation
-                        .check()
-                        .change_context(MaterializedSnapshotError::Execution)?;
-                    if record.branch.is_none() && snapshot.records.len() != 1 {
-                        return Err(MaterializedSnapshotError::decoding(
-                            "an unparametrized materialized relay contains one record",
-                        ));
-                    }
-                    if !branches.insert(record.branch.clone()) {
-                        return Err(MaterializedSnapshotError::decoding(
-                            "duplicate materialized branch identity",
-                        ));
-                    }
+        // The check runs on this task in cooperative units of records, yielding between them.
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"
+            )
+        )]
+        let mut branches = ahash::HashSet::with_capacity_and_hasher(
+            snapshot.records.len(),
+            ahash::RandomState::default(),
+        );
+        for unit in snapshot
+            .records
+            .chunks(nervix_execution::COOPERATIVE_UNIT_ITEMS)
+        {
+            for record in unit {
+                if record.branch.is_none() && snapshot.records.len() != 1 {
+                    return Err(MaterializedSnapshotError::decoding(
+                        "an unparametrized materialized relay contains one record",
+                    ));
                 }
-                Ok(snapshot)
-            })
-            .await
-            .change_context(MaterializedSnapshotError::Execution)?
+                if !branches.insert(record.branch.clone()) {
+                    return Err(MaterializedSnapshotError::decoding(
+                        "duplicate materialized branch identity",
+                    ));
+                }
+            }
+            nervix_execution::yield_unit().await;
+        }
+        drop(branches);
+        Ok(snapshot)
     }
 
     /// Opens a relay container a reader received into memory it admitted before receiving it.
@@ -1322,6 +1342,7 @@ impl RestoredMaterializedSnapshot {
     /// rows do not keep goes back once the container is open.
     async fn open_received_relay(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         schema: &StdArc<ArrowSchema>,
         sealed: ChargedBytes,
         layout: &SealedContainerLayout,
@@ -1337,7 +1358,7 @@ impl RestoredMaterializedSnapshot {
             share,
             sections: opening.sections,
         };
-        Self::open_admitted_relay(executor, schema, container).await
+        Self::open_admitted_relay(executor, semaphore, schema, container).await
     }
 
     /// Opens a relay container whose whole opening its owner admitted, drawing every step from that
@@ -1345,6 +1366,7 @@ impl RestoredMaterializedSnapshot {
     /// again.
     async fn open_admitted_relay(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         schema: &StdArc<ArrowSchema>,
         container: AdmittedContainer,
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
@@ -1357,6 +1379,7 @@ impl RestoredMaterializedSnapshot {
         let mut cursor = SealedSource::memory_with_working(sealed, scratch);
         Self::open_provided(
             executor,
+            semaphore,
             schema,
             &mut cursor,
             RestoredRows::Relay,
@@ -1381,6 +1404,7 @@ impl RestoredMaterializedSnapshot {
         let mut cursor = SealedSource::borrowed(executor, container);
         Self::open_provided(
             executor,
+            CpuSemaphore::DataPath,
             schema,
             &mut cursor,
             RestoredRows::Window,
@@ -1397,6 +1421,7 @@ impl RestoredMaterializedSnapshot {
     /// failure rather than opened again.
     async fn open_provided(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         schema: &StdArc<ArrowSchema>,
         cursor: &mut SealedSource<'_>,
         rows: RestoredRows,
@@ -1404,6 +1429,7 @@ impl RestoredMaterializedSnapshot {
     ) -> Result<Self, Report<MaterializedSnapshotError>> {
         let attempt = Self::open_within(
             executor,
+            semaphore,
             schema,
             cursor,
             rows,
@@ -1443,6 +1469,7 @@ impl RestoredMaterializedSnapshot {
             nervix_primitives::task::consume_budget().await;
             match Self::open_within(
                 executor,
+                CpuSemaphore::DataPath,
                 schema,
                 &mut cursor,
                 RestoredRows::Relay,
@@ -1473,16 +1500,18 @@ impl RestoredMaterializedSnapshot {
 
     /// One attempt to open the container within the share `share` names: a state-read share the
     /// attempt waits for, of the size an earlier attempt found it needed or of what the container's
-    /// size suggests, or a share its caller already holds.
+    /// size suggests, or a share its caller already holds. A decoding larger than an inline job
+    /// waits for a permit of `semaphore`, the semaphore of the work the opening serves.
     async fn open_within(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         schema: &StdArc<ArrowSchema>,
         cursor: &mut SealedSource<'_>,
         rows: RestoredRows,
         share: ShareSource,
     ) -> Result<OpenAttempt, Report<MaterializedSnapshotError>> {
         let too_large = || Report::new(MaterializedSnapshotError::MetadataTooLarge);
-        let header = cursor.take_header(executor).await?;
+        let header = cursor.take_header(executor, semaphore).await?;
         let identity_limit = executor.limits().snapshot_record_bytes.as_u64();
         let section_limit = executor.limits().snapshot_section_bytes.as_u64();
         let relay_capacity = executor.memory(MemoryClass::Relay).capacity_bytes;
@@ -1509,8 +1538,10 @@ impl RestoredMaterializedSnapshot {
                 )
                 .await?;
             let identity_length = u64::try_from(identities.len()).map_err(|_| too_large())?;
-            let (identities, scratch) =
-                decode_rkyv_within::<SealedRecordIdentities>(executor, identities, scratch).await?;
+            let (identities, scratch) = decode_rkyv_within::<SealedRecordIdentities>(
+                executor, semaphore, identities, scratch,
+            )
+            .await?;
             // What the group's branch keys keep, counted from the keys it decoded, within the bound
             // a reader admits for the section before it holds it.
             let kept = identity_kept_bytes(&identities)?;
@@ -1558,6 +1589,7 @@ impl RestoredMaterializedSnapshot {
             column_charges.push(column_charge);
             let (batch, scratch) = RuntimeRecordBatch::decode_arrow_snapshot_section_within(
                 executor,
+                semaphore,
                 StdArc::clone(schema),
                 columns,
                 scratch,
@@ -1932,11 +1964,13 @@ pub(in crate::runtime) enum RelayContainerSource<'a> {
     /// A sealed container this node holds, opened under a state-read share the opening waits for.
     Sealed(SealedSource<'a>),
     /// A container another node sent, opened within `memory`, which its reader admitted by the
-    /// container's declared `layout` before receiving it.
+    /// container's declared `layout` before receiving it. Its decodings wait behind `semaphore`,
+    /// the semaphore of the work the container serves.
     Received {
         sealed: ChargedBytes,
         layout: &'a SealedContainerLayout,
         memory: Reservation,
+        semaphore: CpuSemaphore,
     },
 }
 
@@ -1976,6 +2010,7 @@ impl<'a> SealedSource<'a> {
     async fn take_header(
         &mut self,
         executor: &Executor,
+        semaphore: CpuSemaphore,
     ) -> Result<SealedSnapshotHeader, Report<MaterializedSnapshotError>> {
         let magic = self
             .take(SEALED_SNAPSHOT_MAGIC.len().arch_into(), "magic")
@@ -2003,7 +2038,8 @@ impl<'a> SealedSource<'a> {
             .take_with_scratch(executor, header_length, header_length, "header")
             .await?;
         let (header, scratch) =
-            decode_rkyv_within::<SealedSnapshotHeader>(executor, header, scratch).await?;
+            decode_rkyv_within::<SealedSnapshotHeader>(executor, semaphore, header, scratch)
+                .await?;
         self.give_back(scratch)?;
         Ok(header)
     }
@@ -2476,45 +2512,37 @@ async fn encode_resident_container(
         length = next;
     }
     let reservation = charges.container(executor, length).await?;
-    let bytes = executor
-        .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-            cancellation
-                .check()
-                .change_context(MaterializedSnapshotError::Execution)?;
-            let mut buffer = BudgetedBuffer::with_limit(charge, length);
-            buffer
-                .write_all(&SEALED_SNAPSHOT_MAGIC)
-                .map_err(MaterializedSnapshotError::encoding)?;
-            buffer
-                .write_all(&header_length.to_le_bytes())
-                .map_err(MaterializedSnapshotError::encoding)?;
-            buffer
-                .write_all(header.as_ref())
-                .map_err(MaterializedSnapshotError::encoding)?;
-            for section in &sections {
-                cancellation
-                    .check()
-                    .change_context(MaterializedSnapshotError::Execution)?;
-                let section_length = u32::try_from(section.bytes.len()).map_err(|_| {
-                    MaterializedSnapshotError::encoding("a section is unaddressable")
-                })?;
-                buffer
-                    .write_all(&[u8::from(section.kind)])
-                    .map_err(MaterializedSnapshotError::encoding)?;
-                buffer
-                    .write_all(&section_length.to_le_bytes())
-                    .map_err(MaterializedSnapshotError::encoding)?;
-                buffer
-                    .write_all(section.bytes.as_ref())
-                    .map_err(MaterializedSnapshotError::encoding)?;
-            }
-            Ok::<_, Report<MaterializedSnapshotError>>(ChargedBytes::from_buffer(buffer))
-        })
-        .await
-        .change_context(MaterializedSnapshotError::Execution)??;
+    // The copy runs on this task in cooperative units, yielding between them, so a container of
+    // large sections never keeps the async worker from its other tasks.
+    let mut buffer = BudgetedBuffer::with_limit(reservation, length);
+    write_in_units(&mut buffer, &SEALED_SNAPSHOT_MAGIC).await?;
+    write_in_units(&mut buffer, &header_length.to_le_bytes()).await?;
+    write_in_units(&mut buffer, header.as_ref()).await?;
+    for section in &sections {
+        let section_length = u32::try_from(section.bytes.len())
+            .map_err(|_| MaterializedSnapshotError::encoding("a section is unaddressable"))?;
+        write_in_units(&mut buffer, &[u8::from(section.kind)]).await?;
+        write_in_units(&mut buffer, &section_length.to_le_bytes()).await?;
+        write_in_units(&mut buffer, section.bytes.as_ref()).await?;
+    }
+    let bytes = ChargedBytes::from_buffer(buffer);
     Ok(bytes)
 }
 
+/// Write `bytes` into `buffer` one cooperative unit at a time, yielding between units.
+async fn write_in_units(
+    buffer: &mut BudgetedBuffer,
+    bytes: &[u8],
+) -> Result<(), Report<MaterializedSnapshotError>> {
+    let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+    for chunk in bytes.chunks(unit) {
+        buffer
+            .write_all(chunk)
+            .map_err(MaterializedSnapshotError::encoding)?;
+        nervix_execution::yield_unit().await;
+    }
+    Ok(())
+}
 /// Encodes `header` as its archive on `charge`, memory its caller already holds for exactly that
 /// archive, which the encoded bytes keep. The header holds nothing out of line, so its serializer
 /// takes no scratch.
@@ -2524,7 +2552,7 @@ async fn encode_header_within(
     charge: Reservation,
 ) -> Result<ChargedBytes, Report<MaterializedSnapshotError>> {
     executor
-        .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
+        .run(CpuForm::Inline, charge, move |charge, cancellation| {
             cancellation
                 .check()
                 .change_context(MaterializedSnapshotError::Execution)?;
@@ -2547,10 +2575,10 @@ async fn encode_header_within(
         .change_context(MaterializedSnapshotError::Execution)?
 }
 
-/// Decode an archived value of `bytes` on the bulk workers, drawing `scratch` bytes of room for it
-/// from the bulk share its caller's operation holds, which come back with the value. A share
-/// without room reports the shortfall its operation gives everything back for and waits on, never a
-/// wait behind the input it holds.
+/// Decode an archived value of `bytes`, behind the data-path semaphore above the inline size,
+/// drawing `scratch` bytes of room for it from the bulk share its caller's operation holds, which
+/// come back with the value. A share without room reports the shortfall its operation gives
+/// everything back for and waits on, never a wait behind the input it holds.
 pub(in crate::runtime) async fn decode_rkyv<T>(
     executor: &Executor,
     bytes: ChargedBytes,
@@ -2564,14 +2592,15 @@ where
     let scratch = executor
         .try_reserve(MemoryClass::Bulk, scratch)
         .change_context(MaterializedSnapshotError::Admission)?;
-    decode_rkyv_within(executor, bytes, scratch).await
+    decode_rkyv_within(executor, CpuSemaphore::DataPath, bytes, scratch).await
 }
 
-/// Decode an archived value of `bytes` on the bulk workers under `scratch`, a bulk charge of the
-/// decoder's limit that its caller took together with the input, while it held nothing else of the
-/// class, and hand the charge back with the value.
+/// Decode an archived value of `bytes`, behind `semaphore` above the inline size, under
+/// `scratch`, a bulk charge of the decoder's limit that its caller took together with the input,
+/// while it held nothing else of the class, and hand the charge back with the value.
 async fn decode_rkyv_within<T>(
     executor: &Executor,
+    semaphore: CpuSemaphore,
     bytes: ChargedBytes,
     scratch: Reservation,
 ) -> Result<(T, Reservation), Report<MaterializedSnapshotError>>
@@ -2581,16 +2610,20 @@ where
         + RkyvDeserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
 {
     let (decoded, scratch) = executor
-        .run_cpu(CpuClass::Bulk, scratch, move |charge, cancellation| {
-            let decoded = match cancellation
-                .check()
-                .change_context(MaterializedSnapshotError::Execution)
-            {
-                Ok(()) => decode_aligned_rkyv(bytes.as_ref()),
-                Err(error) => Err(error),
-            };
-            (decoded, charge)
-        })
+        .run(
+            CpuForm::BySize(semaphore),
+            scratch,
+            move |charge, cancellation| {
+                let decoded = match cancellation
+                    .check()
+                    .change_context(MaterializedSnapshotError::Execution)
+                {
+                    Ok(()) => decode_aligned_rkyv(bytes.as_ref()),
+                    Err(error) => Err(error),
+                };
+                (decoded, charge)
+            },
+        )
         .await
         .change_context(MaterializedSnapshotError::Execution)?;
     Ok((decoded?, scratch))

@@ -18,7 +18,7 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{AdmissionError, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{
     BranchKeyFingerprint, DomainName, ModelKind, RelayName, StateInspectionBranchSelection,
     StateInspectionCounts, StateInspectionStage, Unit,
@@ -246,7 +246,7 @@ impl Runtime {
         let captured_schema = schema.clone();
         let unit = query.unit;
         let captured = executor
-            .run_cpu(CpuClass::Bulk, views, move |mut charge, cancellation| {
+            .run(CpuForm::Behind(CpuSemaphore::Control), views, move |mut charge, cancellation| {
                 let reads = captured_routing
                     .materialized_stream_reads
                     .get(&captured_relay)
@@ -344,15 +344,19 @@ impl Runtime {
             memory: selection_memory,
         };
         executor
-            .run_cpu(CpuClass::Bulk, source.views, move |views, cancellation| {
-                selection.select(
-                    source.generation,
-                    source.stored,
-                    source.sources,
-                    views,
-                    cancellation,
-                )
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                source.views,
+                move |views, cancellation| {
+                    selection.select(
+                        source.generation,
+                        source.stored,
+                        source.sources,
+                        views,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .change_context(StatePageReadError::Admission)?
     }
@@ -439,34 +443,38 @@ impl UnitCensus {
             .await
             .change_context(StatePageReadError::Admission)?;
         executor
-            .run_cpu(CpuClass::Bulk, job, move |_job, cancellation| {
-                let reads = routing
-                    .materialized_stream_reads
-                    .get(&relay)
-                    .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
-                let mut census = Self {
-                    states: 0,
-                    records: 0,
-                    largest: 0,
-                };
-                reads.visit_unit_states(unit, |_branch, state| {
-                    cancellation
-                        .check()
-                        .change_context(StatePageReadError::Admission)?;
-                    let records = state.inspection_records();
-                    census.states = census
-                        .states
-                        .checked_add(1)
-                        .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                    census.records = census
-                        .records
-                        .checked_add(records)
-                        .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                    census.largest = census.largest.max(records);
-                    Ok::<_, Report<StatePageReadError>>(())
-                })?;
-                Ok(census)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                job,
+                move |_job, cancellation| {
+                    let reads = routing
+                        .materialized_stream_reads
+                        .get(&relay)
+                        .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
+                    let mut census = Self {
+                        states: 0,
+                        records: 0,
+                        largest: 0,
+                    };
+                    reads.visit_unit_states(unit, |_branch, state| {
+                        cancellation
+                            .check()
+                            .change_context(StatePageReadError::Admission)?;
+                        let records = state.inspection_records();
+                        census.states = census
+                            .states
+                            .checked_add(1)
+                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
+                        census.records = census
+                            .records
+                            .checked_add(records)
+                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
+                        census.largest = census.largest.max(records);
+                        Ok::<_, Report<StatePageReadError>>(())
+                    })?;
+                    Ok(census)
+                },
+            )
             .await
             .change_context(StatePageReadError::Admission)?
     }

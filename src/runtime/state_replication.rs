@@ -2492,7 +2492,7 @@ impl Runtime {
             );
             state
         };
-        let parallelism = self.executor().snapshot().data_cpu.workers;
+        let parallelism = self.executor().snapshot().data_path.permits;
         let assignment = match self.running_offset_originator(&placement) {
             Some(unit) => ReplicatedKafkaOffsetState::bind_running(
                 &state,
@@ -2666,7 +2666,7 @@ impl Runtime {
             &state,
             roles,
             local_node,
-            self.executor().snapshot().data_cpu.workers,
+            self.executor().snapshot().data_path.permits,
         )
     }
 

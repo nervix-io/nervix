@@ -744,8 +744,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let admitted = keys.admit_group(&batch, cancellation);
@@ -772,8 +772,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let mut checkpoint = Vec::new();

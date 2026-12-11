@@ -31,6 +31,7 @@ fn executor() -> Executor {
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
             password: NonZeroUsize::MIN,
+            control: NonZeroUsize::MIN,
         },
         ..ExecutionConfig::default()
     })
@@ -42,6 +43,7 @@ fn charged_class(semaphore: CpuSemaphore) -> MemoryClass {
     match semaphore {
         CpuSemaphore::DataPath => MemoryClass::Relay,
         CpuSemaphore::Password => MemoryClass::Credentials,
+        CpuSemaphore::Control => MemoryClass::Bulk,
     }
 }
 
@@ -53,6 +55,7 @@ fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
     match semaphore {
         CpuSemaphore::DataPath => snapshot.relay_memory.reserved_bytes,
         CpuSemaphore::Password => snapshot.credentials_memory.reserved_bytes,
+        CpuSemaphore::Control => snapshot.bulk_memory.reserved_bytes,
     }
 }
 
@@ -60,7 +63,11 @@ fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
 async fn a_job_runs_behind_each_semaphore_off_the_async_worker_and_gives_its_permit_back() {
     let executor = executor();
     let caller = nervix_primitives::thread::current().id();
-    for semaphore in [CpuSemaphore::DataPath, CpuSemaphore::Password] {
+    for semaphore in [
+        CpuSemaphore::DataPath,
+        CpuSemaphore::Password,
+        CpuSemaphore::Control,
+    ] {
         let charge = executor
             .try_reserve(charged_class(semaphore), CHARGE_BYTES)
             .assured("an untouched class has room for one small charge");

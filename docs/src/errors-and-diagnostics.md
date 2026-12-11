@@ -49,7 +49,7 @@ checks before standalone mutation or transaction commit. `OfflineClientConfigErr
 native causes; the AMQP URI parser's string-only refusal is retained as a diagnostic attachment.
 Public command projections render the invalid key and client identity without driver values,
 including through transaction planning and commit wrappers. Resource resolution, file inspection,
-worker admission and cancellation have distinct contexts. Admission failure never claims that a
+execution admission and cancellation have distinct contexts. Admission failure never claims that a
 key failed validation. Rendered WebSockets and Prometheus values retain their owning configuration
 errors; the public projection uses their value-free key contexts. Redis's capacity refusal keeps
 the ingestor's typed range error beneath `OfflineClientConfigError` for
@@ -352,10 +352,10 @@ refusal a producer resends, a settlement's `StaleReference`, a domain clock atta
 `AlreadyAttached` and every command disposition are results their caller branches on. Each section
 below says which outcomes of its boundary are ordinary.
 
-Waiting for an internal worker place on already accepted data is backpressure. It creates no
+Waiting for a CPU permit or for memory on already accepted data is backpressure. It creates no
 runtime error event, reaches no error policy, builds no error record, and sends no negative or
 successful acknowledgement. In particular, `ON GENERAL ERROR IGNORE` cannot discard data merely
-because a worker class is full. The owner keeps the data until room frees or its lifecycle ends.
+because every permit of a CPU semaphore is held. The owner keeps the data until room frees or its lifecycle ends.
 Request admission can still answer with a typed refusal for the caller to present again. A panic,
 evaluation failure or cancelled admitted run retains its existing error handling.
 
@@ -373,7 +373,7 @@ ingest group returns the codec's report for each payload it refuses, with that p
 its batch, beside the payloads it decoded, so the host consumes each refusal as a
 [decode rejection](#decode-rejections) while the rest of the batch continues. A refusal for room
 judged no payload and is not one of these outcomes. Source-boundary admission follows the source's
-hold/refuse contract; after acceptance, worker pressure waits instead of failing the dispatch.
+hold/refuse contract; after acceptance, CPU and memory pressure waits instead of failing the dispatch.
 
 ### Fixed Outcome Boundaries
 
@@ -536,7 +536,7 @@ generation as committed. Successful replies build no failure context.
 | Vocabulary Models and the execution-graph description | Alterations the stored Model refuses; invalid placement members, inferencer tensor schemas, and upload identities; values canonical Plexus cannot spell; and execution-graph encoding or decoding | Refuse the command and keep the stored Model unchanged, or report which statement or graph could not be rendered or decoded. |
 | Plexus language and formatter | Source text the lexer or parser rejects, with the stage that rejected it, the rejected text, and every diagnostic's message and byte span; statements the formatter cannot render, and formatted output that does not reparse to the statements it came from | Report the stage and underline each diagnostic in the text that was submitted, or leave a file unchanged and report the formatter defect. |
 | Arrow record and batch layer | Schema, field, column, row, and batch construction or decoding failures | Reject a malformed batch or a field operation without inventing a replacement value. |
-| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool, a job that panicked on its worker (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or busy workers are never a failure: the executor's pools are backpressure, so every charge waits for room and every job waits for a worker in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_cpu_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its place and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A panic is the job's own defect. The executor catches it at that callback, reports `JobPanicked` to its caller, completes its service accounting and continues draining its admitted successors. |
+| Bounded execution | A memory charge larger than its whole class, or taken from a class that closed because the node stops (`AdmissionError`), a budgeted buffer that would pass its operation's limit (`BufferGrowthError::LimitExceeded`), a closed pool, a job that panicked on its thread (`ExecutionError`), and a job that stopped at a `Cancelled` check because its caller stopped waiting | The job's owner maps each to its own typed outcome. A full memory class or held permits are never a failure: the executor's budgets and semaphores are backpressure, so every charge waits for room and every job waits for a permit in FIFO order, requests included, with nothing bounding how many wait, and whatever feeds the waiting work is held back meanwhile. A caller bounds the wait by its own limit (a statement's deadline, an HTTP body's deadline, an interconnect request's deadline) or by dropping it, which gives up its turn. Work that already holds part of a class never waits for more of it: it takes its whole working set as one share up front (`Executor::reserve_allowance`, `Executor::within_allowance`), and a charge its share has no room for fails at once with the share it needs (`Shortfall`), so its owner gives everything back and runs it again within that share, waited for while it holds nothing. An optional extra the work goes without when its share has no room for it now, such as a row after an inspection page's first, takes `Executor::try_reserve` or `Reservation::try_grow_to`, which never record a shortfall, so the work's own answer without the extra stands and it does not run again. A synchronous job whose buffer finds its class full does the same (`BufferGrowthError::NotCharged` with the `Shortfall` beneath it, `Executor::run_growing`). None of these reaches a caller as a refusal: an endpoint body, a client batch, an inspection, a request one node sends another and its answer, an ack resolution, a checkpoint, a state transfer, a backup cut, a restore conversion and an Iceberg commit all wait, and an answer whose caller ends its exchange or passes its deadline gives back its place and its charge. A processor task's restore of its branches waits for its permit and room too: its executor handle tells the task while the restore waits. The task can answer a checkpoint or inspection during the wait. A handover with queued input waits for the restore and processes that input before handing over ([Restoring Processor Branches](./shutdown.md#restoring-processor-branches)). A claimed key's branch build and a new key's branch build wait the same way beside the task's commands, and neither is refused and tried again later ([Control Commands Beside Data Work](./data-plane-concurrency.md#control-commands-beside-data-work)). A materialized snapshot's open waits for room for each section and for the state-read share it keeps, rather than answering an inspection as not ready or failing an installation. An Iceberg commit that waits for room shows the wait as its emitter's transient status until the charge is granted. A panic is the job's own defect. The executor catches it at that callback, reports `JobPanicked` to its caller, completes its service accounting and leaves its admitted successors runnable. |
 | Expression VM frontend and runtime bridge | Invalid expression scopes, types, sensitivity, compiled program inputs, and evaluation failures | Refuse a model during validation, or classify an affected row or batch during execution. [VM Functions](./vm-functions.md) owns execution detail. |
 | Stateful processors | Branch-local deduplication, ordering, window, correlation, inference, and WASM execution or state failures, and a processor task's restore of the branches its lifecycle checkpoint names (`ProcessorBranchTaskError`) | Apply the processor's message or node policy, or fail a checkpoint and its held acknowledgements. A restore that fails installs no branch and stays pending: the task retries it after a backoff, holds its input, and refuses a lifecycle checkpoint or guest-state reset with `BranchesUnrestored` until an attempt succeeds. [Shutdown And Recovery](./shutdown.md#restoring-processor-branches) owns that sequence. |
 | Connector crates and host | Integration-specific configuration, decoding, external ingestor and emitter outcomes; host-owned routing, retry, flush, and acknowledgement failures | Separate a record rejection from an ingestor or emitter failure and follow the configured retry or acknowledgement contract. [Connector Crates And The Connector Contract](./connector-contract.md) owns those contracts. |
@@ -2148,16 +2148,16 @@ messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain 
 failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
-failure, worker refusal, worker panic and inspection timeout. Worker refusal retains the bounded
-executor's report beneath the inferencer context; it does not classify an uninspected model as
+failure, execution refusal, a panic of the inspection job and inspection timeout. Execution refusal
+retains the bounded executor's report beneath the inferencer context; it does not classify an uninspected model as
 malformed. The thirty-second inspection bound begins before the bulk-memory reservation and ends
 after release of the temporary session. A cancelled image read preserves the executor's ordinary
 `Cancelled` outcome beneath its inspection context; the awaiting request still receives its timeout
 or ends with its caller. Advisory image-read failures leave native image selection and load errors
-to ONNX Runtime. Debug events record memory admission, submission, worker entry, native-image
+to ONNX Runtime. Debug events record memory admission, submission, job entry, native-image
 preparation, builder initialization, model loading and session release. A timeout also records bulk
-memory capacity and reserved bytes beside configured workers, running jobs and waiting jobs, so an
-operator can distinguish memory waiting, worker waiting and dependency work. These are
+memory capacity and reserved bytes beside the control semaphore's permits, running jobs and waiting
+jobs, so an operator can distinguish memory waiting, permit waiting and dependency work. These are
 observations of the run; a successful later inspection does not identify the cause of an earlier
 timeout.
 
@@ -2183,7 +2183,7 @@ rows of the input batch. A batched call the model refuses fails its messages thr
 inferencer's general error policy with `InferencerError::Refused { status }` beneath
 `InferencerAdmissionError::Execute`, again without the native text. A message whose working set
 exceeds the relay operation limit fails through the general error policy with
-`InferencerError::WorkingSet`. A worker admission refusal that evaluated
+`InferencerError::WorkingSet`. An execution refusal that evaluated
 nothing remains an execution failure, with its typed cause; it is not a model rejection. A route
 construction error occurs after the model's successful invocation and does not undo that
 invocation; its error record carries the admitted input message as `input`. A later flush
@@ -3665,8 +3665,8 @@ whose acknowledgement failed and may have had effects, and `OutcomeUnknown` repo
 effects cannot be established. An invalid batch names one `ClientBatchDefect`; its message and the
 detail of a processing failure are bounded to 1 KiB, never quote a payload value, and are display
 text only. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
-resends on its declared backoff, not a failure. A node with no room or worker free to validate a
-batch holds the batch until they free; it answers `Busy` only while it stops and its executor
+resends on its declared backoff, not a failure. A node with no room or data-path permit free to
+decode a batch holds the batch until they free; it answers `Busy` only while it stops and its executor
 admits no more work. A batch that fails after it was
 dispatched resolves its acknowledgement root negatively, which the producer receives as
 `ProcessingFailed` with `Rejected`.
@@ -4689,8 +4689,9 @@ licensing stop under its own mutation lease, and only a failure of that stop is 
 
 [Execution Capabilities](node-settings.md#execution-capabilities) resolves local overrides against
 one CPU and memory observation. Scalar refusals name the setting before detection. Contextual
-`ExecutionConfigError` causes identify CPU over-allocation, an operation its class cannot hold or
-an executor total above memory. `PreflightError::MemoryBelowBudgets` additionally counts both
+`ExecutionConfigError` causes identify a permit count a semaphore cannot represent, an
+unrepresentable blocking-thread ceiling, an operation its class cannot hold or an executor total
+above memory. `PreflightError::MemoryBelowBudgets` additionally counts both
 client node-credit capacities. Receive-limit and native-runtime relationship errors retain their
 typed causes beneath the startup context; they never turn a refused allocation into a decode or
 authentication failure. A runtime stack or blocking-thread refusal happens before node listeners.
@@ -4752,8 +4753,8 @@ the committed grant deadline later.
 ## Public Listener Input Refusals
 
 The [Listener Bounds](node-settings.md#listener-bounds) table owns HTTP input status/reason pairs.
-Body size and completion deadline produce 413 and 408. Input memory and a body move wait for room
-and a data worker within the body's deadline, and produce 503 only when the deadline passes while
+Body size and completion deadline produce 413 and 408. Input memory, including the room a body
+move needs, waits within the body's deadline, and produces 503 only when the deadline passes while
 the server waits, when the input could never fit in the whole input memory class beside what its
 request already holds, or while the node stops; malformed body framing produces 400. Their typed causes remain attached until the HTTP reporting
 boundary. Hyper enforces header capacity with 431 and closes incomplete headers at their deadline.
@@ -4772,12 +4773,11 @@ If renewing an idle deadline cannot fit the monotonic clock, the completed read 
 exact byte count. The next I/O poll fails with the typed clock error before doing more I/O.
 A full cleartext connection listener returns 503 with `listener_connection_capacity`. Pre-protocol
 TLS/gRPC refusal ends that connection. None of these paths claims graph admission or record decode
-rejection, and retryable memory/worker refusal is never classified as a codec failure.
+rejection, and retryable memory refusal is never classified as a codec failure.
 
 The HTTP input completion budget distinguishes phases: expiry while receiving bytes returns 408;
-expiry while the server waits for input memory, or waits for or performs a body move on a data
-worker, returns 503. The move retains its reservation until the worker actually exits after
-cancellation.
+expiry while the server waits for input memory returns 503. A body move runs on the connection in
+cooperative units and keeps its reservation until it ends.
 
 ## Licensing Notification Failures
 

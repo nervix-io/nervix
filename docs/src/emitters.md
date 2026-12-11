@@ -1988,7 +1988,7 @@ a record counts until its delivery report arrives, the producer always reports e
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
 The producer flushes on its own thread, so an emitter whose server does not answer holds up no
 other emitter's last records, and no ingestor. Once the emitter is done with the producer, the node
-destroys it on its connector control workers, never on the task that served the emitter. The
+destroys it in a blocking call behind its connector semaphore, never on the task that served the emitter. The
 destruction purges what the producer still holds and waits up to half a
 second for librdkafka to report it, so a record the flush could not send by its deadline is lost
 then. A node that cannot reserve the job that will destroy the producer when the emitter starts

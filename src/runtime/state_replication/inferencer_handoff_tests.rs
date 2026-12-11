@@ -206,8 +206,8 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
         .await
         .expect("decoding the empty generation is admitted");
     let decoded = executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
+        .run(
+            nervix_execution::CpuForm::Inline,
             charge,
             move |_charge, cancellation| {
                 crate::inferencer_state_snapshot::Snapshot::decode(

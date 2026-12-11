@@ -9,7 +9,7 @@
 )]
 
 use nervix_execution::{
-    Attempt, Cancellation, CpuClass, Executor, GrowingCharge, MemoryClass, Reservation,
+    Attempt, Cancellation, CpuForm, Executor, GrowingCharge, MemoryClass, Reservation,
 };
 use nervix_models::CreateInferencer;
 
@@ -31,8 +31,8 @@ pub(super) async fn prepare(
         .ok_or(StateInspectionRejection::UnknownEntity)?;
     let processor = processor.clone();
     executor
-        .run_cpu_growing(
-            CpuClass::Bulk,
+        .run_growing(
+            CpuForm::Inline,
             class,
             1,
             schedule,
@@ -335,7 +335,7 @@ mod tests {
                 .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
                 .assured("fixture admission");
             let result = executor
-                .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
+                .run(CpuForm::Inline, memory, move |memory, cancellation| {
                     admitted_sections(entries, true, &[], memory, cancellation)
                 })
                 .await
@@ -370,7 +370,7 @@ mod tests {
             .try_reserve(MemoryClass::Bulk, capacity - ADMISSION_TOKEN_BYTES)
             .assured("the test holds the rest of the bulk class");
         let result = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
+            .run(CpuForm::Inline, memory, move |memory, cancellation| {
                 admitted_sections(6, true, &[], memory, cancellation)
             })
             .await

@@ -110,7 +110,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "22f8f465ecc0c2a0", "_", $role)
+        concat!("raft_", "6e6e05bd028746df", "_", $role)
     };
 }
 
@@ -174,7 +174,7 @@ struct WorkingSetAdmission {
     /// Shared with each turn a working set takes, because a log chunk keeps its turn beyond the
     /// read that took it.
     commands_turns: StdArc<Semaphore>,
-    /// Shared with each admitted Bulk worker, which may outlive its asynchronous caller.
+    /// Shared with each admitted Bulk storage job, which may outlive its asynchronous caller.
     bulk_turns: StdArc<Semaphore>,
 }
 

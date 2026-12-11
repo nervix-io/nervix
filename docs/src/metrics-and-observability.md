@@ -414,8 +414,8 @@ identifier.
 
 `class` is the traffic class on transport series — `management`, `commands`, `replication`, `relay`,
 or `bulk` — and the execution class on admission series — `management`, `commands`, `relay`, `bulk`,
-`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata`, `credentials` for memory, and `control_cpu`, `data_cpu` and
-`bulk_cpu` for CPU workers. `semaphore` names a CPU semaphore: `data_path` or `password`. Execution byte-limit
+`state_read`, `state_read_cache`, `bulk_window`, `restore_metadata` and `credentials` for memory.
+`semaphore` names a CPU semaphore: `data_path`, `password` or `control`. Execution byte-limit
 series use `operation` values `relay_encoded`, `relay_decoded`, `relay_scratch` and `bulk_chunk`.
 On transport series, `operation` is the reserved request subquota: `shared`, `append`, `resource`, `snapshot`,
 `discovery`, `liveness`, `progress`, `admission`, `cancellation`, or `terminal`.
@@ -510,29 +510,21 @@ lifetimes when a broker stops answering.
   class was closed. A charge that waits for room is not refused, and an optional charge that finds
   no room, such as a retained read view, is not counted.
 - `nervix_execution_operation_limit_bytes` and `nervix_execution_resident_replication_batches`: resolved relay/bulk byte ceilings and replication window.
-- `nervix_execution_workers` and `nervix_execution_jobs_running`: how many jobs one class may have
-  on the blocking pool at once, and how many it holds. Workers and memory capacities report the
-  actual [resolved execution settings](node-settings.md#execution-capabilities).
-- `nervix_execution_jobs_waiting`: jobs that found every worker of their class busy and wait for
-  one. Every job waits this way, requests included, and nothing bounds how many wait, so a nonzero
-  value is backpressure, never loss: workers take the waiting jobs in the order they asked, and a
-  caller that stops waiting gives up its turn
-- `nervix_execution_jobs_total` and `nervix_execution_jobs_completed_total`: jobs admitted and jobs
-  that left a worker. No job is refused for busy workers
 
 For `state_read_cache`, an optional retained view that finds no room is not retained, and the
 generator still returns a complete uncached read using `state_read` admission. Active decoded
 snapshots hold that class until a state is built from them, or through source evaluation and
 dispatch, and a reopened window until its rows are the running window's. Both read
 classes default to the relay budget, accept independent overrides and count separately in the startup total.
-- `nervix_execution_job_queue_seconds_total` and `nervix_execution_job_work_seconds_total`: time
-  admitted jobs spent waiting for a worker, and time completed jobs spent holding one
+
 - `nervix_execution_permits` and `nervix_execution_permit_jobs_running`: how many jobs one CPU
   semaphore lets run on the blocking pool at once, and how many permits are held now, by running
-  jobs or by jobs granted one that their task has not taken yet. The permits report the actual
-  [resolved execution settings](node-settings.md#execution-capabilities).
+  jobs or by jobs granted one that their task has not taken yet. The permits and memory capacities
+  report the actual [resolved execution settings](node-settings.md#execution-capabilities), such as
+  `nervix_execution_permits{semaphore="control"}`, one by default.
 - `nervix_execution_permit_jobs_waiting`: jobs that found every permit of their semaphore held and
-  wait for one, until their task takes the permit granted to them. Every job waits this way, and nothing bounds how many wait, so a nonzero value is
+  wait for one, until their task takes the permit granted to them. Every job waits this way,
+  requests included, and nothing bounds how many wait, so a nonzero value is
   backpressure, never loss: permits go to the waiting jobs in the order they asked, and a caller
   that stops waiting gives up its place
 - `nervix_execution_permit_jobs_total` and `nervix_execution_permit_jobs_completed_total`: jobs a

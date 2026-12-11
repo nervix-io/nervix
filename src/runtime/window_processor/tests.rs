@@ -1352,7 +1352,7 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
     window.executor = executor.clone();
     let refused = accepted_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         window.admit(
             vec![int64((0..1025).map(|_| Some(1)))],
             &(1..=1025).collect::<Vec<_>>(),
@@ -1363,7 +1363,7 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
     assert_eq!(window.state.entries.len(), 1025);
     let output = accepted_zero_charge_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         window.emit(),
     )
     .await
@@ -1373,7 +1373,7 @@ async fn accepted_work_window_keeps_rows_and_accumulators_while_waiting() {
         Some(RuntimeValue::I64(1025))
     );
     assert_eq!(window.state.entries.len(), 1025);
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let mut waiting = Box::pin(window.admit(vec![int64([Some(100)])], &[1026]));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     drop(waiting);
@@ -1405,7 +1405,7 @@ async fn accepted_work_window_emission_keeps_rows_and_accumulators_while_waiting
     );
     let output = accepted_zero_charge_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         window.emit(),
     )
     .await
@@ -1415,7 +1415,7 @@ async fn accepted_work_window_emission_keeps_rows_and_accumulators_while_waiting
         Some(RuntimeValue::I64(30))
     );
     assert_eq!(window.state.entries.len(), 2);
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let mut waiting = Box::pin(window.emit());
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     drop(waiting);

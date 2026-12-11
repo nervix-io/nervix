@@ -296,6 +296,9 @@ payload, and a guest render within the processor's guest limits and the host's g
 A read takes the memory it needs from the bounded executor's classes, and a full class holds it
 back; a full class never refuses it. The owner captures and encodes a page within allowances of the
 state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
+Every capture, encoding and decoding of a page that cannot yield and is larger than an inline job
+waits for the control permit, on the owner and on the reader, so a read never waits behind the data
+work whose state it reads, even while every data-path permit is held.
 The first row of a page is required, and the read waits for room for it; every later row joins only
 while the share has room for it now, so a page ends where the share's room ends, with complete
 counts and a continuation. A window no batch has reached since its unit was restored is still the

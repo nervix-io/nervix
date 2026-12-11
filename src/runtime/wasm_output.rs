@@ -1654,7 +1654,7 @@ mod tests {
         let mut events = runtime.subscribe_events();
         let result = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             dispatch_wasm_output_route(
                 WasmRouteDispatchContext {
                     branch: &mut branch,
@@ -1685,11 +1685,11 @@ mod tests {
     async fn accepted_work_wasm_input_encoding_keeps_the_batch_until_data_room_frees() {
         let executor = single_worker_executor();
         let (acks, completed) = AckSet::root();
-        let batch = accepted_large_value_batch(acks);
+        let batch = crate::runtime::test_fixtures::accepted_wide_value_batch(acks);
         let mut next_token = 1;
         let (envelope, mut ack_map) = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             crate::runtime::wasm_processor::wasm_envelope_from_relay_batch(
                 &executor,
                 &SharedRemoteAckTiming::default(),
@@ -1698,7 +1698,7 @@ mod tests {
             ),
         )
         .await
-        .assured("the full data class cannot fail an accepted guest input");
+        .assured("held data-path permits cannot fail an accepted guest input");
         let WasmEnvelope::Input {
             arrow_ipc_batch, ..
         } = envelope

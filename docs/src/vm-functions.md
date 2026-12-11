@@ -49,8 +49,8 @@ separately from [execution and concurrency evidence](./execution-primitives.md#v
 | --- | --- | --- |
 | Vocabulary | Expression Models in `nervix-models` | `Expression`, `RouteConstruction`, `Assignment`, `Invocation`, and `JsonPath`. A builtin name is a validated `BuiltinFunctionName` identifier, not a closed set, and a UDF name is a `UdfName`. |
 | Language | `nervix-plexus` | Parsing a call as a generic `name(args)` or `udf::name(args)` into those Models. The grammar has no function-name table; completion emits a typed builtin or UDF expectation at a call position. |
-| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, on the node's data workers, or behind its data-path semaphore, admitted through the bounded executor. |
-| Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program on the node's bulk workers, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
+| Engines and infrastructure | `nervix-vm` | Lowering Models into VM programs, the semantic catalog of every operator, cast, and builtin, type and sensitivity checking, compilation into instructions over typed registers, every kernel, window aggregate lowering and route compilation, and where an execution runs: inline, or behind the node's data-path semaphore, admitted through the bounded executor. |
+| Engines and infrastructure | `nervix-roto` | Compiling a typed UDF program behind the node's control semaphore, and the `FunctionInjector` that answers the VM's UDF calls over Arrow arrays under a watchdog. |
 | Decisions | Registry validation and resource planning | Compiling every expression it can check with the same compiler the runtime uses when a statement is applied, then selecting scheduled UDF programs and lowering generator and emitter routes, source filters, HTTP fields, ordering groups and emitter mappings against their declared scopes. |
 | Data plane | Runtime plan binding and hosts | Binding runtime programs against installed schemas once per typed node revision, projecting carrier batches into VM input, supplying the execution context and injectors, turning row errors into structured message errors, and owning branch-local window accumulators. |
 | Control plane | Subscriptions | Compiling a session subscription's `WHERE` into a read-only predicate when the subscription is created. |
@@ -799,39 +799,38 @@ The VM's entry point alone decides where a program runs:
 | Condition | Where it runs |
 | --- | --- |
 | At most `vm-inline-row-limit` rows (1,024 by default), and no injected function whose `FunctionExecutionPolicy` is `Unbounded` | Inline, on the caller's task |
-| More than the configured inline row limit, and no such function | On the node's data workers, admitted through the bounded executor |
+| More than the configured inline row limit, and no such function | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor |
 | Any `Inject` instruction whose injector's `FunctionExecutionPolicy` is `Unbounded` | Behind the node's data-path semaphore, on a blocking thread, admitted through the bounded executor, whatever the batch size. Every UDF call does this. |
 
-The node resolves worker, queue and memory capacities once at startup;
+The node resolves its semaphore permits and memory capacities once at startup;
 [Execution Capabilities](node-settings.md#execution-capabilities) defines the local bounds.
 A caller binds the operation to request work or to `AcceptedWork` and awaits the result; it chooses
-neither the class or semaphore nor the charge. An admitted execution is charged to the relay memory class for
+neither the semaphore nor the charge. An admitted execution is charged to the relay memory class for
 the bytes the batch's columns hold, the usual order of what the program builds from them, and never more
 than one relay batch may decode into. A batch Arrow cannot measure is charged that bound. A UDF
 runs operator-supplied native code the node cannot bound, so its executions run behind the
-data-path semaphore: one that never returns holds one data-path permit and leaves the data workers,
-which relay bodies are encoded and decoded on, their whole capacity.
+data-path semaphore whatever the batch size: one that never returns holds only its own data-path
+permit, and every other permit stays free for the rest of the node's data-path work.
 
-Programs for accepted data wait when every worker of their class is busy, or every data-path permit
-is held. This includes processor
+Programs for accepted data that run behind the semaphore wait when every data-path permit is held. This includes processor
 keys, filters, routes and window programs; ingestor, emitter, reingestor and generator programs;
-inference inputs; WASM output routes; and error-record assignments. Busy workers produce no
-runtime error, error-policy outcome or retry, and neither do held permits. The branch keeps its input and state, takes no more
+inference inputs; WASM output routes; and error-record assignments. Held permits produce no
+runtime error, error-policy outcome or retry. The branch keeps its input and state, takes no more
 input while waiting, and passes backpressure towards its source. The owner ends the wait on
 teardown under its existing lifecycle deadline. Logical timers due meanwhile are applied in order
 afterwards.
 
 Request programs, including statement constants and session subscription predicates, wait for a
-worker or a permit the same way, within their own limit (a statement's deadline, a request's
+permit the same way, within their own limit (a statement's deadline, a request's
 lifetime); `RuntimeError::ExecutionNotAdmitted` answers one only when the executor admits no more
-work or its charge is larger than its whole memory class. Workers and permits go to the jobs that
-asked first, so a waiting accepted job takes a freed place ahead of a later request. An admitted job's
+work or its charge is larger than its whole memory class. Permits go to the jobs that asked first,
+so a waiting accepted job takes a freed permit ahead of a later request. An admitted job's
 panic still returns `RuntimeError::ExecutionPanicked`; actual cancellation and evaluation failures
 keep the planned step's existing handling.
 
 The compiling node resolves these admission and cache capabilities once and carries them in the
-compiled program. Set `--vm-inline-row-limit 0` to admit every nonempty batch to Data workers;
-programs that call a UDF keep running behind the data-path semaphore. Cache capacities affect reuse and admission affects
+compiled program. Set `--vm-inline-row-limit 0` to run every nonempty batch behind the data-path
+semaphore; programs that call a UDF run behind it at every limit. Cache capacities affect reuse and admission affects
 where work runs; neither changes row errors or expression results. See
 [Engine And Connector Host Capabilities](node-settings.md#engine-and-connector-host-capabilities).
 
@@ -991,7 +990,8 @@ guidance:
 - **Failures.** Dense failures made checked arithmetic about six times slower, because each failed
   row builds an error.
 - **The executor hop.** Crossing the configured inline threshold (1,024 rows in these measurements)
-  admits the execution onto the data workers, which costs more than executing a small batch.
+  admits the execution behind the data-path semaphore onto a blocking thread, which costs more than
+  executing a small batch.
 - **Conditional arms.** A regular expression in an arm that selects half the batch costs about
   twelve times one that selects none.
 - **JSON sharing.** Four extractions from one document cost less than a third of four extractions
@@ -1372,7 +1372,7 @@ with fixed axes mapped to the corresponding fixed dimensions. [Inferencer](proce
 
 `CollectedSequence` measures selected Arrow slices and reserves their complete gather payload
 and metadata together from relay memory. It captures immutable row addresses cooperatively
-and waits for a place on the bounded data workers under the branch task's lifetime. The worker
+and waits for a data-path permit under the branch task's lifetime. The job, on a blocking thread,
 sorts the addresses by `(timestamp, sequence)`, gathers consecutive runs from their Arrow columns
 and checks cancellation between runs. Exact child capacities keep a selected empty vector from
 allocating space for absent values. The gather preserves nested types and floating-point bits.
@@ -1386,7 +1386,7 @@ uses a fixed-size Arrow list.
 | Fixed shape | Arrow's `i32::MAX` bounds each fixed width and the product of the necessarily present consecutive fixed levels in a fixed collection. `ArrayDimensions` checks the positive literal widths and addressable product of a reshape, which must equal the input element count. Flattening two fixed levels checks their product against the same fixed-width limit. |
 | Collected values | `CollectedSequence` requires the retained count to fit `i32`. During measurement, `SelectionShape` checks cumulative string bytes and variable-list offsets at each represented level against `i32::MAX`. Child capacities and byte charges use checked arithmetic. |
 | List statistic arguments | `ListPercentile` accepts literal percentiles in the inclusive range 0–100. Numeric elements and results follow the exact type and finite-result rules of the respective list functions. |
-| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs in the executor's data class, whose queue is bounded by `DataCpuPendingJobs`. |
+| Expression execution and gather admission | `VmInlineRowLimit` defaults to 1,024 rows for inline VM execution. The gather reserves from `RelayMemory` and runs behind the data-path semaphore, whose permits default to one for each CPU (`--execution-data-path-permits`). |
 | Emitted batch | `RelayDecodedBytes` bounds the final decoded output. A bounded Arrow IPC writer applies `RelayEncodedBytes`. Both defaults take a sixth of the resolved relay memory, capped at 32 MiB. [Node Settings](node-settings.md#execution-capabilities). |
 
 The `window_collection` benchmark measures full emission, including IPC size qualification.
@@ -1703,7 +1703,7 @@ Treat this as the checklist for a new builtin, or for a new family.
 **Limits:**
 
 - Column limits: 2,147,483,647 bytes of text or bytes in one column. The node's `vm-inline-row-limit`
-  controls admission to its data workers.
+  decides which batches run inline and which run behind its data-path semaphore.
 - Regular expressions: 10 MiB compiled. Search caches and retained field-supplied patterns follow
   `vm-regex-search-cache-bytes` and `vm-dynamic-pattern-cache-capacity`.
 - Pattern sets: 128 patterns and 64 KiB per constant `contains_any` list. The node's

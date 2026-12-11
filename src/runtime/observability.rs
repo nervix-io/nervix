@@ -28,8 +28,6 @@ pub(crate) enum RuntimeObservationError {
     InferencerExecution,
     #[error("inferencer state summary counts exceed their representation")]
     InferencerCounts,
-    #[error("inferencer state observation was cancelled")]
-    InferencerCancelled,
     #[error("{reason}")]
     DomainInstantiation { domain: DomainName, reason: String },
     #[error("domain '{}' is not instantiated", .domain.as_str())]

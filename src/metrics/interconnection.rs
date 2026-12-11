@@ -32,7 +32,7 @@ use std::{collections::BTreeMap, time::Duration};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_approx_into::ApproxInto as _;
 use nervix_consensus::{CommandExecutionHistory, Observer};
-use nervix_execution::{Executor, MemoryBudgetSnapshot, WorkerClassSnapshot};
+use nervix_execution::{Executor, MemoryBudgetSnapshot};
 use nervix_interconnect::{
     ConnectionDirection, ConnectionFailureReason, PoolClass, RelayAdmissionOutcome,
     RelayGrantRefusal, RequestOutcome, RequestSubquota, StreamResetReason, TransferDirection,
@@ -388,49 +388,6 @@ const SERIES: &[SeriesSpec] = &[
     SeriesSpec {
         name: "nervix_execution_memory_rejections_total",
         help: "Memory charges one execution class refused outright.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_workers",
-        help: "Jobs one execution class may have on the blocking pool at once.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_running",
-        help: "Jobs one execution class currently holds a worker for.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_waiting",
-        help: "Jobs waiting for a worker of one execution class whose workers are all busy, \
-               rather than being refused.",
-        kind: SeriesKind::Gauge,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_total",
-        help: "Jobs one execution class has admitted.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_jobs_completed_total",
-        help: "Jobs that have left a worker of one execution class.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_job_queue_seconds_total",
-        help: "Time admitted jobs spent waiting for a worker of one execution class.",
-        kind: SeriesKind::Counter,
-        labels: CLASS,
-    },
-    SeriesSpec {
-        name: "nervix_execution_job_work_seconds_total",
-        help: "Time completed jobs spent holding a worker of one execution class.",
         kind: SeriesKind::Counter,
         labels: CLASS,
     },
@@ -890,12 +847,6 @@ struct MemoryClassSample {
     budget: MemoryBudgetSnapshot,
 }
 
-/// One worker class and the snapshot the executor reports for it.
-struct WorkerClassSample {
-    class: &'static str,
-    workers: WorkerClassSnapshot,
-}
-
 /// The node's held memory: the total, and one series for each kind of holder.
 fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemoryReport) {
     let mut total = families.open("nervix_held_memory_bytes");
@@ -983,13 +934,6 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
             budget: executor.credentials_memory,
         },
     ];
-    let workers = executor
-        .worker_classes()
-        .map(|(class, workers)| WorkerClassSample {
-            class: class.as_str(),
-            workers,
-        });
-
     let mut limits = families.open("nervix_execution_operation_limit_bytes");
     for (operation, bytes) in [
         ("relay_encoded", executor.limits.relay_encoded_bytes),
@@ -1030,56 +974,6 @@ fn execution_families(families: &mut Families, executor: &nervix_execution::Exec
         rejections.sample(
             &[("class", entry.class)],
             entry.budget.refused.approx_into(),
-        );
-    }
-
-    let mut worker_count = families.open("nervix_execution_workers");
-    for entry in &workers {
-        worker_count.sample(
-            &[("class", entry.class)],
-            entry.workers.workers.approx_into(),
-        );
-    }
-    let mut running = families.open("nervix_execution_jobs_running");
-    for entry in &workers {
-        running.sample(
-            &[("class", entry.class)],
-            entry.workers.running.approx_into(),
-        );
-    }
-    let mut waiting = families.open("nervix_execution_jobs_waiting");
-    for entry in &workers {
-        waiting.sample(
-            &[("class", entry.class)],
-            entry.workers.waiting.approx_into(),
-        );
-    }
-    let mut admitted = families.open("nervix_execution_jobs_total");
-    for entry in &workers {
-        admitted.sample(
-            &[("class", entry.class)],
-            entry.workers.admitted.approx_into(),
-        );
-    }
-    let mut completed = families.open("nervix_execution_jobs_completed_total");
-    for entry in &workers {
-        completed.sample(
-            &[("class", entry.class)],
-            entry.workers.completed.approx_into(),
-        );
-    }
-    let mut waited = families.open("nervix_execution_job_queue_seconds_total");
-    for entry in &workers {
-        waited.sample(
-            &[("class", entry.class)],
-            entry.workers.waited.as_secs_f64(),
-        );
-    }
-    let mut worked = families.open("nervix_execution_job_work_seconds_total");
-    for entry in &workers {
-        worked.sample(
-            &[("class", entry.class)],
-            entry.workers.worked.as_secs_f64(),
         );
     }
 

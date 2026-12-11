@@ -1035,11 +1035,9 @@ Feature: Kafka emission
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
       | option                                 | value |
-      | --execution-control-cpu-workers        | 1     |
-      | --execution-data-cpu-workers           | 1     |
-      | --execution-bulk-cpu-workers           | 1     |
       | --execution-data-path-permits          | 1     |
       | --execution-password-permits           | 1     |
+      | --execution-control-permits            | 1     |
       | --execution-connector-blocking-permits | 1     |
       | --domain-drain-timeout                 | 60s   |
     And the server process is configured with these Plexus commands

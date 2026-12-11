@@ -15,7 +15,7 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder};
 use error_stack::ResultExt as _;
 use indexmap::{Equivalent, IndexMap};
 use nervix_connector::{IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::UserName;
 
 use super::*;
@@ -1351,10 +1351,11 @@ impl AcknowledgementKeepalive for BranchInputAcknowledgements {
 }
 
 /// Builds one input's route batch, plans its output branches, and filters a batch for each, as one
-/// job on the node's data workers.
+/// job: inline for a small input, and behind the data-path semaphore for a larger one, since
+/// grouping the rows by key and filtering a branch each run over the whole input and cannot yield.
 ///
 /// One job per input, not one per branch, keeps an input that fans out to many branches from
-/// taking more than one place in the data workers' finite queue. The job is charged twice the
+/// taking more than one data-path permit or one place in its queue. The job is charged twice the
 /// input's bytes, for the concatenated input and for the branch batches filtered from it, whose
 /// rows together are the input's rows, and never more than one relay batch may decode into. It
 /// checks for cancellation before each branch it filters. A failure that stops the whole input
@@ -1388,28 +1389,34 @@ pub(super) async fn prepare_parametrized_entrypoint_input(
     let prepared = ack_timing
         .keep_alive_while_pending(
             &acks,
-            executor.run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
-                let selections = match batch.branch_selections() {
-                    Ok(selections) => selections,
-                    Err(error) => {
-                        return Err(IngestGroupFailure::new(error, batch.acks.clone()));
+            executor.run(
+                CpuForm::BySize(CpuSemaphore::DataPath),
+                reservation,
+                move |_charge, cancellation| {
+                    let batch = EntrypointDispatchBatch::from_inputs(vec![input])?;
+                    let selections = match batch.branch_selections() {
+                        Ok(selections) => selections,
+                        Err(error) => {
+                            return Err(IngestGroupFailure::new(error, batch.acks.clone()));
+                        }
+                    };
+                    let mut branches = Vec::with_capacity(selections.len());
+                    for selection in selections {
+                        if let Err(cancelled) = cancellation.check() {
+                            return Err(IngestGroupFailure::new(
+                                Report::new(cancelled).change_context(
+                                    IngestGroupError::Execution {
+                                        operation: IngestGroupAdmittedOperation::PrepareBranchInput,
+                                    },
+                                ),
+                                batch.acks.clone(),
+                            ));
+                        }
+                        branches.push(batch.filter_branch(selection, ack_boundary));
                     }
-                };
-                let mut branches = Vec::with_capacity(selections.len());
-                for selection in selections {
-                    if let Err(cancelled) = cancellation.check() {
-                        return Err(IngestGroupFailure::new(
-                            Report::new(cancelled).change_context(IngestGroupError::Execution {
-                                operation: IngestGroupAdmittedOperation::PrepareBranchInput,
-                            }),
-                            batch.acks.clone(),
-                        ));
-                    }
-                    branches.push(batch.filter_branch(selection, ack_boundary));
-                }
-                Ok(branches)
-            }),
+                    Ok(branches)
+                },
+            ),
         )
         .await;
     match prepared {
@@ -1487,8 +1494,8 @@ impl Runtime {
     /// branch key) and forwards each batch to its branch entrypoint.
     ///
     /// This is the counterpart to `IngestGroupDispatch::collector`. Building the batch once per
-    /// group replaces N single-row batch constructions, N channel sends, and the hop onto the
-    /// node's data workers the route task would pay per message.
+    /// group replaces N single-row batch constructions, N channel sends, and the hop behind the
+    /// node's data-path semaphore the route task would pay per message.
     ///
     /// Every failure below is handled before it is returned: the affected acknowledgements go to
     /// the ingestor's general error policy, which is what decides whether the messages are logged

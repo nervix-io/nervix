@@ -22,7 +22,7 @@ use std::{fmt, num::NonZeroU64};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_crypto::{ml_dsa::MlDsa65KeyPair, random};
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_licensing_protocol::{
     document::DocumentSigner,
     keys::{KeyId, PublicKey},
@@ -234,8 +234,8 @@ impl ClusterIdentityRecord {
             .await
             .change_context(ClusterIdentityError::Admission)?;
         executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| Self::generate_key(created_at, cancellation),
             )

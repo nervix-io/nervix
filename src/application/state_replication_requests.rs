@@ -107,12 +107,13 @@ impl SessionServiceImpl {
                         .answer_state_sync_request(admitted, request.after_lsm)
                         .await;
                     let described = match snapshot {
-                        Ok(Some(source)) => service
-                            .inner
-                            .runtime
-                            .describe_checkpoint_source(&placement, &source)
-                            .await
-                            .map(Some),
+                        Ok(Some(source)) => Ok(Some(
+                            service
+                                .inner
+                                .runtime
+                                .describe_checkpoint_source(&source)
+                                .await,
+                        )),
                         Ok(None) => Ok(None),
                         Err(error) => Err(error),
                     };

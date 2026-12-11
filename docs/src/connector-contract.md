@@ -1118,7 +1118,8 @@ itself, such as writing or reading a local file, goes through the node's bounded
 emitter host supplies it as `EmitterHost::executor`, the ingestor host as `IngestorHost::executor`,
 and the host of a pooled client or a partition inspector as `PooledClientHost::executor` or
 `PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses whether its
-work runs in a CPU class or on the runtime's blocking threads, and the memory it charges; the
+work runs inline, cooperatively, behind a CPU semaphore or on the runtime's blocking threads, and the
+memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
 the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
@@ -2575,7 +2576,7 @@ its native poll. The connector counts from the last poll it observed, one that h
 record or its own maintenance poll, never from the moment a read ended: a read that waits out its
 batch deadline or ends at a failure records no poll, so it does not postpone maintenance. A hold
 that ends before maintenance is due takes no control job, so a short hold never pauses fetching.
-On the connector control workers, it pauses the current assignment and polls the driver once. The
+In a blocking call behind the connector semaphore, it pauses the current assignment and polls the driver once. The
 stream wakes again for group events or at its native half-interval cadence.
 It yields after handling a rebalance callback, so the connector can pause newly assigned
 partitions before the next poll. The driver can discard prefetched copies as it pauses
@@ -4039,7 +4040,7 @@ writes carried, and a write that follows starts the next file. Without `BATCH` e
 write is one staged batch, and its commit writes the rows with the 512 MiB Parquet rollover target.
 With `BATCH`, the typed
 start plan hands the row and byte limits to the connector. It projects selected rows onto the
-loaded table schema, counts the complete Parquet encoding on the bounded bulk CPU workers, and
+loaded table schema, counts the complete Parquet encoding behind the node's data-path semaphore, and
 uses the shared fallible row division to make staged Arrow IPC segments. A row whose own file is
 too large is refused alone through the emitter's error arms; each accepted segment is one staged
 batch, which becomes one data file in the catalog commit. The connector retains a carrier's one
