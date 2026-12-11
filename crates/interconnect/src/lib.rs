@@ -1742,6 +1742,18 @@ pub enum TlsPemFailureKind {
 pub enum TlsConfigError {
     #[error("interconnect TLS algorithm policy is invalid")]
     AlgorithmPolicy,
+    #[error("every certificate in {file} must use ML-DSA-65 for its key and signature")]
+    FipsCertificateAlgorithm { file: TlsPemFileKind },
+    #[error(
+        "the provisioned FIPS interconnect certificate path is invalid for TLS client \
+         authentication"
+    )]
+    FipsClientCertificatePath,
+    #[error(
+        "the provisioned FIPS interconnect certificate path is invalid for TLS server \
+         authentication"
+    )]
+    FipsServerCertificatePath,
     #[error("io error: {0}")]
     Io(#[from] io::Error),
     #[error("tls error: {0}")]
