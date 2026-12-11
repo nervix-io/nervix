@@ -3166,6 +3166,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is `tcp` or `tls`, refused elsewhere; the transfer unit is the frames of the current batch written on the broken connection, a partly written frame included; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
@@ -4450,7 +4451,7 @@ a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_
 `ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
 violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
 time, and a row MySQL still refuses on its own follows the error arms, named by its error number
-and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+and SQLSTATE only, such as `MYSQL rejected record with SQLSTATE 23000 and code 1062`, because the
 server's message can quote a value.
 A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
 expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
@@ -4464,8 +4465,8 @@ through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a m
 refusing an account that does not exist: it picks one of its own methods for each account name, so
 that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
 shows it as misconfigured, such as
-`misconfigured: MySQL refused the connection with error 1045 (28000)`,
-`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: MYSQL refused the connection with error 1045 (28000)`,
+`misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use` or
 `misconfigured: table 'orders' does not exist`, and it retries from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
 not complete carries no `error.external_code`. A lost or refused
