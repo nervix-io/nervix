@@ -24,9 +24,10 @@ use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchPartitionSubject, BranchPlaceMode, BranchTableEntryWire,
-    BranchTablePublication, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
-    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
+    BranchTableEntryWire, BranchTablePublication, PartitionClaimOutcome, PartitionClaimStep,
+    PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
+    RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName, NodeRef,
@@ -647,18 +648,6 @@ impl ParametrizerPartition {
             changes,
         })
     }
-
-    pub(super) fn entries_wire(&self) -> Vec<BranchTableEntryWire> {
-        self.table
-            .branches
-            .iter()
-            .map(|(key, entry)| BranchTableEntryWire {
-                key: BranchKey::to_remote_key(&Some(key.clone())),
-                incarnation: entry.incarnation,
-                draining: entry.draining,
-            })
-            .collect()
-    }
 }
 
 /// A node's one view of a partition, and its owner state only when the schedule places the
@@ -1055,24 +1044,67 @@ impl Runtime {
         let subject = self.branch_partition_subject(domain, parametrizer, key)?;
         let service = self.branch_partition_service(&subject)?;
         let owner = self.branch_partition_owner(&subject)?;
-        let answer = self
-            .send_branch_ownership_request(
-                &subject,
-                BranchOwnershipRequest::Query {
-                    subject: subject.clone(),
-                },
-            )
+        let view = self
+            .fetch_branch_partition_view(&subject, owner, None)
             .await?;
-        if self.branch_partition_owner(&subject)? != owner {
-            return Err(Report::new(BranchOwnershipError::Unavailable));
-        }
-        let BranchOwnershipAnswer::Table { version, entries } = answer else {
-            return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
-        };
-        let view = BranchTableView::replace_from_wire(owner, version, entries)
-            .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
         service.replace_view(view);
         Ok(())
+    }
+
+    /// Read one immutable owner revision in bounded command replies. If the owner changes its
+    /// table between pages, discard the partial result instead of installing a mixed revision.
+    async fn fetch_branch_partition_view(
+        &self,
+        subject: &BranchPartitionSubject,
+        owner: ClusterNodeName,
+        expected_version: Option<u64>,
+    ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
+        let mut entries = Vec::new();
+        let mut version = expected_version;
+        let mut total = None;
+        loop {
+            let offset = u64::try_from(entries.len())
+                .map_err(|_| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
+            let answer = self
+                .send_branch_ownership_request(
+                    subject,
+                    BranchOwnershipRequest::Query {
+                        subject: subject.clone(),
+                        version,
+                        offset,
+                    },
+                )
+                .await?;
+            if self.branch_partition_owner(subject)? != owner {
+                return Err(Report::new(BranchOwnershipError::Unavailable));
+            }
+            let BranchOwnershipAnswer::Table {
+                version: page_version,
+                total: page_total,
+                entries: page,
+            } = answer
+            else {
+                return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
+            };
+            if version.is_some_and(|version| version != page_version)
+                || total.is_some_and(|total| total != page_total)
+                || (page.is_empty() && offset < page_total)
+            {
+                return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
+            }
+            entries.extend(page);
+            let received = u64::try_from(entries.len())
+                .map_err(|_| Report::new(BranchOwnershipError::UnexpectedAnswer))?;
+            if received > page_total {
+                return Err(Report::new(BranchOwnershipError::UnexpectedAnswer));
+            }
+            if received == page_total {
+                return BranchTableView::replace_from_wire(owner, page_version, entries)
+                    .ok_or_else(|| Report::new(BranchOwnershipError::UnexpectedAnswer));
+            }
+            version = Some(page_version);
+            total = Some(page_total);
+        }
     }
 
     fn branch_partition_owner(
@@ -1762,7 +1794,6 @@ impl Runtime {
             self.inner.remote_dispatcher.load_full().ok_or_else(|| {
                 RemoteOperationFailure::not_ready(subject_failure(&owner.subject))
             })?;
-        let entries = owner.entries_wire();
         let live = dispatcher
             .cluster
             .live_node_ids()
@@ -1776,7 +1807,6 @@ impl Runtime {
                     BranchOwnershipRequest::ReplaceTable {
                         subject: owner.subject.clone(),
                         version: owner.table.version,
-                        entries: entries.clone(),
                     },
                 )
                 .await

@@ -112,14 +112,19 @@ pub enum BranchOwnershipRequest {
     },
     /// The owner sends its committed transition to a node's one view of this partition.
     Publish(BranchTablePublication),
-    /// The owner repairs a follower that missed a transition before answering another place.
+    /// The owner asks a follower to fetch its complete table in bounded pages before another
+    /// place is answered. The follower installs the assembled view only after every page arrives.
     ReplaceTable {
         subject: BranchPartitionSubject,
         version: u64,
-        entries: Vec<BranchTableEntryWire>,
     },
-    /// A new follower or a view that missed a version asks for the owner's complete table.
-    Query { subject: BranchPartitionSubject },
+    /// A new follower or a view that missed a version reads one bounded page. Subsequent pages
+    /// name the first page's version, so a concurrent change cannot mix two table revisions.
+    Query {
+        subject: BranchPartitionSubject,
+        version: Option<u64>,
+        offset: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -135,6 +140,7 @@ pub enum BranchOwnershipAnswer {
     },
     Table {
         version: u64,
+        total: u64,
         entries: Vec<BranchTableEntryWire>,
     },
 }
@@ -281,10 +287,11 @@ mod properties {
             requests.push(BranchOwnershipRequest::ReplaceTable {
                 subject: self.subject(),
                 version: self.revision,
-                entries: self.entries(),
             });
             requests.push(BranchOwnershipRequest::Query {
                 subject: self.subject(),
+                version: Some(self.revision),
+                offset: 0,
             });
             requests
         }
@@ -311,6 +318,11 @@ mod properties {
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Table {
                         version: self.revision,
+                        total: self
+                            .entries()
+                            .len()
+                            .try_into()
+                            .assured("bounded property entries"),
                         entries: self.entries(),
                     }),
                 },
