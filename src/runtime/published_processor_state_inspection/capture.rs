@@ -303,7 +303,7 @@ impl Runtime {
                     ) => {
                         let decoded = open_sealed_window(
                             &executor,
-                            generation,
+                            generation.clone(),
                             WindowSnapshotSchemas { input, arguments },
                         )
                         .await?;
@@ -311,7 +311,10 @@ impl Runtime {
                             &mut memory,
                             page_memory::slots::<AdmittedWindowSnapshot>(1)?,
                         )?;
-                        OpenState::Window(WindowRead::Decoded(Box::new(decoded)))
+                        OpenState::Window(WindowRead::Decoded {
+                            admitted: Box::new(decoded),
+                            source: generation,
+                        })
                     }
                     _ => OpenState::Window(WindowRead::Published(generation)),
                 },
@@ -375,7 +378,7 @@ fn sealed_publication(
     generation: &StdArc<Generation<Option<WindowPublishedSnapshot>>>,
 ) -> Option<&[u8]> {
     match &generation.value {
-        Some(WindowPublishedSnapshot::Sealed(payload)) => Some(payload),
+        Some(WindowPublishedSnapshot::Sealed(sealed)) => Some(sealed.bytes()),
         Some(WindowPublishedSnapshot::Live(_)) | None => None,
     }
 }

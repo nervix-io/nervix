@@ -110,6 +110,15 @@ pub(super) struct ObserveStateMemory {
 }
 
 impl Drop for ObserveStateMemory {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one node's state observation registry",
+            bound = "one map removal; the removed reader drops after the guard",
+            reason = "retire the read handle when its state owner or snapshot ends"
+        )
+    )]
     fn drop(&mut self) {
         if let Some(sources) = self.sources.upgrade() {
             // Drop the source outside the lock. It can be the last reference to a snapshot
@@ -129,6 +138,15 @@ impl StateMemorySources {
 impl StateMemoryObservations {
     /// Register a cold read of the current publication of one owner or one separately retained
     /// immutable copy. The owner changes its publication without revisiting this registry.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one node's state observation registry",
+            bound = "one map insertion under a synchronous guard",
+            reason = "install a reader for the lifetime of a state owner or capture"
+        )
+    )]
     pub(super) fn observe(
         &self,
         node: Option<DomainNodeRef>,
@@ -150,6 +168,10 @@ impl StateMemoryObservations {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(observer, reason = "collects current state measurements for reporting")
+    )]
     pub(crate) fn sample(
         &self,
         held: &HeldMemory,

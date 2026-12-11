@@ -189,7 +189,7 @@ fn established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_t
             .assured("current assignment"),
         Some(1)
     );
-    let membership = state.entries.load_full();
+    let membership = state.publications.entries.load_full();
     let published = membership.get(&branch).assured("installed branch").clone();
     let captured = originator.read().capture();
     for rejected in [row(2, -1, 3), row(3, -3, 4), row(4, -2, 4)] {
@@ -213,7 +213,7 @@ fn established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_t
         Some(2)
     );
     assert!(
-        StdArc::ptr_eq(&membership, &state.entries.load_full()),
+        StdArc::ptr_eq(&membership, &state.publications.entries.load_full()),
         "replacement never republishes branch membership"
     );
     assert_eq!(state.branch_generation.load(Ordering::SeqCst), 1);
@@ -299,7 +299,7 @@ fn eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime() {
     originator
         .update_last_by_timestamp(&beta, row(2, 2, 2))
         .assured("current assignment");
-    let membership = state.entries.load_full();
+    let membership = state.publications.entries.load_full();
     let retained = membership.get(&acme).assured("installed branch").clone();
     let captured = originator.read().capture();
     assert_eq!(
@@ -321,7 +321,7 @@ fn eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime() {
             .assured("current assignment"),
         Some(4)
     );
-    let current = state.entries.load_full();
+    let current = state.publications.entries.load_full();
     assert!(!Arc::ptr_eq(
         &retained,
         current.get(&acme).assured("recreated branch")
@@ -648,6 +648,7 @@ mod shuttle_checks {
             .update_last_by_timestamp(&beta, row(4, 4, 4))
             .assured("current assignment");
         let retained = state
+            .publications
             .entries
             .load_full()
             .get(&acme)

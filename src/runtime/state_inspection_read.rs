@@ -1110,8 +1110,10 @@ impl PageWalk {
             StoredSource::Live => (StateInspectionStage::Live, None),
             StoredSource::Stored(stored) => (StateInspectionStage::Stored, stored),
         };
-        counts.resident_memory =
-            Some(resident.map_or_else(Default::default, |memory| memory.report()));
+        counts.resident_memory = Some(match resident {
+            Some(memory) => memory.report(),
+            None => Default::default(),
+        });
         Ok(MaterializedStateCapture {
             page: MaterializedInspectionPage {
                 fingerprint: fingerprint.finish(),

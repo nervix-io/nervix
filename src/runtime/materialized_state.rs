@@ -58,10 +58,12 @@ pub(super) fn materialized_identity_bytes(key: &Option<BranchKey>) -> u64 {
         Option<BranchKey>,
         Arc<ArcSwapOption<ResidentMaterializedRow>>,
     )>(1);
-    let key = key.as_ref().map_or(0, |key| {
-        key.retained_bytes()
-            .assured("the branch identity fits in memory")
-    });
+    let key = match key {
+        Some(key) => key
+            .retained_bytes()
+            .assured("the branch identity fits in memory"),
+        None => 0,
+    };
     slot + key
 }
 
@@ -129,14 +131,10 @@ impl MaterializedBranchRecord {
     }
 }
 
+/// Lifecycle changes publish a persistent index under the assignment barrier. Established branch
+/// updates publish their rows separately. A memory observer can borrow the index while it lives.
 #[derive(Debug)]
-pub(super) struct ReplicatedMaterializedRelayState {
-    inspection_instance: u64,
-    placement: RuntimeStatePlacement,
-    schema: StdArc<arrow_schema::Schema>,
-    assignment: StateAssignmentAuthority,
-    /// Lifecycle changes publish a persistent index under the assignment barrier. Established
-    /// branch updates retain their row publication and never reach this index.
+struct MaterializedPublications {
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -144,7 +142,16 @@ pub(super) struct ReplicatedMaterializedRelayState {
             reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"
         )
     )]
-    entries: Arc<ArcSwap<MaterializedBranches>>,
+    entries: ArcSwap<MaterializedBranches>,
+}
+
+#[derive(Debug)]
+pub(super) struct ReplicatedMaterializedRelayState {
+    inspection_instance: u64,
+    placement: RuntimeStatePlacement,
+    schema: StdArc<arrow_schema::Schema>,
+    assignment: StateAssignmentAuthority,
+    publications: StdArc<MaterializedPublications>,
     held_state: Option<nervix_execution::HeldLine>,
     arrow: Option<crate::runtime_schema::HeldArrowPool>,
     observations: Option<super::state_memory::StateMemoryObservations>,
@@ -258,26 +265,11 @@ impl ReplicatedMaterializedRelayState {
 
     fn account(mut self, runtime: &super::Runtime) -> Self {
         let measures = runtime.state_memory_observations();
-        let read = self.entries.clone();
+        let read = StdArc::downgrade(&self.publications);
         self._observe = Some(
             measures.observe(Some(self.placement.entity()), move |memory| {
-                let mut batches = ahash::HashSet::default();
-                for (key, entry) in read.load().iter() {
-                    if let Some(record) = entry.load_full() {
-                        memory.add_private(
-                            materialized_identity_bytes(key)
-                                + super::state_memory::slots::<u8>(
-                                    crate::std_collection_memory::std_shared_allocation_bytes::<
-                                        ResidentMaterializedRow,
-                                    >()
-                                    .assured("a resident row header fits in memory"),
-                                ),
-                        );
-                        let batch = record.row.batch();
-                        if batches.insert(Arc::as_ptr(batch)) {
-                            memory.include_input(batch);
-                        }
-                    }
+                if let Some(publications) = read.upgrade() {
+                    publications.measure_memory(memory);
                 }
             }),
         );
@@ -306,7 +298,7 @@ impl ReplicatedMaterializedRelayState {
             );
             entries.insert(record.branch, branch.published);
         }
-        state.entries.store(StdArc::new(entries));
+        state.publications.entries.store(StdArc::new(entries));
         state
             .branch_generation
             .store(restored.branch_generation, Ordering::SeqCst);
@@ -353,7 +345,9 @@ impl ReplicatedMaterializedRelayState {
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
-            entries: Arc::new(ArcSwap::from_pointee(MaterializedBranches::default())),
+            publications: StdArc::new(MaterializedPublications {
+                entries: ArcSwap::from_pointee(MaterializedBranches::default()),
+            }),
             held_state: None,
             arrow: None,
             observations: None,
@@ -398,7 +392,7 @@ impl ReplicatedMaterializedRelayState {
         )]
         let mut branches = super::HashMap::default();
         if binding.token_for(StateCapability::Originate).is_some() {
-            for (key, published) in state.entries.load().iter() {
+            for (key, published) in state.publications.entries.load().iter() {
                 if let Some(record) = published.load_full() {
                     branches.insert(
                         key.clone(),
@@ -533,7 +527,7 @@ impl MaterializedRelayStateRead {
         )
     )]
     pub(super) fn inspection_records(&self) -> usize {
-        self.state.entries.load().len()
+        self.state.publications.entries.load().len()
     }
 
     /// Capture the shared row views an operator inspects into `charge`, memory the inspection
@@ -553,7 +547,7 @@ impl MaterializedRelayStateRead {
         charge: Reservation,
     ) -> Result<(MaterializedGeneration, Reservation), Report<MaterializedSnapshotError>> {
         self.state.assignment.serialize_with(|binding| {
-            let records = self.state.entries.load().len();
+            let records = self.state.publications.entries.load().len();
             let bytes = records
                 .checked_mul(std::mem::size_of::<MaterializedGenerationRecord>())
                 .ok_or_else(|| {
@@ -573,7 +567,7 @@ impl MaterializedRelayStateRead {
     /// What [`Self::capture_for_backup`] would charge now: the row-view and grouping arrays of
     /// the current entries, or `None` when they are beyond counting.
     pub(super) fn backup_capture_bytes(&self) -> Option<u64> {
-        let bytes = self.state.entries.load().len().checked_mul(
+        let bytes = self.state.publications.entries.load().len().checked_mul(
             std::mem::size_of::<MaterializedGenerationRecord>()
                 + std::mem::size_of::<std::ops::Range<usize>>(),
         )?;
@@ -590,6 +584,7 @@ impl MaterializedRelayStateRead {
         self.state.assignment.serialize_with(|binding| {
             let bytes = self
                 .state
+                .publications
                 .entries
                 .load()
                 .len()
@@ -620,7 +615,7 @@ impl MaterializedRelayStateRead {
     fn capture_generation(&self, fence: u64) -> MaterializedGeneration {
         let revision = self.state.current_lsm.current();
         let branch_generation = self.state.branch_generation.load(Ordering::SeqCst);
-        let entries = self.state.entries.load();
+        let entries = self.state.publications.entries.load();
         let mut records = Vec::with_capacity(entries.len());
         for (branch, published) in entries.iter() {
             if let Some(row) = published.load_full() {
@@ -791,7 +786,7 @@ impl MaterializedRelayStateRead {
         &self,
         key: &Option<BranchKey>,
     ) -> Option<PublishedMaterializedRow> {
-        let entries = self.state.entries.load();
+        let entries = self.state.publications.entries.load();
         let (stored, published) = entries.get_key_value(key)?;
         let row = published.load_full()?;
         Some(PublishedMaterializedRow {
@@ -814,7 +809,7 @@ impl MaterializedRelayStateRead {
             )
         )]
         let mut instances = BranchRegistry::new();
-        for (branch, published) in self.state.entries.load().iter() {
+        for (branch, published) in self.state.publications.entries.load().iter() {
             if published.load_full().is_some() {
                 instances.insert_changed(branch.clone(), activated_at, ());
             }
@@ -844,12 +839,12 @@ impl MaterializedRelayStateOriginator {
                     return;
                 };
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut entries = (**state.entries.load()).clone();
+                let mut entries = (**state.publications.entries.load()).clone();
                 entries.remove(&previous);
                 entries.insert(key.clone(), branch.published.clone());
                 self.branches.insert(key.clone(), branch);
                 state.advance_branch_generation();
-                state.entries.store(StdArc::new(entries));
+                state.publications.entries.store(StdArc::new(entries));
                 state.advance_revision();
             })
     }
@@ -900,11 +895,11 @@ impl MaterializedRelayStateOriginator {
             .authorize_exclusive(self.assignment, StateCapability::Originate, || {
                 let branch = MaterializedBranchRecord::new(record, key, state.held_state.as_ref());
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut entries = (**state.entries.load()).clone();
+                let mut entries = (**state.publications.entries.load()).clone();
                 entries.insert(key.clone(), branch.published.clone());
                 self.branches.insert(key.clone(), branch);
                 state.advance_branch_generation();
-                state.entries.store(StdArc::new(entries));
+                state.publications.entries.store(StdArc::new(entries));
                 Some(state.advance_revision())
             })
     }
@@ -928,9 +923,9 @@ impl MaterializedRelayStateOriginator {
                 let branch = self.branches.remove(key)?;
                 branch.published.store(None);
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
-                let mut entries = (**state.entries.load()).clone();
+                let mut entries = (**state.publications.entries.load()).clone();
                 entries.remove(key);
-                state.entries.store(StdArc::new(entries));
+                state.publications.entries.store(StdArc::new(entries));
                 state.advance_branch_generation();
                 Some(state.advance_revision())
             })
@@ -1046,18 +1041,18 @@ impl MaterializedRelaySnapshotInstaller {
                         },
                     ));
                 }
-                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let state = &self.read.state;
                 state.claim_restored_buffers(&restored);
+                #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "a restored unit installs its materialized records together; move the relay's state to its branches in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = MaterializedBranches::default();
                 for record in restored.records {
                     let branch = MaterializedBranchRecord::new(record.row, &record.branch, state.held_state.as_ref());
                     entries.insert(record.branch, branch.published);
                 }
-                for published in self.read.state.entries.load().values() {
+                for published in self.read.state.publications.entries.load().values() {
                     published.store(None);
                 }
-                self.read.state.entries.store(StdArc::new(entries));
+                self.read.state.publications.entries.store(StdArc::new(entries));
                 self.read
                     .state
                     .branch_generation
@@ -1102,6 +1097,25 @@ impl MaterializedRelayStatePersistence {
             .state
             .last_persisted_lsm
             .fetch_max(lsm, Ordering::SeqCst);
+    }
+}
+
+impl MaterializedPublications {
+    fn measure_memory(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        let header =
+            crate::std_collection_memory::std_shared_allocation_bytes::<ResidentMaterializedRow>()
+                .assured("a resident row header fits in memory");
+        let header = super::state_memory::slots::<u8>(header);
+        let mut batches = ahash::HashSet::default();
+        for (key, entry) in self.entries.load().iter() {
+            if let Some(record) = entry.load_full() {
+                memory.add_private(materialized_identity_bytes(key) + header);
+                let batch = record.row.batch();
+                if batches.insert(Arc::as_ptr(batch)) {
+                    memory.include_input(batch);
+                }
+            }
+        }
     }
 }
 

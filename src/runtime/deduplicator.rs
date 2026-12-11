@@ -684,10 +684,10 @@ impl DeduplicatorKeyspace {
             .held_state
             .as_ref()
             .map(|line| line.hold(published_slots(published.capacity())));
-        let index = self
-            .index_memory
-            .as_ref()
-            .map_or(0, nervix_execution::HeldBytes::bytes);
+        let index = match &self.index_memory {
+            Some(memory) => memory.bytes(),
+            None => 0,
+        };
         self.state.publish_with_memory(published, held, index);
     }
 }

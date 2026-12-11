@@ -110,9 +110,9 @@ impl<T> PublishedGenerations<T> {
         revision
     }
 
-    /// Replace one loaded representation of a restored generation with its decoded form. The
-    /// source revision and persisted revision stand, and a later publication always wins.
-    pub(super) fn open_restored(&self, restored: &StdArc<Generation<T>>, value: T) {
+    /// Replace a restored generation with an updated representation at the same revision. The
+    /// persisted revision stands, and a later publication always wins.
+    pub(super) fn update_restored(&self, restored: &StdArc<Generation<T>>, value: T) {
         let opened = StdArc::new(Generation {
             revision: restored.revision,
             value,

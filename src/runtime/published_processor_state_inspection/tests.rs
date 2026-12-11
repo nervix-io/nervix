@@ -314,34 +314,34 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     let bytes = encode_window_processor_snapshot(&snapshot, 9, &executor)
         .await
         .expect("current native window encodes");
-    let (bytes, layout) = WindowCheckpointLayout::open_owned(
-        &executor,
-        bytes,
-        |bytes| Some(bytes.as_slice()),
-        WindowSnapshotLifetime::Recorded,
-    )
-    .await
-    .expect("admitted metadata parses");
-    let layout = layout.expect("recorded branch lifetime");
+    let sealed = crate::runtime::window_state::SealedWindowSnapshot::new(bytes, None);
+    let checkpoint_bytes = sealed.private_bytes();
+    let source = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
+        revision: 9,
+        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+    });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
-    let mut decoded = decode_window_processor_layout(
-        &bytes,
+    let admitted = open_sealed_window(
         &executor,
+        source.clone(),
         WindowSnapshotSchemas {
             input: &input,
             arguments: &arguments,
         },
-        layout.layout,
     )
     .await
     .expect("bounded native column decoding");
-    decoded.metadata = Some(layout._memory);
     let page = page(
         vec![OpenBranch {
             key: None,
             registration: [7; 16],
             revision: 9,
-            state: OpenState::Window(WindowRead::Decoded(Box::new(decoded))),
+            state: OpenState::Window(WindowRead::Decoded {
+                admitted: Box::new(admitted),
+                source,
+            }),
         }],
         read_plan(plan, input),
         Timestamp::from_unix_nanos(43),
@@ -350,6 +350,13 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     )
     .await;
     assert_eq!(page.counts.rows, 1);
+    assert_eq!(
+        page.counts.resident_memory,
+        Some(nervix_models::ResidentStateMemory {
+            private_bytes: checkpoint_bytes,
+            shared_input_bytes: 0,
+        })
+    );
     assert_eq!(page.sections.len(), 3);
     assert_eq!(
         page.sections[0].appended[0]
@@ -411,7 +418,9 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
         owner_bytes: 0,
         _private: None,
         revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(sealed.clone())),
+        value: Some(WindowPublishedSnapshot::Sealed(
+            crate::runtime::window_state::SealedWindowSnapshot::new(sealed.clone(), None),
+        )),
     });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
     let schemas = WindowSnapshotSchemas {

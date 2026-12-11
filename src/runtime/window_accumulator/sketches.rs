@@ -121,6 +121,10 @@ impl PaneSketches {
     }
 
     /// Measure only the pane that changed. Insertion creates a pane before the first row is added.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the input visitor updates one branch-owned pane sketch")
+    )]
     fn update_pane(&mut self, pane: i64, update: impl FnOnce(&mut WindowSketch)) {
         use std::collections::btree_map::Entry;
         let (sketch, before) = match self.panes.entry(pane) {

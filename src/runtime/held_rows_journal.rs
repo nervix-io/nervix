@@ -197,13 +197,15 @@ impl<E: Clone> HeldRowsJournal<E> {
                 ),
                 _ => GroupChanges::Many(std::mem::take(&mut self.pending)),
             };
-            let private = self.line.as_ref().map(|line| {
+            let private = if let Some(line) = &self.line {
                 let slots = match &changes {
                     GroupChanges::One(_) => 0,
                     GroupChanges::Many(changes) => slots::<Change<E>>(changes.capacity()),
                 };
-                line.hold(shared_bytes::<ChangeGroup<E>>() + slots)
-            });
+                Some(line.hold(shared_bytes::<ChangeGroup<E>>() + slots))
+            } else {
+                None
+            };
             self.measure_pending();
             self.committed = Some(Arc::new(ChangeGroup {
                 changes,

@@ -60,30 +60,27 @@ impl CorrelatorBranchState {
         &self,
         values: HashMap<String, RuntimeValue>,
     ) -> Arc<CorrelatorSideInputs> {
-        let memory = self
-            .line
-            .as_ref()
-            .filter(|_| values.capacity() != 0)
-            .map(|line| {
-                let header =
-                    std_collection_memory::shared_allocation_bytes::<CorrelatorSideInputs>()
-                        .assured("an arrival's shared input header fits in memory");
-                let table = std_collection_memory::hash_set_bytes::<(String, RuntimeValue)>(
-                    values.capacity(),
-                )
-                .assured("an arrival's materialized field table fits in memory");
-                let bytes =
-                    values
-                        .iter()
-                        .fold(slots::<u8>(header) + table, |bytes, (name, value)| {
-                            bytes
-                                + slots::<u8>(name.capacity())
-                                + value
-                                    .heap_bytes()
-                                    .assured("a materialized field value fits in memory")
-                        });
-                line.hold(bytes)
-            });
+        let memory = if let Some(line) = &self.line
+            && values.capacity() != 0
+        {
+            let header = std_collection_memory::shared_allocation_bytes::<CorrelatorSideInputs>()
+                .assured("an arrival's shared input header fits in memory");
+            let table =
+                std_collection_memory::hash_set_bytes::<(String, RuntimeValue)>(values.capacity())
+                    .assured("an arrival's materialized field table fits in memory");
+            let bytes = values
+                .iter()
+                .fold(slots::<u8>(header) + table, |bytes, (name, value)| {
+                    bytes
+                        + slots::<u8>(name.capacity())
+                        + value
+                            .heap_bytes()
+                            .assured("a materialized field value fits in memory")
+                });
+            Some(line.hold(bytes))
+        } else {
+            None
+        };
         Arc::new(CorrelatorSideInputs { values, memory })
     }
 

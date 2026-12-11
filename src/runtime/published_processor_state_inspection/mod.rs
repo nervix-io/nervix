@@ -104,13 +104,16 @@ enum OpenState {
 
 enum WindowRead {
     Published(StdArc<Generation<Option<WindowPublishedSnapshot>>>),
-    Decoded(Box<AdmittedWindowSnapshot>),
+    Decoded {
+        admitted: Box<AdmittedWindowSnapshot>,
+        source: StdArc<Generation<Option<WindowPublishedSnapshot>>>,
+    },
 }
 
 impl WindowRead {
     fn snapshot(&self) -> ReadResult<Option<&WindowProcessorStateSnapshot>> {
         match self {
-            Self::Decoded(decoded) => Ok(Some(&decoded.snapshot)),
+            Self::Decoded { admitted, .. } => Ok(Some(&admitted.snapshot)),
             Self::Published(generation) => match &generation.value {
                 Some(WindowPublishedSnapshot::Live(snapshot)) => Ok(Some(snapshot)),
                 None => Ok(None),

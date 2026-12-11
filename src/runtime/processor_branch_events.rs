@@ -342,9 +342,10 @@ impl PendingStateMemory {
 
     fn cached(&self, revision: &ProcessorPlanRevision, now: Timestamp) -> Option<HeldRowsView> {
         let view = self.view.load();
-        view.as_ref()
-            .filter(|view| view.revision.is_same_as(revision))
-            .map(|view| view.rows.observed_at(now))
+        match view.as_ref() {
+            Some(view) if view.revision.is_same_as(revision) => Some(view.rows.observed_at(now)),
+            _ => None,
+        }
     }
 }
 
@@ -599,11 +600,15 @@ impl BranchCommands {
         now: Timestamp,
     ) -> EventBoundary {
         let held = match node {
-            Some(node) => self
-                .state_memory
-                .as_ref()
-                .and_then(|memory| memory.cached(&node.applied_revision, now))
-                .unwrap_or_else(|| node.held_rows_view(now)),
+            Some(node) => {
+                if let Some(memory) = &self.state_memory
+                    && let Some(held) = memory.cached(&node.applied_revision, now)
+                {
+                    held
+                } else {
+                    node.held_rows_view(now)
+                }
+            }
             None => HeldRowsView::Unsupported,
         };
         EventBoundary {

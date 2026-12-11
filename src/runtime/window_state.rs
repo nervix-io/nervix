@@ -141,10 +141,42 @@ pub(super) type ReplicatedWindowProcessorState = ReplicatedBranchState<WindowSna
 #[derive(Debug)]
 pub(super) struct WindowSnapshotCodec;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum WindowPublishedSnapshot {
     Live(WindowProcessorStateSnapshot),
-    Sealed(Vec<u8>),
+    Sealed(SealedWindowSnapshot),
+}
+
+/// The checkpoint stays sealed for readers until the branch publishes its next live copy.
+/// Opening it for a branch adds the resident measurement without replacing the checkpoint.
+#[derive(Debug)]
+pub(super) struct SealedWindowSnapshot {
+    payload: StdArc<SealedWindowBytes>,
+    pub(super) restored: Option<WindowProcessorStateSnapshot>,
+}
+
+#[derive(Debug)]
+struct SealedWindowBytes {
+    bytes: Vec<u8>,
+    _held: Option<nervix_execution::HeldBytes>,
+}
+
+impl SealedWindowSnapshot {
+    pub(super) fn new(bytes: Vec<u8>, line: Option<&nervix_execution::HeldLine>) -> Self {
+        let held = line.map(|line| line.hold(super::state_memory::slots::<u8>(bytes.capacity())));
+        Self {
+            payload: StdArc::new(SealedWindowBytes { bytes, _held: held }),
+            restored: None,
+        }
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.payload.bytes
+    }
+
+    pub(super) fn private_bytes(&self) -> u64 {
+        super::state_memory::slots::<u8>(self.payload.bytes.capacity())
+    }
 }
 
 const WINDOW_SNAPSHOT_MAGIC: [u8; 8] = *b"NVXWIN64";
@@ -1202,8 +1234,12 @@ impl ReplicatedWindowProcessorState {
                     memory.add_private(snapshot.live_private_bytes);
                     snapshot.measure_columns(memory);
                 }
-                Some(WindowPublishedSnapshot::Sealed(payload)) => {
-                    memory.add_private(super::state_memory::slots::<u8>(payload.capacity()));
+                Some(WindowPublishedSnapshot::Sealed(sealed)) => {
+                    memory.add_private(sealed.private_bytes());
+                    if let Some(restored) = &sealed.restored {
+                        memory.add_private(restored.live_private_bytes);
+                        restored.measure_columns(memory);
+                    }
                 }
                 None => {}
             },
@@ -1225,16 +1261,13 @@ impl ReplicatedWindowProcessorState {
         line: Option<&nervix_execution::HeldLine>,
     ) -> Self {
         let generations = match initial {
-            Some(initial) => {
-                let held = line.map(|line| {
-                    line.hold(super::state_memory::slots::<u8>(initial.payload.capacity()))
-                });
-                PublishedGenerations::restored_with_memory(
-                    initial.lsm,
-                    Some(WindowPublishedSnapshot::Sealed(initial.payload)),
-                    held,
-                )
-            }
+            Some(initial) => PublishedGenerations::restored(
+                initial.lsm,
+                Some(WindowPublishedSnapshot::Sealed(SealedWindowSnapshot::new(
+                    initial.payload,
+                    line,
+                ))),
+            ),
             None => PublishedGenerations::restored(0, None),
         };
         Self::from_generations(placement, generations)
@@ -1251,16 +1284,15 @@ impl ReplicatedWindowProcessorState {
         executor: &Executor,
     ) -> error_stack::Result<RestoredWindow, WindowProcessorError> {
         let published = self.generations.load();
-        let Some(snapshot) = &published.value else {
+        let Some(source) = &published.value else {
             return Ok(RestoredWindow::empty(plan, incarnation));
         };
-        let reopened = matches!(snapshot, WindowPublishedSnapshot::Sealed(_));
-        let mut snapshot = match snapshot {
+        let mut snapshot = match source {
             WindowPublishedSnapshot::Live(snapshot) => snapshot.clone(),
-            WindowPublishedSnapshot::Sealed(payload) => {
+            WindowPublishedSnapshot::Sealed(sealed) => {
                 let arguments = super::WindowArgumentColumns::snapshot_schema(plan);
                 let decoded = decode_window_processor_snapshot(
-                    payload,
+                    sealed.bytes(),
                     executor,
                     WindowSnapshotSchemas {
                         input: &input_schema.arrow_schema(),
@@ -1298,11 +1330,18 @@ impl ReplicatedWindowProcessorState {
             WindowCopy::Final => None,
             WindowCopy::Running { published_at } => Some(published_at),
         };
-        if reopened && self.held_state.is_some() {
+        if let WindowPublishedSnapshot::Sealed(sealed) = source
+            && self.held_state.is_some()
+        {
             snapshot.live_private_bytes = state.restored_private_state_bytes();
             snapshot.retain_memory(self.held_state.as_ref(), self.state_observations.as_ref());
-            self.generations
-                .open_restored(&published, Some(WindowPublishedSnapshot::Live(snapshot)));
+            self.generations.update_restored(
+                &published,
+                Some(WindowPublishedSnapshot::Sealed(SealedWindowSnapshot {
+                    payload: sealed.payload.clone(),
+                    restored: Some(snapshot),
+                })),
+            );
         }
         Ok(RestoredWindow {
             state,
@@ -1401,7 +1440,7 @@ impl ReplicatedWindowProcessorState {
                     .await
                     .change_context(RuntimePersistenceError::WindowSnapshot)?
             }
-            Some(WindowPublishedSnapshot::Sealed(payload)) => payload.clone(),
+            Some(WindowPublishedSnapshot::Sealed(sealed)) => sealed.bytes().to_vec(),
             None => encode_window_processor_snapshot(
                 &WindowProcessorStateSnapshot {
                     live_private_bytes: 0,

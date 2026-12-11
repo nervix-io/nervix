@@ -524,6 +524,8 @@ Feature: Bounded typed materialized relay inspection
       partition 0: branches: 0
       partition 0: rows: 0
       partition 0: state bytes: 0
+      partition 0: private state bytes: 0
+      partition 0: shared memory held by node: 0
       partition 1: branches: unavailable (owner_unavailable)
       partition 1: rows: unavailable (owner_unavailable)
       partition 1: state bytes: unavailable (owner_unavailable)

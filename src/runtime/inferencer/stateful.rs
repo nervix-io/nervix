@@ -233,9 +233,10 @@ impl NativeGeneration {
     }
 
     pub(in crate::runtime) fn held_bytes(&self) -> u64 {
-        match &self.tensors {
-            GenerationTensors::Initial(initial) => initial.0.bytes,
-            GenerationTensors::Owned(_) => self.held.as_ref().map_or(0, HeldBytes::bytes),
+        match (&self.tensors, &self.held) {
+            (GenerationTensors::Initial(initial), _) => initial.0.bytes,
+            (GenerationTensors::Owned(_), Some(held)) => held.bytes(),
+            (GenerationTensors::Owned(_), None) => 0,
         }
     }
 
