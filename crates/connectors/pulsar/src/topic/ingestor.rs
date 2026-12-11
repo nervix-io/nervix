@@ -40,7 +40,7 @@ use std::{
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
-use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
+use futures_util::{FutureExt as _, Stream, StreamExt as _, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
@@ -294,18 +294,17 @@ impl PulsarTopicIngestorError {
     /// What a failed receive means: a frame above what the broker announced, which ended the
     /// consumer, or another failure of the client, whose error stays beneath.
     fn receive_failure(error: PulsarError) -> Report<Self> {
-        if let PulsarError::Connection(PulsarConnectionError::FrameTooLarge {
-            size,
-            max_frame_size,
-        }) = &error
-        {
-            let context = Self::FrameTooLarge {
-                size: *size,
-                max_frame_size: *max_frame_size,
-            };
-            return Report::new(error).change_context(context);
-        }
-        Report::new(error).change_context(Self::Receive)
+        let context = match RefusedFrame::of_receive(&error) {
+            Some(RefusedFrame {
+                size,
+                max_frame_size,
+            }) => Self::FrameTooLarge {
+                size,
+                max_frame_size,
+            },
+            None => Self::Receive,
+        };
+        Report::new(error).change_context(context)
     }
 
     /// The frame whose refusal ended the consumer, when the failure is one: the next read resumes
@@ -1100,6 +1099,39 @@ struct RefusedFrame {
 }
 
 impl RefusedFrame {
+    /// The refused frame a failed receive names, when its connection refused one.
+    fn of_receive(error: &PulsarError) -> Option<Self> {
+        match error {
+            PulsarError::Connection(PulsarConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            }) => Some(Self {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The frame whose refusal stopped a consumer, among what the consumer still holds: the
+    /// messages it took in before the refusal, then the refusal. Takes only what `held` already
+    /// holds, up to the refusal, and never waits for more.
+    async fn among<T>(
+        held: &mut (impl Stream<Item = Result<T, PulsarError>> + Unpin),
+    ) -> Option<Self> {
+        // Each turn takes one item the queue already holds; the first that finds it empty or ended
+        // ends the drain without waiting.
+        while let Some(Some(item)) = held.next().now_or_never() {
+            nervix_primitives::task::consume_budget().await;
+            if let Err(error) = item
+                && let Some(frame) = Self::of_receive(&error)
+            {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
     /// The refused frame a consumer's failed request names, when it names one: a request that
     /// found its connection stopped by a refused frame fails with that refusal.
     fn of_request(error: &PulsarConsumerError) -> Option<Self> {
@@ -1271,23 +1303,10 @@ impl PulsarTopicIngestor {
         let PulsarConsumerSlot::Joined(consumer) = &mut self.consumer else {
             return None;
         };
-        let mut refused = None;
-        // A stopped consumer's queue only ends: the first turn that finds it empty ends the drain.
-        while let Some(Some(item)) = consumer.next().now_or_never() {
-            nervix_primitives::task::consume_budget().await;
-            if let Err(error) = item
-                && let Some(frame) = PulsarTopicIngestorError::receive_failure(error)
-                    .current_context()
-                    .refused_frame()
-            {
-                refused = Some(frame);
-                break;
-            }
-        }
-        if let Some(frame) = refused {
-            self.consumer = PulsarConsumerSlot::Refused(frame);
-        }
-        refused
+        // A stopped consumer's queue only ends, so taking what it holds finds its last error.
+        let refused = RefusedFrame::among(consumer).await?;
+        self.consumer = PulsarConsumerSlot::Refused(refused);
+        Some(refused)
     }
 }
 
