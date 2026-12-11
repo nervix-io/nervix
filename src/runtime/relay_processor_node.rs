@@ -1683,6 +1683,7 @@ impl RelayProcessorNode {
                     ack_map,
                     next_ack_token,
                     pending,
+                    result_roots,
                     state_reset,
                 } => {
                     pending.push(batch);
@@ -1700,6 +1701,7 @@ impl RelayProcessorNode {
                             limits: *limits,
                             rejected_state_policy: *rejected_state_policy,
                             replicated_state,
+                            result_roots,
                             execution_now,
                         },
                         compiled,
@@ -1877,6 +1879,7 @@ impl RelayProcessorNode {
                     instance,
                     replicated_state,
                     ack_map,
+                    result_roots,
                     state_reset,
                     ..
                 } => {
@@ -1888,7 +1891,7 @@ impl RelayProcessorNode {
                         return;
                     }
                     if output_routes.routes.is_empty() {
-                        for (_, context) in std::mem::take(ack_map) {
+                        for (_, context) in ack_map.drain() {
                             context.acks.no_ack(format!(
                                 "wasm processor '{}' has no output destinations",
                                 self.processor.as_str()
@@ -1961,6 +1964,7 @@ impl RelayProcessorNode {
                                             )
                                             .module,
                                         callback: WasmCallbackOutput::Timeout,
+                                        result_roots,
                                         execution_now: now,
                                     },
                                     outputs,
@@ -2058,6 +2062,7 @@ impl RelayProcessorNode {
                 instance,
                 replicated_state,
                 ack_map,
+                result_roots,
                 state_reset,
                 ..
             } = &mut self.operation
@@ -2129,6 +2134,7 @@ impl RelayProcessorNode {
                                 )
                                 .module,
                             callback: WasmCallbackOutput::QuiesceFlush,
+                            result_roots,
                             execution_now,
                         },
                         outputs,

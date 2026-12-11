@@ -5637,8 +5637,8 @@ mod tests {
     }
 
     /// A bundled guest saves its row ordinal in eight bytes, which the Rust guest follows with
-    /// a total wait when its input has one, and refuses any other application state with its
-    /// own `reason`.
+    /// a total wait when its input has one, or with its total amount when it summarizes, and
+    /// refuses any other application state with its own `reason`.
     async fn guest_rejects_application_state_that_is_not_a_row_ordinal(
         path: &Path,
         expected_reason: &str,
@@ -5673,7 +5673,7 @@ mod tests {
         guest_rejects_application_state_that_is_not_a_row_ordinal(
             &rust_guest_path(),
             "saved state must be an 8-byte row ordinal, optionally followed by an 8-byte total \
-             wait",
+             wait or total amount",
         )
         .await;
     }

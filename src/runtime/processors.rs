@@ -39,12 +39,12 @@ use super::{
     RelayBoundaryServices, RelayMessage, RelayRecordBatch, ReplicatedWasmProcessorState,
     ReplicatedWindowProcessorState, RuntimeFlushPolicy, RuntimeInputCollectPolicy,
     RuntimeInputCollector, SharedRemoteAckTiming, WasmGuestStateResetFence, WasmLiveInstance,
-    WindowAccumulatorPlan, WindowProcessorState, WindowResultRoots,
+    WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
     registry::{BranchAckBoundary, ParametrizedProcessorNodeSpec},
-    runtime_ack::AckSet,
+    runtime_ack::{AckRootTracker, AckSet},
     runtime_schema::{CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeValue},
 };
 
@@ -130,6 +130,95 @@ pub(super) struct WasmAckContext {
     pub(super) metadata: RuntimeRecordMetadata,
     pub(super) input_batch: Arc<RuntimeRecordBatch>,
     pub(super) input_row: usize,
+}
+
+/// Where a branch's new rows start their acknowledgement roots: the domain's root tracker, which
+/// the branch resolves once, when it is created, and never per row.
+///
+/// A new row carries no share of the rows it was computed from, as a window's result carries none
+/// of the rows the window answered as it took them in. Its root counts on the domain's tracker
+/// while the row is in motion, so a drain waits for it, and nobody waits for its outcome, as
+/// nobody waits for a generator's row.
+#[derive(Debug, Clone)]
+pub(super) struct NewRowRoots {
+    tracker: Arc<AckRootTracker>,
+}
+
+impl NewRowRoots {
+    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
+        Self { tracker }
+    }
+
+    /// The acknowledgement set of one new row.
+    pub(super) fn start(&self) -> AckSet {
+        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
+        acks
+    }
+}
+
+/// Why a WASM branch answered an input its guest still held as not processed: the branch ended,
+/// and with it the guest instance that alone could decide the input.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "wasm processor '{}' {branch} ended while its guest still held the input",
+    .processor.as_str()
+)]
+pub(super) struct WasmBranchEnded {
+    processor: ModelName,
+    branch: BranchScope,
+}
+
+/// The inputs a WASM branch's guest holds, by the token the host handed the guest with each:
+/// every input the guest received and has not decided yet.
+///
+/// The guest decides an input by carrying it into an output row, listing it as acknowledged or
+/// refused, or reporting an error for it, and a failed callback or checkpoint or the guest's request
+/// for a new state lifetime decides every input the branch holds. Until then only the branch's guest
+/// instance can decide an input, and that instance ends with the branch: once the branch is
+/// evicted, stopped, handed to another node, rebuilt or replaced, nothing will ever decide an input
+/// still held here. Dropping the held inputs therefore answers each one as not processed, at once
+/// and with the reason, so its source sends it again rather than hearing so only when the last copy
+/// of its acknowledgement happens to go away. A branch that keeps running, paused or refreshed,
+/// keeps them.
+#[derive(Debug)]
+pub(super) struct WasmHeldInputs {
+    inputs: WasmAckMap,
+    ending: WasmBranchEnded,
+}
+
+impl WasmHeldInputs {
+    pub(super) fn new(processor: ModelName, branch: BranchScope) -> Self {
+        Self {
+            inputs: WasmAckMap::default(),
+            ending: WasmBranchEnded { processor, branch },
+        }
+    }
+}
+
+impl std::ops::Deref for WasmHeldInputs {
+    type Target = WasmAckMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inputs
+    }
+}
+
+impl std::ops::DerefMut for WasmHeldInputs {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inputs
+    }
+}
+
+impl Drop for WasmHeldInputs {
+    fn drop(&mut self) {
+        if self.inputs.is_empty() {
+            return;
+        }
+        let reason = self.ending.to_string();
+        for (_, held) in self.inputs.drain() {
+            held.acks.no_ack(reason.clone());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -305,7 +394,7 @@ pub(super) enum RelayProcessorOperationNode {
         compiled_aggregates: Vec<CompiledWindowAggregateProgram>,
         state: WindowProcessorState,
         replicated_state: Arc<ReplicatedWindowProcessorState>,
-        result_roots: WindowResultRoots,
+        result_roots: NewRowRoots,
         /// When the branch continued from a running copy, the domain time it was published at,
         /// until the restore that built the branch takes it to report the recovery.
         continued_from: Option<Timestamp>,
@@ -354,9 +443,12 @@ pub(super) enum RelayProcessorOperationNode {
         compiled: Option<WasmCompiledBranchProcessor>,
         instance: Option<Box<WasmLiveInstance>>,
         replicated_state: Arc<ReplicatedWasmProcessorState>,
-        ack_map: WasmAckMap,
+        /// The inputs the guest holds undecided, which the branch's end answers as not processed.
+        ack_map: WasmHeldInputs,
         next_ack_token: u64,
         pending: Vec<RelayRecordBatch>,
+        /// Where the rows the guest builds without carrying any input start their roots.
+        result_roots: NewRowRoots,
         /// Closed once this branch's guest asks for a new state lifetime, and open for as long as
         /// the branch runs in the one it has.
         state_reset: WasmGuestStateResetFence,
@@ -1187,7 +1279,7 @@ pub(super) struct WindowFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
-    pub(super) result_roots: &'a WindowResultRoots,
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1216,6 +1308,7 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) limits: nervix_models::WasmProcessorLimits,
     pub(super) rejected_state_policy: nervix_models::WasmRejectedStatePolicy,
     pub(super) replicated_state: &'a ReplicatedWasmProcessorState,
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
