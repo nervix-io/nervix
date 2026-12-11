@@ -399,7 +399,7 @@ impl EmitterTaskLoop<'_> {
                 Ok(admission) => Some(admission),
                 Err(error) => {
                     // The emitter's own branch retention bookkeeping failed.
-                    self.batch_context.report_general_error(
+                    self.batch_context.report_batch_failure(
                         batch.acks.iter(),
                         MessageErrorClass::INTERNAL,
                         &error,

@@ -4,7 +4,7 @@
 //!
 //! - **Owns.** The operations each ingestor entity's declaration says an `ALTER` accepts, refuses
 //!   and completes: its locators, options, delivery and quiesce modes, its client, the
-//!   construction of its routes and its general error policy, each checked by applying the parsed
+//!   construction of its routes and its own error arms, each checked by applying the parsed
 //!   alteration to an ingestor a generated `CREATE` declares and by reading the alteration's
 //!   canonical Plexus back as the same alteration.
 //! - **Depends on.** The generated `CREATE` statements of the enclosing conformance tests, the
@@ -20,9 +20,8 @@
 )]
 
 use nervix_models::{
-    AlterIngestor, AlterIngestorError, CreateIngestor, GeneralErrorPolicy, IngestQuiesceKind,
-    IngestorEntityKind, IngestorReferenceKind, Model, OptionDeclaration, OptionPresence,
-    RouteConstruction, Statement,
+    AlterIngestor, AlterIngestorError, CreateIngestor, IngestQuiesceKind, IngestorEntityKind,
+    IngestorReferenceKind, Model, OptionDeclaration, OptionPresence, RouteConstruction, Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -340,14 +339,10 @@ fn alter_route_changes_the_construction_of_the_route_it_names() {
 }
 
 #[test]
-fn set_general_error_replaces_the_general_error_policy() {
+fn add_on_error_appends_to_the_ingestors_own_error_arms() {
     for kind in IngestorEntityKind::all() {
-        let ingestor = altered(&Generated::of(kind), "SET GENERAL ERROR IGNORE");
+        let ingestor = altered(&Generated::of(kind), "ADD ON ANY ERROR DROP");
 
-        assert_eq!(
-            ingestor.general_error_policy,
-            GeneralErrorPolicy::Ignore,
-            "{kind}"
-        );
+        assert_eq!(ingestor.error_arms.len(), 1, "{kind}");
     }
 }

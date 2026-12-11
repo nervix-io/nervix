@@ -62,8 +62,7 @@ CREATE KAFKA TOPIC INGESTOR kafka_notifications
   TO notifications
     INHERIT ALL
     PARAMETRIZED BY by_user SET user_id = message.user_id
-    FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 The route output is explicitly inherited from the decoded input. The branch key is constructed only
@@ -176,8 +175,7 @@ CREATE KAFKA TOPIC EMITTER kafka_notifications
   WHERE output.active
   INVOKE write_header('tenant', input.tenant),
          write_header('trace-id', input.trace_id)
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Header calls execute in order only after payload construction and filtering. Payload and header

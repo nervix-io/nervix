@@ -132,15 +132,13 @@ Feature: Capability-derived execution capacity
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR slow_two
         FROM slow_kafka TOPIC 'slow_two_{{test_id}}'
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -176,8 +174,7 @@ Feature: Capability-derived execution capacity
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And Kafka message is published to topic "live_{{test_id}}"
       """

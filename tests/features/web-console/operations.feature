@@ -29,7 +29,7 @@ Feature: The web console ends a waiting operation
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 600000
       };
@@ -37,7 +37,7 @@ Feature: The web console ends a waiting operation
         ATTACHED
         TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "operation_console_group_{{test_id}}" eventually has 1 consumers

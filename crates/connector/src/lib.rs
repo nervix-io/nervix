@@ -95,11 +95,11 @@ pub use domain_offsets::{
     DomainOffsetServices, DomainOffsetStart, DomainOffsets,
 };
 pub use emitter::{
-    AckConfirmation, BrokerPublishingMode, EmitterBoundedExecution, EmitterCommitReport,
-    EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError, EmitterFinishResult,
-    EmitterGeneralErrorHandler, EmitterHost, EmitterHostServices, EmitterHttpRequest,
-    EmitterLifecycle, EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep,
-    EmitterNameResolution, EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
+    AckConfirmation, BrokerPublishingMode, EmitterBatchFailureHandler, EmitterBoundedExecution,
+    EmitterCommitReport, EmitterConnector, EmitterEventReporter, EmitterFinish, EmitterFinishError,
+    EmitterFinishResult, EmitterHost, EmitterHostServices, EmitterHttpRequest, EmitterLifecycle,
+    EmitterLifecycleError, EmitterLifecycleResult, EmitterLifecycleStep, EmitterNameResolution,
+    EmitterOpenError, EmitterOutwardTls, EmitterReadiness, EmitterRecord,
     EmitterRecordAcknowledgementServices, EmitterRecordAcknowledgements, EmitterRecordId,
     EmitterRecordPosition, EmitterResume, EmitterRowRequest, EmitterStagedCommit,
     EmitterStagingDirectory, EmitterStartResult, EmitterTaskEnd, EmitterTransientErrorStatus,

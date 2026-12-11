@@ -704,8 +704,7 @@ Feature: Entity labels through faults and recovery
         RATE LIMIT 2 PER 1s BURST 2
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR distinct_ids FROM events
         DEDUPLICATE ON input.id MAX TIME 5m PARAMETRIZED BY tenants
         TO distinct_events INHERIT ALL FLUSH IMMEDIATE;
@@ -822,8 +821,7 @@ Feature: Entity labels through faults and recovery
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
         TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
         USING RESOURCE wasm_filter VERSION LATEST
         FILE 'processors/filter_even.wasm'
@@ -832,8 +830,7 @@ Feature: Entity labels through faults and recovery
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET tenant = branch.tenant, note = coalesce(note, "even")
-        ON GLOBAL ERROR LOG;
+        SET tenant = branch.tenant, note = coalesce(note, "even");
       START;
       """
     When these Plexus commands are executed on the leader node

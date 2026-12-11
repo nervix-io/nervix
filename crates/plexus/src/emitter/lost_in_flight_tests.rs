@@ -20,7 +20,7 @@ fn collector(policy: &str) -> String {
     format!(
         "CREATE SYSLOG COLLECTOR EMITTER forward FROM events TO forwarder MODE NO ACK RETRY \
          POLICY BACKOFF 250ms MAX 30s {policy} ENCODE USING event_codec INHERIT ALL FLUSH \
-         IMMEDIATE ON GENERAL ERROR LOG;"
+         IMMEDIATE;"
     )
 }
 
@@ -91,7 +91,7 @@ fn a_partial_misplaced_or_repeated_clause_is_refused() {
 fn an_entity_that_declares_no_partial_transfer_refuses_the_clause_by_name() {
     let source = "CREATE KAFKA TOPIC EMITTER emit FROM p99 TO broker TOPIC 'events' MODE NO ACK \
                   RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING \
-                  my_codec FLUSH IMMEDIATE ON GENERAL ERROR LOG;";
+                  my_codec FLUSH IMMEDIATE;";
     let error = parse_create_emitter(source)
         .err()
         .assured("a Kafka emitter refuses the clause");
@@ -222,8 +222,8 @@ fn set_on_lost_in_flight_names_the_action_of_the_current_mode() {
 fn clickhouse_completes_and_renders_each_action_in_ack_mode() {
     let prefix = "CREATE CLICKHOUSE TABLE EMITTER emit FROM events TO db TABLE 'events' MODE ACK \
                   RETRY POLICY BACKOFF 250ms MAX 30s ";
-    let tail = "VALUES { 'value' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH \
-                IMMEDIATE ON GENERAL ERROR LOG;";
+    let tail =
+        "VALUES { 'value' = input.value } BATCH MAX MESSAGES 2 MAX SIZE 1MiB FLUSH IMMEDIATE;";
     let suggestions = suggest_create_emitter(prefix, prefix.len());
     assert!(
         suggestions.contains(&"ON LOST IN FLIGHT".to_string()),

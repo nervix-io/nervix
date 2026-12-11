@@ -349,13 +349,13 @@ async fn process_command_preserves_detached_deduplicator_and_emitter_modes() {
         "CREATE KAFKA TOPIC INGESTOR notifications_ingestor FROM kafka_main TOPIC 'notifications' \
          OFFSET BY CONSUMER GROUP 'notifications_group' START AT EARLIEST MODE NO ACK ON QUIESCE \
          SUSPEND DECODE USING notification_codec TIMESTAMP NOW TO notifications INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE DEDUPLICATOR passthrough FROM notifications DETACHED DEDUPLICATE ON input.user_id \
          MAX TIME 10m UNPARAMETRIZED TO forwarded_notifications INHERIT ALL FLUSH EACH 100ms MAX \
          BATCH SIZE 1MiB;",
         "CREATE KAFKA TOPIC EMITTER kafka_forward FROM notifications DETACHED TO kafka_main TOPIC \
          'notifications_out' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING \
-         notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         notification_codec INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     ];
 
     for command in commands {
@@ -412,11 +412,11 @@ async fn process_command_creates_junction_model() {
         "CREATE KAFKA TOPIC INGESTOR ingest_a FROM kafka_main TOPIC 'notifications_a' OFFSET BY \
          CONSUMER GROUP 'notifications_a_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND \
          DECODE USING notification_codec TIMESTAMP NOW TO notifications_a INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE KAFKA TOPIC INGESTOR ingest_b FROM kafka_main TOPIC 'notifications_b' OFFSET BY \
          CONSUMER GROUP 'notifications_b_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND \
          DECODE USING notification_codec TIMESTAMP NOW TO notifications_b INHERIT ALL \
-         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         UNPARAMETRIZED FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
         "CREATE JUNCTION join_streams FROM notifications_a, notifications_b UNPARAMETRIZED TO \
          notifications_all INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     ] {
@@ -473,7 +473,7 @@ async fn process_command_creates_deduplicator_model() {
         "CREATE KAFKA TOPIC INGESTOR inbound_ingestor FROM kafka_main TOPIC 'inbound' OFFSET BY \
          CONSUMER GROUP 'inbound_group' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND DECODE \
          USING transaction_codec TIMESTAMP NOW TO inbound INHERIT ALL UNPARAMETRIZED FLUSH EACH \
-         100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;",
+         100ms MAX BATCH SIZE 1MiB;",
         "CREATE DEDUPLICATOR dedup_txns FROM inbound DEDUPLICATE ON input.transaction_id MAX TIME \
          10m UNPARAMETRIZED TO deduped INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
     ] {

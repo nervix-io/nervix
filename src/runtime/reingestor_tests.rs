@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use ahash::HashMap;
 use nervix_models::{
-    AckMode, CreateReingestor, GeneralErrorPolicy, ModelKind, NodeRef, ParseAsType,
-    ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
+    AckMode, CreateReingestor, ModelKind, NodeRef, ParseAsType, ProcessorInputs, ProcessorOutputs,
+    ReingestorName, RelayName,
 };
 use nervix_primitives::{
     sync::{Arc, mpsc, oneshot, watch},
@@ -77,7 +77,6 @@ async fn reingestor_parametrized_entrypoint_splits_precomputed_keys_with_arrow_f
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             RelayProcessorRelayTemplate {
@@ -229,7 +228,6 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
     let batch = accepted_large_value_batch(acks);
     let routing = DomainRoutingSnapshot::default();
     let reingestor = named("node");
-    let policies = GeneralErrorPolicy::Log;
     let senders = HashMap::default();
     let mut events = runtime.subscribe_events();
     let mut reingestor_drop = ReingestorDrop::never_requested();
@@ -242,7 +240,6 @@ async fn accepted_work_reingestor_filter_keeps_its_batch_and_acknowledgements() 
                 domain: &domain,
                 reingestor: &reingestor,
                 mode: AckMode::Attached,
-                general_error_policy: &policies,
                 parametrized_senders: &senders,
                 domain_clock: &clock,
                 execution_now: clock.snapshot().assured("the clock is running").now(),
@@ -315,7 +312,6 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
     let batch = accepted_large_value_batch(acks);
     let routing = DomainRoutingSnapshot::default();
     let reingestor = named("node");
-    let policies = GeneralErrorPolicy::Log;
     let senders = HashMap::default();
     let mut events = runtime.subscribe_events();
     let (signal, drops) = watch::channel(None);
@@ -331,7 +327,6 @@ async fn a_drop_ends_an_input_predicate_waiting_for_a_data_worker_and_releases_i
                 domain: &domain,
                 reingestor: &reingestor,
                 mode: AckMode::Attached,
-                general_error_policy: &policies,
                 parametrized_senders: &senders,
                 domain_clock: &clock,
                 execution_now: clock.snapshot().assured("the clock is running").now(),
@@ -432,7 +427,6 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
         parametrizer: None,
         branch_ttl: None,
         branch_max_branches: None,
-        general_error_policy: GeneralErrorPolicy::Log,
         relays: [(
             root_relay.clone(),
             RelayProcessorRelayTemplate {
@@ -619,7 +613,6 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
                 parametrizer: None,
                 branch_ttl: Some(Duration::from_secs(30)),
                 branch_max_branches: None,
-                general_error_policy: GeneralErrorPolicy::Log,
                 relays: [(
                     relay.clone(),
                     RelayProcessorRelayTemplate {
@@ -668,6 +661,7 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         },
     );
     let routing = runtime
@@ -693,14 +687,12 @@ async fn reingestor_propagates_attached_ack_into_parametrized_entrypoint() {
             named::<ReingestorName>("tenant_partition"),
         ),
     );
-    let general_error_policy = GeneralErrorPolicy::Log;
     let remote_ack_timing = SharedRemoteAckTiming::default();
     let mut context = ReingestorDispatchContext {
         routing: &routing,
         domain: &domain,
         reingestor: &input.reingestor,
         mode: AckMode::Attached,
-        general_error_policy: &general_error_policy,
         parametrized_senders: &parametrized_entrypoint_senders,
         domain_clock: &domain_clock,
         execution_now: domain_clock
@@ -938,30 +930,52 @@ struct BufferingReingestorSetup {
     /// How the route to `tenant_orders` builds its rows.
     route: &'static str,
     /// The error arms of the route to `tenant_orders`.
-    route_arms: Option<FixtureRouteArms>,
+    route_arms: Option<FixtureArms>,
+    /// The error arms the reingestor writes before its first `TO`, which handle what its
+    /// `FILTER WHERE` fails. A fixture writes these or the route's, never both.
+    node_arms: Option<FixtureArms>,
     /// How a second route, to `audit_orders`, builds its rows, when the reingestor has one.
     audit_route: Option<&'static str>,
     /// The second route's flush policy when it has a different policy from the first.
     audit_flush: Option<FlushPolicy>,
 }
 
-/// The error arms a [`BufferingReingestor`]'s route writes after its flush, and the settings
+/// The error arms a [`BufferingReingestor`] writes, on its route or on itself, and the settings
 /// their programs run with.
-struct FixtureRouteArms {
+struct FixtureArms {
     plexus: &'static str,
     vm: nervix_vm::VmSettings,
 }
 
-impl FixtureRouteArms {
+impl FixtureArms {
     /// The arms as the route's Model holds them, parsed from a reingestor whose route writes
     /// them.
-    fn parsed(&self) -> nervix_models::ErrorArms {
-        let source = format!(
+    fn parsed_route(&self) -> nervix_models::ErrorArms {
+        let carrier = Self::carrier(&format!(
             "CREATE REINGESTOR arms_carrier FROM orders TO tenant_orders INHERIT ALL \
              UNPARAMETRIZED FLUSH IMMEDIATE {};",
             self.plexus
-        );
-        let statement = nervix_plexus::server_statement::parse_server_statement(&source)
+        ));
+        let Some(route) = carrier.output_routes.routes.into_iter().next() else {
+            panic!("the fixture's reingestor writes one route");
+        };
+        route.error_arms
+    }
+
+    /// The arms as the reingestor's own Model holds them, parsed from a reingestor that writes
+    /// them before its first `TO`.
+    fn parsed_node(&self) -> nervix_models::ErrorArms {
+        let carrier = Self::carrier(&format!(
+            "CREATE REINGESTOR arms_carrier FROM orders {} TO tenant_orders INHERIT ALL \
+             UNPARAMETRIZED FLUSH IMMEDIATE;",
+            self.plexus
+        ));
+        carrier.error_arms
+    }
+
+    /// The reingestor `source` creates.
+    fn carrier(source: &str) -> CreateReingestor {
+        let statement = nervix_plexus::server_statement::parse_server_statement(source)
             .assured("the fixture writes valid Plexus");
         let nervix_models::Statement::Create(create) = statement else {
             panic!("the fixture writes a CREATE statement");
@@ -973,10 +987,7 @@ impl FixtureRouteArms {
         let nervix_models::Model::Reingestor(carrier) = model else {
             panic!("the fixture writes a reingestor");
         };
-        let Some(route) = carrier.output_routes.routes.into_iter().next() else {
-            panic!("the fixture's reingestor writes one route");
-        };
-        route.error_arms
+        carrier
     }
 
     /// Binds the arms the domain's scheduled `nodes` write, as an installation binds them. The
@@ -1018,6 +1029,7 @@ impl Default for BufferingReingestorSetup {
             filter_where: None,
             route: "INHERIT ALL",
             route_arms: None,
+            node_arms: None,
             audit_route: None,
             audit_flush: None,
         }
@@ -1042,6 +1054,7 @@ impl BufferingReingestor {
             filter_where,
             route,
             route_arms,
+            node_arms,
             audit_route,
             audit_flush,
         } = setup;
@@ -1094,7 +1107,11 @@ impl BufferingReingestor {
             );
         }
         let route_error_arms = match &route_arms {
-            Some(arms) => arms.parsed(),
+            Some(arms) => arms.parsed_route(),
+            None => nervix_models::ErrorArms::NONE,
+        };
+        let node_error_arms = match &node_arms {
+            Some(arms) => arms.parsed_node(),
             None => nervix_models::ErrorArms::NONE,
         };
         let mut routes = vec![nervix_models::ProcessorOutput {
@@ -1132,6 +1149,7 @@ impl BufferingReingestor {
                 mode: AckMode::Attached,
                 filter_where: filter_where.map(expression),
                 materialized_state: Vec::new(),
+                error_arms: node_error_arms,
             })],
         );
         let plan = plans
@@ -1139,7 +1157,10 @@ impl BufferingReingestor {
             .reingestor(&reingestor)
             .cloned()
             .assured("the fixture schedules the reingestor");
-        if let Some(arms) = &route_arms {
+        // The domain binds every list its nodes write, with the settings of the one the fixture
+        // writes.
+        let written_arms = route_arms.as_ref().or(node_arms.as_ref());
+        if let Some(arms) = written_arms {
             routing_snapshot.error_arms =
                 Arc::new(arms.bind(&domain, &plans.scheduled.schedule.nodes));
         }
@@ -1845,7 +1866,7 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         // route fails it with an error.
         route: "INHERIT ALL WHERE input.user_id / input.user_id > (0 AS U32)",
         // The arm's condition runs behind the data-path semaphore.
-        route_arms: Some(FixtureRouteArms {
+        route_arms: Some(FixtureArms {
             plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
             vm: offloaded_vm_settings(),
         }),
@@ -1864,6 +1885,54 @@ async fn a_drop_ends_an_arm_waiting_for_a_data_worker_and_releases_the_routes_ro
         released_messages(4),
         "the drop counts each input message once when one route rejects it and another builds \
          output for it"
+    );
+    assert_heard_done(completion).await;
+    assert_no_runtime_events(&mut events).await;
+    dropped.assert_nothing_handed_on();
+    filled.release().await;
+    assert_eq!(
+        executor.snapshot().data_path.waiting,
+        0,
+        "the dropped arm gave up its place in line"
+    );
+}
+
+/// A drop of a reingestor whose own arm waits for a data worker on a full class, to decide whether
+/// it handles the first row its `FILTER WHERE` failed, is answered at once while the class stays
+/// full: the arm releases its row, and the drop releases the other failed row's share and the rows
+/// the predicate kept, each message once; nothing is reported and nothing reaches the route.
+#[nervix_primitives::test]
+async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_rows_once() {
+    let executor = single_worker_executor();
+    let reingestor = BufferingReingestor::start_with(BufferingReingestorSetup {
+        runtime: Runtime::with_environment(
+            RuntimeEnvironment::transient(executor.clone()),
+            RuntimeSettings::default(),
+        )
+        .assured("the test executor is valid"),
+        flush: FlushPolicy::Immediate,
+        // The predicate's program runs inline. A row whose user id is zero divides by zero, so the
+        // predicate fails it with an error, which goes to the reingestor's own arms.
+        filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
+        // The arm's condition runs behind the data-path semaphore.
+        node_arms: Some(FixtureArms {
+            plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
+            vm: offloaded_vm_settings(),
+        }),
+        ..BufferingReingestorSetup::default()
+    });
+    let mut events = reingestor.runtime.subscribe_events();
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
+    let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
+    // The filler's queued job and the arm's condition.
+    wait_until_data_jobs_wait(&executor, 2).await;
+
+    let mut dropped = reingestor.request_drop().await;
+    assert_eq!(
+        dropped.released,
+        released_messages(4),
+        "the task answers the drop with the two failed messages and the two the predicate kept, \
+         each once, while the semaphore stays full"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
@@ -2311,6 +2380,7 @@ async fn reingestor_output_without_an_entrypoint_fails_its_input_as_an_internal_
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         },
     );
     let routing = runtime

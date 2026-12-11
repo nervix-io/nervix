@@ -44,7 +44,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
             RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING purchase_codec
         TO purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR summarizing FROM purchases
         USING RESOURCE wasm_summary VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -53,8 +53,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO summaries
-        SET total = total
-        ON GLOBAL ERROR LOG;
+        SET total = total;
       CREATE HTTP CLIENT slow_api CONFIG {
         'endpoint' = '{{http_receiver.slow}}', 'timeout_ms' = 120000
       };
@@ -63,7 +62,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
         TO slow_api METHOD 'POST' PATH '/summaries'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING summary_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SCHEMA remark ( body STRING );
       CREATE RELAY remarks SCHEMA remark UNPARAMETRIZED;
       START;
@@ -181,14 +180,14 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
             RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE VHOST edge http-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT releases ON edge PATH '/releases';
       CREATE HTTP ENDPOINT INGESTOR releases_in
         FROM releases MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WASM PROCESSOR holding FROM events
         USING RESOURCE wasm_hold VERSION 1
         FILE 'processors/filter_even.wasm'
@@ -197,8 +196,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO released_events
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """

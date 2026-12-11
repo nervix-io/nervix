@@ -1,8 +1,7 @@
 //! Browser-local emitter construction until every required choice is complete.
 //!
 //! Layer: edges.
-//! - **Owns.** Ordered emitter inputs, construction, state, batching, error arms and the required
-//!   general error policy.
+//! - **Owns.** Ordered emitter inputs, construction, state, batching and error arms.
 //! - **Depends on.** Current semantic Models, expression parsing and shared field drafts.
 //! - **Must not know.** Registry snapshots, emitter drivers or command recovery.
 
@@ -17,8 +16,8 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_models::{
     AckMode, CodecName, CreateEmitter, EmitterBatchLegality, EmitterBatchPolicy, EmitterBody,
-    EmitterBodyForm, EmitterName, GeneralErrorPolicy, InputCollectPolicy, ModelKind, NodeRef,
-    ProcessorInputWhere, ProcessorInputs, RouteConstruction,
+    EmitterBodyForm, EmitterName, InputCollectPolicy, ModelKind, NodeRef, ProcessorInputWhere,
+    ProcessorInputs, RouteConstruction,
 };
 use nervix_plexus::parse_expression;
 use thiserror::Error;
@@ -71,7 +70,6 @@ pub(super) struct EmitterDraft {
     pub(super) batch: BatchDraft,
     pub(super) flush: FlushDraft,
     pub(super) error_arms: ErrorArmsDraft,
-    pub(super) general_error: Option<GeneralErrorPolicy>,
 }
 
 impl Default for EmitterDraft {
@@ -97,7 +95,6 @@ impl Default for EmitterDraft {
             batch: BatchDraft::default(),
             flush: FlushDraft::Unselected,
             error_arms: ErrorArmsDraft::default(),
-            general_error: None,
         }
     }
 }
@@ -447,10 +444,6 @@ impl EmitterDraft {
                 .error_arms
                 .build()
                 .change_context(EmitterDraftError::Invalid("error arms"))?,
-            general_error_policy: self
-                .general_error
-                .clone()
-                .ok_or_else(|| Report::new(EmitterDraftError::Missing("general error policy")))?,
             mode: self.mode,
             construction,
             materialized_state,

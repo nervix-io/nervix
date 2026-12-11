@@ -45,8 +45,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_source_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -103,8 +102,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -184,8 +182,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR latency_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -260,8 +257,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_two
         FROM ingress_two MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
@@ -269,8 +265,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_source_one
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE JUNCTION join_streams FROM ss1, ss2
         PARAMETRIZED BY by_source_one
         TO ss10
@@ -339,8 +334,7 @@ Feature: Keyed branch behavior
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE REINGESTOR tenant_partition FROM notifications
         TO tenant_notifications
         INHERIT ALL

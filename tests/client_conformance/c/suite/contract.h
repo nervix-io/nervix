@@ -1356,7 +1356,7 @@ static nx_producer *suite_rows_held_by_a_reorderer(nx_session *session, const ch
         "CREATE CLIENT PRODUCER INGESTOR c_readings_in FROM SCHEMA c_reading "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     suite_completed(session,
         "CREATE REORDERER c_held FROM c_readings BY input.id MAX TIME 1h UNPARAMETRIZED "
         "TO c_ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;");
@@ -1498,7 +1498,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         "CREATE CLIENT PRODUCER INGESTOR c_state_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO c_state INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *producer = suite_producer(session, "c_state_in");
     uint64_t submission = suite_submit(producer, suite_build(producer, 1901));
     REQUIRE(nx_submission_outcome_result(suite_rejoin(producer, submission)) == NX_SUBMISSION_COMPLETED);
@@ -2014,7 +2014,7 @@ static void suite_failing_junction(nx_session *session, const char *prefix) {
         "CREATE CLIENT PRODUCER INGESTOR %s_in FROM SCHEMA suite_row "
         "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO %s_readings INHERIT ALL UNPARAMETRIZED "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;", prefix, prefix);
+        "FLUSH IMMEDIATE;", prefix, prefix);
     REQUIRE(length > 0 && (size_t)length < sizeof query);
     suite_completed(session, query);
     length = snprintf(query, sizeof query,
@@ -2367,7 +2367,7 @@ static void test_b16_consumer_gaps_and_contract_changes_require_checked_reopens(
         "CREATE CLIENT PRODUCER INGESTOR c_changing FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO watched_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *changing = suite_producer(publishing, "c_changing");
     suite_completed(publishing,
         "ALTER CLIENT PRODUCER INGESTOR c_changing SET FROM SCHEMA suite_row "
@@ -2445,7 +2445,7 @@ static void test_b1_cancel_an_admitted_commit_and_recover_its_recorded_outcome(v
         "CREATE CLIENT PRODUCER INGESTOR c_commit_input FROM SCHEMA suite_row "
         "MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
         "TIMESTAMP NOW TO typed_rows INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant "
-        "FLUSH IMMEDIATE ON GENERAL ERROR LOG;");
+        "FLUSH IMMEDIATE;");
     nx_producer *producer = suite_producer(session, "c_commit_input");
     nx_consumer *consumer = suite_consumer(session);
     uint64_t submission = suite_submit(producer, suite_build(producer, 1801));

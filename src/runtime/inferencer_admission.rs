@@ -72,7 +72,6 @@ pub(super) enum InferencerAdmissionError {
 pub(super) struct InferencerAdmission<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,
     pub(super) resource_version: u64,
@@ -425,7 +424,6 @@ impl<'a> InferencerAdmission<'a> {
                 node_kind: ModelKind::Inferencer,
                 entity_kind: ModelKind::Inferencer,
                 processor: self.processor,
-                general_error_policy: self.general_error_policy,
                 materialized_state: ProcessorMaterializedState::Admitted(self.materialized_values),
                 execution_now: self.execution_now,
             },
@@ -500,7 +498,7 @@ impl<'a> InferencerAdmission<'a> {
         }
     }
 
-    /// Fail `acks` through the inferencer's general error policy.
+    /// Fail `acks` with a batch failure of the inferencer.
     fn fail<'b, C: error_stack::Context>(
         &self,
         acks: impl IntoIterator<Item = &'b AckSet>,
@@ -512,7 +510,6 @@ impl<'a> InferencerAdmission<'a> {
                 &self.branch.domain,
                 ModelKind::Inferencer,
                 self.processor,
-                self.general_error_policy,
                 acks,
                 error,
             );

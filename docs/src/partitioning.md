@@ -50,8 +50,8 @@ A key's canonical field text and fingerprint remain field-based across external 
 Co-producing topics must have equal observed partition counts. They must also publish each key
 consistently to its partition to preserve that key's source order. Nervix checks the observed
 counts; it does not reconstruct an undeclared publisher's hash function. A count mismatch is
-reported through the ingestors' general error policies, suspends their intake and retains the last
-committed layout and state until coherent observations are available.
+always reported as each ingestor's partition observation failure, suspends their intake and retains
+the last committed layout and state until coherent observations are available.
 
 ## Reader Placement
 

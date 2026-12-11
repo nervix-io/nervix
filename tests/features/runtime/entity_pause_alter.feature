@@ -25,7 +25,7 @@ Feature: Entity-pause model alterations
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM incoming PARAMETRIZED BY by_tenant
         TO outgoing
         SET tenant = input.tenant, seq = input.seq, route = 'altered'
@@ -128,7 +128,7 @@ Feature: Entity-pause model alterations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
@@ -138,7 +138,7 @@ Feature: Entity-pause model alterations
       };
       CREATE ZEROMQ PUSH EMITTER blocked_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And emitter "blocked_emitter" enters stall mode
@@ -241,12 +241,12 @@ Feature: Entity-pause model alterations
         FROM affected_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
         TO affected_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR disjoint_ingestor
         FROM disjoint_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING scoped_codec
         TO disjoint_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION altered_path FROM affected_input UNPARAMETRIZED
         TO affected_output SET seq = input.seq, route = 'altered'
         FLUSH IMMEDIATE;
@@ -332,8 +332,7 @@ Feature: Entity-pause model alterations
           INHERIT ALL
           PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR parked_input_ingestor
         FROM parked_input_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING parked_event_codec
@@ -341,8 +340,7 @@ Feature: Entity-pause model alterations
           INHERIT ALL
           PARAMETRIZED BY by_parked_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION enrich_parked
         FROM parked_input
         PARAMETRIZED BY by_parked_tenant

@@ -33,7 +33,7 @@ def test_inspection_metadata_and_verified_frames_survive_their_parents(
     completed(session, f"CREATE RELAY {relay} SCHEMA suite_row UNPARAMETRIZED WITH MATERIALIZED STATE LAST BY TIMESTAMP;")
     completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
         FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
-        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""")
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {relay} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
     with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
         submission = producer.submit(build(producer.schema, [Row(71, secret="private-inspection")]), cancel=deadline())
         assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
