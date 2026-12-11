@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import hashlib
 import json
 import os
@@ -12,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,19 +61,41 @@ def check_record(record: dict, proof: dict, data: dict) -> None:
     assert not any(covers[key] for key in incomplete)
 
 
-def check_compiled_discovery(proof: dict, all_proofs: list[dict], target: str) -> None:
-    crate = proof["package"].replace("-", "_")
-    pattern = (
-        ROOT / "target/kani" / target / "debug/build" / proof["package"]
-        / "*" / "out" / f"{crate}-*.kani-metadata.json"
-    )
-    files = [Path(path) for path in glob.glob(str(pattern))]
-    assert files, f"No compiled Kani metadata for {proof['package']}"
-    metadata = json.loads(max(files, key=lambda path: path.stat().st_mtime).read_text())
-    compiled = {(h["pretty_name"], h["original_file"]) for h in metadata["proof_harnesses"]}
-    registered = {(p["harness"], p["source"]) for p in all_proofs if p["package"] == proof["package"]}
+def metadata_files(build_dir: Path, target: str, package: str) -> set[Path]:
+    package_build = build_dir / "kani" / target / "debug/build" / package
+    return set(package_build.glob("*/out/*.kani-metadata.json"))
+
+
+def compiled_harnesses(files: set[Path], context: str) -> set[tuple[str, str]]:
+    assert files, f"No compiled Kani metadata for {context}"
+    compiled = set()
+    for source in files:
+        metadata = json.loads(source.read_text())
+        for harness in metadata["proof_harnesses"]:
+            compiled.add((harness["pretty_name"], harness["original_file"]))
+    return compiled
+
+
+def check_compiled_discovery(
+    build_dir: Path, target: str, package: str, all_proofs: list[dict]
+) -> None:
+    compiled = compiled_harnesses(metadata_files(build_dir, target, package), package)
+    registered = {(p["harness"], p["source"]) for p in all_proofs if p["package"] == package}
     assert compiled == registered, (
-        f"Proof inventory differs from compiled discovery: compiled={compiled}, registered={registered}"
+        f"Proof inventory differs from compiled discovery for {package}: "
+        f"compiled={sorted(compiled)}, registered={sorted(registered)}"
+    )
+
+
+def check_compiled_selection(
+    build_dir: Path, target: str, proof: dict, previous_files: set[Path]
+) -> None:
+    current_files = metadata_files(build_dir, target, proof["package"])
+    compiled = compiled_harnesses(current_files - previous_files, proof["id"])
+    expected = {(proof["harness"], proof["source"])}
+    assert compiled == expected, (
+        f"Compiled selection differs for {proof['id']}: "
+        f"compiled={sorted(compiled)}, selected={sorted(expected)}"
     )
 
 
@@ -108,45 +130,63 @@ def run(selected: list[dict], all_proofs: list[dict], data: dict) -> None:
     attempt = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     result_dir = ROOT / "target/kani/results" / revision / attempt
     result_dir.mkdir(parents=True, exist_ok=True)
-    for proof in selected:
-        json_file = result_dir / f"{proof['id']}.json"
-        log_file = result_dir / f"{proof['id']}.log"
-        json_file.unlink(missing_ok=True)
-        command = [
-            "cargo", f"+{data['rust_toolchain']}", "kani", "-p", proof["package"],
-            "--exact", "--harness", proof["harness"], "--solver", proof["solver"],
-            "--output-format", "terse", "--concrete-playback", "print",
-            "-Z", "concrete-playback", "-Z", "export-json", "-Z", "unstable-options",
-            "--export-json", str(json_file), "--harness-timeout", f"{proof['timeout_seconds']}s",
-        ]
-        with log_file.open("w") as log:
-            process = subprocess.run(
-                command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
-                timeout=600, check=False,
+    state = "dirty" if worktree_status else "clean"
+    (result_dir / "revision.txt").write_text(f"HEAD {revision}\nworking_tree {state}\n{worktree_status}")
+    cargo_kani = ["cargo", f"+{data['rust_toolchain']}", "kani"]
+    target = data["target"]
+    with TemporaryDirectory(prefix="build-", dir=ROOT / "target/kani") as build:
+        # The two modes compile different harness sets. A fresh target for this run
+        # keeps cached metadata from another invocation out of both checks.
+        discovery = Path(build) / "discovery"
+        verification = Path(build) / "verification"
+        for package in dict.fromkeys(proof["package"] for proof in selected):
+            command = [*cargo_kani, "-p", package, "--only-codegen", "--target-dir", str(discovery)]
+            log_file = result_dir / f"{package}.discovery.log"
+            with log_file.open("w") as log:
+                discovery_result = subprocess.run(
+                    command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    timeout=600, check=False,
+                )
+            if discovery_result.returncode:
+                raise RuntimeError(f"Kani package discovery failed for {package}; see {log_file}")
+            check_compiled_discovery(discovery, target, package, all_proofs)
+
+        for proof in selected:
+            json_file = result_dir / f"{proof['id']}.json"
+            log_file = result_dir / f"{proof['id']}.log"
+            json_file.unlink(missing_ok=True)
+            previous_files = metadata_files(verification, target, proof["package"])
+            command = [
+                *cargo_kani, "-p", proof["package"], "--target-dir", str(verification),
+                "--exact", "--harness", proof["harness"], "--solver", proof["solver"],
+                "--output-format", "terse", "--concrete-playback", "print",
+                "-Z", "concrete-playback", "-Z", "export-json", "-Z", "unstable-options",
+                "--export-json", str(json_file), "--harness-timeout", f"{proof['timeout_seconds']}s",
+            ]
+            with log_file.open("w") as log:
+                process = subprocess.run(
+                    command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
+                    timeout=600, check=False,
+                )
+            if not json_file.exists():
+                raise RuntimeError(f"Kani wrote no evidence for {proof['id']}; see {log_file}")
+            record = json.loads(json_file.read_text())
+            try:
+                check_record(record, proof, data)
+            except (AssertionError, KeyError, TypeError) as error:
+                raise RuntimeError(f"Incomplete or failed proof {proof['id']}; see {json_file} and {log_file}") from error
+            subprocess.run(
+                [
+                    str(evidence_reader), str(json_file), data["kani_commit"], data["cbmc_version"],
+                    data["rustc_commit"][:8], target, proof["harness"], proof["source"],
+                    proof["solver"], str(proof["witnesses"]), str(result_dir / f"{proof['id']}-typed.json"),
+                ],
+                check=True,
             )
-        if not json_file.exists():
-            raise RuntimeError(f"Kani wrote no evidence for {proof['id']}; see {log_file}")
-        record = json.loads(json_file.read_text())
-        state = "dirty" if worktree_status else "clean"
-        (result_dir / "revision.txt").write_text(
-            f"HEAD {revision}\nworking_tree {state}\n{worktree_status}"
-        )
-        try:
-            check_record(record, proof, data)
-        except (AssertionError, KeyError, TypeError) as error:
-            raise RuntimeError(f"Incomplete or failed proof {proof['id']}; see {json_file} and {log_file}") from error
-        subprocess.run(
-            [
-                str(evidence_reader), str(json_file), data["kani_commit"], data["cbmc_version"],
-                data["rustc_commit"][:8], data["target"], proof["harness"], proof["source"],
-                proof["solver"], str(proof["witnesses"]), str(result_dir / f"{proof['id']}-typed.json"),
-            ],
-            check=True,
-        )
-        if process.returncode:
-            raise RuntimeError(f"Kani failed with {process.returncode}; see {log_file}")
-        check_compiled_discovery(proof, all_proofs, data["target"])
-        print(f"{proof['id']}: 1 proof and {proof['witnesses']} witnesses verified; {json_file}")
+            if process.returncode:
+                raise RuntimeError(f"Kani failed with {process.returncode}; see {log_file}")
+            check_compiled_selection(verification, target, proof, previous_files)
+            print(f"{proof['id']}: 1 proof and {proof['witnesses']} witnesses verified; {json_file}")
 
 
 def main() -> None:
