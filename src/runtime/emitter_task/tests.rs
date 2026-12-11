@@ -69,7 +69,6 @@ fn batch_context<'a>(
         output_metrics,
         interactions: &context.interactions,
         error_arms_read_rows: false,
-        general_error_policy: &context.general_error_policy,
         source_filters,
         filter_map: None,
         ordering_group: None,
@@ -723,10 +722,22 @@ async fn a_terminal_failure_counts_the_rows_delivered_before_it_as_sent() {
 async fn emitter_context_reports_configuration_and_publish_failures() {
     let context = emitter_context();
     let mut events = context.runtime.events().subscribe();
+    let kind = nervix_models::EmitterEntityKind::Nats(nervix_models::NatsEmitterEntity::Subject);
+    let (finished_by, _) = watch::channel(None);
+    let connector = EmitterConnectorState::opened(Box::new(HoldingEmitter {
+        kind,
+        answer: || Ok(EmitterFinish::NothingHeld),
+        finished_by,
+    }));
+    let planned_label = kind.connector().keyword();
+    let opened_label = connector.connector_label(planned_label);
 
-    context.report_init_error("nats", "init failed");
-    context.report_publish_error("nats", "publish failed");
-    context.report_flush_error("nats", "flush failed");
+    context.report_init_error(planned_label, "init failed");
+    context.report_publish_error(&opened_label, "publish failed");
+    context.report_flush_error(&opened_label, "flush failed");
+    let close_error =
+        Report::new(EmitterRuntimeError::CloseConnector).attach_printable("close failed");
+    context.report_close_error(kind, &close_error);
     assert!(
         context
             .parse_flush_policy(&FlushPolicy::Each {
@@ -736,25 +747,29 @@ async fn emitter_context_reports_configuration_and_publish_failures() {
             .is_none()
     );
 
-    let mut messages = Vec::with_capacity(4);
-    for _ in 0..4 {
+    let mut messages = Vec::with_capacity(5);
+    for _ in 0..5 {
         nervix_primitives::task::consume_budget().await;
         let RuntimeEvent::Error(message) =
             events.recv().await.expect("error event must be emitted");
         messages.push(message);
     }
-    assert!(
-        messages[0]
-            .message
-            .contains("failed to initialize nats emitter")
+    let texts: Vec<_> = messages[..4]
+        .iter()
+        .map(|event| event.message.as_str())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "failed to initialize NATS emitter 'output' in domain 'emitter_tests': init failed",
+            "failed to publish NATS message for emitter 'output' in domain 'emitter_tests': \
+             publish failed",
+            "failed to flush NATS rows for emitter 'output' in domain 'emitter_tests': flush \
+             failed",
+            "failed to close NATS emitter 'output' in domain 'emitter_tests': close failed",
+        ]
     );
-    assert!(
-        messages[1]
-            .message
-            .contains("failed to publish nats message")
-    );
-    assert!(messages[2].message.contains("failed to flush nats rows"));
-    assert!(messages[3].message.contains(
+    assert!(messages[4].message.contains(
         "emitter 'output' in domain 'emitter_tests' has an invalid flush policy: invalid \
          flush_each 'not-a-duration'"
     ));
@@ -845,7 +860,7 @@ async fn connector_status_failure_survives_task_success() {
 }
 
 #[nervix_primitives::test]
-async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
+async fn emitter_host_delegates_runtime_services_and_reports_batch_failures() {
     let context = emitter_context();
     let host = context.emitter_host();
     let mut events = context.runtime.events().subscribe();
@@ -895,16 +910,16 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
 
     let (logged_acks, logged_completion) = AckSet::root();
     let logged_acks = EmitterRecordAcknowledgements::new(logged_acks);
-    host.handle_general_error(
+    host.handle_batch_failure(
         &logged_acks,
         MessageErrorClass::REFUSED,
         "publish failed".to_string(),
     );
-    let logged_report = "emitter 'output' general error in domain 'emitter_tests': publish failed";
+    let logged_report = "emitter 'output' batch failure in domain 'emitter_tests': publish failed";
     let RuntimeEvent::Error(message) = events
         .recv()
         .await
-        .expect("the logged general error must publish an event");
+        .expect("the batch failure must publish an event");
     assert_eq!(
         message,
         RuntimeErrorEvent {
@@ -919,16 +934,6 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
         logged_completion.wait().await,
         AckOutcome::NoAck(logged_report.to_string())
     );
-
-    let mut ignored_context = emitter_context();
-    ignored_context.general_error_policy = GeneralErrorPolicy::Ignore;
-    let (ignored_acks, ignored_completion) = AckSet::root();
-    ignored_context.emitter_host().handle_general_error(
-        &EmitterRecordAcknowledgements::new(ignored_acks),
-        MessageErrorClass::REFUSED,
-        "ignored failure".to_string(),
-    );
-    assert_eq!(ignored_completion.wait().await, AckOutcome::Ack);
 }
 
 #[nervix_primitives::test]
@@ -1014,6 +1019,7 @@ async fn a_retry_keeps_its_held_acknowledgements_alive_at_the_committed_alive_in
 /// An emitter whose transport client still holds records once the loop ends. It answers its
 /// finish as `answer` says and reports the deadline the host finished it by.
 struct HoldingEmitter {
+    kind: nervix_models::EmitterEntityKind,
     answer: fn() -> EmitterFinishResult,
     finished_by: watch::Sender<Option<Instant>>,
 }
@@ -1177,7 +1183,7 @@ async fn a_stop_reports_its_deadline_elapsed_for_a_finish_that_succeeds_after_it
 #[async_trait::async_trait]
 impl EmitterLifecycle for HoldingEmitter {
     fn kind(&self) -> nervix_models::EmitterEntityKind {
-        nervix_models::EmitterEntityKind::Kafka(nervix_models::KafkaEmitterEntity::Topic)
+        self.kind
     }
 
     async fn finish(&mut self, deadline: Instant) -> EmitterFinishResult {
@@ -1214,6 +1220,7 @@ fn holding_task_state(
     let (finished_by, finished) = watch::channel(None);
     let state = EmitterTaskState::new(
         EmitterConnectorState::opened(Box::new(HoldingEmitter {
+            kind: nervix_models::EmitterEntityKind::Kafka(nervix_models::KafkaEmitterEntity::Topic),
             answer,
             finished_by,
         })),
@@ -1443,7 +1450,7 @@ fn an_emitter_keeps_what_its_error_arms_read_of_a_row_only_when_they_read_rows()
 }
 
 #[nervix_primitives::test]
-async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_policy() {
+async fn a_failed_batch_missing_its_kept_source_rows_is_reported_and_refused() {
     let context = emitter_context();
     let routing = DomainRouting::new(DomainRoutingSnapshot::default());
     let mut routing = DomainRoutingCache::new(routing.shared());
@@ -1483,11 +1490,11 @@ async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_p
         .await;
 
     let AckOutcome::NoAck(reason) = completion.wait().await else {
-        panic!("the row's acknowledgement follows the general error policy");
+        panic!("the row is refused with the batch failure");
     };
     assert!(
         reason.contains("has no source row"),
-        "the general error names the missing source row: {reason}"
+        "the batch failure names the missing source row: {reason}"
     );
     assert!(!context.interactions.describe_lines().iter().any(|line| {
         line.starts_with("nervix_emitter_records_failed_total{") && line.ends_with("total=1")

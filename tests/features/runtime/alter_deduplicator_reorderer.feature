@@ -134,7 +134,7 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
@@ -197,7 +197,7 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_events
         FROM incoming
         DEDUPLICATE ON input.key
@@ -263,7 +263,7 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key
@@ -318,7 +318,7 @@ Feature: Altering deduplicators and reorderers
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER order_events
         FROM incoming
         BY input.primary_key

@@ -246,7 +246,7 @@ impl Snapshot<'_> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_execution::{CpuClass, Executor, MemoryClass};
+    use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass};
 
     use super::*;
 
@@ -262,9 +262,11 @@ mod tests {
                 .await
                 .assured("the bounded case is admitted");
             executor
-                .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                    work(cancellation)
-                })
+                .run(
+                    CpuForm::Behind(CpuSemaphore::DataPath),
+                    charge,
+                    move |_charge, cancellation| work(cancellation),
+                )
                 .await
                 .assured("the case job completes");
         });
@@ -341,39 +343,43 @@ mod tests {
             .await
             .assured("two sections fit the existing bulk window");
         executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                let overhead = footprint([(1, 0)]).assured("fixed metadata fits");
-                let float_bytes: u64 = size_of::<f32>().arch_into();
-                let elements = usize::try_from((section - overhead) / float_bytes)
-                    .expect("the bounded tensor fits the address space");
-                let current = Snapshot {
-                    revision: 71,
-                    branch: Some(BranchSnapshot {
-                        incarnation: 19,
-                        tensors: vec![TensorSnapshot {
-                            shape: vec![elements.arch_into()],
-                            values: Cow::Owned(vec![f32::from_bits(0x7fc1_2345); elements]),
-                        }],
-                    }),
-                };
-                let encoded = current
-                    .encode(section, cancellation)
-                    .assured("the near-limit frame seals");
-                drop(current);
-                let decoded = Snapshot::decode(encoded, section, cancellation)
-                    .assured("the near-limit frame restores");
-                assert_eq!(decoded.revision, 71);
-                let branch = decoded.branch.expect("the frame carries its branch");
-                assert_eq!(branch.incarnation, 19);
-                let axis: u64 = elements.arch_into();
-                assert_eq!(branch.tensors[0].shape, [axis]);
-                assert!(
-                    branch.tensors[0]
-                        .values
-                        .iter()
-                        .all(|value| value.to_bits() == 0x7fc1_2345)
-                );
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
+                charge,
+                move |_charge, cancellation| {
+                    let overhead = footprint([(1, 0)]).assured("fixed metadata fits");
+                    let float_bytes: u64 = size_of::<f32>().arch_into();
+                    let elements = usize::try_from((section - overhead) / float_bytes)
+                        .expect("the bounded tensor fits the address space");
+                    let current = Snapshot {
+                        revision: 71,
+                        branch: Some(BranchSnapshot {
+                            incarnation: 19,
+                            tensors: vec![TensorSnapshot {
+                                shape: vec![elements.arch_into()],
+                                values: Cow::Owned(vec![f32::from_bits(0x7fc1_2345); elements]),
+                            }],
+                        }),
+                    };
+                    let encoded = current
+                        .encode(section, cancellation)
+                        .assured("the near-limit frame seals");
+                    drop(current);
+                    let decoded = Snapshot::decode(encoded, section, cancellation)
+                        .assured("the near-limit frame restores");
+                    assert_eq!(decoded.revision, 71);
+                    let branch = decoded.branch.expect("the frame carries its branch");
+                    assert_eq!(branch.incarnation, 19);
+                    let axis: u64 = elements.arch_into();
+                    assert_eq!(branch.tensors[0].shape, [axis]);
+                    assert!(
+                        branch.tensors[0]
+                            .values
+                            .iter()
+                            .all(|value| value.to_bits() == 0x7fc1_2345)
+                    );
+                },
+            )
             .await
             .assured("the bounded frame job completes");
     }

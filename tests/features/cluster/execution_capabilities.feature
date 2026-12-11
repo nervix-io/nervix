@@ -1,6 +1,6 @@
 Feature: Capability-derived execution capacity
-  A node sizes its independent execution classes, its CPU semaphores and its transient memory from
-  its resolved CPU and memory capabilities. Explicit capacities pass the same validation as derived
+  A node sizes its CPU semaphores, its blocking threads and its transient memory from its resolved
+  CPU and memory capabilities. Explicit capacities pass the same validation as derived
   defaults.
 
   Scenario Outline: A one-GiB node starts with execution capacity derived from its claim on a cluster of <cluster_size>
@@ -9,11 +9,10 @@ Feature: Capability-derived execution capacity
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader
     And node "node-<cluster_size>" eventually describes node "node-1" with CPU count 8 and memory "1GiB"
-    And node "node-1" observability metric "nervix_execution_workers" with labels eventually equals 4
+    And node "node-1" observability metric "nervix_execution_permits" with labels eventually equals 1
       """
-      nervix_execution_workers{class="data_cpu"}
+      nervix_execution_permits{semaphore="control"}
       """
-
     And node "node-1" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 67108864
       """
       nervix_execution_memory_capacity_bytes{class="relay"}
@@ -24,7 +23,7 @@ Feature: Capability-derived execution capacity
       """
     Then the last command output contains
       """
-      blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1
+      blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1
       """
 
     Examples:
@@ -32,10 +31,11 @@ Feature: Capability-derived execution capacity
       | 1            |
       | 3            |
 
-  Scenario Outline: Explicit data-path and password permits size their semaphores on a cluster of <cluster_size>
+  Scenario Outline: Explicit data-path, password and control permits size their semaphores on a cluster of <cluster_size>
     Given node-1 starts with cpu-count = 8
     And node-1 starts with execution-data-path-permits = 3
     And node-1 starts with execution-password-permits = 2
+    And node-1 starts with execution-control-permits = 2
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader
     And node "node-1" observability metric "nervix_execution_permits" with labels eventually equals 3
@@ -46,13 +46,17 @@ Feature: Capability-derived execution capacity
       """
       nervix_execution_permits{semaphore="password"}
       """
+    And node "node-1" observability metric "nervix_execution_permits" with labels eventually equals 2
+      """
+      nervix_execution_permits{semaphore="control"}
+      """
     When these Plexus commands are executed through the client on node "node-1"
       """
       DESCRIBE CLUSTER;
       """
     Then the last command output contains
       """
-      blocking execution: threads=512 connector_permits=256 data_path_permits=3 password_permits=2
+      blocking execution: threads=512 connector_permits=256 data_path_permits=3 password_permits=2 control_permits=2
       """
 
     Examples:
@@ -62,23 +66,14 @@ Feature: Capability-derived execution capacity
 
   Scenario Outline: An explicit connector limit grows blocking capacity on a cluster of <cluster_size>
     Given node-1 starts with cpu-count = 8
-    And node-1 starts with execution-data-cpu-workers = 3
     And node-1 starts with execution-connector-blocking-permits = 400
     And a <cluster_size> node nervix cluster is started
     Then node "node-1" eventually observes a stable leader
-    And node "node-1" observability metric "nervix_execution_workers" with labels eventually equals 3
-      """
-      nervix_execution_workers{class="data_cpu"}
-      """
     When these Plexus commands are executed through the client on node "node-1"
       """
       DESCRIBE CLUSTER;
       """
     Then the last command output contains
-      """
-      execution workers: class=data_cpu workers=3
-      """
-    And the last command output contains
       """
       blocking execution: threads=800 connector_permits=400
       """
@@ -137,15 +132,13 @@ Feature: Capability-derived execution capacity
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR slow_two
         FROM slow_kafka TOPIC 'slow_two_{{test_id}}'
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
       CREATE SUBSCRIPTION observed TO events;
       START;
@@ -181,8 +174,7 @@ Feature: Capability-derived execution capacity
         OFFSET BY DOMAIN MODE ACK SEQUENTIAL ACK TIMEOUT 30s
         RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And Kafka message is published to topic "live_{{test_id}}"
       """

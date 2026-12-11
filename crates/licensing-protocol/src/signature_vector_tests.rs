@@ -2,7 +2,7 @@
 //! ordinary AWS-LC build and one signed by its FIPS build, which every build verifies through this
 //! crate's own verification (licensing specification §17.6).
 //!
-//! AWS-LC's ECDSA signatures are randomized, so each build's vectors are produced once and
+//! AWS-LC's ML-DSA signatures are randomized, so each build's vectors are produced once and
 //! committed: `just signature-vectors ordinary` and `just signature-vectors fips` rewrite one
 //! build's set through [`write_the_signature_vectors`]. Nervix CI verifies the FIPS build's vectors
 //! on the ordinary module, and the licensing service's FIPS lane the ordinary build's vectors on the
@@ -27,7 +27,7 @@ use crate::{
     document::*,
     documents::*,
     requests::*,
-    test_fixture::{id, limits},
+    test_fixture::{CompactFixture, id, limits},
     trust::*,
 };
 
@@ -44,6 +44,8 @@ struct VectorKeys {
     retired_working: DocumentSigner,
     /// The cluster key, which signs the request carrying it and the stream ticket.
     cluster: DocumentSigner,
+    /// The pending cluster key signs the challenge-bound possession proof.
+    next_cluster: DocumentSigner,
 }
 
 impl VectorKeys {
@@ -58,11 +60,15 @@ impl VectorKeys {
                 "test_data/signature_vectors/retired_working.pk8"
             )),
             cluster: Self::signer(include_bytes!("test_data/signature_vectors/cluster.pk8")),
+            next_cluster: Self::signer(include_bytes!(
+                "test_data/signature_vectors/next_cluster.pk8"
+            )),
         }
     }
 
     fn signer(pkcs8: &[u8]) -> DocumentSigner {
-        DocumentSigner::from_pkcs8(pkcs8).assured("the committed test keys are P-256 PKCS#8 keys")
+        DocumentSigner::from_pkcs8(pkcs8)
+            .assured("the committed test keys are ML-DSA-65 PKCS#8 keys")
     }
 
     /// The anchors the vectors' trust chain starts from: the root alone, with a threshold of one,
@@ -278,16 +284,63 @@ impl VectorKeys {
         StreamTicket {
             common: self.common(id(41)),
             activation_id: id(1),
-            state: CommittedState {
-                applied_decision_revision: 3,
-                applied_conditions_revision: 6,
-                licensing_time: time(10),
-            },
+            state: Self::committed(),
         }
+    }
+
+    fn committed() -> CommittedState {
+        CommittedState {
+            applied_decision_revision: 3,
+            applied_conditions_revision: 6,
+            licensing_time: time(10),
+        }
+    }
+
+    fn key_proof(&self) -> KeyRotationProof {
+        KeyRotationProof {
+            challenge: self.common(id(44)).challenge,
+            cluster_uid: id(2),
+            activation_id: id(1),
+            new_kid: self.next_cluster.key_id().clone(),
+        }
+    }
+
+    fn bound_requests(&self, proof: &str) -> [Request; 3] {
+        [
+            Request::Refresh {
+                common: self.common(id(42)),
+                activation_id: id(1),
+                state: RefreshState::Committed(Self::committed()),
+                transitions: Vec::new(),
+            },
+            Request::Release {
+                common: self.common(id(43)),
+                activation_id: id(1),
+                state: Self::committed(),
+                grants_until: time(60),
+                reason: "operator_release".to_owned(),
+            },
+            Request::RotateKey {
+                common: self.common(id(44)),
+                activation_id: id(1),
+                state: Self::committed(),
+                new_key: self.next_cluster.public_key().clone(),
+                proof: proof.to_owned(),
+            },
+        ]
     }
 
     /// Signs every document on the linked module.
     fn sign(&self) -> SignatureVectors {
+        let key_proof = self
+            .next_cluster
+            .sign(&self.key_proof(), limits())
+            .assured("the pending key signs its own proof");
+        let [refresh, release, rotation] = self.bound_requests(&key_proof).map(|request| {
+            self.cluster
+                .sign(&request, limits())
+                .assured("the committed key signs each bound request")
+        });
         SignatureVectors {
             decision: self
                 .working
@@ -297,6 +350,10 @@ impl VectorKeys {
                 .cluster
                 .sign(&self.request(), limits())
                 .assured("the bounded vector request signs"),
+            refresh,
+            release,
+            rotation,
+            key_proof,
             stream_ticket: self
                 .cluster
                 .sign(&self.stream_ticket(), limits())
@@ -345,6 +402,14 @@ struct SignatureVectors {
     decision: String,
     #[serde(rename = "nervix.licensing.request")]
     request: String,
+    #[serde(rename = "nervix.licensing.request.refresh")]
+    refresh: String,
+    #[serde(rename = "nervix.licensing.request.release")]
+    release: String,
+    #[serde(rename = "nervix.licensing.request.rotation")]
+    rotation: String,
+    #[serde(rename = "nervix.licensing.request.key-proof")]
+    key_proof: String,
     #[serde(rename = "nervix.licensing.stream-ticket")]
     stream_ticket: String,
     #[serde(rename = "nervix.licensing.trust.working-key")]
@@ -380,10 +445,14 @@ impl SignatureVectors {
         }
     }
 
-    fn compacts(&self) -> [&str; 7] {
+    fn compacts(&self) -> [&str; 11] {
         [
             &self.decision,
             &self.request,
+            &self.refresh,
+            &self.release,
+            &self.rotation,
+            &self.key_proof,
             &self.stream_ticket,
             &self.working_key,
             &self.revocation,
@@ -448,6 +517,19 @@ impl SignatureVectors {
         let request = Request::verify(&self.request, RequestSigner::CarriedClusterKey, limits())
             .assured("the vector request verifies under the cluster key it carries");
         assert_eq!(request, keys.request());
+        let signer = RequestSigner::Bound(keys.cluster.public_key());
+        for (compact, expected) in [&self.refresh, &self.release, &self.rotation]
+            .into_iter()
+            .zip(keys.bound_requests(&self.key_proof))
+        {
+            let decoded = Request::verify(compact, signer, limits())
+                .assured("the bound request verifies under its activation's cluster key");
+            assert_eq!(decoded, expected);
+        }
+        let proof: KeyRotationProof =
+            verify(&self.key_proof, keys.next_cluster.public_key(), limits())
+                .assured("the pending cluster key verifies the possession proof");
+        assert_eq!(proof, keys.key_proof());
         let ticket: StreamTicket = verify(&self.stream_ticket, keys.cluster.public_key(), limits())
             .assured("the vector stream ticket verifies under the cluster key");
         assert_eq!(ticket, keys.stream_ticket());
@@ -504,17 +586,29 @@ impl SignatureVectors {
             .assured("a decision with a changed signature byte does not verify");
         assert!(matches!(error.current_context(), TrustError::Decision));
         assert_signature_refused(&error);
-        let error = Request::verify(
-            &tampered(&self.request),
-            RequestSigner::CarriedClusterKey,
+        let bound = RequestSigner::Bound(keys.cluster.public_key());
+        for (compact, signer) in [
+            (&self.request, RequestSigner::CarriedClusterKey),
+            (&self.refresh, bound),
+            (&self.release, bound),
+            (&self.rotation, bound),
+        ] {
+            let error = Request::verify(&tampered(compact), signer, limits())
+                .err()
+                .assured("a request with a changed signature byte does not verify");
+            assert_eq!(
+                error.current_context(),
+                &RequestVerificationError::Signature
+            );
+            assert_signature_refused(&error);
+        }
+        let error = verify::<KeyRotationProof>(
+            &tampered(&self.key_proof),
+            keys.next_cluster.public_key(),
             limits(),
         )
         .err()
-        .assured("a request with a changed signature byte does not verify");
-        assert_eq!(
-            error.current_context(),
-            &RequestVerificationError::Signature
-        );
+        .assured("a possession proof with a changed signature byte does not verify");
         assert_signature_refused(&error);
         let error = verify::<StreamTicket>(
             &tampered(&self.stream_ticket),
@@ -531,18 +625,16 @@ impl SignatureVectors {
     }
 }
 
-/// `compact` with the lowest bit of its last signature byte flipped, reframed by the maintained
-/// compact codec, which keeps the protected header and payload segments as they were.
+/// `compact` with the lowest bit of its last signature byte flipped, retaining the original
+/// protected header and payload segments.
 fn tampered(compact: &str) -> String {
-    let mut framing: jose_jws::Flattened =
-        compact.parse().assured("committed vectors are compact JWS");
+    let mut framing = CompactFixture::parse(compact);
     let last = framing
         .signature
-        .signature
         .last_mut()
-        .assured("an ES256 signature holds 64 bytes");
+        .assured("an ML-DSA-65 signature has a fixed nonzero width");
     *last ^= 1;
-    framing.to_string()
+    framing.encode()
 }
 
 /// A refused vector reports the document's signature failure with the maintained verifier's

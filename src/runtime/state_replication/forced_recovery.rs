@@ -353,8 +353,8 @@ impl Runtime {
                     .await
                     .change_context(OwnershipHandoffError::Persistence)?;
                 let payload = executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
+                    .run(
+                        nervix_execution::CpuForm::Inline,
                         charge,
                         move |_charge, cancellation| entry.encode(limit, cancellation),
                     )
@@ -391,13 +391,10 @@ impl Runtime {
         let mut candidates = Vec::new();
         let mut reset_cause = OwnershipStateResetCause::MissingCheckpoint;
         match self.capture_state_checkpoint(placement, None).await {
-            Ok(Some(source)) => match self.describe_checkpoint_source(placement, &source).await {
-                Ok(descriptor) => candidates.push(RecoveryCandidate {
-                    source: None,
-                    descriptor,
-                }),
-                Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
-            },
+            Ok(Some(source)) => candidates.push(RecoveryCandidate {
+                source: None,
+                descriptor: self.describe_checkpoint_source(&source).await,
+            }),
             Ok(None) => {}
             Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
         }

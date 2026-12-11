@@ -71,6 +71,7 @@ impl Iterator for MaterializedGenerationRead {
                 let record = snapshot.records.get(*next)?;
                 *next += 1;
                 Some(MaterializedGenerationRecord {
+                    _identity: None,
                     branch: record.branch.clone(),
                     row: record.row.clone(),
                 })
@@ -448,6 +449,7 @@ impl Runtime {
                 .find(|record| record.branch == *branch_key)
             {
                 return Ok(Some(MaterializedGenerationRecord {
+                    _identity: None,
                     branch: record.branch,
                     row: record.row,
                 }));
@@ -1068,6 +1070,7 @@ impl Runtime {
             .into_iter()
             .find(|record| record.branch == *branch_key)
             .map(|record| MaterializedGenerationRecord {
+                _identity: None,
                 branch: record.branch,
                 row: record.row,
             }))
@@ -1529,6 +1532,7 @@ mod tests {
                 .expect("persistent runtime opens");
         let rows = (0..80)
             .map(|index| MaterializedGenerationRecord {
+                _identity: None,
                 branch: string_branch_key("tenant", &format!("tenant-{index:02}")),
                 row: test_runtime_row([(
                     "payload".to_string(),

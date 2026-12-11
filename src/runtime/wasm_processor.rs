@@ -399,6 +399,60 @@ impl std::fmt::Display for WasmSavedStateRevisionDetail {
     }
 }
 
+/// Offers the failure of a guest instance that could not be created to the processor's own error
+/// arms, once for each message of `forwarded`, with the message as the arms' `input`.
+async fn fail_messages_without_instance<C: error_stack::Context>(
+    branch: &BranchRuntime,
+    node_kind: ModelKind,
+    processor: &ModelName,
+    forwarded: RelayRecordBatch,
+    error: &Report<C>,
+    execution_now: Timestamp,
+) {
+    let messages = match forwarded.try_into_messages() {
+        Ok(messages) => messages,
+        Err(failure) => {
+            branch.runtime.handle_internal_processor_error_for_acks(
+                &branch.domain,
+                node_kind,
+                processor,
+                failure.preserved.acks.iter(),
+                &failure.error,
+            );
+            return;
+        }
+    };
+    let reason = format!("{error:#}");
+    for message in messages {
+        nervix_primitives::task::consume_budget().await;
+        branch
+            .runtime
+            .handle_structured_message_error(MessageErrorHandling {
+                routing: branch.routing_snapshot.as_deref(),
+                domain: &branch.domain,
+                node_kind,
+                node: processor,
+                arms: Some(ErrorArmsSite::Node),
+                message,
+                error: RaisedMessageError {
+                    reference: uuid::Uuid::now_v7(),
+                    class: MessageErrorClass::INTERNAL,
+                    message: reason.clone(),
+                    operation: MessageErrorOperation::Wasm,
+                    operation_index: None,
+                    fields: SortedSet::new(),
+                    occurred_at: execution_now,
+                    external_code: None,
+                },
+                partial_output: None,
+                materialized_state: HashMap::default(),
+                ingest_metadata: None,
+                execution_now,
+            })
+            .await;
+    }
+}
+
 pub(super) async fn flush_branch_wasm_processor(
     context: WasmFlushContext<'_>,
     compiled: &mut Option<WasmCompiledBranchProcessor>,
@@ -412,7 +466,6 @@ pub(super) async fn flush_branch_wasm_processor(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         input_relays,
         output_routes,
         resource,
@@ -421,6 +474,7 @@ pub(super) async fn flush_branch_wasm_processor(
         limits,
         rejected_state_policy,
         replicated_state,
+        result_roots,
         execution_now,
     } = context;
     if pending.is_empty() {
@@ -449,7 +503,6 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 grouped_batches.iter().flat_map(|batch| batch.acks.iter()),
                 &error.change_context(WasmInstanceError::ConcatenateInput),
             );
@@ -462,7 +515,6 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoOutputs),
         );
@@ -473,7 +525,6 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::NoInputs),
         );
@@ -486,7 +537,6 @@ pub(super) async fn flush_branch_wasm_processor(
                 &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
                 forwarded.acks.iter(),
                 &error,
             );
@@ -502,7 +552,6 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     forwarded.acks.iter(),
                     &error,
                 );
@@ -531,14 +580,17 @@ pub(super) async fn flush_branch_wasm_processor(
     )
     .await;
     if let Err(error) = ensured {
-        branch.runtime.handle_general_error_for_acks(
-            &branch.domain,
-            &NodeRef::new(node_kind, processor),
-            general_error_policy,
-            forwarded.acks.iter(),
-            MessageErrorClass::INTERNAL,
+        // No guest exists to take the batch, so each of its messages fails on its own and the
+        // processor's own error arms handle it.
+        fail_messages_without_instance(
+            branch,
+            node_kind,
+            processor,
+            forwarded,
             &error,
-        );
+            execution_now,
+        )
+        .await;
         return;
     }
     if instance.is_none() {
@@ -546,7 +598,6 @@ pub(super) async fn flush_branch_wasm_processor(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             forwarded.acks.iter(),
             &Report::new(WasmInstanceError::InstanceUnavailable),
         );
@@ -563,10 +614,9 @@ pub(super) async fn flush_branch_wasm_processor(
     {
         Ok(envelope) => envelope,
         Err(error) => {
-            branch.runtime.handle_general_error_for_acks(
+            branch.runtime.handle_batch_failure_for_acks(
                 &branch.domain,
                 &NodeRef::new(node_kind, processor),
-                general_error_policy,
                 forwarded.acks.iter(),
                 MessageErrorClass::INTERNAL,
                 &error,
@@ -611,7 +661,6 @@ pub(super) async fn flush_branch_wasm_processor(
                     branch,
                     node_kind,
                     processor,
-                    general_error_policy,
                     output_routes,
                     input_schema: &input_schema,
                     output_schemas: &output_schemas,
@@ -623,6 +672,7 @@ pub(super) async fn flush_branch_wasm_processor(
                         )
                         .module,
                     callback: WasmCallbackOutput::Process,
+                    result_roots,
                     execution_now,
                 },
                 outputs,
@@ -635,7 +685,6 @@ pub(super) async fn flush_branch_wasm_processor(
                     &branch.domain,
                     node_kind,
                     processor,
-                    general_error_policy,
                     holds.acks(),
                     &error,
                 );
@@ -647,9 +696,13 @@ pub(super) async fn flush_branch_wasm_processor(
                 domain: &branch.domain,
                 node_kind,
                 processor,
-                general_error_policy,
+                routing: branch.routing_snapshot.as_deref(),
+                key: &branch.key,
+                execution_now,
             };
-            reporting.fail_callback(error, instance, ack_map, &mut holds);
+            reporting
+                .fail_callback(error, instance, ack_map, &mut holds)
+                .await;
         }
     }
     let reporting = WasmCallbackReporting {
@@ -657,7 +710,9 @@ pub(super) async fn flush_branch_wasm_processor(
         domain: &branch.domain,
         node_kind,
         processor,
-        general_error_policy,
+        routing: branch.routing_snapshot.as_deref(),
+        key: &branch.key,
+        execution_now,
     };
     reporting
         .complete_callback(
@@ -1461,7 +1516,7 @@ mod tests {
                     max_memory_bytes: nonzero!(67_108_864u64),
                     max_table_elements: 4_096,
                 },
-                global_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 rejected_state_policy: Default::default(),
                 mode: AckMode::Attached,
                 filter_where: None,

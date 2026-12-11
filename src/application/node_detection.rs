@@ -3,8 +3,8 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** The detection input of the composition root, and running the host's probes on the
-//!   bulk workers within the node detection timeout, recording every probe that fails or does not
+//! - **Owns.** The detection input of the composition root, and running the host's probes as
+//!   plain blocking calls within the node detection timeout, recording every probe that fails or does not
 //!   answer in time as undetected with its reason. Detection never refuses the start.
 //! - **Depends on.** The capacity module's hardware probes, the inferencer's ONNX Runtime probe,
 //!   the bounded executor and the vocabulary's property types.
@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
-use nervix_execution::{CpuClass, Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     Detected, GpuInventory, NodeProperties, OnnxRuntimeDetection, PropertyText, UndetectedReason,
 };
@@ -110,7 +110,8 @@ impl HostDetection {
         }
     }
 
-    /// Runs one synchronous probe on a bulk worker. Its libraries allocate what they need
+    /// Runs one synchronous probe as a plain blocking call: it uses little CPU and may never
+    /// return, so it holds no permit other work needs. Its libraries allocate what they need
     /// themselves, so the charge only admits the probe, as a small startup job's does.
     async fn probe<T: Send + 'static>(
         executor: &Executor,
@@ -122,7 +123,7 @@ impl HostDetection {
             .await
             .change_context(ProbeError::Execution { probe })?;
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_, _| detect())
+            .run_blocking(reservation, move |_, _| detect())
             .await
             .change_context(ProbeError::Execution { probe })
     }
@@ -132,15 +133,11 @@ impl HostDetection {
 mod tests {
     use std::{
         future::{Future as _, poll_fn},
-        num::NonZeroUsize,
         task::Poll,
     };
 
-    use nervix_execution::{ExecutionConfig, WorkerCounts};
-    use nervix_primitives::sync::blocking::mpsc;
-
     use super::*;
-    use crate::runtime::{FilledCpuPlace, single_worker_executor};
+    use crate::runtime::single_worker_executor;
 
     fn supplied() -> NodeProperties {
         NodeProperties {
@@ -151,41 +148,13 @@ mod tests {
         }
     }
 
-    /// An executor whose one bulk worker runs a job until the returned sender drops, so every probe
-    /// waits for it.
-    async fn held_bulk_worker() -> (Executor, mpsc::Sender<()>) {
-        let executor = Executor::new(ExecutionConfig {
-            workers: WorkerCounts {
-                bulk_cpu: NonZeroUsize::MIN,
-                ..WorkerCounts::default()
-            },
-            ..ExecutionConfig::default()
-        })
-        .expect("the default budgets hold the default operation limits");
-        let (release, held) = mpsc::channel::<()>();
-        let holder = executor.clone();
-        nervix_primitives::task::spawn(async move {
-            let reservation = holder
-                .try_reserve(MemoryClass::Bulk, 0)
-                .expect("a zero charge is always admitted");
-            holder
-                .run_cpu(
-                    CpuClass::Bulk,
-                    reservation,
-                    move |_charge, _cancellation| {
-                        // Dropping the sender disconnects the channel, which is the release.
-                        match held.recv() {
-                            Ok(()) | Err(mpsc::RecvError) => {}
-                        }
-                    },
-                )
-                .await
-                .expect("the holding job runs on the idle worker");
-        });
-        while executor.snapshot().cpu_class(CpuClass::Bulk).running == 0 {
-            nervix_primitives::task::yield_now().await;
-        }
-        (executor, release)
+    /// Every byte of `executor`'s bulk memory, held until the returned charge drops, so every
+    /// probe waits for the room its admission takes.
+    fn held_bulk_memory(executor: &Executor) -> nervix_execution::Reservation {
+        let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
+        executor
+            .try_reserve(MemoryClass::Bulk, capacity)
+            .expect("an idle class admits its whole capacity")
     }
 
     #[nervix_primitives::test]
@@ -195,12 +164,13 @@ mod tests {
             .detect(&executor, Duration::from_millis(1))
             .await;
         assert_eq!(properties, supplied());
-        assert_eq!(executor.snapshot().cpu_class(CpuClass::Bulk).admitted, 0);
+        assert_eq!(executor.snapshot().bulk_memory.granted, 0);
     }
 
     #[nervix_primitives::test]
     async fn probes_that_do_not_answer_in_time_are_undetected_and_the_start_goes_on() {
-        let (executor, release) = held_bulk_worker().await;
+        let executor = Executor::default();
+        let held = held_bulk_memory(&executor);
         let properties = NodeDetection::Host
             .detect(&executor, Duration::from_millis(50))
             .await;
@@ -218,25 +188,25 @@ mod tests {
         );
         assert_eq!(properties.architecture.as_str(), std::env::consts::ARCH);
         assert!(!properties.cuda_available());
-        // A probe whose caller stopped waiting stops waiting for the worker without running.
-        assert_eq!(executor.snapshot().cpu_class(CpuClass::Bulk).waiting, 0);
-        drop(release);
+        // A probe whose caller stopped waiting stops waiting for its admission without running.
+        drop(held);
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
     }
 
-    /// A probe is a planned step of the node's start, so a busy bulk class holds it back rather
-    /// than refusing it, and it runs once the worker frees, within the detection timeout.
+    /// A probe is a planned step of the node's start, so a full bulk class holds it back rather
+    /// than refusing it, and it runs once the room frees, within the detection timeout.
     #[nervix_primitives::test]
-    async fn probes_the_bulk_workers_cannot_take_now_wait_for_a_place_and_run() {
-        let executor = single_worker_executor();
-        let filled = FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
+    async fn probes_the_bulk_class_cannot_admit_now_wait_for_room_and_run() {
+        let executor = Executor::default();
+        let held = held_bulk_memory(&executor);
         let mut detection =
             Box::pin(NodeDetection::Host.detect(&executor, Duration::from_secs(60)));
         let first_poll = poll_fn(|context| Poll::Ready(detection.as_mut().poll(context))).await;
         assert!(
             first_poll.is_pending(),
-            "a busy bulk class holds the probes back"
+            "a full bulk class holds the probes back"
         );
-        filled.release().await;
+        drop(held);
         let properties = detection.await;
         for (probe, failed, expired) in [
             (
@@ -259,7 +229,7 @@ mod tests {
         ] {
             assert!(
                 !failed && !expired,
-                "the {probe} probe runs once the worker frees: {properties:?}"
+                "the {probe} probe runs once the room frees: {properties:?}"
             );
         }
     }

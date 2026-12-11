@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** How a NATS ingestor's client connects, for the `NATS SUBJECT` and the `NATS STREAM`
 //!   ingestor alike: it reports its connection's loss to the instance instead of reconnecting in
-//!   the background, and hands each refusal notice of the server to the instance's entity. The
+//!   the background, hands each refusal notice of the server to the instance's entity, and gives
+//!   each subscription the capacity its entity asks for. The
 //!   queue subscription each `NATS SUBJECT` instance reads through, its end when the connection is
 //!   lost or the server refuses the subscription, after every message the client received before
 //!   that, and each message's borrowed headers, subject and reply metadata, which a `NATS STREAM`
@@ -35,6 +36,8 @@
                   bounded executor"
     )
 )]
+
+use std::num::NonZeroUsize;
 
 use async_nats::{
     Client as NatsClient, ConnectError, Event as NatsEvent, Message as NatsMessage, Subscriber,
@@ -69,6 +72,19 @@ use crate::{
     )
 )]
 pub(crate) const PENDING_LOSS_SIGNALS: usize = 1;
+
+/// How many messages each subscription of a NATS ingestor's connection holds before its instance
+/// reads them. The driver drops what arrives for a full subscription.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NatsSubscriptionCapacity {
+    /// The driver's own default, which a `NATS SUBJECT` subscription keeps: Core NATS pushes each
+    /// message the moment it is published, and the driver drops what does not fit as a slow
+    /// consumer.
+    Driver,
+    /// Exactly this many messages: a `NATS STREAM` pull's inbox, which holds every delivery one
+    /// pull request may bring.
+    Messages(NonZeroUsize),
+}
 
 /// Why a NATS ingestor could not connect or subscribe.
 #[derive(Debug, Error)]
@@ -170,7 +186,14 @@ impl NatsSubjectIngestorPlan {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, refused) =
             NatsRefusals::channel(NatsSubjectIngestor::KIND.external_outcomes());
-        let client = Self::client_from_config(executor, &self.config, lost, refusals).await?;
+        let client = Self::client_from_config(
+            executor,
+            &self.config,
+            lost,
+            refusals,
+            NatsSubscriptionCapacity::Driver,
+        )
+        .await?;
         let subscriber = client
             .queue_subscribe(
                 self.subject.as_str().to_string(),
@@ -193,9 +216,9 @@ impl NatsSubjectIngestorPlan {
         })
     }
 
-    /// Connects a client that signals `lost` when it loses its connection to the server, and
-    /// leaves in `refusals` each notice of its server that refuses one of its publishes or
-    /// subscriptions.
+    /// Connects a client that signals `lost` when it loses its connection to the server, leaves in
+    /// `refusals` each notice of its server that refuses one of its publishes or subscriptions, and
+    /// gives each of its subscriptions `subscriptions` as its capacity.
     ///
     /// The host reopens a lost connection on its own reconnect cadence, so the client reports the
     /// loss instead of reconnecting in the background. The client cannot be told to make no
@@ -208,6 +231,7 @@ impl NatsSubjectIngestorPlan {
         config: &[ClientConfigEntry],
         lost: mpsc::Sender<()>,
         refusals: NatsRefusals,
+        subscriptions: NatsSubscriptionCapacity,
     ) -> NatsSubjectIngestorResult<NatsClient> {
         let prepared = match NatsClientOptions::from_config(executor, config).await {
             Ok(prepared) => prepared,
@@ -221,7 +245,7 @@ impl NatsSubjectIngestorPlan {
                 return Err(report.change_context(context));
             }
         };
-        let options = prepared
+        let mut options = prepared
             .options
             .max_reconnects(1)
             .event_callback(move |event| {
@@ -234,6 +258,9 @@ impl NatsSubjectIngestorPlan {
                     }
                 }
             });
+        if let NatsSubscriptionCapacity::Messages(capacity) = subscriptions {
+            options = options.subscription_capacity(capacity.get());
+        }
         let connected = options.connect(prepared.address).await;
         match connected {
             Ok(client) => Ok(client),
@@ -869,6 +896,7 @@ mod tests {
             ],
             lost,
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("no bytes can be read without admission");
@@ -954,6 +982,7 @@ mod tests {
             &[],
             lost.clone(),
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("a missing NATS address must fail");
@@ -970,6 +999,7 @@ mod tests {
             ],
             lost,
             ingestor_refusals(),
+            NatsSubscriptionCapacity::Driver,
         )
         .await
         .expect_err("a client certificate without a key must fail");
@@ -1086,6 +1116,7 @@ mod tests {
                             &[entry("addr", &addr)],
                             lost,
                             ingestor_refusals(),
+                            NatsSubscriptionCapacity::Driver,
                         )
                         .await
                         .expect("the ingestor selects ordered transport headers");

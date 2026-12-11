@@ -111,13 +111,13 @@ Feature: Client settings belong to the work that uses them
       CREATE SYSLOG CLIENT incomplete CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5515' };
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM incomplete MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -135,7 +135,7 @@ Feature: Client settings belong to the work that uses them
       """
       CREATE SYSLOG LISTENER INGESTOR refused
         FROM incomplete MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -195,7 +195,7 @@ Feature: Client settings belong to the work that uses them
         INGESTOR { 'max_connections' = '8' } EMITTER { 'timeout_ms' = '1000' };
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       SHOW CREATE CLIENT syslog_main;
       """
     Then the last command output contains
@@ -222,13 +222,13 @@ Feature: Client settings belong to the work that uses them
       } INGESTOR { 'max_connections' = '8' };
       CREATE SYSLOG COLLECTOR EMITTER publishing FROM events TO syslog_main
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
       CREATE SYSLOG LISTENER INGESTOR intake
         FROM syslog_main MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

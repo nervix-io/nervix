@@ -218,7 +218,7 @@ impl SessionServiceImpl {
                     })?;
                 response.result?
             };
-            match inspection.recorded(pages, *unit, catalog).await? {
+            match inspection.recorded(*unit, catalog).await? {
                 RecordedCensus::Grown(grown) => inspection = grown,
                 RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
             }
@@ -687,8 +687,8 @@ impl SessionServiceImpl {
                 let executor = self.inner.runtime.inspection_executor();
                 let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
                 let encoded = executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
+                    .run(
+                        nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                         admission,
                         move |_charge, cancellation| {
                             encode_records(
@@ -1168,6 +1168,11 @@ fn relay_unit_summary(
             lines.push(format!("{prefix}branches: {}", counts.branches));
             lines.push(format!("{prefix}rows: {}", counts.rows));
             lines.push(format!("{prefix}state bytes: {}", counts.bytes));
+            super::inspection_pages::append_resident_memory(
+                &mut lines,
+                &prefix,
+                counts.resident_memory,
+            );
             DescribeUnitResult::Counts(counts)
         }
         Err(reason) => {

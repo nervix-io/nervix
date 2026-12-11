@@ -773,9 +773,41 @@ impl ArgumentColumn {
 pub(in crate::runtime) struct WindowArgumentColumns {
     demands: Vec<WindowArguments<ArgumentColumn>>,
     rows: usize,
+    private: Option<nervix_execution::HeldBytes>,
 }
 
 impl WindowArgumentColumns {
+    /// Charge only physically new argument buffers to the node. Projected columns already
+    /// carry the input allocation's claim, including when the window is the last to keep it.
+    pub(in crate::runtime) fn account(
+        &mut self,
+        line: &nervix_execution::HeldLine,
+        carrier: Option<&RuntimeRecordBatch>,
+        pool: &crate::runtime_schema::HeldArrowPool,
+    ) {
+        if let Some(carrier) = carrier {
+            let mut input = crate::runtime_schema::ArrowBackings::default();
+            input.include_batch(carrier.batch());
+            let mut arguments = crate::runtime_schema::ArrowBackings::default();
+            for demand in &self.demands {
+                for column in demand.iter() {
+                    arguments.include_column(&column.array);
+                }
+            }
+            arguments.claim_outside(&input, pool);
+        }
+        self.private = Some(line.hold(self.private_heap_bytes()));
+    }
+
+    pub(in crate::runtime) fn private_heap_bytes(&self) -> u64 {
+        let header = crate::std_collection_memory::shared_allocation_bytes::<Self>()
+            .assured("an argument batch header fits in memory");
+        crate::runtime::state_memory::slots::<u8>(header)
+            + crate::runtime::state_memory::slots::<WindowArguments<ArgumentColumn>>(
+                self.demands.capacity(),
+            )
+    }
+
     /// Share the evaluated Arrow columns as a batch for a window snapshot. This does not extract
     /// per-row scalar values or rebuild columns already held by the live argument batch.
     #[cfg_attr(
@@ -926,7 +958,11 @@ impl WindowArgumentColumns {
             };
             demands.push(columns);
         }
-        Ok(Self { demands, rows })
+        Ok(Self {
+            demands,
+            rows,
+            private: None,
+        })
     }
 
     fn checked(
@@ -953,6 +989,7 @@ impl WindowArgumentColumns {
         Self {
             demands: vec![WindowArguments::Single(ArgumentColumn::new(array))],
             rows,
+            private: None,
         }
     }
 

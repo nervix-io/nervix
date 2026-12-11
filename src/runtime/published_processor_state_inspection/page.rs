@@ -30,6 +30,7 @@ impl PublishedPage {
             previous_branch: None,
             last_branch: None,
             counts: StateInspectionCounts::default(),
+            resident: StateMemoryMeasure::default(),
             generation: 0,
             digest: nervix_crypto::digest::Sha256::new(),
             keys: Vec::new(),
@@ -47,7 +48,7 @@ impl PublishedPage {
         }
         let decoded_count = branches
             .iter()
-            .filter(|branch| matches!(&branch.state, OpenState::Window(WindowRead::Decoded(_))))
+            .filter(|branch| matches!(&branch.state, OpenState::Window(WindowRead::Decoded { .. })))
             .count();
         reserve_bytes(
             &mut page.memory,
@@ -85,8 +86,8 @@ impl PublishedPage {
         page_memory::assert_buffers(&sections, page.column_bytes);
         let mut windows = Vec::with_capacity(decoded_count);
         for branch in branches {
-            if let OpenState::Window(WindowRead::Decoded(decoded)) = branch.state {
-                windows.push(*decoded);
+            if let OpenState::Window(WindowRead::Decoded { admitted, .. }) = branch.state {
+                windows.push(*admitted);
             }
         }
         page.finish(offset, sections, windows)
@@ -126,6 +127,16 @@ impl PublishedPage {
                 let snapshot = source
                     .snapshot()?
                     .ok_or_else(|| Report::new(ProcessorStatePageError::Unrestored))?;
+                let resident = match source {
+                    WindowRead::Published(_) => Some(snapshot),
+                    WindowRead::Decoded { source, .. } => match &source.value {
+                        Some(WindowPublishedSnapshot::Sealed(sealed)) => {
+                            self.resident.add_private(sealed.private_bytes());
+                            sealed.restored.as_ref()
+                        }
+                        _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+                    },
+                };
                 let window = WindowBranch {
                     key: &branch.key,
                     revision: branch.revision,
@@ -133,7 +144,7 @@ impl PublishedPage {
                     plan,
                     width: *width,
                 };
-                self.count_window(window, metadata, cancellation)
+                self.count_window(window, metadata, resident, cancellation)
             }
             _ => Err(Report::new(ProcessorStatePageError::Columns)),
         }
@@ -174,7 +185,10 @@ impl PublishedPage {
             partition_catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
             fingerprint: self.digest.finish(),
             generation: self.generation,
-            counts: self.counts,
+            counts: StateInspectionCounts {
+                resident_memory: Some(self.resident.report()),
+                ..self.counts
+            },
             offset,
             last_branch: self.last_branch,
             more: offset < self.counts.rows,
@@ -355,6 +369,17 @@ impl PublishedPage {
                 .assured("an addressable prefix fits u64")
                 .to_be_bytes(),
         );
+        self.resident
+            .add_private(state_slots::<PublishedDeduplicatorKey>(
+                generation.value.capacity(),
+            ));
+        for key in &generation.value {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            self.resident.add_private(key.key.state_allocation_bytes());
+        }
+        self.resident.add_private(generation.owner_bytes);
         let active = &generation.value[expired..];
         let skipped = self.skip_branch(branch, active.len())?;
         for key in active {
@@ -375,6 +400,7 @@ impl PublishedPage {
         &mut self,
         window: WindowBranch<'a>,
         metadata: bool,
+        resident: Option<&WindowProcessorStateSnapshot>,
         cancellation: &Cancellation,
     ) -> ReadResult<CountedRows<'a>> {
         let WindowBranch {
@@ -403,6 +429,9 @@ impl PublishedPage {
                 return Err(Report::new(ProcessorStatePageError::Columns));
             }
         }
+        if let Some(resident) = resident {
+            self.count_window_memory(resident, cancellation)?;
+        }
         let charge = window::snapshot_charge(snapshot, plan, &mut self.memory, cancellation)?;
         self.count_bytes(charge)?;
         if metadata {
@@ -413,6 +442,29 @@ impl PublishedPage {
             snapshot,
             skipped,
         })
+    }
+
+    fn count_window_memory(
+        &mut self,
+        snapshot: &WindowProcessorStateSnapshot,
+        cancellation: &Cancellation,
+    ) -> ReadResult<()> {
+        self.resident.add_private(snapshot.live_private_bytes);
+        let mut input_batches = ahash::HashSet::default();
+        let mut argument_batches = ahash::HashSet::default();
+        for entry in &snapshot.entries {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
+            if input_batches.insert(Arc::as_ptr(entry.record.batch())) {
+                self.resident.include_input(entry.record.batch());
+            }
+            if argument_batches.insert(Arc::as_ptr(entry.arguments.batch())) {
+                self.resident
+                    .include_argument_batch(entry.arguments.batch());
+            }
+        }
+        Ok(())
     }
 
     /// Admits one counted branch's rows, past those a resumed page skips, until a bound ends the

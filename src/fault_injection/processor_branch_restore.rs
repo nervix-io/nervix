@@ -21,7 +21,8 @@ use super::{CommandPausePoint, FaultInjection};
 
 impl FaultInjection {
     /// Holds a processor task's next restore of its branches after it has read their lifecycle and
-    /// before it opens any of their retained state, so a scenario can fill the node's workers first.
+    /// before it opens any of their retained state, so a scenario can hold the node's permits or
+    /// memory first.
     pub fn pause_processor_branch_restore(&self, processor: DomainNodeRef) {
         self.arm_command_pause(CommandPausePoint::ProcessorBranchRestore(processor));
     }

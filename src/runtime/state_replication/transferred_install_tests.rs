@@ -43,6 +43,7 @@ async fn transferred_container(executor: &Executor) -> (StdArc<ArrowSchema>, Vec
     let mut records = Vec::new();
     for index in 0..RECORDS {
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: string_branch_key("tenant", &format!("tenant-{index}")),
             row: test_runtime_row([("index".to_string(), RuntimeValue::I64(i64::from(index)))]),
         });

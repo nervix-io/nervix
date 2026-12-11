@@ -3,7 +3,7 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The traffic classes a node separates its peer connections into, and the execution
-//!   class, CPU class, and byte limits each one operates under.
+//!   memory class and byte limits each one operates under.
 //! - **Depends on.** The execution budget the limits are read from.
 //! - **Must not know.** Connection lifetime, request dispatch, or what any message means.
 
@@ -16,7 +16,7 @@
 )]
 
 use meticulous::OptionExt as _;
-use nervix_execution::{CpuClass, Executor, MemoryClass};
+use nervix_execution::{Executor, MemoryClass};
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{AsRefStr, EnumCount};
 
@@ -119,14 +119,6 @@ impl PoolClass {
             Self::Commands | Self::Replication => MemoryClass::Commands,
             Self::Relay => MemoryClass::Relay,
             Self::Bulk => MemoryClass::Bulk,
-        }
-    }
-
-    pub(crate) const fn cpu_class(self) -> CpuClass {
-        match self {
-            Self::Management | Self::Commands | Self::Replication => CpuClass::Control,
-            Self::Relay => CpuClass::Data,
-            Self::Bulk => CpuClass::Bulk,
         }
     }
 

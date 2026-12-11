@@ -31,8 +31,7 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,
@@ -94,8 +93,7 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results SET id = input.id, value = <expression>
           FLUSH IMMEDIATE
@@ -150,8 +148,7 @@ Feature: Explicit element-wise list arithmetic
         FROM source_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION arithmetic FROM sources UNPARAMETRIZED
         TO results
           SET matrix = list_mul_scalar([[input.first, input.second], [input.second, input.first]], 2),

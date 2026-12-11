@@ -334,14 +334,12 @@ pub enum SignedTrustDocument {
 }
 
 impl SignedTrustDocument {
-    pub(crate) fn check_bounds(&self, limits: DocumentLimits) -> Result<(), Report<DocumentError>> {
+    pub(crate) fn check_bounds(
+        &self,
+        limits: DocumentLimits,
+    ) -> Result<usize, Report<DocumentError>> {
         match self {
-            Self::Compact(compact) if compact.len() > limits.bytes.get() => {
-                Err(Report::new(DocumentError::Size {
-                    limit: limits.bytes,
-                }))
-            }
-            Self::Compact(_) => Ok(()),
+            Self::Compact(compact) => crate::document::admit_bytes(0, compact.len(), limits.bytes),
             Self::Signatures(set) => set.check_bounds(limits),
         }
     }

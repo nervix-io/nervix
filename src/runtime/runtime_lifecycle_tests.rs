@@ -17,13 +17,13 @@ use std::time::Duration;
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array};
 use fjall::Database;
-use nervix_execution::{CpuClass, Executor, MemoryClass};
+use nervix_execution::{CapacityWaits, Executor, MemoryClass};
 use nervix_models::{
     DiscardedWorkKind, DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, GeneratorName,
     ModelKind, NodeRef, ParseAsType, ReingestorName, RelayName, SchemaFingerprint, Timestamp,
 };
 use nervix_primitives::{
-    sync::{StdArc, blocking, mpsc, oneshot, watch},
+    sync::{StdArc, mpsc, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -561,6 +561,8 @@ async fn tasks_that_end_on_their_stop_cost_the_stop_nothing() {
 /// A runtime that persists its state, with one window a branch has published and not yet written.
 struct PublishedWindow {
     runtime: Runtime,
+    /// The waits for capacity of the runtime's work, so a test sees its last write wait.
+    waits: CapacityWaits,
     placement: RuntimeStatePlacement,
     state: Arc<ReplicatedWindowProcessorState>,
     _directory: tempfile::TempDir,
@@ -572,8 +574,16 @@ impl PublishedWindow {
         let database = Database::builder(directory.path())
             .open()
             .expect("a new directory opens as a database");
-        let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
-            .expect("the runtime opens its state store");
+        let waits = CapacityWaits::new();
+        let runtime = Runtime::with_environment(
+            RuntimeEnvironment {
+                db: Some(database),
+                ..RuntimeEnvironment::transient(Executor::default().reporting_waits_to(&waits))
+            },
+            RuntimeSettings::resolve(Some(Duration::from_secs(3_600)), None)
+                .expect("an hourly snapshot interval is a valid runtime setting"),
+        )
+        .expect("the runtime opens its state store");
         let placement = RuntimeStatePlacement {
             domain: domain("default"),
             state: RuntimeState::WindowProcessor {
@@ -608,6 +618,7 @@ impl PublishedWindow {
             .expect("the branch publishes its window");
         Self {
             runtime,
+            waits,
             placement,
             state,
             _directory: directory,
@@ -628,41 +639,18 @@ impl PublishedWindow {
     }
 }
 
-/// Holds every bulk worker of `executor` until the returned holders are dropped, so a job that
-/// needs one, such as encoding a published window, waits for the test to give one back.
-async fn hold_every_bulk_worker(executor: &Executor) -> Vec<blocking::mpsc::Sender<()>> {
-    let workers = executor.snapshot().bulk_cpu.workers;
-    let mut holders = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        let (holder, held) = blocking::mpsc::channel::<()>();
-        holders.push(holder);
-        let reservation = executor
-            .try_reserve(MemoryClass::Bulk, 0)
-            .expect("bulk admission accepts a zero charge");
-        let occupying = executor.clone();
-        nervix_primitives::task::spawn(async move {
-            occupying
-                .run_cpu(CpuClass::Bulk, reservation, move |_, _| {
-                    held.recv()
-                        .discarded("dropping the holder is how the test releases this worker");
-                })
-                .await
-                .discarded("the job only holds a worker until the test releases it");
-        });
-    }
-    timeout(REACHED_WITHIN, async {
-        while executor.snapshot().bulk_cpu.running < workers {
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("every bulk worker is held");
-    holders
+/// Holds every byte of `executor`'s bulk memory until the returned charge is dropped, so a job
+/// that needs room there, such as encoding a published window, waits for the test to give it back.
+fn hold_bulk_memory(executor: &Executor) -> nervix_execution::Reservation {
+    let free = executor.memory(MemoryClass::Bulk).available_bytes();
+    executor
+        .try_reserve(MemoryClass::Bulk, free)
+        .expect("the idle bulk class admits all its free room")
 }
 
 /// Starts the snapshot task of `window`'s branch and ends that branch the way an enforced stop
 /// does: its task is dropped with everything it held, without telling its snapshot task anything. With
-/// every bulk worker held, the snapshot task's last write then waits for one.
+/// the bulk memory held, the snapshot task's last write then waits for room.
 async fn end_branch_at_once(window: &PublishedWindow) {
     let (branch_stop, _) = watch::channel(false);
     let (snapshot_requests, branch_requests) = mpsc::channel(1);
@@ -678,14 +666,9 @@ async fn end_branch_at_once(window: &PublishedWindow) {
     drop(branch_requests);
     drop(branch_stop);
     drop(snapshot_task);
-    let executor = window.runtime.executor().clone();
-    timeout(REACHED_WITHIN, async {
-        while executor.snapshot().bulk_cpu.waiting == 0 {
-            nervix_primitives::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the snapshot task's write waits for a bulk worker");
+    timeout(REACHED_WITHIN, window.waits.began())
+        .await
+        .expect("the snapshot task's write waits for bulk room");
 }
 
 /// A step of a stopping runtime reads as what the stop waits for, as the shutdown chapter lists it.
@@ -764,13 +747,13 @@ async fn terminal_teardown_waits_for_registered_blocking_cleanup() {
 
 /// A window branch whose task an enforced stop ended leaves its snapshot task writing what
 /// the branch published last. That task holds the runtime and its storage, so a runtime that stops
-/// waits for it: here the write waits for a bulk worker, and the runtime finishes stopping only
-/// once the worker is given back and the window is on disk.
+/// waits for it: here the write waits for bulk room, and the runtime finishes stopping only once
+/// the room is given back and the window is on disk.
 #[nervix_primitives::test]
 async fn a_stopping_runtime_waits_for_the_snapshot_of_a_branch_whose_task_is_gone() {
     let window = PublishedWindow::new().await;
     let runtime = window.runtime.clone();
-    let holders = hold_every_bulk_worker(runtime.executor()).await;
+    let holders = hold_bulk_memory(runtime.executor());
     end_branch_at_once(&window).await;
 
     let stopping = nervix_primitives::task::spawn({
@@ -846,12 +829,12 @@ const HELD_WRITE_WINDOW: Duration = Duration::from_secs(2);
 /// A window branch whose task an enforced stop ended leaves its snapshot task writing what
 /// the branch published last, and the stop of its domain waits for that write: a stopped domain's
 /// checkpoints are what a stopped backup cut reads as soon as the stop returns. Here the write
-/// waits for a bulk worker, so the domain stays stopping while every worker is held, and the window
+/// waits for bulk room, so the domain stays stopping while the bulk memory is held, and the window
 /// is on disk the moment its stop returns.
 #[nervix_primitives::test]
 async fn a_stopping_domain_waits_for_the_snapshot_of_a_branch_whose_task_is_gone() {
     let window = StdArc::new(PublishedWindow::new().await);
-    let holders = hold_every_bulk_worker(window.runtime.executor()).await;
+    let holders = hold_bulk_memory(window.runtime.executor());
     end_branch_at_once(&window).await;
 
     let mut stopping = nervix_primitives::task::spawn({
@@ -871,7 +854,7 @@ async fn a_stopping_domain_waits_for_the_snapshot_of_a_branch_whose_task_is_gone
     });
     assert!(
         timeout(HELD_WRITE_WINDOW, &mut stopping).await.is_err(),
-        "the domain finished stopping while its branch's last write had no bulk worker"
+        "the domain finished stopping while its branch's last write had no bulk room"
     );
 
     drop(holders);
@@ -1019,8 +1002,8 @@ const HELD_WRITE_PAST_THE_STOP: Duration = Duration::from_secs(60);
 
 /// A materialized relay's checkpoint writer makes its last write once its domain stops, and the
 /// stop waits for that write with no limit of its own, however long it takes: a stopped backup cut
-/// reads the relay's checkpoint as soon as the stop returns. Here the write waits for a bulk worker
-/// long after every task has ended, so the domain stays stopping while every worker is held, and
+/// reads the relay's checkpoint as soon as the stop returns. Here the write waits for bulk room long
+/// after every task has ended, so the domain stays stopping while the bulk memory is held, and
 /// the record the relay applied is on disk the moment its stop returns.
 #[nervix_primitives::test]
 async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays_last_checkpoint() {
@@ -1042,7 +1025,7 @@ async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays
             checkpoints: vec![writer],
         },
     );
-    let holders = hold_every_bulk_worker(checkpoints.runtime.executor()).await;
+    let holders = hold_bulk_memory(checkpoints.runtime.executor());
 
     let mut stopping = nervix_primitives::task::spawn({
         let checkpoints = checkpoints.clone();
@@ -1058,7 +1041,7 @@ async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays
         timeout(HELD_WRITE_PAST_THE_STOP, &mut stopping)
             .await
             .is_err(),
-        "the domain finished stopping while its relay's last checkpoint had no bulk worker"
+        "the domain finished stopping while its relay's last checkpoint had no bulk room"
     );
 
     drop(holders);

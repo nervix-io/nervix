@@ -234,7 +234,13 @@ impl ReceivedLicenseDecision {
         environment: &LicensingEnvironment,
     ) -> error_stack::Result<Self, LicenseDecisionError> {
         let mut documents = StoredTrustDocument::protocol_documents(held, environment)?;
-        documents.documents.extend(response.trust.documents);
+        for document in response.trust.documents {
+            // A peer can send an already-held document again. Charge its exact signed bytes once;
+            // a different signature set still goes through verification and serial checks.
+            if !documents.documents.contains(&document) {
+                documents.documents.push(document);
+            }
+        }
         let trust = StoredTrustDocument::verified_documents(&documents, environment)?;
         Ok(Self {
             bytes: response.decision,

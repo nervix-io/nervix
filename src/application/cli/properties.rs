@@ -49,32 +49,8 @@ struct GeneratedSettings<'bytes> {
 }
 
 impl<'bytes> GeneratedSettings<'bytes> {
-    fn execution_workers(&mut self) -> nervix_execution::ExecutionOverrides {
+    fn execution_permits(&mut self) -> nervix_execution::ExecutionOverrides {
         nervix_execution::ExecutionOverrides {
-            control_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            data_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
-            bulk_cpu_workers: if self.entropy.flag() {
-                std::num::NonZeroUsize::new(
-                    usize::try_from(self.entropy.between(1..=8))
-                        .verified("generated small counts fit usize"),
-                )
-            } else {
-                None
-            },
             data_path_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.boundary_biased(1..=1024))
@@ -84,6 +60,14 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 None
             },
             password_permits: if self.entropy.flag() {
+                std::num::NonZeroUsize::new(
+                    usize::try_from(self.entropy.between(1..=8))
+                        .verified("generated small counts fit usize"),
+                )
+            } else {
+                None
+            },
+            control_permits: if self.entropy.flag() {
                 std::num::NonZeroUsize::new(
                     usize::try_from(self.entropy.between(1..=8))
                         .verified("generated small counts fit usize"),
@@ -104,7 +88,7 @@ impl<'bytes> GeneratedSettings<'bytes> {
     }
 
     fn execution(&mut self) -> nervix_execution::ExecutionOverrides {
-        let workers = self.execution_workers();
+        let workers = self.execution_permits();
         nervix_execution::ExecutionOverrides {
             intake_memory_bytes: if self.entropy.flag() {
                 Some(ByteUnit::Byte(
@@ -829,7 +813,6 @@ fn assert_blocking_capacity(
     let profile = RuntimeThreadSettings::resolve(
         RuntimeThreadOverrides::default(),
         Some(cpus),
-        config.workers,
         config.permits,
         explicit,
         None,
@@ -837,14 +820,11 @@ fn assert_blocking_capacity(
     .assured("this thread total and the default stack are addressable on supported hosts");
     let blocking = profile.blocking_capacity();
     let cpu_places = usize::try_from(cpus.get()).assured("the generated CPU count fits usize");
-    // The worker classes divide the CPU count, the data-path semaphore has one permit for each
-    // CPU and the password semaphore one, and the consensus lane has one place of its own.
-    let class_and_permit_places = cpu_places
-        .checked_mul(2)
-        .assured("a generated CPU count of at most 1,024 doubles within usize");
-    let protected = class_and_permit_places
-        .checked_add(2)
-        .assured("two places more than twice 1,024 fit usize");
+    // The data-path semaphore has one permit for each CPU, the password and control semaphores
+    // one each, and the consensus lane has one place of its own.
+    let protected = cpu_places
+        .checked_add(3)
+        .assured("three places more than 1,024 fit usize");
     let permits = blocking.connector_permits().value().get();
     let threads = blocking.threads().get();
     assert_eq!(

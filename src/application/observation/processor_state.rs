@@ -647,8 +647,8 @@ impl SessionServiceImpl {
                 let domain = domain.clone();
                 let processor = processor.clone();
                 executor
-                    .run_cpu(
-                        nervix_execution::CpuClass::Bulk,
+                    .run(
+                        nervix_execution::CpuForm::Inline,
                         charge,
                         move |_charge, cancellation| {
                             cancellation.check().map_err(|error| {
@@ -1101,8 +1101,8 @@ impl SessionServiceImpl {
         let executor = self.inner.runtime.inspection_executor();
         let admission = executor.charge_nothing(nervix_execution::MemoryClass::Bulk);
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 admission,
                 move |_charge, cancellation| {
                     encode_page(
@@ -1231,8 +1231,8 @@ impl SessionServiceImpl {
         let sections_layout = layout.sections.clone();
         let page_sections = page.sections;
         let sections = executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Inline,
                 admission,
                 move |_charge, cancellation| {
                     project_sections(&sections_layout, page_sections, cancellation)
@@ -1415,6 +1415,11 @@ impl SessionServiceImpl {
                         lines.push(format!("{prefix}branches: {}", counts.branches));
                         lines.push(format!("{prefix}{label}: {}", counts.rows));
                         lines.push(format!("{prefix}state bytes: {}", counts.bytes));
+                        super::inspection_pages::append_resident_memory(
+                            &mut lines,
+                            &prefix,
+                            counts.resident_memory,
+                        );
                         DescribeUnitResult::Counts(counts)
                     }
                     Err(reason) => {

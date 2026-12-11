@@ -26,7 +26,7 @@ use nervix_backup::{
     BRANCH_STATE_GROUP_BYTES, DeduplicatorStateDescriptor, DescribedSection, DescribedWindowGroup,
     WindowAccumulatorRecord, WindowCopyRecord, WindowStateDescriptor,
 };
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass, Reservation, Shortfall};
+use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation, Shortfall};
 use nervix_primitives::{sync::StdArc, time::Instant};
 use thiserror::Error;
 
@@ -427,24 +427,29 @@ async fn convert_keyspace(
             .reserve(MemoryClass::Bulk, batch.estimated_bytes().max(1))
             .await
             .change_context(BranchStateRestoreError::Admission)?;
-        // The keys admitted so far cannot be presented again short of converting the keyspace
-        // from its first group, so this job waits for a busy bulk worker rather than giving up.
-        keys = executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                {
-                    let mapping_input = keys.admit_group(batch.batch(), cancellation);
-                    match mapping_input {
-                        Ok(mapped_value) => Ok(mapped_value),
-                        Err(error) => Err({
-                            let context = BranchStateRestoreError::from(error.current_context());
-                            error.change_context(context)
-                        }),
-                    }
-                }?;
-                Ok::<_, Report<BranchStateRestoreError>>(keys)
-            })
-            .await
-            .change_context(BranchStateRestoreError::Admission)??;
+        // The conversion runs on this task in cooperative units of rows, yielding between them;
+        // each unit is a slice of the group, so it admits the same keys in the same order.
+        let group = batch.batch();
+        let rows = group.num_rows();
+        let mut offset = 0_usize;
+        while offset < rows {
+            let length = rows
+                .checked_sub(offset)
+                .verified("the loop runs only while rows remain")
+                .min(nervix_execution::COOPERATIVE_UNIT_ITEMS);
+            let unit = group.slice(offset, length);
+            if let Err(error) =
+                keys.admit_group(&unit, &nervix_execution::Cancellation::cooperative())
+            {
+                let context = BranchStateRestoreError::from(error.current_context());
+                return Err(error.change_context(context));
+            }
+            offset = offset
+                .checked_add(length)
+                .verified("the offset stays within the group's rows");
+            nervix_execution::yield_unit().await;
+        }
+        drop(charge);
     }
     let found = u64::try_from(keys.len()).verified("an addressable key count fits 64 bits");
     if found != descriptor.keys {

@@ -229,6 +229,11 @@ mod tests {
                 operational: Default::default(),
                 identity: ClusterNodeIdentity::new(node, ClusterNodeIncarnation::new(incarnation)),
                 capabilities: nervix_models::NodeCapabilities {
+                    cpu_permits: nervix_arbitrary::Arbitrary::new(
+                        &[],
+                        nervix_arbitrary::Domain::Vocabulary,
+                    )
+                    .node_cpu_permit_capabilities(),
                     runtime: nervix_models::DataPlaneSettings::default().capabilities(),
                     shutdown: nervix_models::ShutdownSettings::default().capabilities(),
                     interconnect: nervix_interconnect::TransportSettings::default().capabilities(),

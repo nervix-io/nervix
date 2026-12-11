@@ -26,7 +26,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'batched_{{test_id}}'
@@ -40,7 +40,7 @@ Feature: Database emitter batches
           "raw" = hex_decode(input.raw)
         }
         BATCH MAX MESSAGES 3 MAX SIZE 1MiB
-        FLUSH EACH 20s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 20s MAX BATCH SIZE 1MiB;
       START;
       """
     # Four requests are four Arrow carriers of one relay; the flush that releases them packs rows
@@ -106,7 +106,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER at_limit FROM events
         TO <target> 'limit_a_{{test_id}}'
@@ -114,14 +114,14 @@ Feature: Database emitter batches
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE <three_rows>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <emitter_kind> EMITTER below_limit FROM events
         TO <target> 'limit_b_{{test_id}}'
 
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE <one_byte_less>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Every row measures the same, so a write of three rows measures exactly <three_rows>. It fits
@@ -208,7 +208,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'rejecting_{{test_id}}'
@@ -227,8 +227,7 @@ Feature: Database emitter batches
               error_operation = error.operation,
               error_message = error.message,
               external_code = error.external_code,
-              no_external_code = is_null(error.external_code)
-        ON GENERAL ERROR LOG;
+              no_external_code = is_null(error.external_code);
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -274,15 +273,15 @@ Feature: Database emitter batches
       """
 
     Examples:
-      | cluster_size | connector_body | max_size | client                                                                                                                                   | target        | emitter_kind       | external_code       | measured_request                           | conflict_clause | lost_in_flight           |
-      | 1            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | ClickHouse RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
-      | 3            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | ClickHouse RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
-      | 1            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                      |                 |                          |
-      | 3            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                      |                 |                          |
-      | 1            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MySQL insert                               |                 |                          |
-      | 3            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MySQL insert                               |                 |                          |
-      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                              |                 |                          |
-      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                              |                 |                          |
+      | cluster_size | connector_body | max_size | client                                                                                                                                   | target        | emitter_kind       | external_code       | measured_request                                 | conflict_clause | lost_in_flight           |
+      | 1            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
+      | 3            | ClickHouse     | 600B     | CREATE CLICKHOUSE CLIENT db CONFIG { 'addr' = '{{clickhouse_addr}}', 'user' = 'default', 'password' = 'nervix', 'timeout_ms' = '5000' }; | db TABLE      | CLICKHOUSE TABLE   | VIOLATED_CONSTRAINT | CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body |                 | ON LOST IN FLIGHT RESEND |
+      | 1            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
+      | 3            | Postgres       | 1200B    | CREATE POSTGRES CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };                                                 | db TABLE      | POSTGRES TABLE     | 23514               | POSTGRES TABLE insert                            |                 |                          |
+      | 1            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
+      | 3            | MySQL          | 600B     | CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };                                                       | db TABLE      | MYSQL TABLE        | 3819 (HY000)        | MYSQL TABLE insert                               |                 |                          |
+      | 1            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
+      | 3            | MongoDB        | 600B     | CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };                            | db COLLECTION | MONGODB COLLECTION | 121                 | MONGODB write                                    |                 |                          |
 
     Examples: MongoDB upserts
       | cluster_size | connector_body | max_size | client                                                                                                        | target        | emitter_kind       | external_code | measured_request | conflict_clause               | lost_in_flight |
@@ -311,7 +310,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER updating FROM events
         TO <target> 'updated_{{test_id}}'
@@ -320,7 +319,7 @@ Feature: Database emitter batches
         VALUES { "seq" = input.seq, "note" = input.note }
         <update_policy>
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <emitter_kind> EMITTER keeping FROM events
         TO <target> 'kept_{{test_id}}'
 
@@ -328,7 +327,7 @@ Feature: Database emitter batches
         VALUES { "seq" = input.seq, "note" = input.note }
         <keep_policy>
         BATCH MAX MESSAGES 10 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # One batch carries both rows for key 1: DO UPDATE leaves the later one, DO NOTHING the first.
@@ -377,7 +376,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <target> 'retried_{{test_id}}'
@@ -385,7 +384,7 @@ Feature: Database emitter batches
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s <lost_in_flight>
         VALUES { "seq" = input.seq, "note" = input.note }
         BATCH MAX MESSAGES 3 MAX SIZE 64KiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # The destination takes all three writes, but the emitter learns only that the first carried
@@ -443,7 +442,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER batched FROM events
         TO db TABLE 'placeholders_{{test_id}}'
@@ -454,7 +453,7 @@ Feature: Database emitter batches
           "pair" = array(input.seq, input.seq),
           "raw" = hex_decode('00')
         } BATCH MAX MESSAGES 20000 MAX SIZE 16MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Five mapped columns bind five placeholders a row, and one statement binds at most 65,535, so
@@ -496,7 +495,7 @@ Feature: Database emitter batches
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG {
         'addr' = '{{mongodb_addr}}', 'database' = 'nervix'
       };
@@ -511,8 +510,7 @@ Feature: Database emitter batches
           SET seq = input.seq,
               error_code = error.class,
               error_operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

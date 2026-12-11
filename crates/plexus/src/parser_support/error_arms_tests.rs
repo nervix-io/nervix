@@ -44,7 +44,7 @@ const WRITERS: [Writer; 11] = [
         before: "CREATE HTTP ENDPOINT INGESTOR source FROM intake MODE NO ACK ON QUIESCE BUFFER \
                  MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING codec TO out UNPARAMETRIZED FLUSH \
                  IMMEDIATE",
-        after: " ON GENERAL ERROR LOG;",
+        after: ";",
     },
     Writer {
         kind: "reingestor",
@@ -101,13 +101,13 @@ const WRITERS: [Writer; 11] = [
         before: "CREATE WASM PROCESSOR node FROM incoming USING RESOURCE guest VERSION 1 FILE \
                  'guest.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 \
                  UNPARAMETRIZED TO out",
-        after: " ON REJECTED STATE RESET ON GLOBAL ERROR LOG;",
+        after: " ON REJECTED STATE RESET;",
     },
     Writer {
         kind: "emitter",
         before: "CREATE KAFKA TOPIC EMITTER node FROM incoming TO broker TOPIC 'out' MODE NO ACK \
                  RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING codec FLUSH IMMEDIATE",
-        after: " ON GENERAL ERROR LOG;",
+        after: ";",
     },
 ];
 
@@ -612,19 +612,6 @@ fn what_is_not_a_change_to_a_list_of_arms_is_refused() {
     }
 }
 
-#[test]
-fn the_statement_kinds_without_an_alteration_take_none_for_their_arms() {
-    for node in [
-        "WINDOW PROCESSOR",
-        "CORRELATOR",
-        "INFERENCER",
-        "WASM PROCESSOR",
-    ] {
-        let text = format!("ALTER {node} node ALTER ROUTE TO out DROP ON ERROR 1;");
-        assert!(parse_statement(&text).is_err(), "{text} should be refused");
-    }
-}
-
 /// Every word completion may offer between `ON` and `ERROR`.
 fn class_words() -> Vec<String> {
     let mut words = Vec::new();
@@ -675,12 +662,6 @@ fn completion_offers_every_class_word_after_on() {
                 "LIMITS",
             ],
             writer.kind,
-        );
-        assert_eq!(
-            suggestions.contains(&"GENERAL".to_string()),
-            writer.kind == "ingestor" || writer.kind == "emitter",
-            "{}",
-            writer.kind
         );
         assert_eq!(
             writer.suggestions("ON DEST"),

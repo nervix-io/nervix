@@ -57,8 +57,7 @@ Feature: Datetime functions
         TO readings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION derive_reading_times
         FROM readings
         UNPARAMETRIZED
@@ -161,8 +160,7 @@ Feature: Datetime functions
         TO boundary_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION derive_boundaries
         FROM boundary_events
         UNPARAMETRIZED

@@ -1,5 +1,5 @@
-//! Judging a node's run lost by the production probes while gossip stops, links partition,
-//! leadership moves and the whole cluster restarts.
+//! Judging a node's run lost by the production probes while gossip stops, a node's async workers
+//! run cooperative data work, links partition, leadership moves and the whole cluster restarts.
 //!
 //! Layer: test harness outside the product layer order.
 //! - **Owns.** Judges that probe the recorded runs of other hosts as a health round does and, while
@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 
 use futures_util::future::join_all;
+use nervix_execution::{COOPERATIVE_UNIT_ITEMS, yield_unit};
 use nervix_interconnect::{
     ApplicationHealthProbe, HealthProbeAnswer, LossRuling, RunProbes, RunStanding,
 };
@@ -37,6 +38,12 @@ const GOSSIP_INTERVAL: Duration = Duration::from_millis(500);
 const STEP_DEADLINE: Duration = Duration::from_secs(75);
 /// How long a run without a verdict is watched: three times the interval that would record one.
 const WATCHED: Duration = Duration::from_secs(30);
+
+/// The 64-bit words one batch of the busy node's cooperative load hashes: two units of
+/// [`COOPERATIVE_UNIT_ITEMS`] words, 16 KiB, in each simulated tick.
+const LOAD_WORDS_PER_TICK: usize = 2 * COOPERATIVE_UNIT_ITEMS;
+/// How long the busy node's load waits between two batches: one tick of the simulation.
+const LOAD_TICK: Duration = Duration::from_millis(1);
 
 fn interval() -> Duration {
     ClusterParameterValues::default().node_unavailability_timeout()
@@ -279,6 +286,33 @@ impl Run {
         credentials: Credentials,
         power: &watch::Sender<Power>,
     ) {
+        self.add_node_with_load(simulation, name, host, credentials, power, None);
+    }
+
+    /// Adds a node as [`Self::add_node`] does whose async runtime also runs [`cooperative_load`]
+    /// from its start to the end of the run, and returns how many units of it the node has done.
+    fn add_busy_node(
+        &self,
+        simulation: &mut turmoil::Sim<'_>,
+        name: &'static str,
+        host: u64,
+        credentials: Credentials,
+        power: &watch::Sender<Power>,
+    ) -> watch::Receiver<u64> {
+        let (units, units_rx) = watch::channel(0);
+        self.add_node_with_load(simulation, name, host, credentials, power, Some(units));
+        units_rx
+    }
+
+    fn add_node_with_load(
+        &self,
+        simulation: &mut turmoil::Sim<'_>,
+        name: &'static str,
+        host: u64,
+        credentials: Credentials,
+        power: &watch::Sender<Power>,
+        load: Option<watch::Sender<u64>>,
+    ) {
         let run = self.clone();
         let power = power.subscribe();
         simulation.host(name, move || {
@@ -286,8 +320,11 @@ impl Run {
             let credentials = credentials.clone();
             let mut power = power.clone();
             let mut done = run.done.subscribe();
+            let load = load.clone();
             async move {
                 HostSupervisor::run(async move {
+                    let load =
+                        load.map(|units| nervix_primitives::task::spawn(cooperative_load(units)));
                     while !*done.borrow_and_update() {
                         nervix_primitives::task::consume_budget().await;
                         let running = *power.borrow_and_update();
@@ -321,6 +358,9 @@ impl Run {
                         }
                         transport.shutdown(super::teardown_ceiling()).await;
                         assert_stopped(&transport).await;
+                    }
+                    if let Some(load) = load {
+                        load.abort();
                     }
                     run.host_finished();
                     Ok::<(), io::Error>(())
@@ -446,6 +486,36 @@ impl Gossip {
     }
 }
 
+/// Data work that cannot finish in one poll, run cooperatively on a node's async runtime until its
+/// host ends: it hashes a 16 KiB buffer in units of [`COOPERATIVE_UNIT_ITEMS`] 64-bit words, and
+/// [`yield_unit`] ends each unit. `units` counts the units done.
+///
+/// Turmoil charges CPU work no simulated time and advances a host's paused clock only once its
+/// runtime is idle, so a load that never stopped would stop the simulation's clock. The load
+/// therefore hashes the whole buffer in each simulated tick and then waits for the next tick; within
+/// a batch, the node's other tasks, its transport and probe handler among them, run only at the
+/// yields that end its units.
+async fn cooperative_load(units: watch::Sender<u64>) {
+    let mut words = vec![0u64; LOAD_WORDS_PER_TICK];
+    // FNV-1a's offset basis and prime: a hash mixer, whose arithmetic wraps by definition.
+    let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        for unit in words.chunks_mut(COOPERATIVE_UNIT_ITEMS) {
+            nervix_primitives::task::consume_budget().await;
+            for word in unit {
+                digest = (digest ^ *word).wrapping_mul(0x0100_0000_01b3);
+                *word = digest;
+            }
+            yield_unit().await;
+            units.send_modify(|done| {
+                *done = done.checked_add(1).assured("a run's units fit u64");
+            });
+        }
+        nervix_primitives::time::sleep(LOAD_TICK).await;
+    }
+}
+
 /// Waits until `holds` accepts what `receiver` holds, within the bound of one step.
 async fn wait_until<T>(
     receiver: &mut watch::Receiver<T>,
@@ -514,6 +584,66 @@ fn gossip_never_reaches_the_node(scenario: ScenarioRun) -> Result<(), Simulation
             trace.record(
                 DIRECTOR,
                 "gossip stayed unanswered and nothing was recorded",
+            );
+            run.end(2).await;
+            Ok(())
+        });
+    })
+}
+
+#[test]
+fn a_node_whose_async_workers_run_cooperative_data_work_is_never_lost() {
+    Scenario {
+        name: "a node whose async workers run cooperative data work is never lost",
+        fault_plan: "the node runs cooperative CPU work on its async runtime from its start to \
+                     the end of the run, a batch of units in every simulated tick, while the \
+                     leader probes it for three times the unavailability interval; no link is \
+                     cut, and no gossip exchange is answered",
+        seeds: &[641, 643],
+    }
+    .check(loss_config, busy_node);
+}
+
+fn busy_node(scenario: ScenarioRun) -> Result<(), SimulationError> {
+    let run = Run::new(scenario.seed(), &[NODE]);
+    let trace = scenario.trace();
+    let authority = Authority::new();
+    let leader_credentials = authority.issue(LEADER);
+    let node_credentials = authority.issue(NODE);
+    scenario.simulate(move |simulation| {
+        let (power, _) = watch::channel(Some(1));
+        let mut units = run.add_busy_node(simulation, NODE, 1, node_credentials, &power);
+        let mut standings = run.add_judge(simulation, LEADER, 2, leader_credentials, &power);
+        let run = run.clone();
+        simulation.client(DIRECTOR, async move {
+            let _power = power;
+            wait_until(&mut standings, "the busy node answered", |standings| {
+                standings.get(NODE) == Some(&RunStanding::Answering)
+            })
+            .await;
+            trace.record(DIRECTOR, "the busy node answers its probes");
+            let mut recorded = run.recorded.subscribe();
+            let mut done = *units.borrow_and_update();
+            let watched_until = elapsed() + WATCHED;
+            while elapsed() < watched_until {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::time::sleep(ROUND_INTERVAL).await;
+                assert_eq!(recorded.borrow_and_update().loss(NODE), None);
+                assert_eq!(
+                    standings.borrow_and_update().get(NODE),
+                    Some(&RunStanding::Answering),
+                    "the node's cooperative load changed what the probes found"
+                );
+                let now = *units.borrow_and_update();
+                assert!(
+                    now > done,
+                    "the node's load ran throughout the round: {done} units then {now}"
+                );
+                done = now;
+            }
+            trace.record(
+                DIRECTOR,
+                "the node stayed busy, answered every probe and nothing was recorded",
             );
             run.end(2).await;
             Ok(())

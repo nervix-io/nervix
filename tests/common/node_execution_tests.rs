@@ -18,14 +18,16 @@ use super::node_execution::{NodeExecutionEndpoint, NodeExecutionReading, ProbeEx
 /// labelled series that shares the reactor delay's whole name.
 fn exposition(queued: &str, worked: &str, completed: u64, scheduler_delay: &str) -> String {
     let lines = [
-        "# HELP nervix_execution_job_queue_seconds_total Time admitted jobs spent waiting."
+        "# HELP nervix_execution_permit_wait_seconds_total Time admitted jobs spent waiting."
             .to_string(),
-        "# TYPE nervix_execution_job_queue_seconds_total counter".to_string(),
-        "nervix_execution_job_queue_seconds_total{class=\"data_cpu\"} 9.5".to_string(),
-        format!("nervix_execution_job_queue_seconds_total{{class=\"control_cpu\"}} {queued}"),
-        format!("nervix_execution_job_work_seconds_total{{class=\"control_cpu\"}} {worked}"),
-        "nervix_execution_jobs_completed_total{class=\"data_cpu\"} 77".to_string(),
-        format!("nervix_execution_jobs_completed_total{{class=\"control_cpu\"}} {completed}"),
+        "# TYPE nervix_execution_permit_wait_seconds_total counter".to_string(),
+        "nervix_execution_permit_wait_seconds_total{semaphore=\"data_path\"} 9.5".to_string(),
+        format!("nervix_execution_permit_wait_seconds_total{{semaphore=\"control\"}} {queued}"),
+        format!("nervix_execution_permit_work_seconds_total{{semaphore=\"control\"}} {worked}"),
+        "nervix_execution_permit_jobs_completed_total{semaphore=\"data_path\"} 77".to_string(),
+        format!(
+            "nervix_execution_permit_jobs_completed_total{{semaphore=\"control\"}} {completed}"
+        ),
         "nervix_node_scheduler_delay_peak_seconds 4.25".to_string(),
         "nervix_node_scheduler_delay_seconds_total{worker=\"0\"} 9.75".to_string(),
         format!("nervix_node_scheduler_delay_seconds_total {scheduler_delay}"),
@@ -96,8 +98,8 @@ fn a_missing_series_is_named() {
 #[test]
 fn a_sample_that_is_not_a_count_is_refused() {
     let error = NodeExecutionReading::parse(&exposition("1", "1", 1, "1").replace(
-        "nervix_execution_jobs_completed_total{class=\"control_cpu\"} 1",
-        "nervix_execution_jobs_completed_total{class=\"control_cpu\"} 1.5",
+        "nervix_execution_permit_jobs_completed_total{semaphore=\"control\"} 1",
+        "nervix_execution_permit_jobs_completed_total{semaphore=\"control\"} 1.5",
     ))
     .expect_err("a completed-job count is a whole number");
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -110,7 +112,7 @@ fn seconds_that_are_not_a_number_or_not_a_duration_are_refused() {
     assert_eq!(not_a_number.kind(), io::ErrorKind::InvalidData);
     assert!(
         not_a_number.to_string().starts_with(
-            "nervix_execution_job_queue_seconds_total{class=\"control_cpu\"} is not a number: \
+            "nervix_execution_permit_wait_seconds_total{semaphore=\"control\"} is not a number: \
              soon: "
         ),
         "unexpected refusal of a queued time that is not a number: {not_a_number}"

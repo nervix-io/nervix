@@ -948,6 +948,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: vec![],
+            error_arms: nervix_models::ErrorArms::NONE,
         };
         let identity = |model| {
             inferencer_model_fingerprint(&ScheduledNode::new(

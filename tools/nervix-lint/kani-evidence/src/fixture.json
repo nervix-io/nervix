@@ -1,0 +1,13 @@
+{
+  "schema_version":"0.1.0", "kani_commit":"pin", "tools":{"rustc":"rustc","cbmc":"6.11.0","kani":"0.68.0"},
+  "target":"x86_64-unknown-linux-gnu", "run_state":"COMPLETE", "outcome":{"kind":"COMPLETED"},
+  "harness_selection":{"matched_count":1,"unmatched_filters":[],"requested_filters":["proof"]},
+  "harnesses":[{
+    "name":"proof", "file":"proof.rs", "outcome":{"kind":"COMPLETED","verdict":"SUCCESS"},
+    "resolved_solver":"cadical", "n_failed":0, "unsupported_constructs":[],
+    "checks":{"total":1,"success":1,"failure":[],"unreachable":[],"undetermined":[],"error":[],"unknown":[],"other":[]},
+    "covers":{"total":1,"satisfied":["witness"],"unsatisfiable":[],"unreachable":[],"undetermined":[],"error":[],"unknown":[],"other":[]},
+    "extra_field":{"preserved":true}
+  }],
+  "summary":{"total":1}
+}

@@ -384,8 +384,8 @@ async fn a_body_in_ethernet_sized_reads_is_admitted_within_its_bounds() {
             .assured("the asserted status reports a collected body");
         assert_eq!(collected.len, request.payload_len);
         // One allocation for the read after the first frame, which that frame still pins, and at
-        // most one for each time a body larger than one read buffer moves on a data worker while
-        // the frame it makes room for is held: a logarithmic number, not one per read.
+        // most one for each time a body larger than one read buffer moves behind a data-path permit
+        // while the frame it makes room for is held: a logarithmic number, not one per read.
         assert!(
             replay.read_allocations_while_collecting() <= 10,
             "the connection keeps reusing its read buffer instead of pinning one per read: {} \

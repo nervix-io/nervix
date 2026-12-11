@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //! - **Owns.** Turning one failed record into the typed error its arms are offered, capturing what
 //!   the failed operation left of its output, and reporting a failure that names no single row.
-//! - **Depends on.** Arrow batches, the VM's outputs and the node's general error policy.
+//! - **Depends on.** Arrow batches, the VM's outputs and the node's runtime events.
 //! - **Must not know.** Scheduled Models, Plexus parsing or which arm handles an error.
 
 #![cfg_attr(
@@ -147,7 +147,7 @@ impl MessageErrorHandlingError {
 }
 
 pub(super) struct MessageErrorFailure {
-    /// The list of arms the failure belongs to, or none for one that belongs to no route.
+    /// The list of arms the failure belongs to, or none for one no list of arms handles.
     pub(super) arms: Option<ErrorArmsSite>,
     pub(super) class: MessageErrorClass,
     pub(super) reason: String,
@@ -497,9 +497,10 @@ impl Runtime {
         .await;
     }
 
-    /// Applies a node's `ON GENERAL ERROR` policy to a failure that ended work holding `acks`.
+    /// Reports a failure of `node` that names no row and ended work holding `acks`, and refuses
+    /// every one of them: no error arm is offered a failure that names a batch.
     ///
-    /// The policy names the node and its domain, so `error` begins at the failure itself. Its
+    /// The report names the node and its domain, so `error` begins at the failure itself. Its
     /// whole chain is rendered here, once: the runtime event and every negative acknowledgement
     /// carry it after the node's name, and the log records it beside the node's fields.
     #[cfg_attr(
@@ -508,70 +509,61 @@ impl Runtime {
             reason = "the caller supplies typed error conversion and the planned route iterator"
         )
     )]
-    pub(in crate::runtime) fn handle_general_error_for_acks<'a, C: error_stack::Context>(
+    pub(in crate::runtime) fn handle_batch_failure_for_acks<'a, C: error_stack::Context>(
         &self,
         domain: &DomainName,
         node: &NodeRef,
-        policy: &GeneralErrorPolicy,
         acks: impl IntoIterator<Item = &'a AckSet>,
         class: MessageErrorClass,
         error: &Report<C>,
     ) {
-        match policy {
-            GeneralErrorPolicy::Ignore => {
-                for ack in acks {
-                    ack.ack_success();
-                }
-            }
-            GeneralErrorPolicy::Log => {
-                let report = self.report_general_error(domain, node, class, error);
-                for ack in acks {
-                    ack.no_ack(report.clone());
-                }
-            }
+        let report = self.report_batch_failure(domain, node, class, error);
+        for ack in acks {
+            ack.no_ack(report.clone());
         }
     }
 
-    /// Applies a node's general error policy to the acknowledgements an emitter's connector
-    /// retained for rows it staged and then dropped, as it does to an [`AckSet`] a failed batch
-    /// held: the host no longer holds those rows, so no message error can name them.
-    pub(in crate::runtime) fn handle_general_error_for_staged_acks<C: error_stack::Context>(
+    /// Reports a failure that names no row the way [`Self::handle_batch_failure_for_acks`] does,
+    /// for the acknowledgements an emitter's connector retained for rows it staged and then
+    /// dropped: the host no longer holds those rows, so no message error can name them.
+    pub(in crate::runtime) fn handle_batch_failure_for_staged_acks<C: error_stack::Context>(
         &self,
         domain: &DomainName,
         node: &NodeRef,
-        policy: &GeneralErrorPolicy,
         acks: &[nervix_connector::EmitterRecordAcknowledgements],
         class: MessageErrorClass,
         error: &Report<C>,
     ) {
-        match policy {
-            GeneralErrorPolicy::Ignore => {
-                for ack in acks {
-                    ack.acknowledge();
-                }
-            }
-            GeneralErrorPolicy::Log => {
-                let report = self.report_general_error(domain, node, class, error);
-                for ack in acks {
-                    ack.reject(report.clone());
-                }
-            }
+        let report = self.report_batch_failure(domain, node, class, error);
+        for ack in acks {
+            ack.reject(report.clone());
         }
     }
 
-    /// Reports a general error of `node` under the `LOG` policy, as a runtime event carrying its
-    /// class and node and as a log entry, and returns the report every negative acknowledgement
-    /// of the failed work carries.
-    fn report_general_error<C: error_stack::Context>(
+    /// Reports a failure of `node` that names no row, as a runtime event carrying its class and
+    /// node and as a log entry, and returns the report every negative acknowledgement of the
+    /// failed work carries.
+    pub(in crate::runtime) fn report_batch_failure<C: error_stack::Context>(
         &self,
         domain: &DomainName,
         node: &NodeRef,
         class: MessageErrorClass,
         error: &Report<C>,
     ) -> String {
-        let reason = format!("{error:#}");
+        self.report_batch_failure_reason(domain, node, class, &format!("{error:#}"))
+    }
+
+    /// Reports a failure of `node` that names no row, which the connector that owns it describes in
+    /// `reason`, the way [`Self::report_batch_failure`] does.
+    pub(in crate::runtime) fn report_batch_failure_reason(
+        &self,
+        domain: &DomainName,
+        node: &NodeRef,
+        class: MessageErrorClass,
+        reason: &str,
+    ) -> String {
         let report = format!(
-            "{} '{}' general error in domain '{}': {}",
+            "{} '{}' batch failure in domain '{}': {}",
             node.kind.as_str(),
             node.identifier.as_str(),
             domain.as_str(),
@@ -590,7 +582,7 @@ impl Runtime {
             node = node.identifier.as_str(),
             error_class = class.as_str(),
             reason = %reason,
-            "runtime node handled general error"
+            "runtime node failed a batch"
         );
         report
     }
@@ -615,7 +607,6 @@ impl Runtime {
         domain: &DomainName,
         node_kind: ModelKind,
         node: impl Into<ModelName>,
-        _policy: &GeneralErrorPolicy,
         acks: impl IntoIterator<Item = &'a AckSet>,
         error: &Report<C>,
     ) {
@@ -797,11 +788,10 @@ mod tests {
         );
     }
 
-    /// A node's policy is handed the failure's report and renders its whole chain once: the event
-    /// and every negative acknowledgement carry it after the node's kind, name and domain, and a
-    /// general error the policy ignores is acknowledged without an event.
+    /// A failure that names no row renders the report it is given once: the event and every
+    /// negative acknowledgement carry its whole chain after the node's kind, name and domain.
     #[nervix_primitives::test]
-    async fn node_error_policies_render_the_report_they_are_given_once() {
+    async fn failures_without_a_row_render_the_report_they_are_given_once() {
         let runtime = Runtime::default();
         let mut events = runtime.subscribe_events();
         let domain = domain("orders");
@@ -814,29 +804,16 @@ mod tests {
         let chain = "failed to concatenate buffered output for relay 'totals': a relay batch must \
                      contain at least one message";
 
-        let (ignored_acks, ignored_completion) = AckSet::root();
-        runtime.handle_general_error_for_acks(
-            &domain,
-            &NodeRef::new(ModelKind::Ingestor, named::<ModelName>("intake")),
-            &GeneralErrorPolicy::Ignore,
-            [&ignored_acks],
-            MessageErrorClass::INTERNAL,
-            &failure(),
-        );
-        assert_eq!(ignored_completion.wait().await, AckOutcome::Ack);
-
         let (internal_acks, internal_completion) = AckSet::root();
         runtime.handle_internal_processor_error_for_acks(
             &domain,
             ModelKind::Junction,
             named::<ModelName>("route_totals"),
-            &GeneralErrorPolicy::Log,
             [&internal_acks],
             &failure(),
         );
         let internal_report =
             format!("junction 'route_totals' internal error in domain 'orders': {chain}");
-        // Events arrive in the order they were reported, so the ignored error reported none.
         let RuntimeEvent::Error(event) = events
             .recv()
             .await
@@ -856,24 +833,23 @@ mod tests {
             AckOutcome::NoAck(internal_report)
         );
 
-        let (logged_acks, logged_completion) = AckSet::root();
-        runtime.handle_general_error_for_acks(
+        let (batch_acks, batch_completion) = AckSet::root();
+        runtime.handle_batch_failure_for_acks(
             &domain,
             &NodeRef::new(ModelKind::Ingestor, named::<ModelName>("intake")),
-            &GeneralErrorPolicy::Log,
-            [&logged_acks],
+            [&batch_acks],
             MessageErrorClass::CODEC,
             &failure(),
         );
-        let logged_report = format!("ingestor 'intake' general error in domain 'orders': {chain}");
+        let batch_report = format!("ingestor 'intake' batch failure in domain 'orders': {chain}");
         let RuntimeEvent::Error(event) = events
             .recv()
             .await
-            .expect("a logged general error is reported to the node's observers");
+            .expect("a batch failure is reported to the node's observers");
         assert_eq!(
             event,
             RuntimeErrorEvent {
-                message: logged_report.clone(),
+                message: batch_report.clone(),
                 error: Some(ReportedError {
                     class: MessageErrorClass::CODEC,
                     node: NodeRef::new(ModelKind::Ingestor, named::<ModelName>("intake")),
@@ -881,54 +857,37 @@ mod tests {
             }
         );
         assert_eq!(
-            logged_completion.wait().await,
-            AckOutcome::NoAck(logged_report)
+            batch_completion.wait().await,
+            AckOutcome::NoAck(batch_report)
         );
     }
 
     /// Staged rows an emitter gave up hold no row a message error could name, so the
-    /// acknowledgements its connector retained follow the node's general error policy: acknowledged
-    /// when it ignores general errors, and rejected with the reported failure, which an event
-    /// announces with its class and node, when it logs them.
+    /// acknowledgements its connector retained are rejected with the reported failure, which an
+    /// event announces with its class and node.
     #[nervix_primitives::test]
-    async fn staged_rows_given_up_follow_the_general_error_policy() {
+    async fn staged_rows_given_up_are_reported_and_refused() {
         use meticulous::ResultExt as _;
 
         let runtime = Runtime::default();
         let mut events = runtime.subscribe_events();
         let domain = domain("orders");
         let node = NodeRef::new(ModelKind::Emitter, named::<ModelName>("lake"));
-        let failure = || {
-            Report::new(super::super::emitter_task::EmitterRuntimeError::CommitGivenUp)
-                .attach_printable("gave up after 0s of retries: the catalog refused the connection")
-        };
+        let failure = Report::new(super::super::emitter_task::EmitterRuntimeError::CommitGivenUp)
+            .attach_printable("gave up after 0s of retries: the catalog refused the connection");
 
-        let (ignored, ignored_completion) = AckSet::root();
-        runtime.handle_general_error_for_staged_acks(
+        let (staged, staged_completion) = AckSet::root();
+        runtime.handle_batch_failure_for_staged_acks(
             &domain,
             &node,
-            &GeneralErrorPolicy::Ignore,
-            &[nervix_connector::EmitterRecordAcknowledgements::new(
-                ignored,
-            )],
+            &[nervix_connector::EmitterRecordAcknowledgements::new(staged)],
             MessageErrorClass::UNAVAILABLE,
-            &failure(),
-        );
-        assert_eq!(ignored_completion.wait().await, AckOutcome::Ack);
-
-        let (logged, logged_completion) = AckSet::root();
-        runtime.handle_general_error_for_staged_acks(
-            &domain,
-            &node,
-            &GeneralErrorPolicy::Log,
-            &[nervix_connector::EmitterRecordAcknowledgements::new(logged)],
-            MessageErrorClass::UNAVAILABLE,
-            &failure(),
+            &failure,
         );
         let RuntimeEvent::Error(event) = events
             .recv()
             .await
-            .assured("a logged general error is reported to the node's observers");
+            .assured("a batch failure is reported to the node's observers");
         assert_eq!(
             event.error,
             Some(ReportedError {
@@ -939,12 +898,12 @@ mod tests {
         assert!(
             event
                 .message
-                .starts_with("emitter 'lake' general error in domain 'orders': "),
+                .starts_with("emitter 'lake' batch failure in domain 'orders': "),
             "{}",
             event.message
         );
         assert_eq!(
-            logged_completion.wait().await,
+            staged_completion.wait().await,
             AckOutcome::NoAck(event.message)
         );
     }

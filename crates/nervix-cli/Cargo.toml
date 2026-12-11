@@ -8,6 +8,11 @@ version.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Builds the CLI of a FIPS image: its cryptography comes from AWS-LC's FIPS module.
+fips = ["nervix-crypto/fips"]
+
 [dependencies]
 arch-into = { workspace = true }
 ariadne = { workspace = true }
@@ -20,6 +25,7 @@ humantime = { workspace = true }
 meticulous = { workspace = true }
 nervix-backup = { workspace = true }
 nervix-client-core = { workspace = true, features = ["autocomplete"] }
+nervix-crypto = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-models = { workspace = true }
 nervix-plexus = { workspace = true, features = ["client"] }

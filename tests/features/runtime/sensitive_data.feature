@@ -38,8 +38,7 @@ Feature: Sensitive data
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -111,8 +110,7 @@ Feature: Sensitive data
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE DEDUPLICATOR reveal_notifications FROM notifications
         DEDUPLICATE ON input.user_id
@@ -229,8 +227,7 @@ Feature: Sensitive data
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE ZEROMQ CLIENT zeromq_main
         CONFIG {
@@ -247,8 +244,7 @@ Feature: Sensitive data
         INHERIT user_id, action
         SET secret = input.secret
         <batch_clause>
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands are executed
       """
@@ -258,8 +254,7 @@ Feature: Sensitive data
         INHERIT user_id, action
         SET secret = leak_sensitive(input.secret)
         <batch_clause>
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to host "http-{{test_id}}.example.com" path "/sensitive"

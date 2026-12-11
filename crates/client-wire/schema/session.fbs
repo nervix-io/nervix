@@ -586,7 +586,7 @@ enum ModelChangeAspect : ubyte {
   IngestorTimestamp,
   IngestorFilter,
   IngestorRoutes,
-  IngestorGeneralError,
+  IngestorErrorArms,
   ReingestorInputs,
   ReingestorRoutes,
   ReingestorMode,
@@ -605,7 +605,6 @@ enum ModelChangeAspect : ubyte {
   InferencerTensors,
   WasmBinding,
   WasmLimits,
-  WasmGlobalError,
   WasmRejectedState,
   SchemaDefinition,
   WireSchemaDefinition,
@@ -627,7 +626,7 @@ enum ModelChangeAspect : ubyte {
   ParametrizerPartitions,
   EmitterInstances,
   EntityLabels,
-  EmitterGeneralError
+  ReingestorErrorArms
 }
 
 table ConfigurationReason {
@@ -1766,7 +1765,8 @@ table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; ent
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge }
-table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; }
+table ResidentStateMemory { private_bytes: ulong; shared_input_bytes: ulong; }
+table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; resident_memory: ResidentStateMemory; }
 table StateInspectionOrigin { node: string (required); incarnation: ulong; fingerprint: [ubyte] (required); generation: ulong; revision: ulong; stage: StateInspectionStage = null; }
 /// Independently verified NXRB RowBatch frame, sharing its enclosing reply's backing bytes.
 table StateRowFrame { data: [ubyte] (required); }
@@ -1896,7 +1896,7 @@ table NodeLoss {
 }
 /// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
 /// memory.
-enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators }
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State }
 /// What holders of one kind hold on a node now, in bytes.
 table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
 /// What a node's graphs held when the node that answered asked it: the total, every buffer that

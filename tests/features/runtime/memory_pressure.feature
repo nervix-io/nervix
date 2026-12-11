@@ -34,8 +34,7 @@ Feature: Memory pressure
         INHERIT ALL
         PARAMETRIZED BY by_memory_pressure_source
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     Then within "5s" node "node-1" eventually reports describe ingestor "memory_pressure_ingestor" as "status: quiesced"

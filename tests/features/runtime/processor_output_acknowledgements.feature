@@ -38,8 +38,7 @@ Feature: A failed output route answers only the rows it could not forward
           ON QUIESCE SUSPEND DECODE USING output_ack_codec
         TO output_ack_input INHERIT ALL
           PARAMETRIZED BY output_ack_branch SET branch_name = message.branch_name
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE KAFKA TOPIC INGESTOR output_ack_failed_source
         FROM output_ack_kafka TOPIC 'output_ack_failed_input_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'output_ack_failed_group_{{test_id}}' START AT EARLIEST
@@ -47,8 +46,7 @@ Feature: A failed output route answers only the rows it could not forward
           ON QUIESCE SUSPEND DECODE USING output_ack_codec
         TO output_ack_input INHERIT ALL
           PARAMETRIZED BY output_ack_branch SET branch_name = message.branch_name
-          FLUSH EACH 1s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE REORDERER output_ack_combine
         FROM output_ack_input ATTACHED BY input.event_id MAX TIME 1m
           PARAMETRIZED BY output_ack_branch
@@ -62,17 +60,17 @@ Feature: A failed output route answers only the rows it could not forward
         FROM output_ack_first ATTACHED
         TO output_ack_kafka TOPIC 'output_ack_output_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING output_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER output_ack_failed_emitter
         FROM output_ack_failed ATTACHED
         TO output_ack_kafka TOPIC 'output_ack_failed_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING output_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER output_ack_last_emitter
         FROM output_ack_last ATTACHED
         TO output_ack_kafka TOPIC 'output_ack_output_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING output_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And the next forward from processor "output_ack_split" to relay "output_ack_failed" in domain "{{domain}}" is refused

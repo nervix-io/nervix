@@ -6,7 +6,7 @@
 //! - **Must not know.** Service implementation, policy, requests or graph execution.
 
 #[cfg(feature = "testing")]
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::OptionExt as _;
 
 #[cfg(feature = "testing")]
 #[derive(Clone, Debug, Default)]
@@ -37,17 +37,17 @@ impl LicensingTestSupport {
             }),
         }
     }
-    pub(crate) fn environment(&self, bytes: u64) -> nervix_consensus::LicensingEnvironment {
+    pub(crate) fn environment(&self) -> nervix_consensus::LicensingEnvironment {
         match &self.deployment {
             Some(deployment) => nervix_consensus::LicensingEnvironment::testing(
                 deployment.address.clone(),
                 deployment.bundle.clone(),
                 std::num::NonZeroUsize::new(
-                    usize::try_from(bytes).assured("validated executor bytes fit usize"),
+                    nervix_licensing_protocol::document::LICENSING_ENVELOPE_BYTES,
                 )
-                .verified("management byte capacity is positive"),
+                .assured("the compiled licensing envelope is nonzero"),
             ),
-            None => nervix_consensus::LicensingEnvironment::production(bytes),
+            None => nervix_consensus::LicensingEnvironment::production(),
         }
     }
     pub(crate) fn tls_entries(&self) -> Vec<nervix_models::ClientConfigEntry> {
@@ -72,8 +72,8 @@ pub type ConfiguredLicensingTestSupport = LicensingTestSupport;
 
 #[cfg(not(feature = "testing"))]
 impl ConfiguredLicensingTestSupport {
-    pub(crate) fn environment(&self, bytes: u64) -> nervix_consensus::LicensingEnvironment {
-        nervix_consensus::LicensingEnvironment::production(bytes)
+    pub(crate) fn environment(&self) -> nervix_consensus::LicensingEnvironment {
+        nervix_consensus::LicensingEnvironment::production()
     }
     pub(crate) fn tls_entries(&self) -> Vec<nervix_models::ClientConfigEntry> {
         Vec::new()

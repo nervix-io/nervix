@@ -145,7 +145,8 @@ reply to the command are separate. The driver's connection deadline applies thro
 connection work as described below.
 
 An acquisition timeout, an inability to connect, or the loss of a connection is an infrastructure
-failure instead, and follows the emitter's existing retry policy and general-error reporting.
+failure instead, and follows the emitter's retry policy; work it ends is reported as a batch
+failure.
 
 A Postgres client's `pool_acquire_timeout_ms`, 30 seconds by default, starts when the request has a
 place. It bounds opening or testing the connection the pool hands over, including name resolution,

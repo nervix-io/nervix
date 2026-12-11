@@ -12,6 +12,10 @@ mod slots;
 #[path = "budget/loom_models.rs"]
 mod loom_models;
 
+#[cfg(kani)]
+#[path = "budget/kani_proofs.rs"]
+mod kani_proofs;
+
 use std::num::NonZeroU64;
 
 use meticulous::OptionExt as _;

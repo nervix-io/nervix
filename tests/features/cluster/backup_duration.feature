@@ -25,8 +25,7 @@ Feature: Backup and restore of DURATION values
           PARAMETRIZED BY by_policy
           SET tenant = message.tenant,
               timeout = message.timeout
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "backup-duration-{{test_id}}.example.com" path "/state"

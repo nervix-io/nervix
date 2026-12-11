@@ -23,13 +23,13 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'missing_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -70,13 +70,13 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'columns_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -116,13 +116,13 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'dropped_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And client "publisher" is connected to the leader node
@@ -169,18 +169,18 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{late_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'login_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: MySQL refused the connection with error 1045 (28000)
+      misconfigured: MYSQL refused the connection with error 1045 (28000)
       """
     Given client "publisher" is connected to the leader node
     When MySQL changes the password of account "late" to "late"
@@ -217,18 +217,18 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{legacy_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'method_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use
+      misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use
       """
     Given client "publisher" is connected to the leader node
     When MySQL account "legacy" logs in with "caching_sha2_password" and password "legacy"
@@ -265,13 +265,13 @@ Feature: MySQL answers and table verification
         FROM SCHEMA event MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{reader_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'privileged_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "mysql_user_id" = input.seq, "mysql_now" = NOW() AS STRING, "mysql_action" = input.action }
         BATCH MAX MESSAGES 1 MAX SIZE 1MiB
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
@@ -320,7 +320,7 @@ Feature: MySQL answers and table verification
       CREATE HTTP ENDPOINT INGESTOR http_events
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE MYSQL CLIENT db POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mysql_addr}}' };
       CREATE MYSQL TABLE EMITTER checked FROM events TO db TABLE 'rejecting_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
@@ -330,8 +330,7 @@ Feature: MySQL answers and table verification
         ON ANY ERROR SEND TO rejected_events
           SET seq = input.seq,
               error_code = error.class,
-              external_code = error.external_code
-        ON GENERAL ERROR LOG;
+              external_code = error.external_code;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

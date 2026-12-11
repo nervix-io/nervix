@@ -40,11 +40,11 @@ use crate::{
     AcknowledgementConfirmation, ClientConfigEntry, ClientConfigSchemaError, ClientName,
     ConnectorKind, DeclaredDelivery, DeclaredQuiesce, EmitterBatchLegality, EmitterBodyForm,
     EmitterClientReference, EmitterDeclaration, EmitterEntityBody, EmitterEntityCapabilities,
-    EmitterReference, EmitterReferenceKind, IngestAcknowledgement, IngestQuiesceMode,
-    IngestorDeclaration, IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorReference, IngestorReferenceKind, IntakeFlush, NodeResolverUse,
-    PositionClass,
+    EmitterReference, EmitterReferenceKind, ExternalAnswers, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    IntakeFlush, NodeResolverUse, PositionClass,
 };
 
 mod client;
@@ -345,6 +345,8 @@ const SYSLOG_LISTENER_METADATA: IngestorMetadataDeclaration = IngestorMetadataDe
 ]);
 
 impl IngestorDeclaration for SyslogListenerIngestor {
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::None;
+
     const CAPABILITIES: IngestorEntityCapabilities = IngestorEntityCapabilities {
         external_partitions: crate::IngestorExternalPartitions::None,
         events: crate::DeclaredEvents::NONE,
@@ -487,6 +489,8 @@ pub struct SyslogCollectorEmitter {
 }
 
 impl EmitterDeclaration for SyslogCollectorEmitter {
+    const EXTERNAL_ANSWERS: ExternalAnswers = ExternalAnswers::None;
+
     const CAPABILITIES: EmitterEntityCapabilities = EmitterEntityCapabilities {
         events: crate::DeclaredEvents::NONE,
         instancing: crate::EmitterInstancingCapability::Instances,
@@ -569,14 +573,14 @@ connector_emitters! {
     nervix_lint,
     nervix::layer(
         harness,
-        reason = "qualifies the Syslog declarations' transport bounds, key readers and frame \
-                  limits"
+        reason = "qualifies the Syslog declarations' external answers, transport bounds, key \
+                  readers and frame limits"
     )
 )]
 mod tests {
     //! Layer: test harness.
-    //! - **Owns.** The listener declaration's admission, retention and overflow contract, the side
-    //!   that reads each client key and the declared frame limits.
+    //! - **Owns.** What each entity declares about its peer's answers, the listener's admission,
+    //!   retention and overflow contract, the side that reads each client key and the frame limits.
     //! - **Depends on.** The Syslog vocabulary and shared buffer declarations.
     //! - **Must not know.** Socket I/O, frame decoding or host execution.
 
@@ -585,6 +589,25 @@ mod tests {
 
     use super::*;
     use crate::{ClientConfigBlock, CreateClientSyslog};
+
+    #[test]
+    fn listener_declares_that_its_peers_send_no_record_answers() {
+        assert_eq!(
+            SyslogListenerIngestor::EXTERNAL_ANSWERS,
+            ExternalAnswers::None
+        );
+        assert!(SyslogListenerIngestor::EXTERNAL_OUTCOMES.is_empty());
+    }
+
+    #[test]
+    fn collector_declares_that_its_peer_sends_no_record_answers() {
+        assert_eq!(
+            SyslogCollectorEmitter::EXTERNAL_ANSWERS,
+            ExternalAnswers::None
+        );
+        assert!(SyslogCollectorEmitter::EXTERNAL_OUTCOMES.is_empty());
+        assert_eq!(SyslogCollectorEmitter::CAPABILITIES.external_code, None);
+    }
 
     #[test]
     fn client_declares_which_side_reads_each_key() {

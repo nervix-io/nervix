@@ -119,10 +119,7 @@ impl<'a> LicensingClient<'a> {
         service: &'a SessionServiceImpl,
     ) -> Result<Self, Report<LicensingRequestError>> {
         let executor = service.inner.runtime.executor();
-        let environment = service
-            .inner
-            .licensing_test_support
-            .environment(executor.limits().management_event_bytes.as_u64());
+        let environment = service.inner.licensing_test_support.environment();
         let dns = service
             .inner
             .runtime
@@ -336,10 +333,7 @@ impl<'a> LicensingClient<'a> {
                     let signer = operation.signer(self, request_id).await?;
                     let executor = self.service.inner.runtime.executor();
                     let reservation = executor
-                        .reserve(
-                            MemoryClass::Management,
-                            executor.limits().management_event_bytes.as_u64(),
-                        )
+                        .reserve(MemoryClass::Management, self.environment.document_bytes())
                         .await
                         .change_context(LicensingRequestError::Admission)?;
                     let prepared = SignedRequest {
@@ -558,10 +552,7 @@ impl<'a> LicensingClient<'a> {
             .verified("an activated cluster has its signing identity");
         let executor = self.service.inner.runtime.executor();
         let reservation = executor
-            .reserve(
-                MemoryClass::Management,
-                executor.limits().management_event_bytes.as_u64(),
-            )
+            .reserve(MemoryClass::Management, self.environment.document_bytes())
             .await
             .change_context(LicensingRequestError::Admission)?;
         timeout(self.budget, async {

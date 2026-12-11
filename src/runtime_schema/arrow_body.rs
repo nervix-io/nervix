@@ -32,8 +32,8 @@ use arrow_schema::{
 };
 use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
-    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuClass, ExecutionError,
-    ExecutionFailure, Executor, MemoryClass, Reservation,
+    Attempt, BudgetedBuffer, BufferLimitExceeded, ChargedBytes, CpuForm, CpuSemaphore,
+    ExecutionError, ExecutionFailure, Executor, MemoryClass, Reservation,
 };
 use nervix_primitives::sync::StdArc;
 use thiserror::Error;
@@ -242,11 +242,21 @@ impl ArrowBodyCarriage {
         }
     }
 
-    const fn cpu_class(self) -> CpuClass {
+    /// The semaphore encoding or decoding a body of this carriage waits behind once the body is
+    /// larger than an inline job, since one Arrow write or read over the whole body cannot yield.
+    /// Both carriages are data-plane work. A snapshot section that serves other work, such as a
+    /// page of state another node inspects, names that work's semaphore through the `_within`
+    /// codecs.
+    const fn semaphore(self) -> CpuSemaphore {
         match self {
-            Self::Relay => CpuClass::Data,
-            Self::SnapshotSection => CpuClass::Bulk,
+            Self::Relay | Self::SnapshotSection => CpuSemaphore::DataPath,
         }
+    }
+
+    /// How encoding or decoding a body of this carriage runs: inline while the body is small, and
+    /// behind [`Self::semaphore`] once it is larger.
+    const fn form(self) -> CpuForm {
+        CpuForm::BySize(self.semaphore())
     }
 
     fn encoded_limit(self, executor: &Executor) -> u64 {
@@ -282,11 +292,12 @@ struct BodyContract {
 impl RuntimeRecordBatch {
     /// Encode this batch into one shared Arrow IPC body.
     ///
-    /// The work runs on the executor's data workers, never on an async worker, and it writes into
-    /// a buffer that fails at the configured relay body limit rather than growing past it. The
-    /// returned handle carries the single charge that backs the allocation: cloning it for another
-    /// destination costs one refcount and no second copy of the bytes. A full class or queue holds
-    /// the encoding back until it has room; dropping this future ends the wait and the job.
+    /// The work runs inline while it is small and behind the data-path semaphore once it grows, and
+    /// it writes into a buffer that fails at the configured relay body limit rather than growing
+    /// past it. The returned handle carries the single charge that backs the allocation: cloning it
+    /// for another destination costs one refcount and no second copy of the bytes. A full memory
+    /// class or a held permit holds the encoding back until it has room; dropping this future ends
+    /// the wait and the job.
     pub async fn encode_arrow_ipc(
         &self,
         executor: &Executor,
@@ -310,24 +321,31 @@ impl RuntimeRecordBatch {
     /// holds for it, instead of waiting for room in the bulk class. The body grows past `charge`
     /// only while the class can back it at once; otherwise the encoding ends with
     /// [`ArrowBodyError::Admission`] rather than waiting for room while its caller holds memory.
+    /// An encoding whose `charge` is larger than an inline job waits for a permit of `semaphore`,
+    /// the semaphore of the work the section serves.
     pub(crate) async fn encode_arrow_snapshot_section_within(
         &self,
         executor: &Executor,
+        semaphore: CpuSemaphore,
         charge: Reservation,
     ) -> Result<ChargedBytes, Report<ArrowBodyError>> {
         let carriage = ArrowBodyCarriage::SnapshotSection;
         let limit = carriage.encoded_limit(executor);
         let batch = self.batch.clone();
         executor
-            .run_cpu(carriage.cpu_class(), charge, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ArrowBodyError::Cancelled)?;
-                match write_admitted_body(&batch, charge, limit) {
-                    BodyWrite::Written(body) => body,
-                    BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
-                }
-            })
+            .run(
+                CpuForm::BySize(semaphore),
+                charge,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ArrowBodyError::Cancelled)?;
+                    match write_admitted_body(&batch, charge, limit) {
+                        BodyWrite::Written(body) => body,
+                        BodyWrite::Short { .. } => Err(Report::new(ArrowBodyError::Admission)),
+                    }
+                },
+            )
             .await
             .change_context(ArrowBodyError::Execution)?
     }
@@ -355,8 +373,8 @@ impl RuntimeRecordBatch {
             .checked_add(charge.encoded.min(limit))
             .ok_or_else(|| Report::new(ArrowBodyError::Admission))?;
         executor
-            .run_cpu_growing(
-                CpuClass::Bulk,
+            .run_growing(
+                CpuForm::BySize(CpuSemaphore::DataPath),
                 MemoryClass::Bulk,
                 bytes.max(1),
                 project,
@@ -380,14 +398,17 @@ impl RuntimeRecordBatch {
     /// [`Self::encode_arrow_snapshot_projection`] does, on memory its caller already holds:
     /// `working` for the projected columns and the writer while they exist, which comes back with
     /// the section, and `encoded` for the section's bytes, which the section keeps. The section
-    /// grows past `encoded` only while the bulk class can back it at once; otherwise the encoding ends with [`ArrowBodyError::Admission`] rather than
-    /// waiting for room while its caller holds memory.
+    /// grows past `encoded` only while the bulk class can back it at once; otherwise the encoding
+    /// ends with [`ArrowBodyError::Admission`] rather than waiting for room while its caller holds
+    /// memory. An encoding whose two charges together are larger than an inline job waits for a
+    /// permit of `semaphore`, the semaphore of the work the section serves.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the caller supplies the admitted bounded row projection")
     )]
     pub(crate) async fn encode_arrow_snapshot_projection_within<E: error_stack::Context>(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         working: Reservation,
         encoded: Reservation,
         project: impl FnOnce() -> error_stack::Result<Self, E> + Send + 'static,
@@ -398,8 +419,8 @@ impl RuntimeRecordBatch {
             .merge(encoded)
             .change_context(ArrowBodyError::Admission)?;
         executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::BySize(semaphore),
                 reservation,
                 move |reservation, cancellation| {
                     let (working, encoded) = reservation
@@ -453,8 +474,8 @@ impl RuntimeRecordBatch {
         // otherwise runs again under the charge it needs once the class has room for it.
         let estimate: u64 = self.batch.get_array_memory_size().arch_into();
         executor
-            .run_cpu_growing(
-                carriage.cpu_class(),
+            .run_growing(
+                carriage.form(),
                 carriage.memory_class(),
                 estimate.min(limit),
                 self.batch.clone(),
@@ -523,15 +544,18 @@ impl RuntimeRecordBatch {
     /// least the scratch [`Self::snapshot_section_decoding`] names that its caller took together
     /// with the section's own bytes, while it held nothing else of the class, beside the charge of
     /// what the batch keeps. The charge comes back with the batch, so the caller can reuse it for
-    /// its next section.
+    /// its next section. A decoding whose `scratch` is larger than an inline job waits for a permit
+    /// of `semaphore`, the semaphore of the work the section serves.
     pub async fn decode_arrow_snapshot_section_within(
         executor: &Executor,
+        semaphore: CpuSemaphore,
         expected_schema: StdArc<ArrowSchema>,
         body: ChargedBytes,
         scratch: Reservation,
     ) -> Result<(Self, Reservation), Report<ArrowBodyError>> {
         decode_body_within(
             executor,
+            semaphore,
             body,
             BodyContract {
                 schema: Some(expected_schema),
@@ -824,7 +848,7 @@ impl std::io::Write for CountedBytes {
 impl CompiledSchema {
     /// Decode one relay body that must carry exactly one Arrow section of this schema. A body that
     /// declares another schema, no section, or more than one is refused before its columns reach a
-    /// relay. Accepted carriage waits for a Data worker place while retaining its body and charge.
+    /// relay. Accepted carriage waits for a data-path permit while retaining its body and charge.
     pub async fn decode_arrow_body(
         &self,
         executor: &Executor,
@@ -909,7 +933,9 @@ async fn decode_body(
         Some(line) => reservation.held_as(line),
         None => reservation,
     };
-    let (batch, reservation) = decode_body_within(executor, body, contract, reservation).await?;
+    let semaphore = contract.carriage.semaphore();
+    let (batch, reservation) =
+        decode_body_within(executor, semaphore, body, contract, reservation).await?;
     drop(reservation);
     Ok(batch)
 }
@@ -926,9 +952,11 @@ fn decode_scratch(encoded: u64, decoded_limit: u64) -> u64 {
     }
 }
 
-/// Decode `body` on the class's workers under `reservation`, which comes back with the batch.
+/// Decode `body` under `reservation`, which comes back with the batch: inline while `reservation` is
+/// no larger than an inline job, and behind `semaphore` above it.
 async fn decode_body_within(
     executor: &Executor,
+    semaphore: CpuSemaphore,
     body: ChargedBytes,
     contract: BodyContract,
     reservation: Reservation,
@@ -947,8 +975,8 @@ async fn decode_body_within(
         .decoded_limit
         .min(contract.carriage.decoded_limit(executor));
     let decoded = executor
-        .run_cpu(
-            contract.carriage.cpu_class(),
+        .run(
+            CpuForm::BySize(semaphore),
             reservation,
             move |charge, cancellation| {
                 let decoded =
@@ -1111,7 +1139,7 @@ mod framing_tests {
     use super::{super::ipc_stream::CONTINUATION_MARKER, *};
 
     #[nervix_primitives::test]
-    async fn accepted_work_relay_decoding_waits_for_data_room() {
+    async fn accepted_work_relay_decoding_waits_for_relay_room() {
         let executor = crate::runtime::single_worker_executor();
         let section = SealedSection::sealed(&executor).await;
         let schema = super::super::compile_schema(&nervix_models::CreateSchema {
@@ -1136,21 +1164,27 @@ mod framing_tests {
             .charge_owned(MemoryClass::Relay, section.bytes)
             .await
             .assured("the relay budget holds a three-row body");
-        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Data).await;
+        // Every byte of relay room the body left is held, so its decode waits for room.
+        let held = executor
+            .try_reserve(
+                MemoryClass::Relay,
+                executor.memory(MemoryClass::Relay).available_bytes(),
+            )
+            .assured("the relay class admits all its free room");
         let mut decoding = Box::pin(schema.decode_arrow_body(
             &executor,
             input,
             executor.limits().relay_decoded_bytes.as_u64(),
         ));
         let first = futures_util::poll!(decoding.as_mut());
-        filled.release().await;
+        drop(held);
         assert!(
             first.is_pending(),
             "an accepted relay body waits without becoming a delivery failure"
         );
         let decoded = decoding
             .await
-            .assured("the body opens after the worker place frees");
+            .assured("the body opens once relay room frees");
         assert_eq!(decoded.batch().num_rows(), 3);
         assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
     }
@@ -1593,8 +1627,8 @@ mod decoding_charge_tests {
     }
 
     /// Decoding a snapshot section holds at most what its decoding charge names: what the decoded
-    /// batch keeps beside what the decoding borrows. The decoding runs on a bulk worker, whose
-    /// thread measures the most it holds at once.
+    /// batch keeps beside what the decoding borrows. The decoding runs inline on the test's thread,
+    /// which measures the most it holds at once.
     #[nervix_primitives::test]
     async fn decoding_a_section_holds_at_most_its_charge() {
         let executor = Executor::default();
@@ -1614,8 +1648,8 @@ mod decoding_charge_tests {
                 held: None,
             };
             let (held, decoded) = executor
-                .run_cpu(
-                    CpuClass::Bulk,
+                .run(
+                    CpuForm::Inline,
                     executor.charge_nothing(MemoryClass::Bulk),
                     move |_charge, cancellation| {
                         crate::test_allocator::peak_of(|| {

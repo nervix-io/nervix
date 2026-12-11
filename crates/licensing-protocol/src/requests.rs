@@ -309,7 +309,7 @@ impl Request {
         limits: DocumentLimits,
     ) -> Result<Self, Report<RequestVerificationError>> {
         let document = UnverifiedDocument::parse(compact, DocumentType::Request, limits)
-            .change_context(RequestVerificationError::Envelope)?;
+            .map_err(RequestVerificationError::document)?;
         match signer {
             RequestSigner::Bound(key) => Self::verify_under(&document, key),
             RequestSigner::CarriedClusterKey => {
@@ -327,24 +327,19 @@ impl Request {
     }
 
     fn verify_under(
-        document: &UnverifiedDocument,
+        document: &UnverifiedDocument<'_>,
         key: &PublicKey,
     ) -> Result<Self, Report<RequestVerificationError>> {
-        match document.verify::<Self>(key) {
-            Ok(request) => Ok(request),
-            Err(report) => {
-                let context = RequestVerificationError::of(report.current_context());
-                Err(report.change_context(context))
-            }
-        }
+        document
+            .verify::<Self>(key)
+            .map_err(RequestVerificationError::document)
     }
 }
 
 impl RequestVerificationError {
-    /// What a failed verification of a parsed request means. Parsing already refused every
-    /// framing, header and size failure, so they remain envelope failures here.
-    const fn of(failure: &DocumentError) -> Self {
-        match failure {
+    /// Preserve the request failure category for both compact parsing and signature verification.
+    fn document(report: Report<DocumentError>) -> Report<Self> {
+        let context = match report.current_context() {
             DocumentError::KeyIdentity => Self::Signer,
             DocumentError::Verification => Self::Signature,
             DocumentError::Payload => Self::Payload,
@@ -356,7 +351,8 @@ impl RequestVerificationError {
             | DocumentError::SignatureCount { .. }
             | DocumentError::PayloadMismatch
             | DocumentError::RepeatedSigner => Self::Envelope,
-        }
+        };
+        report.change_context(context)
     }
 }
 

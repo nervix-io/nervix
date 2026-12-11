@@ -16,6 +16,7 @@
 )]
 
 use std::{
+    collections::BTreeSet,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     time::Duration,
 };
@@ -28,7 +29,7 @@ use nervix_models::{
     ClientName, ClientProducerIngestor, ClientProducerPolicy, ClientResourceMount, ClusterNodeName,
     CodecName, CreateClientKafka, CreateClientMqtt, CreateClientNats, CreateClientPulsar,
     CreateClientWebsockets, CreateIngestor, CreateSchema, DomainName, EndpointIngestMode,
-    EndpointName, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
+    EndpointName, FieldName, FieldScope, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
     HttpRequestIngestor, IngestQuiesceKind, IngestQuiesceMode, IngestTimestampSource,
     IngestorEntity, IngestorEntityKind, IngestorInput, IngestorName, KafkaIngestor,
     KafkaOffsetMode, KafkaTopicIngestor, MessageErrorOperation, Model, ModelName, MqttIngestor,
@@ -92,9 +93,9 @@ pub(crate) struct IngestorSpec {
     /// order its body writes them; empty for an ingestor that writes none.
     pub(crate) rate_limit: crate::registry::IngestorRateLimitPlan,
     pub(crate) declared_input: DeclaredIngestorInput,
-    /// The ingestor's node-wide `ON GENERAL ERROR` policy, which also reports the payloads its
-    /// codec refuses.
-    pub(crate) general_error_policy: GeneralErrorPolicy,
+    /// The metadata fields the ingestor's error arms read, its own and its routes', which every
+    /// ingest group builds beside the fields its programs read.
+    pub(crate) error_arm_metadata_reads: BTreeSet<FieldName>,
 }
 
 impl IngestorSpec {
@@ -645,7 +646,7 @@ impl IngestorStartPlan {
             routes.activation(),
         )?;
         let identifier = ModelName::from(&ingestor.name);
-        let owner = EntrypointOwner::ingestor(&identifier, ingestor);
+        let owner = EntrypointOwner::ingestor(&identifier);
         let input_arrow_schema = input_schema.arrow_schema();
         let routes = routes.plan_routes(
             &owner,
@@ -664,7 +665,12 @@ impl IngestorStartPlan {
             .change_context_lazy(|| EntrypointPlanError::InvalidRateLimit {
                 ingestor: ingestor.name.clone(),
             })?;
+        let mut error_arm_metadata_reads = ingestor.error_arms.fields_read(&FieldScope::Metadata);
+        for output in ingestor.output_routes.outputs() {
+            error_arm_metadata_reads.extend(output.error_arms.fields_read(&FieldScope::Metadata));
+        }
         let ingestor = IngestorSpec {
+            error_arm_metadata_reads,
             domain: domain.clone(),
             name: ingestor.name.clone(),
             unit,
@@ -685,7 +691,6 @@ impl IngestorStartPlan {
                     .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
                     .collect(),
             },
-            general_error_policy: ingestor.general_error_policy.clone(),
         };
         Ok(Self {
             ingestor,
@@ -1301,10 +1306,10 @@ mod tests {
         ClientPoolBounds, CreateClientHttp, CreateClientKafka, CreateClientMqtt, CreateClientNats,
         CreateClientPrometheus, CreateClientPulsar, CreateClientRabbitMq, CreateClientRedis,
         CreateClientSqs, CreateClientSyslog, CreateClientWebsockets, CreateClientZeroMq,
-        CreateEndpoint, FlushPolicy, GeneralErrorPolicy, IngestorName, KafkaIngestMode, ModelKind,
-        MqttIngestMode, MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs,
-        PrometheusQueryIngestor, PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode,
-        RouteParametrization, ScheduledDomain, SqsIngestMode,
+        CreateEndpoint, FlushPolicy, IngestorName, KafkaIngestMode, ModelKind, MqttIngestMode,
+        MqttQos, MqttSession, NodeRef, NodeUnitRef, ProcessorOutputs, PrometheusQueryIngestor,
+        PulsarIngestMode, PulsarSubscriptionOwnership, RabbitMqIngestMode, RouteParametrization,
+        ScheduledDomain, SqsIngestMode,
     };
     use nonzero_ext::nonzero;
     use rstest::rstest;
@@ -1337,8 +1342,8 @@ mod tests {
                 codec: named("json"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 
@@ -2305,8 +2310,8 @@ mod tests {
                 rate_limits: nervix_models::RateLimits::NONE,
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         })
     }
 

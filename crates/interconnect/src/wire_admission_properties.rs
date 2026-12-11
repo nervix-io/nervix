@@ -10,7 +10,7 @@
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::Entropy;
-use nervix_execution::{AdmissionError, ExecutionError, Executor};
+use nervix_execution::{AdmissionError, CpuSemaphore, ExecutionError, Executor};
 
 use crate::{
     PoolClass, TransportError,
@@ -34,8 +34,8 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
                 .checked_add(1)
                 .assured("one byte above a u32 budget fits u64");
             let memory = class.memory_class().as_str();
-            // Worker labels are diagnostic; dispatch supplies the traffic class separately.
-            let cpu = "bulk_cpu";
+            // Semaphore labels are diagnostic; dispatch supplies the traffic class separately.
+            let cpu = CpuSemaphore::DataPath.as_str();
             let failures = [
                 (
                     TransportError::with_cause(
@@ -94,7 +94,6 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
                     let encoded = super::encode_rkyv(
                         &executor,
                         class.memory_class(),
-                        class.cpu_class(),
                         class.control_body_limit(&executor),
                         expected.clone(),
                     )
@@ -107,15 +106,11 @@ fn bolero_receive_admission_outcomes_preserve_every_field() {
                                 .assured("the bounded refusal's length fits u64"),
                         )
                         .assured("the class has room to decode the refusal");
-                    let (actual, charge) = super::decode_rkyv_within::<ResponseEnvelope>(
-                        &executor,
-                        class.cpu_class(),
-                        encoded,
-                        decoding,
-                    )
-                    .await
-                    .assured("the current refusal decodes")
-                    .into_parts();
+                    let (actual, charge) =
+                        super::decode_rkyv_within::<ResponseEnvelope>(&executor, encoded, decoding)
+                            .await
+                            .assured("the current refusal decodes")
+                            .into_parts();
                     assert_eq!(actual, expected);
                     drop(actual);
                     drop(charge);

@@ -23,16 +23,15 @@ use nervix_models::{
     CreatePlacement, CreateReingestor, CreateRelay, CreateSchema, CreateSignalingProtocol,
     CreateVhost, CreateWasmProcessor, CreateWindowProcessor, CreateWireSchema, DeduplicatorName,
     DomainName, EmitterEntity, EmitterName, EndpointName, ErrorArms, Expression, FieldName,
-    FieldReference, FieldScope, FlushPolicy, GeneralErrorPolicy, IngestorEntity, Inheritance,
-    JsonType, JunctionName, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
-    KafkaIngestMode, KafkaIngestor, KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor,
-    KafkaTopicName, MaterializedRelayState, Model, ModelIndex, ModelKind, ModelName,
-    NodeParametrization, NodePlacement, NodeRef, NodeSchedule, ParametrizerName, ParseAsType,
-    PlacementPolicy, ProcessorInputs, ProcessorOutputs, ReingestorName, RelayName,
-    RelayParametrization, ResolvedParametrization, RetryPolicy, RouteParametrization,
-    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SignalingProtocolOnConnect,
-    SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName, WindowBound,
-    WindowProcessorName, WireSchemaField, WireSchemaName,
+    FieldReference, FieldScope, FlushPolicy, IngestorEntity, Inheritance, JsonType, JunctionName,
+    KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter, KafkaIngestMode, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicIngestor, KafkaTopicName, MaterializedRelayState,
+    Model, ModelIndex, ModelKind, ModelName, NodeParametrization, NodePlacement, NodeRef,
+    NodeSchedule, ParametrizerName, ParseAsType, PlacementPolicy, ProcessorInputs,
+    ProcessorOutputs, ReingestorName, RelayName, RelayParametrization, ResolvedParametrization,
+    RetryPolicy, RouteParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
+    SignalingProtocolOnConnect, SignalingStep, SignalingWaitStep, SignalingWireFormat, VhostName,
+    WindowBound, WindowProcessorName, WireSchemaField, WireSchemaName,
 };
 use nonzero_ext::nonzero;
 
@@ -575,7 +574,7 @@ pub(in crate::registry) fn ingestor_statement(
             codec: named(codec),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
 
         filter_where: None,
     }
@@ -679,7 +678,7 @@ pub(in crate::registry) fn wasm_processor(name: &str, from_relay: &str, into_rel
             max_memory_bytes: nonzero!(67_108_864u64),
             max_table_elements: 4_096,
         },
-        global_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
         rejected_state_policy: Default::default(),
         mode: AckMode::Attached,
         filter_where: None,
@@ -732,6 +731,7 @@ pub(in crate::registry) fn unparametrized_correlator(
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: nervix_models::ErrorArms::NONE,
     })
 }
 
@@ -765,6 +765,7 @@ pub(in crate::registry) fn window_processor(
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: nervix_models::ErrorArms::NONE,
     })
 }
 
@@ -794,6 +795,7 @@ pub(in crate::registry) fn junction(name: &str, from_relays: &[&str], into_relay
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: nervix_models::ErrorArms::NONE,
     })
 }
 
@@ -826,6 +828,7 @@ pub(in crate::registry) fn deduplicator(
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: nervix_models::ErrorArms::NONE,
     })
 }
 
@@ -868,6 +871,7 @@ pub(in crate::registry) fn reingestor_statement(
         mode: AckMode::Attached,
         filter_where: None,
         materialized_state: Vec::new(),
+        error_arms: nervix_models::ErrorArms::NONE,
     }
 }
 
@@ -917,7 +921,6 @@ pub(in crate::registry) fn emitter(
         },
         mode: AckMode::Attached,
         error_arms: nervix_models::ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
 
         construction: nervix_models::RouteConstruction {
             inherit: Some(Inheritance::All),

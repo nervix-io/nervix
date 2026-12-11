@@ -230,8 +230,8 @@ Every live Nervix node runs the listener on the client's configured `addr`. The 
 leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
 node starts its listener again after restoring the active graph, and a node joining the cluster
 starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, parametrization, flush policy, error arms, and general error
-policy follow the normal ingestor contract.
+port on every Nervix pod. Routes, parametrization, flush policy, and the ingestor's own and its
+routes' error arms follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
 
@@ -393,8 +393,7 @@ CREATE SYSLOG COLLECTOR EMITTER syslog_forward
   MODE NO ACK RETRY POLICY BACKOFF 1s MAX 30s ON LOST IN FLIGHT RESEND
   ENCODE USING syslog_codec
   INHERIT ALL
-  FLUSH IMMEDIATE
-  ON GENERAL ERROR LOG;
+  FLUSH IMMEDIATE;
 ```
 
 Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYSLOG CLIENT` over
@@ -407,8 +406,8 @@ server. A configuration it cannot open with, such as a key file that holds no ke
 domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
 does for every other emitter. Replace the client to repair it.
 
-Header invocations are not supported. Every emitter still requires its normal flush policy and
-general error policy, and may write error arms. Branch identity collapses only after successful
+Header invocations are not supported. Every emitter still requires its normal flush policy, and may
+write error arms. Branch identity collapses only after successful
 external emission.
 
 ### UDP

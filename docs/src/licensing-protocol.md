@@ -23,19 +23,22 @@ together for an established refresh, release, rotation or stream ticket. Secret 
 on drop and redact `Debug`; transport and persistence owners also protect serialized copies.
 
 `DocumentLimits` carries nonzero byte, signature-count and trust-document bounds from the caller.
-Borrowed trust inputs are checked for document count, signature count and byte size before retained
-copies or root preparation. Compact input is bounded before framing allocations, and trusted payload serialization uses the
-bounded writer before the maintained signer runs. Root sets and signature sets are bounded by the
-signature count; trust derivation is bounded by the trust-document count. HTTP owners must bound
-their response body before deserializing an envelope. These are caller bounds, not commercial
-policy defaults.
+Nervix admits a 96 KiB licensing envelope, enough to carry a full three-root succession,
+authorization and revocation with their public root sets. The HTTPS fixture uses the same limit.
+The receiver checks the complete trust inventory's signed bytes before retaining copies or
+preparing root keys. An identical trust document supplied again in a response uses the stored copy.
+Compact input is bounded before framing allocations. The signer first serializes the typed payload
+with a bounded writer and checks the resulting compact document against the caller's limit.
+The HTTP owner bounds the response body before deserializing it.
 
 ## Signature Profile
 
-Compact JWS uses ES256 with fixed 64-byte `r || s` signatures. The protected header contains exactly
-`alg`, `kid` and `typ`; even an extra member with a null value is refused. Public JWKs contain only
-`kty: EC`, `crv: P-256` and canonical, fixed-width base64url `x` and `y`. A key identifier is its
-RFC 7638 SHA-256 thumbprint, never a caller-selected label.
+Compact JWS follows [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html) with pure ML-DSA-65
+and an empty context. A signature is exactly 3,309 bytes, encoded as 4,412 unpadded base64url
+characters. The protected header contains exactly `alg: ML-DSA-65`, `kid` and `typ`. An extra
+member with a null value is refused. Public JWKs contain only `kty: AKP`, `alg: ML-DSA-65` and
+`pub`, the canonical unpadded base64url encoding of the 1,952-byte public key. The key identifier
+is the RFC 7638 SHA-256 thumbprint over the RFC 9964 projection of `alg`, `kty` and `pub`.
 
 | Payload | Protected `typ` |
 | --- | --- |
@@ -47,14 +50,11 @@ RFC 7638 SHA-256 thumbprint, never a caller-selected label.
 | Root succession | `nervix.licensing.trust.succession` |
 | Root custodian's proof of life | `nervix.licensing.trust.proof-of-life` |
 
-The format-only maintained `jose-jws`/`jose-b64` decoder exposes the original protected JSON so the
-engine can enforce the exact header. It does not interpret payload JSON. `jsonwebtoken` with
-only its AWS-LC backend verifies the original received signing input before anything decodes the
-payload; the engine then decodes the typed document from the same received bytes, so a payload that
-is not the expected document is reported apart from a signature that does not verify. Expiry,
-not-before and audience claim checks are disabled there: licensing owns their distinct typed fields
-and supplies their policy explicitly, without a hidden clock read. Reformatting equal JSON
-invalidates an existing signature; verification never reserializes it.
+The maintained `jsonwebtoken` decoder exposes the original protected JSON so the engine can
+enforce the exact header. Its AWS-LC backend verifies the original compact signing input. The
+engine then decodes the typed document from those payload bytes. A payload of the wrong shape
+and an invalid signature have distinct refusals. Licensing applies its own typed time and
+audience rules using the caller's clock. Reformatting equal JSON invalidates a signature.
 
 A received request verifies under the key it must be signed by. An established refresh, release,
 rotation or stream ticket verifies under the cluster key its activation is bound to. An
@@ -106,7 +106,7 @@ does not verify is refused as a proof of life, never as a trust document.
 
 Every production build embeds the production root ceremony's reviewed output,
 `production_trust_bundle.json`, verbatim as `PRODUCTION_TRUST_BUNDLE`, so it compares byte for byte
-with the ceremony record. It holds root epoch 0, three P-256 roots with a threshold of two, and no
+with the ceremony record. It holds root epoch 0, three ML-DSA-65 roots with a threshold of two, and no
 successions. `EmbeddedTrustBundle::production()` is its typed form, parsed once per process on first
 use and shared by every licensing environment. A later epoch reaches a build either through a
 threshold succession the service publishes or as an embedded succession a new ceremony adds to the
@@ -249,14 +249,15 @@ The cryptographic boundary retains the NIST and cross-build P-256 vectors.
 The cross-build signature vectors of licensing specification §17.6 hold, for every document type,
 one compact JWS that the ordinary AWS-LC build signed and one that the FIPS build signed. Both
 cover the same fixed documents, signed with public test-only keys. Every build verifies both sets
-the way a receiver does: the succession, authorization and revocation through the trust chain from
-an embedded root, the proof of life under the root that chain installs, the decision through the
-working key that chain authorizes, the self-signed creation request under the cluster key it
-carries, and the stream ticket under its cluster key.
+the way a receiver does. The succession, authorization and revocation verify through the chain
+from an embedded root. The successor root verifies the proof of life. The authorized working key
+verifies the decision. The carried cluster key verifies the creation request, and the bound
+cluster key verifies refresh, release, rotation and the stream ticket. The pending cluster key
+verifies the possession proof carried by the rotation.
 Each check compares the decoded document and refuses the vector with one signature byte changed.
 Nervix CI runs them on the ordinary module, so it verifies what the FIPS module signed; the
 licensing service's FIPS lane runs them on the FIPS module at the Nervix revision the service pins,
-so it verifies what the ordinary module signed. AWS-LC's ECDSA signatures are randomized, so each
+so it verifies what the ordinary module signed. AWS-LC's ML-DSA signatures are randomized, so each
 build's vectors are produced once and committed: `just signature-vectors ordinary` and
 `just signature-vectors fips` rewrite one build's set, the FIPS one needing Go and CMake, and a
 change to a signed document's shape rewrites both together. `just test-signature-vectors` runs this

@@ -3,7 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - Owns typed conversion to the selected table columns, the name and type header, and the
 //!   selected rows and byte count of each insert.
-//! - Depends on Arrow, the ClickHouse RowBinary writer, and the connector's mapped-row contract.
+//! - Depends on Arrow, the ClickHouse RowBinary writer, the connector's mapped-row contract, and
+//!   the names the emitter declares for the connector, the emitter and their mapped fields.
 //! - Leaves table discovery, request handling, and retry policy to the emitter.
 
 #![cfg_attr(
@@ -22,7 +23,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
     EmitterRecordPosition, MappedEmitterMember, MappedEmitterRows, RejectedEmitterMember,
 };
-use nervix_models::FieldPath;
+
+use super::{CLICKHOUSE, ClickHouseTableEmitter};
 
 mod values;
 
@@ -36,19 +38,27 @@ mod values;
 )]
 mod tests;
 
-const FORMAT: RowBinaryFormat = RowBinaryFormat::RowBinaryWithNamesAndTypes;
+/// The format every insert body is written in, which the rejection of a row over `MAX SIZE`
+/// names as what it measured.
+pub(super) const FORMAT: RowBinaryFormat = RowBinaryFormat::RowBinaryWithNamesAndTypes;
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum RowEncodingError {
-    #[error("the ClickHouse write has no projected batch")]
+    #[error("the {CLICKHOUSE} write has no projected batch")]
     MissingCarrier,
-    #[error("the ClickHouse write maps {mapped} column names to {projected} projected columns")]
+    #[error("the {CLICKHOUSE} write maps {mapped} column names to {projected} projected columns")]
     ColumnCount { mapped: usize, projected: usize },
-    #[error("ClickHouse VALUES column '{column}' has unsupported Arrow type {data_type}")]
+    #[error(
+        "{} VALUES column '{column}' has unsupported Arrow type {data_type}",
+        ClickHouseTableEmitter::KIND
+    )]
     UnsupportedColumn { column: String, data_type: DataType },
-    #[error("ClickHouse VALUES selected row {row} from a batch of {rows} rows")]
+    #[error(
+        "{} VALUES selected row {row} from a batch of {rows} rows",
+        ClickHouseTableEmitter::KIND
+    )]
     RowOutOfBounds { row: usize, rows: usize },
-    #[error("encoding the ClickHouse binary insert body failed")]
+    #[error("encoding the {CLICKHOUSE} binary insert body failed")]
     Serialization,
 }
 
@@ -107,8 +117,12 @@ impl EncodedRows {
                         refusal = Some(RejectedEmitterMember::invalid(
                             rows.position(member),
                             rows.occurred_at(member),
-                            format!("ClickHouse VALUES column '{}': {error:#}", field.name),
-                            [FieldPath::new(format!("clickhouse.{}", field.name))],
+                            format!(
+                                "{} VALUES column '{}': {error:#}",
+                                ClickHouseTableEmitter::KIND,
+                                field.name
+                            ),
+                            [ClickHouseTableEmitter::mapped_field(&field.name)],
                         ));
                         break;
                     }

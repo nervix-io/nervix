@@ -36,11 +36,11 @@ impl FaultInjection {
         self.release_command_pause(&input_point(processor, polled));
     }
 
-    /// A scenario fills a class or a semaphore between these two barriers. Polling once while it
-    /// is full makes both immediate refusal and waiting deterministic; the scenario can release the
-    /// class or semaphore before resuming this future without racing the attempt against that
-    /// release. A freed worker runs the waiting job while the future stays paused; a freed permit
-    /// is granted to it and the job runs once the future is resumed.
+    /// A scenario fills a memory class or a semaphore between these two barriers. Polling once
+    /// while it is full makes both immediate refusal and waiting deterministic; the scenario can
+    /// release the class or semaphore before resuming this future without racing the attempt
+    /// against that release. A freed permit is granted to the waiting job, which runs once the
+    /// future is resumed.
     #[cfg_attr(
         nervix_lint,
         nervix::context(

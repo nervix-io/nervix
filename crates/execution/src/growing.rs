@@ -1,7 +1,7 @@
 //! Jobs whose charge grows while they run, and the rule that none of them waits for room while it
 //! holds any.
 //!
-//! A synchronous job cannot wait for memory: it runs on a worker, and a worker blocked on a charge
+//! A synchronous job cannot wait for memory: it runs on a thread, and a thread blocked on a charge
 //! held by work queued behind it would never be released. Waiting while holding part of a class is
 //! no better on the async side, because a queued charge takes every byte its class frees until it
 //! is satisfied, so it can stall behind the very bytes it holds. A job that outgrows its charge
@@ -13,10 +13,11 @@ use meticulous::OptionExt as _;
 use nervix_recovery::Discarded as _;
 
 use crate::{
-    Cancellation, CpuClass, ExecutionFailure, Executor, MemoryClass, Reservation, Shortfall,
+    Cancellation, CpuForm, ExecutionFailure, Executor, INLINE_JOB_BYTES, MemoryClass, Reservation,
+    Shortfall, memory::GrowthCeiling,
 };
 
-/// How one attempt of a job run through [`Executor::run_cpu_growing`] ended.
+/// How one attempt of a job run through [`Executor::run_growing`] ended.
 #[derive(Debug)]
 pub enum Attempt<T, I> {
     /// The job ran to its end and produced its outcome, which may itself be a failure of the job.
@@ -117,11 +118,15 @@ impl Executor {
     /// for the larger charge while holding nothing, and runs the job again under it. A class that
     /// is full is backpressure for the job, never its failure.
     ///
+    /// Under [`CpuForm::BySize`], an attempt whose charge is no larger than an inline job runs
+    /// inline, and may not grow beyond [`INLINE_JOB_BYTES`] while it runs: a job that needs more
+    /// is short, and its next attempt, under the larger charge, runs behind the semaphore.
+    ///
     /// It fails only for a charge larger than the whole class, which no wait could grant, and once
     /// the executor admits no more work. The caller bounds the waits by dropping the future.
-    pub async fn run_cpu_growing<I, T, J>(
+    pub async fn run_growing<I, T, J>(
         &self,
-        class: CpuClass,
+        form: CpuForm,
         memory: MemoryClass,
         initial: u64,
         input: I,
@@ -137,17 +142,29 @@ impl Executor {
         let mut job = job;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let reservation = self
+            let mut reservation = self
                 .reserve(memory, charge)
                 .await
                 .change_context(ExecutionFailure::Admission)?;
+            // An attempt that runs inline because its charge is small may not grow beyond an
+            // inline job while it runs: past that it is short, and runs again behind its
+            // semaphore under the larger charge.
+            let ceiling = form
+                .inline_by_size(reservation.bytes())
+                .then(|| GrowthCeiling::new(INLINE_JOB_BYTES));
+            if let Some(ceiling) = &ceiling {
+                reservation.bound_growth(ceiling);
+            }
             let ran = self
-                .run_cpu(class, reservation, move |reservation, cancellation| {
+                .run(form, reservation, move |reservation, cancellation| {
                     let attempt = job(input, reservation, cancellation);
                     RanAttempt { attempt, job }
                 })
-                .await
-                .change_context(ExecutionFailure::Execution)?;
+                .await;
+            if let Some(ceiling) = &ceiling {
+                ceiling.end();
+            }
+            let ran = ran.change_context(ExecutionFailure::Execution)?;
             match ran.attempt {
                 Attempt::Finished(outcome) => return Ok(outcome),
                 Attempt::Short {

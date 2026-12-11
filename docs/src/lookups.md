@@ -117,6 +117,11 @@ is counted in the node's relay memory class while it is held: when the class has
 loading waits for room rather than failing, and only a line larger than the whole class
 (`--execution-relay-memory-bytes`) is refused, naming the line.
 
+While the reader holds a long line, its reservation also counts as held `state`. Once the lookup
+loads, the node counts the loaded record buffers as `state` for as long as it holds the table.
+`DESCRIBE CLUSTER`, `SHOW NODES` and `nervix_held_memory_bytes` include those bytes in the node's
+total. Replacing or dropping a lookup releases its count as the node releases its copy.
+
 A payload that fails to decode fails the hash map's creation with a diagnostic naming where it
 starts in the file: the line, counted from one, for a codec that reads lines; for a codec that
 reads values, the value's position, counted from zero, and in a JSON file the line its text starts

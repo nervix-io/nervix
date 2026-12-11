@@ -31,7 +31,7 @@ Feature: Iceberg TLS resource mounts
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_main CONFIG {
         'endpoint' = '{{rustfs_addr}}',
         'region' = 'us-east-1',
@@ -54,7 +54,7 @@ Feature: Iceberg TLS resource mounts
         CATALOG catalog_tls COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
         VALUES { 'user_id' = input.user_id }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains
@@ -107,7 +107,7 @@ Feature: Iceberg TLS resource mounts
         FROM notification_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE S3 CLIENT s3_tls
         MOUNT dev_tls VERSION 1
         CONFIG {
@@ -135,7 +135,7 @@ Feature: Iceberg TLS resource mounts
         CATALOG catalog_tls COMMIT EACH 100ms MAX SIZE 1MiB
         MODE ACK RETRY POLICY BACKOFF 250ms MAX 5s
         VALUES { 'user_id' = input.user_id }
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "iceberg_output" on the leader node contains

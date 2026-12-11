@@ -71,7 +71,6 @@ async fn assert_round_trip(executor: &Executor, event: RuntimeErrorEvent) {
     let bytes = wire::encode_rkyv(
         executor,
         class.memory_class(),
-        class.cpu_class(),
         class.control_body_limit(executor),
         control.clone(),
     )
@@ -85,10 +84,9 @@ async fn assert_round_trip(executor: &Executor, event: RuntimeErrorEvent) {
         .reserve(class.memory_class(), length)
         .await
         .assured("the management class holds a bounded runtime error event's decoding");
-    let decoded =
-        wire::decode_rkyv_within::<ControlEnvelope>(executor, class.cpu_class(), bytes, decoding)
-            .await
-            .assured("the production encoder's control envelope decodes");
+    let decoded = wire::decode_rkyv_within::<ControlEnvelope>(executor, bytes, decoding)
+        .await
+        .assured("the production encoder's control envelope decodes");
     let (decoded, charge) = decoded.into_parts();
     assert_eq!(decoded, control);
     drop(charge);

@@ -2854,7 +2854,7 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
         claimed: false,
     };
 
-    let admitted_before = executor.snapshot().data_cpu.admitted;
+    let granted_before = executor.snapshot().relay_memory.granted;
     let body = batch
         .batch
         .encode_arrow_ipc(&executor)
@@ -2863,10 +2863,10 @@ async fn a_three_destination_fanout_shares_one_encoded_body() {
     assert_eq!(
         executor
             .snapshot()
-            .data_cpu
-            .admitted
-            .checked_sub(admitted_before)
-            .expect("the admitted count only grows"),
+            .relay_memory
+            .granted
+            .checked_sub(granted_before)
+            .expect("the granted count only grows"),
         1,
         "one batch is one encode, however many destinations receive it"
     );

@@ -2,7 +2,7 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The request bytes and their charge during transport, wire encoding and compression,
-//!   and the classification of the collector's answer.
+//!   reading the collector's answer within the Export response bound, and its classification.
 //! - **Depends on.** The prepared export, the connector's memory handle, reqwest and tonic.
 //! - **Must not know.** How rows become exports, when to retry them, or graph state.
 
@@ -13,10 +13,13 @@
 
 use std::io::Write;
 
+use error_stack::Report;
 use flate2::{Compression as GzipLevel, write::GzEncoder};
-use meticulous::ResultExt as _;
-use nervix_connector::{BackoffHint, BackoffHintSource, EmitterWriteResult, HeldBytes, HeldLine};
-use nervix_models::OTEL_GRPC_RESPONSE_BYTES;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector::{
+    BackoffHint, BackoffHintSource, EmitterWriteError, EmitterWriteResult, HeldBytes, HeldLine,
+};
+use nervix_models::OTEL_EXPORT_RESPONSE_BYTES;
 use otel_prost::bytes::{BufMut as _, Bytes};
 use otel_tonic::{
     Code as GrpcCode, Request as GrpcRequest, Status as GrpcStatus,
@@ -28,19 +31,98 @@ use otel_tonic::{
 };
 use otel_tonic_types::StatusExt;
 use reqwest::{
-    Client as HttpClient,
+    Client as HttpClient, Response as HttpResponse,
     header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap},
 };
+use thiserror::Error;
 
 use super::{
-    OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelTransport,
-    OtelTransportOutcome,
+    OTEL, OtelClient, OtelCompression, OtelExportService, OtelPartialSuccess, OtelProtocol,
+    OtelTransport, OtelTransportOutcome,
     grpc_response::{CollectorStatus, ExportChannel},
     http_retry_after, publish_failure,
     refusal::{OtlpAnswer, OtlpStatus},
 };
 
 const OTLP_PROTOBUF_CONTENT_TYPE: &str = "application/x-protobuf";
+
+/// Why the body of an OTLP/HTTP Export answer with a success status was not read to its end.
+#[derive(Debug, Error)]
+pub(super) enum HttpAnswerError {
+    /// The answer is larger than an OTEL emitter reads: its declared length, or the bytes it
+    /// carried once decompressed, pass the bound. The collector may have accepted the export.
+    #[error("the OTLP/HTTP Export response exceeds the {limit} bytes an OTEL emitter reads")]
+    Oversized { limit: u64 },
+    /// The connection failed, or the body could not be decompressed, before the body ended.
+    #[error("the OTLP/HTTP Export response could not be read")]
+    Read,
+}
+
+/// The body of an OTLP/HTTP Export answer with a success status, which the emitter holds only
+/// until it decodes it.
+pub(super) struct HttpAnswer {
+    body: Vec<u8>,
+    /// What the body holds, on the emitter's held-memory line.
+    held: Option<HeldBytes>,
+}
+
+impl HttpAnswer {
+    /// An answer that holds nothing yet, counted on `line` as it grows.
+    pub(super) fn empty(line: Option<&HeldLine>) -> Self {
+        Self {
+            body: Vec::new(),
+            held: line.map(|line| line.hold(0)),
+        }
+    }
+
+    pub(super) fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// Appends `chunk`, when the body stays within `limit` bytes with it.
+    ///
+    /// The body's allocation never grows past `limit` either: it doubles as chunks arrive, as a
+    /// vector does, but stops at `limit`, so what the answer holds never passes the bound however
+    /// its chunks arrive.
+    pub(super) fn take(
+        &mut self,
+        chunk: &[u8],
+        limit: u64,
+    ) -> error_stack::Result<(), HttpAnswerError> {
+        let read = u64::try_from(self.body.len())
+            .assured("a length held in memory fits u64 on every supported target");
+        let remaining = limit
+            .checked_sub(read)
+            .verified("every chunk taken so far kept the body within the limit");
+        let chunk_bytes = u64::try_from(chunk.len())
+            .assured("a length held in memory fits u64 on every supported target");
+        if chunk_bytes > remaining {
+            return Err(Report::new(HttpAnswerError::Oversized { limit }));
+        }
+        let needed = self
+            .body
+            .len()
+            .checked_add(chunk.len())
+            .verified("the body and the chunk together stay within the limit checked above");
+        if needed > self.body.capacity() {
+            let ceiling =
+                usize::try_from(limit).assured("the 4 MiB Export response bound fits usize");
+            let doubled = self.body.capacity().checked_mul(2).verified(
+                "the body's capacity never passes the 4 MiB bound, so twice it fits usize",
+            );
+            let grown = doubled.max(needed).min(ceiling);
+            let additional = grown
+                .checked_sub(self.body.len())
+                .verified("the grown capacity holds at least the body and the chunk");
+            self.body.reserve_exact(additional);
+        }
+        self.body.extend_from_slice(chunk);
+        if let Some(held) = self.held.as_mut() {
+            held.resize(u64::try_from(self.body.capacity()).assured("a body allocation fits u64"));
+        }
+        Ok(())
+    }
+}
 
 /// Shared transport views keep the original request allocation and its charge alive together.
 pub(super) struct TransportBody {
@@ -122,7 +204,7 @@ impl OtelTransport {
         service: OtelExportService,
         body: Bytes,
     ) -> OtelTransportOutcome {
-        let limit = usize::try_from(OTEL_GRPC_RESPONSE_BYTES)
+        let limit = usize::try_from(OTEL_EXPORT_RESPONSE_BYTES)
             .assured("the 4 MiB OTLP response bound fits a supported platform's usize");
         let mut client =
             GrpcClient::new(ExportChannel(channel.clone())).max_decoding_message_size(limit);
@@ -164,7 +246,9 @@ impl OtelTransport {
                 GrpcCode::OutOfRange | GrpcCode::ResourceExhausted
             )
         {
-            return OtelTransportOutcome::OversizedGrpcResponse;
+            return OtelTransportOutcome::OversizedResponse {
+                protocol: OtelProtocol::Grpc,
+            };
         }
         if source.is_some() && !from_collector {
             return OtelTransportOutcome::Failed(publish_failure(format!(
@@ -224,19 +308,65 @@ impl OtelTransport {
                 hint: http_retry_after(response.headers()),
             });
         }
-        let body = match response.bytes().await {
-            Ok(body) => body,
-            Err(error) => {
-                return OtelTransportOutcome::Failed(publish_failure(format!(
-                    "failed to read OTEL HTTP response: {error}"
-                )));
-            }
+        let answer = match Self::http_answer(response, buffer_memory).await {
+            Ok(answer) => answer,
+            Err(error) => return Self::unread_http_answer(error),
         };
-        match service.decode_response(&body[..]) {
+        match service.decode_response(answer.body()) {
             Ok(partial) => OtelTransportOutcome::Accepted(partial),
             Err(error) => OtelTransportOutcome::Failed(publish_failure(format!(
                 "failed to decode OTEL HTTP protobuf response: {error}"
             ))),
+        }
+    }
+
+    /// The body of an OTLP/HTTP Export answer with a success status, read as it arrives and
+    /// decompressed as Reqwest decompresses it, only while it stays within
+    /// [`OTEL_EXPORT_RESPONSE_BYTES`].
+    ///
+    /// An answer that declares a longer body fails before any of it is read. One that declares
+    /// none, or whose body grows once decompressed, fails at the first chunk that takes it past
+    /// the bound, so the emitter never holds more of an answer than the bound. The OTLP
+    /// specification requires both. The client's `timeout_ms` still bounds the whole read.
+    async fn http_answer(
+        mut response: HttpResponse,
+        buffer_memory: Option<&HeldLine>,
+    ) -> error_stack::Result<HttpAnswer, HttpAnswerError> {
+        let limit = OTEL_EXPORT_RESPONSE_BYTES;
+        if let Some(declared) = response.content_length()
+            && declared > limit
+        {
+            return Err(Report::new(HttpAnswerError::Oversized { limit }));
+        }
+        let mut answer = HttpAnswer::empty(buffer_memory);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => return Ok(answer),
+                Err(source) => {
+                    return Err(
+                        Report::new(source.without_url()).change_context(HttpAnswerError::Read)
+                    );
+                }
+            };
+            answer.take(&chunk, limit)?;
+        }
+    }
+
+    /// Classifies an OTLP/HTTP Export answer whose body was not read to its end.
+    ///
+    /// An answer past the bound followed a request the collector may have accepted, so the export
+    /// ends without an automatic resend, as the OTLP specification requires. Any other unread
+    /// answer says nothing about the export, which the host sends again.
+    fn unread_http_answer(error: Report<HttpAnswerError>) -> OtelTransportOutcome {
+        match error.current_context() {
+            HttpAnswerError::Oversized { .. } => OtelTransportOutcome::OversizedResponse {
+                protocol: OtelProtocol::HttpProtobuf,
+            },
+            HttpAnswerError::Read => OtelTransportOutcome::Failed(
+                error.change_context(EmitterWriteError::Publish { connector: OTEL }),
+            ),
         }
     }
 

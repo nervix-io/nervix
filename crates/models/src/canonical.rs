@@ -47,18 +47,18 @@ use crate::{
     DescribeTransaction, DomainPace, DomainStartPoint, EmitterBatchPolicy, EmitterBody,
     EmitterEntity, EmitterEnvelope, EmitterPublishing, EmitterRetryPolicy, EmitterValueMapping,
     EnvelopeClause, ExistingUserPolicy, Expression, FieldScope, Float64Literal, FlushPolicy,
-    GeneralErrorPolicy, InferencerStateBinding, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
-    InferencerTensorSchema, IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy,
-    InspectionFormat, Invocation, JsonType, Literal, MaterializedStateDependency,
-    MaterializedStatePolicy, MembershipOperator, Model, ModelName, MongoDbConflictAction,
-    MySqlConflictAction, NamePosition, NodeParametrization, ParametrizerName,
-    ParametrizerPartitions, ParseAsType, PostgresConflictAction, ProcessorInputWhere,
-    ProcessorInputs, ProcessorOutputs, RangeOperator, RelayName, RelayParametrization, Restore,
-    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, RetryPolicy, RouteConstruction,
-    RouteParametrization, SchemaField, SignalingProtocolName, SignalingStep, SignalingWaitStep,
-    SignalingWireFormat, Statement, SubscriptionLiteral, TransactionInspectionTarget,
-    UnaryOperator, WindowBound, WindowStateLimit, WireSchemaField,
+    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerTensorDimension, InferencerTensorMapping, InferencerTensorSchema,
+    IngestTimestampSource, IngestorInput, Inheritance, InputCollectPolicy, InspectionFormat,
+    Invocation, JsonType, Literal, MaterializedStateDependency, MaterializedStatePolicy,
+    MembershipOperator, Model, ModelName, MongoDbConflictAction, MySqlConflictAction, NamePosition,
+    NodeParametrization, ParametrizerName, ParametrizerPartitions, ParseAsType,
+    PostgresConflictAction, ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RangeOperator,
+    RelayName, RelayParametrization, Restore, RestoreLifecycle, RestoreMode, RestoreScope,
+    RestoreState, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+    SignalingProtocolName, SignalingStep, SignalingWaitStep, SignalingWireFormat, Statement,
+    SubscriptionLiteral, TransactionInspectionTarget, UnaryOperator, WindowBound, WindowStateLimit,
+    WireSchemaField,
 };
 
 /// The Plexus release canonical rendering writes.
@@ -990,6 +990,10 @@ impl Statement {
             Self::AlterIngestor(alter) => alter.to_canonical_plexus(),
             Self::AlterReingestor(alter) => alter.to_canonical_plexus(),
             Self::AlterGenerator(alter) => alter.to_canonical_plexus(),
+            Self::AlterWindowProcessor(alter) => alter.to_canonical_plexus(),
+            Self::AlterCorrelator(alter) => alter.to_canonical_plexus(),
+            Self::AlterInferencer(alter) => alter.to_canonical_plexus(),
+            Self::AlterWasmProcessor(alter) => alter.to_canonical_plexus(),
             Self::AlterClient(alter) => alter.to_canonical_plexus(),
             Self::AlterPlacement(alter) => alter.to_canonical_plexus(),
             Self::AlterParametrizer(alter) => alter.to_canonical_plexus(),
@@ -2240,10 +2244,8 @@ impl CreateIngestor {
             clauses.push(Clause::line(timestamp.trim_start().to_string()));
         }
         clauses.extend(filter_where_clause(&self.filter_where)?);
+        clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
-        clauses.push(Clause::line(general_error_policy_to_plexus(
-            &self.general_error_policy,
-        )));
 
         Ok(clause_statement(
             format!(
@@ -2365,21 +2367,6 @@ fn collect_policy_to_plexus(policy: &InputCollectPolicy) -> String {
     format!("COLLECT FOR {}{max_batch_size}", policy.collect_for)
 }
 
-impl GeneralErrorPolicy {
-    /// The general failure clause shared by canonical Plexus and inspection.
-    pub fn to_canonical_plexus(&self) -> &'static str {
-        general_error_policy_to_plexus(self)
-    }
-
-    /// The word that names this policy after `GENERAL ERROR`.
-    fn keyword(&self) -> &'static str {
-        match self {
-            Self::Ignore => "IGNORE",
-            Self::Log => "LOG",
-        }
-    }
-}
-
 /// The comma-separated assignments of a `SET` that constructs a record, in their written order.
 fn assignments_to_plexus(
     assignments: &[Assignment],
@@ -2405,13 +2392,6 @@ fn materialized_state_policy_to_plexus(
             "DEFAULT {{ {} }}",
             assignments_to_plexus(assignments)?
         )),
-    }
-}
-
-fn general_error_policy_to_plexus(policy: &GeneralErrorPolicy) -> &'static str {
-    match policy {
-        GeneralErrorPolicy::Ignore => "ON GENERAL ERROR IGNORE",
-        GeneralErrorPolicy::Log => "ON GENERAL ERROR LOG",
     }
 }
 
@@ -2442,6 +2422,7 @@ impl CreateJunction {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2477,6 +2458,7 @@ impl CreateDeduplicator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2517,6 +2499,7 @@ impl CreateCorrelator {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2559,6 +2542,7 @@ impl CreateReorderer {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2596,6 +2580,7 @@ impl CreateWindowProcessor {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2641,9 +2626,6 @@ impl CreateEmitter {
         }
         clauses.push(Clause::line(self.flush_policy.to_canonical_plexus()));
         clauses.extend(self.error_arms.clauses()?);
-        clauses.push(Clause::line(general_error_policy_to_plexus(
-            &self.general_error_policy,
-        )));
         Ok(clause_statement(
             format!(
                 "CREATE {} EMITTER {}",
@@ -2685,6 +2667,7 @@ impl CreateReingestor {
         let mut clauses = processor_input_clauses(&self.from, self.mode)?;
         clauses.extend(filter_where_clause(&self.filter_where)?);
         clauses.extend(materialized_state_clauses(&self.materialized_state)?);
+        clauses.extend(self.error_arms.clauses()?);
         clauses.extend(processor_outputs_clauses(&self.output_routes)?);
 
         Ok(clause_statement(
@@ -2731,6 +2714,7 @@ impl<Version: Display> CreateInferencer<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
 
@@ -2772,15 +2756,13 @@ impl<Version: Display> CreateWasmProcessor<Version> {
         clauses.extend(processor_tail_clauses(
             &self.parametrized_by,
             &self.materialized_state,
+            &self.error_arms,
             &self.output_routes,
         )?);
         clauses.push(Clause::line(format!(
             "ON REJECTED STATE {}",
             self.rejected_state_policy.as_ref()
         )));
-        clauses.push(Clause::line(
-            general_error_policy_to_plexus(&self.global_error_policy).replace("GENERAL", "GLOBAL"),
-        ));
 
         Ok(clause_statement(
             format!("CREATE WASM PROCESSOR {}", self.name.as_str()),
@@ -2932,16 +2914,19 @@ fn materialized_state_clauses(
         .collect()
 }
 
-/// The clauses every processor writes after its own: branch, state, then routes.
+/// The clauses every processor writes after its own: branch, state, the node's own error arms,
+/// then routes.
 fn processor_tail_clauses(
     parametrized_by: &NodeParametrization,
     materialized_state: &[MaterializedStateDependency],
+    error_arms: &crate::ErrorArms,
     outputs: &ProcessorOutputs,
 ) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
     let mut clauses = vec![Clause::line(node_parametrization_to_plexus(
         parametrized_by,
     ))];
     clauses.extend(materialized_state_clauses(materialized_state)?);
+    clauses.extend(error_arms.clauses()?);
     clauses.extend(processor_outputs_clauses(outputs)?);
     Ok(clauses)
 }
@@ -3154,6 +3139,76 @@ fn alter_processor_operation_to_plexus(
             relay.as_str(),
             alteration.to_canonical_plexus()?
         )),
+        AlterProcessorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
+    }
+}
+
+/// One operation of an `ALTER` that changes only a processor's error arms.
+fn alter_error_arms_operation_to_plexus(
+    operation: &crate::AlterErrorArmsOperation,
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    match operation {
+        crate::AlterErrorArmsOperation::AlterErrorArms { alteration } => {
+            alteration.to_canonical_plexus()
+        }
+        crate::AlterErrorArmsOperation::AlterRouteErrorArms { relay, alteration } => Ok(format!(
+            "ALTER ROUTE TO {} {}",
+            relay.as_str(),
+            alteration.to_canonical_plexus()?
+        )),
+    }
+}
+
+/// `<head> <operation>, …;` for an `ALTER` that changes only a processor's error arms.
+fn alter_error_arms_to_plexus(
+    head: &str,
+    name: &str,
+    operations: &[crate::AlterErrorArmsOperation],
+) -> error_stack::Result<String, CanonicalPlexusError> {
+    let mut texts = Vec::with_capacity(operations.len());
+    for operation in operations {
+        texts.push(alter_error_arms_operation_to_plexus(operation)?);
+    }
+    Ok(format!("{head} {name} {};", texts.join(", ")))
+}
+
+impl crate::AlterWindowProcessor {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER WINDOW PROCESSOR",
+            self.window_processor.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterCorrelator {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER CORRELATOR",
+            self.correlator.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterInferencer {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER INFERENCER",
+            self.inferencer.as_str(),
+            &self.operations,
+        )
+    }
+}
+
+impl crate::AlterWasmProcessor {
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        alter_error_arms_to_plexus(
+            "ALTER WASM PROCESSOR",
+            self.wasm_processor.as_str(),
+            &self.operations,
+        )
     }
 }
 
@@ -3221,9 +3276,6 @@ fn alter_emitter_operation_to_plexus(
         AlterEmitterOperation::DropBatch => Ok("DROP BATCH".to_string()),
         AlterEmitterOperation::SetFlush { flush_policy } => {
             Ok(format!("SET {}", flush_policy.to_canonical_plexus()))
-        }
-        AlterEmitterOperation::SetGeneralError { policy } => {
-            Ok(format!("SET GENERAL ERROR {}", policy.keyword()))
         }
         AlterEmitterOperation::AlterEnvelope { alteration } => alteration.to_canonical_plexus(),
     }
@@ -3326,9 +3378,7 @@ pub(crate) fn alter_ingestor_operation_to_plexus<
             relay.as_str(),
             alteration.to_canonical_plexus()?
         )),
-        AlterIngestorOperation::SetGeneralError { policy } => {
-            Ok(format!("SET GENERAL ERROR {}", policy.keyword()))
-        }
+        AlterIngestorOperation::AlterErrorArms { alteration } => alteration.to_canonical_plexus(),
     }
 }
 
@@ -4025,25 +4075,24 @@ mod tests {
         CreateEndpoint, CreateIngestor, CreateJunction, CreatePlacement, CreateReingestor,
         CreateRelay, CreateSchema, CreateSignalingProtocol, CreateUdf, CreateVhost,
         CreateWindowProcessor, CreateWireSchema, EmitterBody, EmitterEntity, EndpointIngestMode,
-        EndpointKind, ErrorArms, Expression, FieldScope, FlushPolicy, GeneralErrorPolicy,
-        HttpConfigEntry, HttpEndpointIngestor, HttpRequestIngestMode, HttpRequestIngestor,
-        IngestorEntity, JsonType, KafkaConfigEntry, KafkaEmitter, KafkaIngestMode, KafkaOffsetMode,
-        KafkaTopicEmitter, KafkaTopicIngestor, Literal, Model, MongoDbCollectionEmitter,
-        MongoDbConflictAction, MongoDbEmitter, MongoDbValueMapping, MqttEmitter, MqttIngestMode,
-        MqttQos, MqttSession, MqttTopicEmitter, MqttTopicIngestor, MySqlConflictAction,
-        MySqlEmitter, MySqlTableEmitter, MySqlValueMapping, NatsEmitter, NatsIngestMode,
-        NatsSubjectEmitter, NatsSubjectIngestor, NodeParametrization, ParseAsType, PlacementPolicy,
-        PostgresConflictAction, PostgresEmitter, PostgresTableEmitter, PostgresValueMapping,
-        ProcessorInputs, ProcessorOutput, ProcessorOutputs, PrometheusConfigEntry,
-        PrometheusIngestMode, PrometheusQueryIngestor, PulsarEmitter, PulsarIngestMode,
-        PulsarSubscription, PulsarSubscriptionOwnership, PulsarSubscriptionType,
-        PulsarTopicEmitter, PulsarTopicIngestor, RabbitMqEmitter, RabbitMqExchangeEmitter,
-        RabbitMqIngestMode, RabbitMqQueueEmitter, RabbitMqQueueIngestor, RedisEmitter,
-        RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor, RelayParametrization,
-        RetryPolicy, RouteConstruction, RouteParametrization, SchemaField, SentryConfigEntry,
-        SentryEmitter, SentryEventEmitter, SignalingProtobufConfig, SignalingStep,
-        SignalingWaitStep, SignalingWireFormat, SqsEmitter, SqsIngestMode, SqsQueueEmitter,
-        SqsQueueIngestor, SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode,
+        EndpointKind, ErrorArms, Expression, FieldScope, FlushPolicy, HttpConfigEntry,
+        HttpEndpointIngestor, HttpRequestIngestMode, HttpRequestIngestor, IngestorEntity, JsonType,
+        KafkaConfigEntry, KafkaEmitter, KafkaIngestMode, KafkaOffsetMode, KafkaTopicEmitter,
+        KafkaTopicIngestor, Literal, Model, MongoDbCollectionEmitter, MongoDbConflictAction,
+        MongoDbEmitter, MongoDbValueMapping, MqttEmitter, MqttIngestMode, MqttQos, MqttSession,
+        MqttTopicEmitter, MqttTopicIngestor, MySqlConflictAction, MySqlEmitter, MySqlTableEmitter,
+        MySqlValueMapping, NatsEmitter, NatsIngestMode, NatsSubjectEmitter, NatsSubjectIngestor,
+        NodeParametrization, ParseAsType, PlacementPolicy, PostgresConflictAction, PostgresEmitter,
+        PostgresTableEmitter, PostgresValueMapping, ProcessorInputs, ProcessorOutput,
+        ProcessorOutputs, PrometheusConfigEntry, PrometheusIngestMode, PrometheusQueryIngestor,
+        PulsarEmitter, PulsarIngestMode, PulsarSubscription, PulsarSubscriptionOwnership,
+        PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicIngestor, RabbitMqEmitter,
+        RabbitMqExchangeEmitter, RabbitMqIngestMode, RabbitMqQueueEmitter, RabbitMqQueueIngestor,
+        RedisEmitter, RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor,
+        RelayParametrization, RetryPolicy, RouteConstruction, RouteParametrization, SchemaField,
+        SentryConfigEntry, SentryEmitter, SentryEventEmitter, SignalingProtobufConfig,
+        SignalingStep, SignalingWaitStep, SignalingWireFormat, SqsEmitter, SqsIngestMode,
+        SqsQueueEmitter, SqsQueueIngestor, SyslogCollectorEmitter, SyslogEmitter, SyslogIngestMode,
         SyslogListenerIngestor, UdfArgument, UdfLanguage, UdfReturn, WebsocketsConnectionIngestor,
         WebsocketsEndpointIngestor, WebsocketsIngestMode, WindowBound, WindowStateLimit,
         WireSchemaField, ZeroMqEmitter, ZeroMqIngestMode, ZeroMqPullIngestor, ZeroMqPushEmitter,
@@ -4906,6 +4955,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             junction.to_canonical_plexus().expect("must render"),
@@ -4925,6 +4975,7 @@ mod tests {
             mode: AckMode::Detached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             deduplicator.to_canonical_plexus().expect("must render"),
@@ -4964,6 +5015,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             correlator.to_canonical_plexus().expect("must render"),
@@ -5011,6 +5063,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             window_processor.to_canonical_plexus().expect("must render"),
@@ -5029,6 +5082,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             reingestor.to_canonical_plexus().expect("must render"),
@@ -5062,6 +5116,7 @@ mod tests {
             mode: AckMode::Detached,
             filter_where: Some(bare_field("active")),
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         assert_eq!(
             route_reingestor.to_canonical_plexus().expect("must render"),
@@ -5288,7 +5343,6 @@ mod tests {
                 },
                 mode: AckMode::Attached,
                 error_arms: ErrorArms::NONE,
-                general_error_policy: GeneralErrorPolicy::Log,
 
                 construction: RouteConstruction::default(),
                 materialized_state: Vec::new(),
@@ -5299,7 +5353,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  FLUSH EACH 100ms MAX BATCH \
-                     SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+                     SIZE 1MiB;"
                 )
             );
 
@@ -5314,7 +5368,7 @@ mod tests {
                     "CREATE {rendered_kind} EMITTER emit_orders\n  FROM orders_stream COLLECT FOR \
                      50ms MAX BATCH SIZE 4MiB\n  ATTACHED\n  TO {rendered_emitter}\n    MODE \
                      {rendered_mode}\n    ENCODE USING orders_codec\n  BATCH MAX MESSAGES 500 MAX \
-                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+                     SIZE 1MiB\n  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
                 )
             );
         }
@@ -5471,7 +5525,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5484,7 +5537,7 @@ mod tests {
              MAX 30s\n    VALUES {\n      'postgres_user_id' = input.user_id,\n      \
              'postgres_action' = lower(input.action)\n    }\n    ON CONFLICT ('postgres_user_id') \
              DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE \
-             1MiB\n  ON GENERAL ERROR LOG;"
+             1MiB;"
         );
     }
 
@@ -5534,7 +5587,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5546,7 +5598,7 @@ mod tests {
              TO mysql_main TABLE 'notification_rows'\n    MODE ACK RETRY POLICY BACKOFF 250ms MAX \
              30s\n    VALUES {\n      'mysql_user_id' = input.user_id,\n      'mysql_action' = \
              lower(input.action)\n    }\n    ON CONFLICT DO NOTHING\n  BATCH MAX MESSAGES 500 MAX \
-             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+             SIZE 8MiB\n  FLUSH EACH 10s MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5598,7 +5650,6 @@ mod tests {
             },
             mode: AckMode::Attached,
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
 
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -5611,7 +5662,7 @@ mod tests {
              POLICY BACKOFF 250ms MAX 30s\n    VALUES {\n      'mongodb_user_id' = \
              input.user_id,\n      'mongodb_action' = lower(input.action)\n    }\n    ON CONFLICT \
              ('mongodb_user_id') DO UPDATE\n  BATCH MAX MESSAGES 500 MAX SIZE 8MiB\n  FLUSH EACH \
-             10s MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;"
+             10s MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -5623,7 +5674,7 @@ mod tests {
             output_routes: flushed_ingestor_outputs("orders"),
             input,
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             filter_where: None,
         }
     }
@@ -5647,7 +5698,7 @@ mod tests {
                 .assured("the fixture cadence is a positive duration")
         };
         let tail = "\n  DECODE USING orders_codec\n  TO orders\n    UNPARAMETRIZED\n    FLUSH \
-                    EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL ERROR LOG;";
+                    EACH 100ms MAX BATCH SIZE 1MiB;";
         let expectations = [
             (
                 orders_ingestor(
@@ -5948,8 +5999,7 @@ mod tests {
             ingestor.to_canonical_plexus().expect("must render"),
             "CREATE CLIENT PRODUCER INGESTOR orders_in\n  FROM SCHEMA order MODE ACK PARALLEL MAX \
              64 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s ON QUIESCE SUSPEND\n  TO \
-             orders\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB\n  ON GENERAL \
-             ERROR LOG;"
+             orders\n    UNPARAMETRIZED\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
     }
 
@@ -6138,6 +6188,7 @@ mod tests {
                 right: Box::new(float_value(f64::NEG_INFINITY)),
             }),
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         let statement = crate::Statement::Create(crate::CreateStatement::new(
             Box::new(Model::Junction(junction)),

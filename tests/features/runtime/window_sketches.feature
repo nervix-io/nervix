@@ -33,8 +33,7 @@ Feature: Bounded window sketches
         INHERIT ALL
         PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 10s DURATION
         STEP 5s DURATION
@@ -99,7 +98,7 @@ Feature: Bounded window sketches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
         TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
         PARAMETRIZED BY sketch_branch
@@ -175,7 +174,7 @@ Feature: Bounded window sketches
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING sketch_codec
         TO sketch_inputs INHERIT ALL PARAMETRIZED BY sketch_branch
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sketch_window FROM sketch_inputs
         WIDTH 2s DURATION STEP 2s DURATION MAX STATE SIZE 1MiB
         PARAMETRIZED BY sketch_branch

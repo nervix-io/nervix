@@ -507,13 +507,12 @@ mod tests {
         AckMode, BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateEmitter,
         CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
         CreateWasmProcessor, DomainName, DynamicModelUpdate, EmitterEntity, EndpointIngestMode,
-        Expression, FlushPolicy, GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor,
-        IngestorEntity, Literal, Model, ModelKind, NodeParametrization, NodePlacement, NodeRef,
-        NodeSchedule, NodeUnitRef, PlacementPolicy, ProcessorInputs, ProcessorOutput,
-        ProcessorOutputs, QuiesceLevel, RelayParametrization, ResolvedParametrization, RetryPolicy,
-        RouteConstruction, RouteParametrization, ScheduledDomain, SchemaFingerprint,
-        VhostTlsResource, WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter,
-        ZeroMqPushEmitter,
+        Expression, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal,
+        Model, ModelKind, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef,
+        PlacementPolicy, ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel,
+        RelayParametrization, ResolvedParametrization, RetryPolicy, RouteConstruction,
+        RouteParametrization, ScheduledDomain, SchemaFingerprint, VhostTlsResource,
+        WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
 
@@ -631,7 +630,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
                         filter_where: None,
                     }),
                     SchemaFingerprint::from_digest([1; 32]),
@@ -664,7 +663,7 @@ mod tests {
                             max_memory_bytes: nonzero!(67_108_864u64),
                             max_table_elements: 4_096,
                         },
-                        global_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
                         rejected_state_policy: Default::default(),
                         mode: AckMode::Attached,
                         filter_where: None,
@@ -853,6 +852,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         };
         let existing = ScheduledDomain::new(
             DomainName::parse("testing").expect("valid domain"),
@@ -959,7 +959,6 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             },
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),

@@ -798,9 +798,9 @@ output that is not an object or does not fit the schema ends the payload at that
 before the failure stay and move on, nothing after it is read, and the payload is consumed as a
 decode rejection. A `YAML`, `TOML`, `XML` or `PROTOBUF` payload needs its whole text, so its messages
 are kept all or none, and any such failure rejects all of them. A decode rejection is a decode
-failure of the payload, not a route message error: it is reported as a runtime error event and
-logged, and the payload is consumed through the ingestor's general error policy rather than
-presented again. The diagnostic names the codec, the cause, and the zero-based position of the input
+failure of the payload, not a route message error: it is offered to the ingestor's own error
+arms, those it writes before its first `TO`, which report it as a runtime error event when none
+handles it, and the payload is consumed rather than presented again. The diagnostic names the codec, the cause, and the zero-based position of the input
 value, plus the output's position when an output is at fault. It never quotes payload values, so a
 mismatched field is described by its JSON kind and a program evaluation error omits the evaluator's
 message, which is logged at `trace` level instead.

@@ -211,6 +211,35 @@ async fn then_charge_waits_on_node(
     until_a_charge_waits(world, &node, &class, &within).await;
 }
 
+/// A charge waits for `class` on one of the cluster's nodes, where the scenario does not fix which
+/// node runs the work.
+#[then(expr = "within {string} a charge waits for {word} memory on some node")]
+async fn then_charge_waits_on_some_node(world: &mut ScenarioWorld, within: String, class: String) {
+    let bound = parse_duration_text(&within).assured("the scenario names a valid bound");
+    let memory = memory_class(&class);
+    let executors = world
+        .cluster()
+        .node_ids()
+        .into_iter()
+        .map(|node_id| {
+            world
+                .fault_injection
+                .executor_on(&crate::common::cluster::node_name(&node_id))
+        })
+        .collect::<Vec<_>>();
+    timeout(bound, async {
+        while executors
+            .iter()
+            .all(|executor| executor.memory(memory).available_bytes() != 0)
+        {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no charge waited for {class} memory on any node within {within}"));
+}
+
 #[then(expr = "within {string} node {string} grants its whole {word} memory")]
 async fn then_node_grants_whole_class(
     world: &mut ScenarioWorld,

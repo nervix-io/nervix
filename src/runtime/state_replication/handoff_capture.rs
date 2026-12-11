@@ -251,12 +251,8 @@ impl Runtime {
             // Describe and release each committed guest save before reading the next branch.
             // A handoff with many large branches keeps its inventory, not all save allocations.
             let descriptor = self
-                .describe_checkpoint_source(
-                    &placement,
-                    &CheckpointSource::saved(state.latest_save()),
-                )
-                .await
-                .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+                .describe_checkpoint_source(&CheckpointSource::saved(state.latest_save()))
+                .await;
             described.push((placement, descriptor));
         }
         for state in self.inner.replicated_branch_aggregated_states.iter() {

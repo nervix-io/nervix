@@ -26,7 +26,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
@@ -102,7 +102,7 @@ Feature: Window processor runtime behavior
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING window_codec
         TO window_inputs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM window_inputs
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO window_outputs
@@ -192,8 +192,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR tumbling_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -295,8 +294,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR sliding_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
@@ -395,8 +393,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR restart_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -487,8 +484,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR histogram_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -618,8 +614,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR described_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -729,8 +724,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR delayed_histogram_latency FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
@@ -804,8 +798,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR delayed_histogram_timeout FROM metrics
         WIDTH 2 MESSAGES 5s DURATION
         STEP 1 MESSAGES
@@ -879,8 +872,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR duration_latency FROM metrics
         WIDTH 2s DURATION
         STEP 2s DURATION
@@ -945,8 +937,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR combined_latency FROM metrics
         WIDTH 3 MESSAGES 3s DURATION
         STEP 3 MESSAGES 3s DURATION
@@ -1034,8 +1025,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR first_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -1138,8 +1128,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_metric_ingestor
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR route_scoped_latency FROM metrics
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -1294,8 +1283,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR attached_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 2 MESSAGES
@@ -1304,8 +1292,7 @@ Feature: Window processor runtime behavior
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;
       """
@@ -1388,8 +1375,7 @@ Feature: Window processor runtime behavior
         INHERIT ALL
         PARAMETRIZED BY by_kafka_metrics
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE WINDOW PROCESSOR detached_window FROM metrics
         DETACHED
         WIDTH 2 MESSAGES
@@ -1399,8 +1385,7 @@ Feature: Window processor runtime behavior
         SET tenant = FIRST(input.tenant), sample_count = COUNT(input.latency);
         CREATE KAFKA TOPIC EMITTER kafka_forward FROM metric_summaries TO kafka_main TOPIC 'metric_summaries_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING metric_summary_codec
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_subscription TO metrics;
         START;
       """
@@ -1461,7 +1446,7 @@ Feature: Window processor runtime behavior
         MODE ACK SEQUENTIAL ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR pairing FROM metrics
         WIDTH 2 MESSAGES STEP 2 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1540,7 +1525,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR collecting FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1632,7 +1617,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR moving_window FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries
@@ -1706,7 +1691,7 @@ Feature: Window processor runtime behavior
         MODE ACK PARALLEL MAX 4 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR archived_window FROM metrics
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO metric_summaries

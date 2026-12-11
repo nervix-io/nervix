@@ -404,8 +404,8 @@ async fn appended_columns_remain_addressable_after_dense_name_collisions() {
         .try_reserve(MemoryClass::Bulk, 4096)
         .assured("fixture admission");
     executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
+        .run(
+            nervix_execution::CpuForm::Inline,
             charge,
             move |_charge, cancellation| {
                 let appended = distinct_field(

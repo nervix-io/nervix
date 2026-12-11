@@ -193,6 +193,9 @@ pub enum IngestorBatch<M> {
     Oversized {
         payloads: NonZeroUsize,
     },
+    /// The connector permanently settled one oversized delivery. The host counts it and reports it,
+    /// as a failure that names no row, before reading again.
+    OversizedRejection(Report<IngestorError>),
     ResumeRequired,
     Closed,
 }
@@ -289,6 +292,8 @@ pub enum IngestorError {
     /// whose value is not a number.
     #[error("{connector} ingestor could not decode one message it read")]
     Decode { connector: &'static str },
+    #[error("{connector} ingestor skipped one oversized message")]
+    Oversized { connector: &'static str },
     #[error("failed to acknowledge {connector} ingestor positions")]
     Acknowledge { connector: &'static str },
     #[error("failed to reject {connector} ingestor positions")]
@@ -310,7 +315,7 @@ pub enum IngestorError {
 impl IngestorError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Decode { .. } => ConnectorOutcome::RecordRejection,
+            Self::Decode { .. } | Self::Oversized { .. } => ConnectorOutcome::RecordRejection,
             Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
             Self::Open { .. }
             | Self::Read { .. }
@@ -545,7 +550,7 @@ impl IngestorPollAnswer {
 /// into a payload, the typed cause it refused the message with, under an
 /// [`IngestorError::Decode`] context, while the other messages of the same response continue
 /// through intake. Polling again would read the same message the same way, so the host consumes
-/// each as a decode rejection under the ingestor's `ON GENERAL ERROR`, never as a failed poll.
+/// each as a decode rejection offered to the ingestor's own error arms, never as a failed poll.
 /// `dropped_header_values` counts header values the connector skipped because they were not
 /// valid UTF-8, without discarding their message or treating the header as a record failure.
 pub struct IngestorPoll {
@@ -815,6 +820,10 @@ pub trait IngestorLoopServices: Send + 'static {
     fn record_transport_redeliveries(&self, positions: usize);
     /// Counts payloads the ingestor dropped because they exceed the size bound of its client.
     fn record_oversized_payloads(&self, payloads: NonZeroUsize);
+    /// Reports a broker delivery the connector settled as permanently over its size limit.
+    fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
+        self.report_error(format!("{error:#}"));
+    }
     /// Reports that the ingestor stopped before its transport confirmed `positions` it had read,
     /// which the transport presents again by its own redelivery contract.
     fn record_unconfirmed_stop(&self, positions: usize);
@@ -973,6 +982,10 @@ impl IngestorLoopHost {
 
     pub fn record_oversized_payloads(&self, payloads: NonZeroUsize) {
         self.services.record_oversized_payloads(payloads);
+    }
+
+    pub fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
+        self.services.report_oversized_rejection(error);
     }
 
     pub fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {

@@ -1,5 +1,5 @@
 [package]
-description = "Bounded execution and transient-memory admission for a Nervix node: worker classes, byte budgets and cancellation"
+description = "Bounded execution and transient-memory admission for a Nervix node: CPU semaphores, cooperative units, byte budgets and cancellation"
 edition.workspace = true
 license-file.workspace = true
 name = "nervix-execution"

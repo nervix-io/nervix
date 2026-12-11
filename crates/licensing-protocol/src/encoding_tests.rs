@@ -6,6 +6,39 @@ use meticulous::ResultExt as _;
 use crate::{document::*, documents::*, requests::*, test_fixture::*, trust::*};
 
 #[test]
+fn licensed_decisions_use_the_ml_dsa_65_jose_profile() {
+    use meticulous::OptionExt as _;
+
+    let fixture = Fixture::new();
+    let key = serde_json::to_value(fixture.working.public_key()).assured("encode the public key");
+    assert_eq!(key["kty"], "AKP");
+    assert_eq!(key["alg"], "ML-DSA-65");
+    let public = key["pub"].as_str().assured("the public key is base64url");
+    let public = URL_SAFE_NO_PAD
+        .decode(public)
+        .assured("canonical public key bytes");
+    assert_eq!(public.len(), 1952);
+
+    let decision = fixture.decision();
+    let compact = fixture.sign(&decision);
+    let framing = CompactFixture::parse(&compact);
+    let header: serde_json::Value =
+        serde_json::from_slice(&framing.protected).assured("decode the protected header");
+    assert_eq!(
+        header,
+        serde_json::json!({
+            "alg": "ML-DSA-65",
+            "kid": fixture.working.key_id(),
+            "typ": DocumentType::Decision,
+        })
+    );
+    assert_eq!(framing.signature.len(), 3309);
+    let verified: Decision = verify(&compact, fixture.working.public_key(), limits())
+        .assured("the declared public key verifies the original decision");
+    assert_eq!(verified, decision);
+}
+
+#[test]
 fn every_signed_document_and_response_round_trips_through_its_owner() {
     let fixture = Fixture::new();
     signed_round_trip(&fixture.working, &fixture.decision());
@@ -62,6 +95,8 @@ fn fixed_request_shapes_refuse_extras_and_partial_committed_state() {
 
 #[test]
 fn raw_header_profile_refuses_every_additional_member_even_null() {
+    use meticulous::OptionExt as _;
+
     let fixture = Fixture::new();
     for name in [
         "jku",
@@ -74,12 +109,15 @@ fn raw_header_profile_refuses_every_additional_member_even_null() {
         "b64",
         "unexpected",
     ] {
-        let mut header = serde_json::json!({"alg":"ES256", "kid":fixture.working.key_id(), "typ":DocumentType::Decision});
+        let mut header = serde_json::json!({"alg":"ML-DSA-65", "kid":fixture.working.key_id(), "typ":DocumentType::Decision});
         header[name] = serde_json::Value::Null;
         let header = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).assured("header fixture"));
         let compact = format!("{header}.e30.AA");
+        let error = UnverifiedDocument::parse(&compact, DocumentType::Decision, limits())
+            .err()
+            .assured("unknown header member");
         assert!(
-            UnverifiedDocument::parse(&compact, DocumentType::Decision, limits()).is_err(),
+            matches!(error.current_context(), DocumentError::Header),
             "{name}"
         );
     }
@@ -95,9 +133,9 @@ fn raw_header_profile_refuses_every_additional_member_even_null() {
 fn signature_is_checked_before_payload_json_and_original_input_is_not_reserialized() {
     let fixture = Fixture::new();
     let compact = fixture.sign(&fixture.decision());
-    let mut framing: jose_jws::Flattened = compact.parse().assured("maintained decoder");
-    framing.payload = Some(Vec::from(b"not JSON".as_slice()).into());
-    let malformed = framing.to_string();
+    let mut framing = CompactFixture::parse(&compact);
+    framing.payload = Vec::from(b"not JSON".as_slice());
+    let malformed = framing.encode();
     let error = verify::<Decision>(&malformed, fixture.working.public_key(), limits())
         .err()
         .assured("tampered original bytes");
@@ -117,10 +155,8 @@ fn signature_is_checked_before_payload_json_and_original_input_is_not_reserializ
     // Reformatting an otherwise equal JSON payload also invalidates the received signature.
     let payload =
         serde_json::to_vec_pretty(&fixture.decision()).assured("same payload with whitespace");
-    framing.payload = Some(payload.into());
-    assert!(
-        verify::<Decision>(&framing.to_string(), fixture.working.public_key(), limits()).is_err()
-    );
+    framing.payload = payload;
+    assert!(verify::<Decision>(&framing.encode(), fixture.working.public_key(), limits()).is_err());
 }
 
 #[test]
@@ -164,6 +200,8 @@ fn inconsistent_trust_bundles_fail_closed() {
 
 #[test]
 fn compact_single_root_trust_and_public_key_profiles_are_exact() {
+    use meticulous::OptionExt as _;
+
     let fixture = Fixture::new();
     let mut embedded = fixture.embedded();
     embedded.epochs[0].threshold = std::num::NonZeroUsize::MIN;
@@ -177,16 +215,39 @@ fn compact_single_root_trust_and_public_key_profiles_are_exact() {
     assert!(TrustState::build(&embedded, &documents, limits()).is_ok());
     let key = fixture.working.public_key();
     round_trip(key);
-    assert_eq!(key.coordinates().x.len(), 32);
-    for field in ["d", "kid", "unexpected"] {
+    assert_eq!(
+        key.as_bytes().len(),
+        nervix_crypto::ml_dsa::PUBLIC_KEY_BYTES
+    );
+    for field in ["priv", "d", "kid", "unexpected"] {
         let mut value = serde_json::to_value(key).assured("public JWK");
         value[field] = serde_json::json!("private-or-extra");
         assert!(serde_json::from_value::<crate::keys::PublicKey>(value).is_err());
     }
-    for coordinate in ["", "AA", "AA=="] {
+    for invalid_key in ["", "AA", "AA=="] {
         let mut value = serde_json::to_value(key).assured("public JWK");
-        value["x"] = serde_json::json!(coordinate);
+        value["pub"] = serde_json::json!(invalid_key);
         assert!(serde_json::from_value::<crate::keys::PublicKey>(value).is_err());
+    }
+    let mut invalid_encoding = serde_json::to_value(key).assured("public JWK");
+    let mut encoded_key = URL_SAFE_NO_PAD.encode(key.as_bytes());
+    encoded_key.replace_range(0..1, "*");
+    invalid_encoding["pub"] = serde_json::json!(encoded_key);
+    let error = serde_json::from_value::<crate::keys::PublicKey>(invalid_encoding)
+        .err()
+        .assured("an invalid base64url character fails even at the expected length");
+    assert!(error.to_string().contains("canonical base64url"));
+    assert!(matches!(
+        crate::keys::KeyId::try_from("AQ".to_owned())
+            .err()
+            .assured("one byte cannot be a SHA-256 thumbprint")
+            .current_context(),
+        crate::keys::PublicKeyError::Width { bytes: 32 }
+    ));
+    for (field, value) in [("kty", "EC"), ("alg", "ML-DSA-44"), ("alg", "ES256")] {
+        let mut jwk = serde_json::to_value(key).assured("public JWK");
+        jwk[field] = serde_json::json!(value);
+        assert!(serde_json::from_value::<crate::keys::PublicKey>(jwk).is_err());
     }
 }
 
@@ -207,6 +268,26 @@ fn trust_input_bounds_precede_root_preparation_and_owned_copies() {
     assert!(matches!(
         error.downcast_ref::<DocumentError>(),
         Some(DocumentError::Size { .. })
+    ));
+    let [document] = documents.documents.as_slice() else {
+        panic!("the fixture supplies one signed authorization");
+    };
+    let mut one_set = limits();
+    one_set.bytes = std::num::NonZeroUsize::new(
+        document
+            .check_bounds(limits())
+            .assured("one fixture signature set is bounded"),
+    )
+    .assured("the authorization has two compact signatures");
+    let repeated = TrustDocuments {
+        documents: vec![document.clone(), document.clone()],
+    };
+    let error = TrustState::build(&embedded, &repeated, one_set)
+        .err()
+        .assured("two sets exceed the shared byte allowance before root preparation");
+    assert!(matches!(
+        error.downcast_ref::<DocumentError>(),
+        Some(DocumentError::Size { limit }) if *limit == one_set.bytes
     ));
     let mut tiny = limits();
     tiny.signatures = std::num::NonZeroUsize::MIN;

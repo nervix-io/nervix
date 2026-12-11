@@ -28,6 +28,7 @@ pub(in crate::runtime) struct PaneSketches {
     config: WindowSketchConfig,
     layout: WindowPaneLayout,
     panes: BTreeMap<i64, WindowSketch>,
+    sketch_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,15 @@ enum WindowSketch {
 }
 
 impl WindowSketch {
+    fn private_heap_bytes(&self) -> u64 {
+        use super::super::state_memory::slots;
+        match self {
+            Self::Distinct(hll) => slots::<u8>(hll.registers.capacity()),
+            Self::Quantile(digest) => slots::<Centroid>(digest.centroids.capacity()),
+            Self::TopK(top) => top.private_heap_bytes(),
+        }
+    }
+
     fn new(config: WindowSketchConfig) -> Self {
         match config {
             WindowSketchConfig::Distinct { precision } => {
@@ -90,23 +100,43 @@ impl WindowSketch {
 }
 
 impl PaneSketches {
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        self.sketch_bytes
+            + crate::std_collection_memory::btree_map_bytes::<i64, WindowSketch>(self.panes.len())
+                .assured("the resident pane index fits memory")
+    }
+
     pub(super) fn new(config: WindowSketchConfig, layout: WindowPaneLayout) -> Self {
         Self {
             config,
             layout,
             panes: BTreeMap::new(),
+            sketch_bytes: 0,
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.panes.clear();
+        self.sketch_bytes = 0;
     }
 
-    /// The sketch of `pane`, which the pane's first admitted row creates.
-    fn pane(&mut self, pane: i64) -> &mut WindowSketch {
-        self.panes
-            .entry(pane)
-            .or_insert_with(|| WindowSketch::new(self.config))
+    /// Measure only the pane that changed. Insertion creates a pane before the first row is added.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the input visitor updates one branch-owned pane sketch")
+    )]
+    fn update_pane(&mut self, pane: i64, update: impl FnOnce(&mut WindowSketch)) {
+        use std::collections::btree_map::Entry;
+        let (sketch, before) = match self.panes.entry(pane) {
+            Entry::Occupied(entry) => {
+                let sketch = entry.into_mut();
+                let before = sketch.private_heap_bytes();
+                (sketch, before)
+            }
+            Entry::Vacant(entry) => (entry.insert(WindowSketch::new(self.config)), 0),
+        };
+        update(sketch);
+        self.sketch_bytes = self.sketch_bytes - before + sketch.private_heap_bytes();
     }
 
     #[cfg(feature = "benchmarks")]
@@ -134,7 +164,7 @@ impl PaneSketches {
                         let pane = self
                             .layout
                             .pane_of(rows.retained_row(position).timestamp.unix_nanos());
-                        self.pane(pane).admit_key(key);
+                        self.update_pane(pane, |sketch| sketch.admit_key(key));
                     });
                 }
                 WindowSketchConfig::Quantile { .. } => {
@@ -148,7 +178,7 @@ impl PaneSketches {
                         let value = argument
                             .number_at(row)
                             .verified("quantile accepts numeric arguments");
-                        self.pane(pane).admit_number(value);
+                        self.update_pane(pane, |sketch| sketch.admit_number(value));
                     }
                 }
             }
@@ -492,13 +522,21 @@ impl BoundedTDigest {
 struct FrequencyCandidates {
     capacity: usize,
     counts: BTreeMap<Vec<u8>, u64>,
+    key_bytes: u64,
 }
 
 impl FrequencyCandidates {
+    fn private_heap_bytes(&self) -> u64 {
+        self.key_bytes
+            + crate::std_collection_memory::btree_map_bytes::<Vec<u8>, u64>(self.counts.len())
+                .assured("the resident candidate index fits memory")
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
             capacity,
             counts: BTreeMap::new(),
+            key_bytes: 0,
         }
     }
     fn admit_borrowed(&mut self, key: &[u8]) {
@@ -509,15 +547,10 @@ impl FrequencyCandidates {
             return;
         }
         if self.counts.len() < self.capacity {
-            self.counts.insert(key.to_vec(), 1);
+            self.insert(key.to_vec(), 1);
             return;
         }
-        self.counts.retain(|_, count| {
-            *count = count
-                .checked_sub(1)
-                .verified("a full frequency sketch has positive counts");
-            *count > 0
-        });
+        self.decrement(1);
     }
     fn add(&mut self, key: Vec<u8>, weight: u64) {
         if let Some(count) = self.counts.get_mut(&key) {
@@ -527,7 +560,7 @@ impl FrequencyCandidates {
             return;
         }
         if self.counts.len() < self.capacity {
-            self.counts.insert(key, weight);
+            self.insert(key, weight);
             return;
         }
         let minimum = self
@@ -537,16 +570,29 @@ impl FrequencyCandidates {
             .min()
             .assured("a full frequency sketch has candidates");
         let decrement = minimum.min(weight);
-        self.counts.retain(|_, count| {
-            *count = count
-                .checked_sub(decrement)
-                .verified("the minimum count bounds every candidate decrement");
-            *count > 0
-        });
+        self.decrement(decrement);
         if weight > decrement {
             self.add(key, weight - decrement);
         }
     }
+    fn insert(&mut self, key: Vec<u8>, weight: u64) {
+        self.key_bytes += super::super::state_memory::slots::<u8>(key.capacity());
+        self.counts.insert(key, weight);
+    }
+
+    fn decrement(&mut self, by: u64) {
+        let key_bytes = &mut self.key_bytes;
+        self.counts.retain(|key, count| {
+            *count = count
+                .checked_sub(by)
+                .verified("the decrement is bounded by the minimum count");
+            if *count == 0 {
+                *key_bytes -= super::super::state_memory::slots::<u8>(key.capacity());
+            }
+            *count > 0
+        });
+    }
+
     fn merge(&mut self, other: &Self) {
         for (key, count) in &other.counts {
             self.add(key.clone(), *count);

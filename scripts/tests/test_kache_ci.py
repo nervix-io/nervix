@@ -168,7 +168,7 @@ class KacheWorkflowTests(unittest.TestCase):
         manifest_keys = []
         for path in WORKFLOWS:
             workflow = path.read_text()
-            self.assertIn('KACHE_VERSION: "2.0.0"', workflow_env(workflow))
+            self.assertIn('KACHE_VERSION: "2.5.1"', workflow_env(workflow))
             self.assertIn('KACHE_REMOTE_KEY_LISTING: "false"', workflow_env(workflow))
             self.assertIn(
                 f'KACHE_AUTO_RECOVER_MIN_FREE_BYTES: "{CACHE_RECOVERY_BYTES}"', workflow_env(workflow)
@@ -446,9 +446,9 @@ class KacheWorkflowTests(unittest.TestCase):
         # ambient reading sees an empty bucket.
         unset = dockerfile.index("unset KACHE_S3_BUCKET KACHE_S3_REGION KACHE_S3_ENDPOINT")
         self.assertLess(unset, dockerfile.index('python3 scripts/kache_remote.py configure "${KACHE_CONFIG}"'))
-        self.assertIn('--build-arg "KACHE_VERSION=${KACHE_VERSION:-2.0.0}"', justfile)
+        self.assertIn('--build-arg "KACHE_VERSION=${KACHE_VERSION:-2.5.1}"', justfile)
 
-        self.assertIn("ARG KACHE_VERSION=2.0.0", dockerfile)
+        self.assertIn("ARG KACHE_VERSION=2.5.1", dockerfile)
         self.assertIn("COPY scripts/kache_remote.py ./scripts/kache_remote.py", dockerfile)
         self.assertIn("COPY scripts/publish_kache_report.py ./scripts/publish_kache_report.py", dockerfile)
         self.assertIn("ENV RUSTC_WRAPPER=kache", dockerfile)

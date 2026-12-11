@@ -372,6 +372,28 @@ impl ScriptedConnection {
         self.send(&message).await;
     }
 
+    /// Delivers each of `deliveries`, a reply subject and a payload, on `subscription` in one
+    /// write, as a server sends at once every delivery a pull request asked for.
+    pub(crate) async fn deliver_all_for_reply(
+        &mut self,
+        subscription: &Subscription,
+        deliveries: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) {
+        let mut messages = Vec::new();
+        for (reply, payload) in deliveries {
+            let operation = format!(
+                "MSG {} {} {reply} {}\r\n",
+                subscription.subject,
+                subscription.sid,
+                payload.len()
+            );
+            messages.extend_from_slice(operation.as_bytes());
+            messages.extend_from_slice(&payload);
+            messages.extend_from_slice(b"\r\n");
+        }
+        self.send(&messages).await;
+    }
+
     /// Delivers a status message with `code` and `description` and no payload on `subscription`,
     /// as a server answers a pull request it ends or refuses.
     pub(crate) async fn deliver_status(

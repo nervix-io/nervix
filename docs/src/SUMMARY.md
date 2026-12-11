@@ -69,6 +69,7 @@
 - [Rust WASM Guest SDK](./wasm-guest-sdk.md)
 - [Architecture And Internals](./architecture-and-internals.md)
   - [Architecture Overview](./architecture.md)
+  - [Parametrization](./parametrization.md)
   - [Architecture Rules And The Debt Ratchet](./architecture-enforcement.md)
   - [Coverage Reports And The Complexity Gate](./coverage-reports.md)
   - [Errors And Diagnostics](./errors-and-diagnostics.md)

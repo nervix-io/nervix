@@ -33,7 +33,7 @@ use std::mem::size_of;
 use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{InheritedRemoteBranchKey, RemoteRuntimeElementValue, RemoteRuntimeField};
 
 use super::{
@@ -838,13 +838,19 @@ impl GroupFill {
     }
 }
 
-/// Where encoding a resident container takes the memory each of its steps spends.
+/// Where encoding a resident container takes the memory each of its steps spends, and which
+/// semaphore a step that cannot yield waits behind.
 pub(super) enum EncodingCharges {
-    /// Each step takes its memory from the bulk pool as it reaches it.
+    /// Each step takes its memory from the bulk pool as it reaches it. The container is data-plane
+    /// work, behind the data-path semaphore.
     Pools,
-    /// Every step draws on memory a page set aside for its container as it selected the records:
-    /// what is left of it, absent only once a step failed.
-    SetAside(Option<Reservation>),
+    /// Every step draws on `memory`, what a page set aside for its container as it selected the
+    /// records: what is left of it, absent only once a step failed. Its steps wait behind
+    /// `semaphore`, the semaphore of the work the page serves.
+    SetAside {
+        memory: Option<Reservation>,
+        semaphore: CpuSemaphore,
+    },
 }
 
 impl EncodingCharges {
@@ -860,7 +866,7 @@ impl EncodingCharges {
                 .reserve(MemoryClass::Bulk, bytes.max(1))
                 .await
                 .change_context(MaterializedSnapshotError::Admission),
-            Self::SetAside(_) => self.draw(executor, bytes).await,
+            Self::SetAside { .. } => self.draw(executor, bytes).await,
         }
     }
 
@@ -872,7 +878,7 @@ impl EncodingCharges {
         executor: &Executor,
         bytes: u64,
     ) -> Result<Reservation, Report<MaterializedSnapshotError>> {
-        let Self::SetAside(memory) = self else {
+        let Self::SetAside { memory, .. } = self else {
             return Err(Report::new(MaterializedSnapshotError::Admission));
         };
         let left = memory
@@ -905,7 +911,7 @@ impl EncodingCharges {
                 drop(charge);
                 Ok(())
             }
-            Self::SetAside(memory) => {
+            Self::SetAside { memory, .. } => {
                 let left = memory
                     .take()
                     .ok_or_else(|| Report::new(MaterializedSnapshotError::Admission))?;
@@ -915,6 +921,14 @@ impl EncodingCharges {
                 *memory = Some(merged);
                 Ok(())
             }
+        }
+    }
+
+    /// The semaphore a step of the encoding that cannot yield waits behind.
+    pub(super) const fn semaphore(&self) -> CpuSemaphore {
+        match self {
+            Self::Pools => CpuSemaphore::DataPath,
+            Self::SetAside { semaphore, .. } => *semaphore,
         }
     }
 
@@ -945,7 +959,11 @@ impl EncodingCharges {
             let working = self.take(executor, working_bytes).await?;
             let encoded = self.take(executor, charge.encoded.min(limit)).await?;
             let (body, working) = RuntimeRecordBatch::encode_arrow_snapshot_projection_within(
-                executor, working, encoded, project,
+                executor,
+                self.semaphore(),
+                working,
+                encoded,
+                project,
             )
             .await
             .map_err(unwritable)?;

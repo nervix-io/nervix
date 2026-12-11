@@ -191,6 +191,12 @@ impl StateInspection {
                 unit.origin.revision,
                 unit.origin.stage.as_ref()
             ))?;
+            if let Some(memory) = unit.counts.resident_memory {
+                output.put(format_args!(
+                    "private state bytes: {}\nshared memory held by node: {}\n",
+                    memory.private_bytes, memory.shared_input_bytes
+                ))?;
+            }
             if let Some(state) = &unit.wasm {
                 let mut lines = super::wasm::wasm_unit_summary_lines(state);
                 lines.extend(super::wasm::entry_lines(state));

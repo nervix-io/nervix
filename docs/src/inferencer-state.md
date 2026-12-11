@@ -59,17 +59,17 @@ carried tensors. The branch task owns both and is the only task that changes the
 keeps working memory from one model run to the next only under `WORKING MEMORY RETAINED`; see
 [Working memory](./processors.md#working-memory). Carried state never lives there: it enters a
 run as model input and leaves as model output. A session is
-loaded on the branch's first admitted batch from the one resource version the inferencer pins, on
-the node's bulk workers; a full bulk class makes the branch wait, because it already holds the batch
-that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
+loaded on the branch's first admitted batch from the one resource version the inferencer pins,
+behind the node's data-path semaphore; held permits make the branch wait, because it already holds
+the batch that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
 execution mode and the initial generation of its `STATE`. A model run moves the session into an
 admitted job behind the node's data-path semaphore, and the job hands it back with the run's
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
 Draining](./execution-primitives.md#executor-admission-and-draining).
 
-An unparametrized inferencer carries one state sequence, the explicit unparametrized instance. A parametrized
-inferencer carries one per concrete key and has no unparametrized instance. The branch belongs to one
-partition of its parametrization, and the inferencer's unit for that partition owns its tensors.
+An unparametrized inferencer carries one state sequence. A parametrized inferencer carries one
+sequence for each branch key. The branch belongs to one partition of its
+[parametrizer](./parametrization.md), and the inferencer's unit for that partition owns its tensors.
 When the partition count changes, the partition the new count places a key in claims the key with
 its tensors, as it claims the key's other state, before the key's next record runs; see [Changing
 the partition count](./relay.md#changing-the-partition-count) and [Branch-Owned
@@ -105,6 +105,7 @@ Preparing the inferencer for a processor revision materializes the initial gener
 the plan is published: zeros, or each entry's constant `INITIAL` value, evaluated by the VM as a
 configuration constant and checked against the declared shape. The bound is checked before any
 tensor is allocated. Every new branch starts from that shared generation.
+The node counts this backing once while a branch or snapshot holds it as carried state.
 
 ### Execution
 
@@ -145,7 +146,7 @@ state](./data-plane-concurrency.md#periodically-snapshotted-branch-state).
 
 A branch that is created reads the newest snapshot of its placement before it admits any work: the
 newest on the node's own storage, which is also where a planned handoff or a forced recovery left
-the copy it transferred. The snapshot is decoded on a charged bulk worker; its revision must be the revision it was
+the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path semaphore; its revision must be the revision it was
 stored under, and its tensors must have exactly the declared shapes. The branch then compares the
 snapshot's incarnation with its own:
 
@@ -201,7 +202,7 @@ an instruction to recreate the stored state; there is no second frame version an
 
 Decoding checks the frame length against its bound before alignment, the archived lengths before
 allocating any owned tensor, and the decoded tensors before installation. Encoding and decoding run
-on the node's bulk CPU workers under a memory charge of twice the snapshot footprint, the two
+behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
 ### The Bound
@@ -357,7 +358,7 @@ effects need an emitter whose writes are idempotent.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their native tensor bytes (also shown as `private state bytes`), and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then one section per `STATE` entry with its ports, shape and values |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |

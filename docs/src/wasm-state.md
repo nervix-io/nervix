@@ -146,7 +146,7 @@ instance uses to execute belongs to that instance.
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
 | Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
-| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
+| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
 | Timeout handles | The instance's host store | Nothing |
 | A guest's latched error state | The instance | Nothing |
@@ -214,8 +214,9 @@ A restore either succeeds, or the guest rejects the saved state with one of the 
 codes, or it fails without a verdict: a trap, an exhausted limit, or another negative code. Only a
 verdict classifies the saved bytes as unusable. Each outcome is reported at its own [failure
 stage](./wasm-processor-guests.md#failure-diagnostics), the inputs that were waiting for the
-instance go through `ON GLOBAL ERROR`, and the saved state stays in place, so the next input hands
-the same revision to a new instance. Only the processor's [rejected-state
+instance are offered to the processor's own error arms as a [guest
+failure](./wasm-processor-guests.md#guest-failures), and the saved state stays in place, so the next
+input hands the same revision to a new instance. Only the processor's [rejected-state
 policy](#rejected-state-recovery) acts on a verdict, and only a [forced recovery](#forced-recovery)
 can discard state after a failed restore.
 
@@ -394,8 +395,8 @@ until it confirms or the schedule replaces it.
 
 A callback's output is validated as a whole and dispatched before its checkpoint; only the
 acknowledgements wait. For every input the callback decided successfully — carried into an output
-row, listed as `acked`, handled by an error arm, or accepted by `ON GLOBAL ERROR IGNORE`
-after a failed callback — the branch task attaches one more share to the input's acknowledgement and
+row, listed as `acked`, or handled by an error arm, a route's or, after a failed callback, the
+processor's own — the branch task attaches one more share to the input's acknowledgement and
 owns it for the length of the checkpoint. The input succeeds once every delivery the callback made
 for it succeeded and that share is released. `nacked` inputs are negatively acknowledged at once.
 See [Checkpoints And Acknowledgements](./wasm-processor-guests.md#checkpoints-and-acknowledgements).
@@ -415,11 +416,11 @@ acknowledgement waits for its checkpoints, although its guest state is checkpoin
 | `local state persistence` | The write or its synchronization failed. |
 | `state replication` | The schedule assigns fewer replicas than the checkpoint was captured for. |
 
-Whatever the processor's `ON GLOBAL ERROR` policy, the failure is reported as a runtime error at its
-stage. Every input the callback decided, and every input the guest still buffers, is negatively
-acknowledged. The committed checkpoint stays where it was. The instance is discarded with its
-buffered input, pending output, and timeouts, and the next input for the branch recreates the guest
-from the committed checkpoint.
+Whatever the processor's error arms, the failure is reported as a runtime error at its stage. Every
+input the callback decided, and every input the guest still buffers, is negatively acknowledged. The
+committed checkpoint stays where it was. The instance is discarded with its buffered input, pending
+output, and timeouts, and the next input for the branch recreates the guest from the committed
+checkpoint.
 
 ## Failure At Each Boundary
 
@@ -558,7 +559,10 @@ A WASM processor participates in quiescing like every other stateful node. An `E
 change, `RELOCATE`, a drain, and a planned handoff gate the processor's input relays, force-flush
 its branches, which calls `nervix_flush`, checkpoint them, and wait for the acknowledgements those
 checkpoints hold. A guest that keeps input past `nervix_flush` leaves it unacknowledged until the
-branch resumes. See [ALTER Lock And Quiesce
+branch resumes. A branch that ends instead — evicted, stopped, handed to another node, rebuilt or
+replaced — ends its instance and every token it issued, so it answers each input its guest still
+holds as not processed at once, naming the processor and the branch, and an ingestor with
+acknowledgements sends it again. See [ALTER Lock And Quiesce
 Classification](./control-plane.md#alter-lock-and-quiesce-classification) and [Quiesce
 Flush](./wasm-processor-guests.md#quiesce-flush).
 
@@ -723,7 +727,7 @@ A generation belongs to the module binding it was published for: the resource, i
 and the module file. A model change that binds another one starts a new generation for every branch
 in the publication that commits it, clears the processor's latest reset and its recovery attempts,
 and the replacement instances initialize from the new module without guest state. No state is
-migrated between module versions. A change of the execution limits, the global error policy, or the
+migrated between module versions. A change of the execution limits, the error arms, or the
 rejected-state policy, and a rebinding that leaves the version unchanged, keep every generation.
 
 The leader compiles the candidate module before the change commits, and activation prepares the
@@ -832,7 +836,7 @@ size of the checkpoint it restores, with the scratch guest's memory and table, t
 state-read memory while it runs. It never touches the instance that
 processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
 before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
-and error policy alone. A page carries at most the node's `inspection-max-sections` guest sections.
+and error arms alone. A page carries at most the node's `inspection-max-sections` guest sections.
 An entry whose description alone exceeds the complete reply's bounds carries a failed description.
 A page ends before an entry that exceeds its remaining room and supplies a continuation.
 

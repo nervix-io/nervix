@@ -29,7 +29,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_site
           SET tenant = message.tenant, site = message.site
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then node "node-1" eventually accepts http traffic for host "key-restore-{{test_id}}.example.com" path "/readings"
@@ -55,8 +55,8 @@ Feature: Saved state restores without waiting for memory its own restores hold
       """
 
   # Three processors keep the same rows, one window per tenant, and each reopens its windows one after
-  # another. Their restores wait behind full bulk workers once they are released, so all three ask for
-  # room together, in room for one window only.
+  # another. Their restores wait behind a full Bulk memory class once they are released, so all three
+  # ask for room together, in room for one window only.
   Scenario Outline: Window processors that restart beside each other keep every window in room for one of them on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
@@ -80,7 +80,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR first_windows FROM readings
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), source = 'first',
@@ -141,12 +141,12 @@ Feature: Saved state restores without waiting for memory its own restores hold
     And within "60s" the branch restore of window processor "third_windows" reaches its hold
     # A window of two 64 KiB rows reopens in more than 256 KiB, so this room holds one and not two.
     When state-read memory on node "node-1" keeps only "400000" bytes free
-    And bulk execution on node "node-1" is saturated
+    And bulk memory on node "node-1" keeps only "1" bytes free
     And the held branch restore of window processor "first_windows" is released
     And the held branch restore of window processor "second_windows" is released
     And the held branch restore of window processor "third_windows" is released
-    Then within "60s" a bulk job waits for a place on node "node-1"
-    When bulk execution is released on every node
+    Then within "60s" a charge waits for bulk memory on node "node-1"
+    When bulk memory on every node is released
     Then node "node-1" eventually observes a stable leader
     When these Plexus commands are executed on the leader node
       """
@@ -207,7 +207,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR reading_windows FROM readings
         WIDTH 3 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant),
@@ -298,7 +298,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -397,7 +397,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -475,7 +475,7 @@ Feature: Saved state restores without waiting for memory its own restores hold
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING purchase_codec
         TO latest_purchases INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY latest_purchases ONTO NODE node-1 IGNORE PREFERENCES;
       """

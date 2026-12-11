@@ -241,6 +241,9 @@ fn retained_window() -> (TestWindow, WindowProcessorState) {
         });
     }
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: u64::try_from(CHANGES).verified("a model retains a few rows"),
         incarnation: Some(1),

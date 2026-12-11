@@ -1073,9 +1073,10 @@ Ingestors without an acknowledged mode lose a record admitted but not yet emitte
 it or the process is forced to end. Endpoints never redeliver input themselves: an
 application handles a refusal, interrupted reply or broken transport and decides whether to retry.
 
-A general failure handled by `ON GENERAL ERROR IGNORE` acknowledges the record, while
-`ON GENERAL ERROR LOG` negatively acknowledges it. During a save that choice decides whether an
-acknowledged ingestor redelivers the record after the restart.
+A record whose error an ingestor's error arm handles and ends normally is acknowledged, while a
+record whose error the arms rethrow or do not handle is negatively acknowledged; a payload its codec
+or its `RATE LIMIT` refused is consumed whatever the arms do. During a save those arms decide
+whether an acknowledged ingestor redelivers the record after the restart.
 
 ### Emitters
 
@@ -1302,8 +1303,8 @@ waits for all of them. A snapshot task and a checkpoint writer hold the runtime 
 so these waits, the domain's and this one, are what keep the node database from being released
 under a write: they have no grace and cancel nothing, and last as long as the slowest of those
 writes. A materialized relay, and a window whose retained rows exceed one snapshot section, are
-sealed and published in bounded pieces through the storage and bulk workers, so their writes wait
-for those workers like any other job. The node logs nothing for these waits; a write that fails is
+sealed and published in bounded pieces through the node's bounded executor and its storage jobs, so
+their writes wait for capacity like any other job. The node logs nothing for these waits; a write that fails is
 logged at `warn` as `failed to flush branch state snapshot during shutdown`,
 `failed to flush materialized relay snapshot during shutdown`,
 `failed to flush kafka offset snapshot during shutdown` or
@@ -1633,10 +1634,10 @@ starts the branch tasks only once all of them are built, and releases a transfer
 after that.
 
 Opening a branch's retained state waits for capacity rather than being refused. A window decode
-that finds every bulk worker busy waits for one, ahead of any job that asks after it, and a charge
-or a storage job of an inferencer's carried state waits for room or a worker the same way. While
-the restore waits, the task handles commands as described below. The first worker that frees
-takes the waiting restore and continues the same attempt. While an ordinary restore makes
+that finds its memory class full waits for room, ahead of any charge that asks after it, and a
+charge or a decode of an inferencer's carried state waits for room or a data-path permit the same
+way. While the restore waits, the task handles commands as described below. The first room or
+permit that frees goes to the waiting restore, which continues the same attempt. While an ordinary restore makes
 progress, commands such as the lifecycle checkpoint of an ownership handoff wait until it has
 installed every branch.
 

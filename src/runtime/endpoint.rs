@@ -726,6 +726,7 @@ impl Runtime {
             &binding.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
+            binding.decode_rejections.refused_bytes(&binding.ingestor),
         );
         let mut runs = Vec::new();
         let mut refused = None;
@@ -756,15 +757,27 @@ impl Runtime {
                     });
                 }
                 DecodeEvent::Ended { .. } => {}
-                DecodeEvent::Failed { ran, report, .. } => {
+                DecodeEvent::Failed {
+                    ran, report, bytes, ..
+                } => {
                     let rejection =
                         DecodeRejection::new(&binding.codec, &metadata, &report, observed_at);
-                    binding.decode_rejections.consume(
-                        self,
-                        &binding.domain,
-                        &binding.ingestor,
-                        rejection,
-                    );
+                    // The request answers that its codec refused it, so what the ingestor's arms
+                    // send of it waits for nothing the request waits for.
+                    binding
+                        .decode_rejections
+                        .consume(
+                            self,
+                            &binding.domain,
+                            &binding.ingestor,
+                            rejection,
+                            RefusedPayload {
+                                bytes,
+                                metadata: Some(&metadata),
+                                acks: AckSet::empty(),
+                            },
+                        )
+                        .await;
                     if !ran {
                         root.into_root()
                             .no_ack("codec refused the endpoint payload");
@@ -858,6 +871,7 @@ impl Runtime {
             &binding.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
+            binding.decode_rejections.refused_bytes(&binding.ingestor),
         );
         let mut runs = Vec::new();
         let mut rejected = false;
@@ -900,7 +914,7 @@ impl Runtime {
                     });
                 }
                 DecodeEvent::Ended { .. } => {}
-                DecodeEvent::Failed { report, .. } => {
+                DecodeEvent::Failed { report, bytes, .. } => {
                     // Sending the body again would only repeat the refusal, so the endpoint accepts
                     // it and consumes it as a decode rejection.
                     let rejection = DecodeRejection::new(
@@ -909,12 +923,20 @@ impl Runtime {
                         &report,
                         payload.observed_at(),
                     );
-                    binding.decode_rejections.consume(
-                        self,
-                        &binding.domain,
-                        &binding.ingestor,
-                        rejection,
-                    );
+                    binding
+                        .decode_rejections
+                        .consume(
+                            self,
+                            &binding.domain,
+                            &binding.ingestor,
+                            rejection,
+                            RefusedPayload {
+                                bytes,
+                                metadata: Some(&metadata),
+                                acks: AckSet::empty(),
+                            },
+                        )
+                        .await;
                     rejected = true;
                 }
                 DecodeEvent::GroupFull | DecodeEvent::Finished => {

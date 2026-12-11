@@ -22,8 +22,7 @@ Feature: VM functions remain valid through public graph changes
         TO function_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION transform
         FROM function_inputs
         UNPARAMETRIZED
@@ -101,8 +100,7 @@ Feature: VM functions remain valid through public graph changes
         TO pattern_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION patternize
         FROM pattern_inputs
         UNPARAMETRIZED

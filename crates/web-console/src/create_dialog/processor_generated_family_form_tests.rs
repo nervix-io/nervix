@@ -18,8 +18,8 @@ use leptos::prelude::*;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::{ChoiceSelection, ChoiceTarget, ChoiceValue};
 use nervix_models::{
-    DomainName, FieldName, GeneralErrorPolicy, InferencerWorkingMemory, ModelKind, ModelName,
-    NodeRef, RequestedResourceVersion, ResourceName, WasmRejectedStatePolicy,
+    DomainName, FieldName, InferencerWorkingMemory, ModelKind, ModelName, NodeRef,
+    RequestedResourceVersion, ResourceName, WasmRejectedStatePolicy,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
@@ -222,7 +222,7 @@ fn generated_family_forms_render_their_own_sections_and_omit_what_they_do_not_de
                 "create-wasm-policies",
                 "create-wasm-rejected-state",
                 "create-wasm-rejected-state-consequence",
-                "create-wasm-global-error",
+                "create-error-arms-list",
                 "keeps the snapshot",
             ],
             &[
@@ -694,7 +694,6 @@ fn generated_family_submissions_render_their_canonical_statements() {
                 wasm.max_memory = "64MiB".into();
                 wasm.max_table_elements = "4096".into();
                 wasm.rejected_state = WasmRejectedStatePolicy::Reset;
-                wasm.global_error = Some(GeneralErrorPolicy::Log);
             }
             if let Some(route) = draft.active_route_mut() {
                 route.select_relay(&node(ModelKind::Relay, "tagged"));
@@ -710,7 +709,7 @@ fn generated_family_submissions_render_their_canonical_statements() {
             "MAX MEMORY 64MiB",
             "MAX TABLE ELEMENTS 4096",
             "ON REJECTED STATE RESET",
-            "ON GLOBAL ERROR LOG",
+            "",
         ] {
             assert!(wasm.contains(clause), "{clause}: {wasm}");
         }

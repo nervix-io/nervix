@@ -19,28 +19,50 @@
 //! error, `-200` reports a global error, `-300` latches guest error state,
 //! `-400` is filtered like any other value but leaves the guest unable to
 //! serialize its state, and `-500` asks the host for a new state lifetime.
+//!
+//! Two more sentinels show a guest that keeps input undecided: a batch led by
+//! `-600` is held, past every timeout and `nervix_flush`, with its ACK tokens,
+//! until a batch led by `-601` releases every held row unchanged and confirms
+//! itself. A held row therefore belongs to the live instance alone, and its
+//! input is answered as not processed when the branch ends.
+//!
+//! When the input carries an `I64` field named `amount`, the guest summarizes
+//! instead of filtering: it confirms every row as it accepts it, adds the row's
+//! amount to a running total it saves after the row ordinal, and reports the
+//! total at its next timeout or `nervix_flush` in a new row that carries no
+//! input, to destinations whose one field is a required `I64` named `total`.
 
 use std::{sync::Arc, time::Duration};
 
-use arrow_array::{Array, ArrayRef, DurationNanosecondArray, Int32Array, StringArray, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, DurationNanosecondArray, Int32Array, Int64Array, StringArray, UInt64Array,
+};
 use arrow_schema::ArrowError;
 use error_stack::{Report, Result};
 use nervix_wasm_sdk::{
     AckSidecar, AckTokenSet, BranchContext, GuestContext, GuestError, InputBatch, MessageErrorSet,
-    OutputColumnRef, OutputEnvelope, Processor, ProcessorField, ProcessorSchema, ProcessorType,
-    StateDescription, StateResetRequestAnswer, TimeoutHandle,
+    NackSet, OutputColumnRef, OutputEnvelope, OutputRow, Processor, ProcessorField,
+    ProcessorSchema, ProcessorType, StateDescription, StateResetRequestAnswer, TimeoutHandle,
 };
 
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 const FLUSH_EVERY_BATCHES: u64 = 2;
 const UNSERIALIZABLE_STATE_VALUE: i32 = -400;
 const REQUEST_STATE_RESET_VALUE: i32 = -500;
+/// The first value of a batch the guest keeps undecided until a release.
+const HOLD_VALUE: i32 = -600;
+/// The first value of a batch that releases every held row.
+const RELEASE_HELD_VALUE: i32 = -601;
 /// The input field whose lengths of time the guest totals.
 const WAIT_FIELD: &str = "wait";
 /// The destination field that receives the running total of the waits.
 const TOTAL_WAIT_FIELD: &str = "total_wait";
-const SAVED_STATE_REJECTION: &str =
-    "saved state must be an 8-byte row ordinal, optionally followed by an 8-byte total wait";
+/// The input field whose amounts a summarizing guest totals.
+const AMOUNT_FIELD: &str = "amount";
+/// The destination field of the summary row that reports a summarizing guest's total.
+const TOTAL_FIELD: &str = "total";
+const SAVED_STATE_REJECTION: &str = "saved state must be an 8-byte row ordinal, optionally \
+                                     followed by an 8-byte total wait or total amount";
 
 struct EvenRowFilter {
     /// Rows this branch has accepted. Saved and restored, it numbers the rows that follow.
@@ -53,6 +75,10 @@ struct EvenRowFilter {
     processed_batches: u64,
     /// The accepted batch whose keep or drop decisions are not emitted yet.
     pending: Option<PendingBatch>,
+    /// Batches led by the hold sentinel, kept undecided until a release.
+    held: Vec<InputBatch>,
+    /// The running total a branch whose input carries an `amount` field summarizes.
+    summary: Option<Summary>,
     /// The sentinel value that left this instance unable to serialize its state.
     unserializable_by: Option<i32>,
 }
@@ -65,21 +91,39 @@ struct PendingBatch {
     start_total_wait: Option<i64>,
 }
 
-/// The rows a flush keeps: each one's `value` and, when the branch totals its waits, the total
-/// wait after it.
+/// What a summarizing branch keeps: the total of every amount it accepted, which it saves, and
+/// whether it accepted any since its last summary row.
+struct Summary {
+    total: i64,
+    unreported: bool,
+}
+
+/// The rows an envelope emits: each one's `value`, the total wait after it when the branch totals
+/// its waits, and the total a summary row reports.
 struct SelectedRows {
     values: Vec<i32>,
     total_waits: Option<Vec<i64>>,
+    totals: Vec<i64>,
 }
 
 impl SelectedRows {
-    /// No rows, as a message-error envelope routes: every generated column is empty.
+    /// No rows, as a message-error envelope and a confirmation route: every generated column is
+    /// empty.
     fn none() -> Self {
         Self {
             values: Vec::new(),
             total_waits: Some(Vec::new()),
+            totals: Vec::new(),
         }
     }
+}
+
+/// What the first route of an envelope decides besides the rows it carries.
+#[derive(Default)]
+struct Decisions {
+    acked: Vec<AckTokenSet>,
+    nacked: Vec<NackSet>,
+    message_errors: Vec<MessageErrorSet>,
 }
 
 impl EvenRowFilter {
@@ -94,11 +138,126 @@ impl EvenRowFilter {
         )?;
         ctx.emit(output)
     }
+
+    /// Confirm every row of `input` as the guest accepts it and add its amount to the total, which
+    /// the next timeout or flush reports.
+    fn summarize(&mut self, ctx: &mut GuestContext<'_>, input: InputBatch) -> Result<(), GuestError> {
+        let amount_column = amount_column_index(ctx.branch().input_schema())
+            .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
+        let summary = self
+            .summary
+            .as_mut()
+            .ok_or_else(|| Report::new(GuestError::NotInitialized))?;
+        summary.total = add_amounts(summary.total, &input, amount_column)?;
+        summary.unreported = true;
+        self.processed_rows = self
+            .processed_rows
+            .checked_add(input.row_count())
+            .expect("a guest cannot process 2^64 rows in the lifetime of an instance");
+        let decisions = Decisions {
+            acked: input
+                .acks()
+                .rows
+                .iter()
+                .map(|row| AckTokenSet {
+                    tokens: row.tokens.clone(),
+                })
+                .collect(),
+            ..Decisions::default()
+        };
+        let output = routed_output(
+            ctx.branch().input_schema(),
+            ctx.branch().output_schemas(),
+            &SelectedRows::none(),
+            Vec::new(),
+            decisions,
+        )?;
+        ctx.emit(output)?;
+        ctx.request_timeout(FLUSH_TIMEOUT)?;
+        Ok(())
+    }
+
+    /// Report the total in one new row that carries no input, when the branch accepted an amount
+    /// since its last report.
+    fn report_summary(&mut self, ctx: &mut GuestContext<'_>) -> Result<(), GuestError> {
+        let Some(summary) = self.summary.as_mut() else {
+            return Ok(());
+        };
+        if !summary.unreported {
+            return Ok(());
+        }
+        summary.unreported = false;
+        let selected = SelectedRows {
+            values: Vec::new(),
+            total_waits: None,
+            totals: vec![summary.total],
+        };
+        let output = routed_output(
+            ctx.branch().input_schema(),
+            ctx.branch().output_schemas(),
+            &selected,
+            vec![OutputRow::default()],
+            Decisions::default(),
+        )?;
+        ctx.emit(output)
+    }
+
+    /// Emit every row of the batches the guest held, each carrying its own input, and confirm the
+    /// rows of the batch that released them.
+    fn release_held(
+        &mut self,
+        ctx: &mut GuestContext<'_>,
+        release: &InputBatch,
+    ) -> Result<(), GuestError> {
+        let held = std::mem::take(&mut self.held);
+        let mut selected = SelectedRows {
+            values: Vec::new(),
+            total_waits: None,
+            totals: Vec::new(),
+        };
+        let mut rows = Vec::new();
+        for input in &held {
+            let mut input_row = 0_usize;
+            for batch in input.batches() {
+                let values = batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .ok_or_else(int32_input_error)?;
+                for row in 0..values.len() {
+                    selected.values.push(values.value(row));
+                    rows.push(input.acks().rows.get(input_row).cloned().unwrap_or_default());
+                    input_row += 1;
+                }
+            }
+        }
+        let decisions = Decisions {
+            acked: release
+                .acks()
+                .rows
+                .iter()
+                .map(|row| AckTokenSet {
+                    tokens: row.tokens.clone(),
+                })
+                .collect(),
+            ..Decisions::default()
+        };
+        let output = routed_output(
+            ctx.branch().input_schema(),
+            ctx.branch().output_schemas(),
+            &selected,
+            rows,
+            decisions,
+        )?;
+        ctx.emit(output)
+    }
 }
 
 impl Processor for EvenRowFilter {
     fn create(branch: &BranchContext) -> Result<Self, GuestError> {
-        let total_wait = if wait_column_index(branch.input_schema()).is_some() {
+        let summary = summary_for(branch.input_schema(), 0);
+        let total_wait = if summary.is_none() && wait_column_index(branch.input_schema()).is_some()
+        {
             Some(0)
         } else {
             None
@@ -108,6 +267,8 @@ impl Processor for EvenRowFilter {
             total_wait,
             processed_batches: 0,
             pending: None,
+            held: Vec::new(),
+            summary,
             unserializable_by: None,
         })
     }
@@ -121,7 +282,21 @@ impl Processor for EvenRowFilter {
             .processed_batches
             .checked_add(1)
             .expect("a guest cannot process 2^64 batches in the lifetime of an instance");
+        if self.summary.is_some() {
+            return self.summarize(ctx, input);
+        }
         match first_i32_value(&input)? {
+            Some(HOLD_VALUE) => {
+                // No output carries the batch and no timeout or flush releases it, so its rows
+                // stay undecided for as long as this instance lives or until a release.
+                self.flush_pending(ctx)?;
+                self.held.push(input);
+                return Ok(());
+            }
+            Some(RELEASE_HELD_VALUE) => {
+                self.flush_pending(ctx)?;
+                return self.release_held(ctx, &input);
+            }
             Some(-300) => return Err(GuestError::failed("guest error state for value -300")),
             Some(-200) => {
                 ctx.report_global_error("guest global error for value -200");
@@ -191,10 +366,13 @@ impl Processor for EvenRowFilter {
         ctx: &mut GuestContext<'_>,
         _handle: TimeoutHandle,
     ) -> Result<(), GuestError> {
+        self.report_summary(ctx)?;
         self.flush_pending(ctx)
     }
 
+    /// Releases what the guest buffers, but never the rows it holds undecided.
     fn flush(&mut self, ctx: &mut GuestContext<'_>) -> Result<(), GuestError> {
+        self.report_summary(ctx)?;
         self.flush_pending(ctx)
     }
 
@@ -205,7 +383,9 @@ impl Processor for EvenRowFilter {
             )));
         }
         let mut state = self.processed_rows.to_le_bytes().to_vec();
-        if let Some(total) = self.total_wait {
+        if let Some(summary) = &self.summary {
+            state.extend_from_slice(&summary.total.to_le_bytes());
+        } else if let Some(total) = self.total_wait {
             state.extend_from_slice(&total.to_le_bytes());
         }
         Ok(state)
@@ -224,9 +404,12 @@ impl Processor for EvenRowFilter {
         };
         let processed_rows = <[u8; 8]>::try_from(ordinal)
             .expect("the row ordinal is the first eight bytes of the saved state");
-        // A branch whose input has no wait field keeps no total; one whose input gained it starts
-        // from no time at all.
-        let total_wait = if wait_column_index(branch.input_schema()).is_some() {
+        // The second eight bytes are a summarizing branch's total amount, and otherwise the total
+        // wait. A branch whose input has no wait field keeps no total; one whose input gained it
+        // starts from no time at all.
+        let summary = summary_for(branch.input_schema(), saved_total_wait.unwrap_or(0));
+        let total_wait = if summary.is_none() && wait_column_index(branch.input_schema()).is_some()
+        {
             Some(saved_total_wait.unwrap_or(0))
         } else {
             None
@@ -236,6 +419,8 @@ impl Processor for EvenRowFilter {
             total_wait,
             processed_batches: 0,
             pending: None,
+            held: Vec::new(),
+            summary,
             unserializable_by: None,
         })
     }
@@ -280,6 +465,44 @@ fn wait_column_index(input_schema: &ProcessorSchema) -> Option<usize> {
         .fields
         .iter()
         .position(|field| field.name == WAIT_FIELD && field.ty == ProcessorType::Duration)
+}
+
+/// The position of the input's `I64` field named `amount`, when it has one.
+fn amount_column_index(input_schema: &ProcessorSchema) -> Option<usize> {
+    input_schema
+        .fields
+        .iter()
+        .position(|field| field.name == AMOUNT_FIELD && field.ty == ProcessorType::I64)
+}
+
+/// The summary of a branch whose input carries an `amount` field, starting from `total`.
+fn summary_for(input_schema: &ProcessorSchema, total: i64) -> Option<Summary> {
+    amount_column_index(input_schema).map(|_| Summary {
+        total,
+        unreported: false,
+    })
+}
+
+/// `total` plus the amount of every row of `input`; a row without an amount adds nothing.
+fn add_amounts(total: i64, input: &InputBatch, amount_column: usize) -> Result<i64, GuestError> {
+    let mut total = total;
+    for batch in input.batches() {
+        let amounts = batch
+            .column(amount_column)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .ok_or_else(|| {
+                Report::new(GuestError::ArrowIpc(ArrowError::SchemaError(format!(
+                    "input field '{AMOUNT_FIELD}' is not an I64 column"
+                ))))
+            })?;
+        for amount in amounts.iter().flatten() {
+            total = total
+                .checked_add(amount)
+                .ok_or_else(|| GuestError::failed("the total amount overflows 64 bits"))?;
+        }
+    }
+    Ok(total)
 }
 
 fn wait_input_error() -> Report<GuestError> {
@@ -346,6 +569,7 @@ fn filter_even_rows(
     let mut selected = SelectedRows {
         values: Vec::new(),
         total_waits: pending.start_total_wait.map(|_| Vec::new()),
+        totals: Vec::new(),
     };
     let mut running_total_wait = pending.start_total_wait;
     let mut selected_rows = Vec::new();
@@ -392,33 +616,48 @@ fn filter_even_rows(
         }
     }
 
+    routed_output(
+        input_schema,
+        output_schemas,
+        &selected,
+        selected_rows,
+        Decisions {
+            acked,
+            nacked: acks.nacked.clone(),
+            message_errors: acks.message_errors.clone(),
+        },
+    )
+}
+
+/// One envelope that sends `rows` to every output route, with the generated columns `selected`
+/// supplies, and makes the `decisions` on the first route only.
+fn routed_output(
+    input_schema: &ProcessorSchema,
+    output_schemas: &[ProcessorSchema],
+    selected: &SelectedRows,
+    rows: Vec<OutputRow>,
+    decisions: Decisions,
+) -> Result<OutputEnvelope, GuestError> {
+    if output_schemas.is_empty() {
+        return Err(Report::new(GuestError::NotInitialized));
+    }
     let generated_fields = generated_fields(input_schema, output_schemas);
     let mut output = OutputEnvelope::new();
     for field in &generated_fields {
-        output.add_generated_column(generated_column(field, &selected)?, field.optional);
+        output.add_generated_column(generated_column(field, selected)?, field.optional);
     }
-    for (index, output_schema) in output_schemas.iter().enumerate() {
+    let mut decisions = Some(decisions);
+    for output_schema in output_schemas {
         let columns = output_columns(input_schema, output_schema, &generated_fields)?;
+        let route_decisions = decisions.take().unwrap_or_default();
         output.add_route(
             output_schema.name.clone(),
             columns,
             AckSidecar {
-                rows: selected_rows.clone(),
-                acked: if index == 0 {
-                    acked.clone()
-                } else {
-                    Vec::new()
-                },
-                nacked: if index == 0 {
-                    acks.nacked.clone()
-                } else {
-                    Vec::new()
-                },
-                message_errors: if index == 0 {
-                    acks.message_errors.clone()
-                } else {
-                    Vec::new()
-                },
+                rows: rows.clone(),
+                acked: route_decisions.acked,
+                nacked: route_decisions.nacked,
+                message_errors: route_decisions.message_errors,
             },
         );
     }
@@ -539,6 +778,9 @@ fn generated_column(
         }
         (ProcessorType::Duration, Some(total_waits)) if field.name == TOTAL_WAIT_FIELD => {
             Ok(Arc::new(DurationNanosecondArray::from(total_waits.clone())))
+        }
+        (ProcessorType::I64, _) if field.name == TOTAL_FIELD => {
+            Ok(Arc::new(Int64Array::from(selected.totals.clone())))
         }
         _ => Err(GuestError::failed(format!(
             "no generated value source for required field '{}'",

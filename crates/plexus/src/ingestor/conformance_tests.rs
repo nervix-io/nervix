@@ -166,7 +166,7 @@ impl Generated {
             ""
         };
         format!(
-            "{}{}{decode} TO events UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+            "{}{}{decode} TO events UNPARAMETRIZED FLUSH IMMEDIATE;",
             self.through_quiesce(),
             self.quiesce
         )

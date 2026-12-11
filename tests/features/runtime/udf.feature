@@ -42,8 +42,7 @@ Feature: Roto user-defined functions
         TO udf_inputs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION apply_udf
         FROM udf_inputs
         UNPARAMETRIZED
@@ -156,8 +155,7 @@ Feature: Roto user-defined functions
         TO card_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION validate_cards
         FROM card_events
         UNPARAMETRIZED

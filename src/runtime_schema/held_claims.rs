@@ -22,8 +22,13 @@
     )
 )]
 
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
 use arch_into::ArchInto as _;
-use arrow_buffer::{MemoryPool, MemoryReservation};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_buffer::{Buffer, MemoryPool, MemoryReservation};
+use arrow_data::ArrayData;
+use meticulous::OptionExt as _;
 use nervix_execution::{Executor, HeldClaim, HeldMemory};
 use nervix_primitives::unmodeled::sync::atomic::{AtomicU64, Ordering};
 
@@ -77,6 +82,92 @@ impl MemoryReservation for HeldArrowReservation {
     fn resize(&mut self, new_size: usize) {
         self.0.resize(new_size.arch_into());
     }
+}
+
+/// Distinct Arrow allocations kept by a set of columns. A buffer view names the base address
+/// and capacity of the allocation, including for a slice. Keeping one reference also keeps the
+/// identity valid while an observer combines reports from different holders.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ArrowBackings(BTreeMap<NonZeroUsize, Buffer>);
+
+impl ArrowBackings {
+    /// Include every allocation kept by the batch, including child arrays and validity buffers.
+    pub(crate) fn include_batch(&mut self, batch: &RecordBatch) {
+        for column in batch.columns() {
+            self.include_column(column);
+        }
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow exposes the immutable buffers used by a column")
+    )]
+    pub(crate) fn include_column(&mut self, column: &ArrayRef) {
+        self.include_data(&column.to_data());
+    }
+
+    fn include_data(&mut self, data: &ArrayData) {
+        for buffer in data.buffers() {
+            self.include_buffer(buffer);
+        }
+        if let Some(validity) = data.nulls() {
+            self.include_buffer(validity.buffer());
+        }
+        for child in data.child_data() {
+            self.include_data(child);
+        }
+    }
+
+    fn include_buffer(&mut self, buffer: &Buffer) {
+        if buffer.capacity() != 0 {
+            self.0
+                .entry(buffer.data_ptr().addr())
+                .or_insert_with(|| buffer.clone());
+        }
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        for buffer in other.0.values() {
+            self.include_buffer(buffer);
+        }
+    }
+
+    /// The buffers this holder keeps whose backing is absent from the other set.
+    fn outside<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = &'a Buffer> {
+        self.0
+            .iter()
+            .filter_map(move |(address, buffer)| (!other.0.contains_key(address)).then_some(buffer))
+    }
+
+    pub(crate) fn bytes(&self) -> u64 {
+        capacity_bytes(self.0.values())
+    }
+
+    pub(crate) fn bytes_outside(&self, other: &Self) -> u64 {
+        capacity_bytes(self.outside(other))
+    }
+
+    /// Count only new buffers. A projection of input already carries the input's claim.
+    pub(crate) fn claim_outside(&self, shared: &Self, pool: &HeldArrowPool) {
+        for buffer in self.outside(shared) {
+            buffer.claim(pool);
+        }
+    }
+
+    /// Use the existing Arrow allocation claim for buffers made by a state owner or its restore.
+    pub(crate) fn claim(&self, pool: &HeldArrowPool) {
+        for buffer in self.0.values() {
+            buffer.claim(pool);
+        }
+    }
+}
+
+fn capacity_bytes<'a>(buffers: impl Iterator<Item = &'a Buffer>) -> u64 {
+    buffers.fold(0_u64, |total, buffer| {
+        total
+            .checked_add(buffer.capacity().arch_into())
+            .assured("live allocations fit the address space")
+    })
 }
 
 /// What a batch's columns carry, as a holder's line counts it, measured the first time a holder

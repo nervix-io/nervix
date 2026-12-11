@@ -91,19 +91,13 @@ impl LocalExecutionDescription<'_> {
         let snapshot = executor.snapshot();
         lines.push(format!(
             "  blocking execution: threads={} connector_permits={} data_path_permits={} \
-             password_permits={}",
+             password_permits={} control_permits={}",
             blocking.threads(),
             blocking.connector_permits().value(),
             snapshot.semaphore(CpuSemaphore::DataPath).permits,
             snapshot.semaphore(CpuSemaphore::Password).permits,
+            snapshot.semaphore(CpuSemaphore::Control).permits,
         ));
-        for (class, workers) in snapshot.worker_classes() {
-            lines.push(format!(
-                "  execution workers: class={} workers={}",
-                class.as_str(),
-                workers.workers
-            ));
-        }
         for (class, memory) in snapshot.memory_classes() {
             lines.push(format!(
                 "  execution memory: class={} bytes={}",
@@ -575,10 +569,14 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
         .join(" ");
     format!(
         "  capabilities: committed {} cpu-count={cpu} memory-bytes={memory} \
-         database-volume-bytes={} {} {} {} {} shutdown-timeout={} task-grace-period={} \
+         database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
+         execution-control-permits={} {} {} {} {} shutdown-timeout={} task-grace-period={} \
          listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
+        capabilities.cpu_permits.data_path,
+        capabilities.cpu_permits.password,
+        capabilities.cpu_permits.control,
         bounds_line(capabilities.receive),
         engine_capability_line(capabilities.engines),
         connector_host_capability_line(capabilities.connector_host),
@@ -918,6 +916,11 @@ mod tests {
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: None,
@@ -1046,6 +1049,11 @@ mod tests {
                     nervix_arbitrary::Domain::Vocabulary,
                 )
                 .node_membership_capabilities(),
+                cpu_permits: nervix_models::CpuPermitCapabilities {
+                    data_path: std::num::NonZeroU64::MIN,
+                    password: std::num::NonZeroU64::MIN,
+                    control: std::num::NonZeroU64::MIN,
+                },
                 listeners: crate::application::listener_settings::ListenerSettings::default()
                     .bounds(),
                 cpu_count: NonZeroU64::new(4),

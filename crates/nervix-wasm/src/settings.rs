@@ -207,7 +207,7 @@ impl WasmEngineSettings {
         true
     }
 
-    /// Compilation already occupies the node's bounded bulk workers; nested fan-out is disabled.
+    /// Compilation already holds one of the node's control permits; nested fan-out is disabled.
     pub const fn parallel_compilation(self) -> bool {
         false
     }

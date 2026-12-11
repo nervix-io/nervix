@@ -39,6 +39,12 @@ struct DelayedRemoval {
 }
 
 impl LinearHistogram {
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        use super::super::state_memory::slots;
+        slots::<u64>(self.buckets.capacity())
+            + slots::<DelayedRemoval>(self.delayed_removals.capacity())
+    }
+
     pub(super) fn new(config: &WindowLinearHistogramConfig) -> Self {
         let buckets = config.buckets.get();
         let bucket_count: f64 = buckets.approx_into();

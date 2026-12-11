@@ -26,7 +26,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR quick FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
         PARAMETRIZED BY by_tenant TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR remembered FROM incoming DEDUPLICATE ON input.seq MAX TIME 1h
@@ -120,7 +120,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <definition>
       START;
       """
@@ -210,7 +210,7 @@ Feature: A moving processor key has one inspection partition
       CREATE HTTP ENDPOINT INGESTOR events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR remembered FROM incoming
         WIDTH 10 MESSAGES 1h DURATION STEP 10 MESSAGES MAX STATE SIZE 1MiB
         PARAMETRIZED BY by_tenant
@@ -238,6 +238,7 @@ Feature: A moving processor key has one inspection partition
     # opens it for every read, in restore metadata and state-read memory.
     Then within "60s" a client of every node sees window "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition 1
+    And the last state page reports private bytes and shared input
     # The scenario stands for an operation that holds the node's <memory> memory and needs its whole
     # bulk memory to finish. The read waits for <memory> memory meanwhile. It must hold no bulk
     # memory while it waits, or neither of the two could go on before the read's deadline.

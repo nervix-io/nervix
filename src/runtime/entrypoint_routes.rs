@@ -414,8 +414,8 @@ impl ExecutionBuildDeps<'_> {
         Ok(Some(Arc::new(bound)))
     }
 
-    /// The metadata fields the arrival filter, routes and `TIMESTAMP AT` read, plus their payload
-    /// facts. An ingestor reading neither builds no metadata column.
+    /// The metadata fields the arrival filter, routes, `TIMESTAMP AT` and error arms read, plus
+    /// their payload facts. An ingestor reading neither builds no metadata column.
     fn metadata_projection(
         ingestor: &IngestorSpec,
         routes: &[BoundEntryRoute],
@@ -448,6 +448,9 @@ impl ExecutionBuildDeps<'_> {
             }
         }
         if let Some(IngestTimestampSource::AtMetadata(field)) = &ingestor.timestamp_source {
+            read.push(field.as_str().to_string());
+        }
+        for field in &ingestor.error_arm_metadata_reads {
             read.push(field.as_str().to_string());
         }
         IngestMetadataProjection::reading_input(
@@ -666,9 +669,9 @@ struct RouteBranchSchemas {
 mod tests {
     use nervix_models::{
         AckMode, CreateClientZeroMq, CreateIngestor, CreateReingestor, FlushPolicy,
-        GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity, Model, ParseAsType,
-        ProcessorInputWhere, ProcessorInputs, ProcessorOutputs, RouteParametrization,
-        ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
+        IngestQuiesceMode, IngestorEntity, Model, ParseAsType, ProcessorInputWhere,
+        ProcessorInputs, ProcessorOutputs, RouteParametrization, ZeroMqIngestMode, ZeroMqIngestor,
+        ZeroMqPullIngestor,
     };
 
     use super::*;
@@ -748,7 +751,7 @@ mod tests {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: Some(expression("input.value > 1")),
             }),
         ]
@@ -815,7 +818,7 @@ mod tests {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: Some(expression("metadata.user = 'alice'")),
             })],
         );
@@ -942,6 +945,7 @@ mod tests {
             mode: AckMode::Detached,
             materialized_state: Vec::new(),
             filter_where: Some(expression("input.value > 10")),
+            error_arms: nervix_models::ErrorArms::NONE,
         }
     }
 

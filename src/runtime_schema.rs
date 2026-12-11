@@ -120,13 +120,13 @@ pub(crate) use batch_container::{
 };
 pub use cbor::CborValueKind;
 pub use client_batch::{ClientBatchError, ClientBatchLimits, ClientSchemaDifference};
-pub(crate) use held_claims::HeldArrowPool;
 use held_claims::HeldMeasure;
+pub(crate) use held_claims::{ArrowBackings, HeldArrowPool};
 pub use ipc_stream::UnsupportedFieldKind;
 pub(crate) use ipc_stream::{IpcMessages, IpcStreamError, StreamEnding};
 pub(crate) use payload_decoding::{
-    Appended, ChargedSet, DecodingStopped, PayloadDecoding, PayloadSource, PieceHistory, SetEnd,
-    SetLimit, SourcedStop, UnfoldedSet,
+    Appended, ChargedSet, DecodingStopped, FailedValue, PayloadDecoding, PayloadSource,
+    PieceHistory, SetEnd, SetLimit, SourcedStop, UnfoldedSet, ValueBytes,
 };
 pub use payload_decoding::{UnfoldPosition, ValueLimit};
 pub(crate) use representation_memory::{

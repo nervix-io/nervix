@@ -600,7 +600,7 @@ fn ingestor_form_renders_every_source_and_keeps_its_typed_references_in_scope() 
             "create-ingestor-relay",
             "create-ingestor-flush",
             "create-error-arm-add",
-            "create-ingestor-general-error",
+            "create-error-arms-list",
         ] {
             assert!(html.contains(control), "{control} must render");
         }

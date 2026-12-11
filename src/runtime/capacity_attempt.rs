@@ -4,8 +4,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Stepping one piece of work, whose executor handle tells the attempt while it waits for
-//!   a place in a full worker class or for room in a full memory class: until it ends or waits, or
-//!   while it waits.
+//!   a CPU permit or for room in a full memory class: until it ends or waits, or while it waits.
 //! - **Depends on.** The bounded executor's capacity waits and boxed futures.
 //! - **Must not know.** What the work builds, or what its task answers while the work waits.
 

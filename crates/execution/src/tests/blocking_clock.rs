@@ -7,7 +7,7 @@ use nervix_primitives::{
 };
 
 use super::small_executor;
-use crate::{CpuClass, MemoryClass};
+use crate::{CpuSemaphore, MemoryClass};
 
 #[nervix_primitives::test(start_paused = true)]
 async fn standalone_cpu_dispatch_keeps_its_caller_clock_paused() {
@@ -17,7 +17,7 @@ async fn standalone_cpu_dispatch_keeps_its_caller_clock_paused() {
     let worker = task::spawn(async move {
         let charge = executor.charge_nothing(MemoryClass::Management);
         executor
-            .run_cpu(CpuClass::Control, charge, move |_, _| {
+            .run_behind(CpuSemaphore::Control, charge, move |_, _| {
                 entered.send(()).expect("the test observes the worker");
                 released
                     .blocking_recv()

@@ -187,6 +187,7 @@ pub(crate) fn inference_sections(value: u64, bits: [u32; 2], sensitive: bool) ->
         branches: 0,
         rows: 1,
         bytes: 8,
+        resident_memory: None,
     };
     let StateInspectionResult::Page(page) = &mut state.result else {
         panic!("fixture is a page");

@@ -15,7 +15,7 @@ The graph itself is built out of persisted Plexus models:
 - `WIRE AVRO SCHEMA`
 - `CODEC`
 - `RELAY`
-- `BRANCH`
+- `PARAMETRIZER`
 - `CLIENT`
 - `VHOST`
 - `ENDPOINT`
@@ -46,12 +46,14 @@ parts apart. Its `DomainSchedule` holds the Models: which nodes exist in a domai
 contracts. Its `DomainPlacement` says, for each unit of those nodes, which server is primary and
 which servers hold replicas. Consensus commits the Models and [each unit's placement as records of
 their own](./consensus-storage-and-replication.md#domain-schedule-records). A relay is one of those
-runtime nodes: it has one owner, and only materialized relay state has scheduler-selected replicas.
+runtime nodes. Each relay unit has one owner, and scheduler-selected relay replicas carry
+materialized state. [Parametrization](./parametrization.md) explains how keys and their branches
+span these units.
 
 The decision layer converts each committed domain schedule into one in-memory typed execution
-revision, including node identity, placement, branch and schema contracts, resources, ingestor and
-emitter plans, processor programs, and message-error routes. The runtime binds local resources and
-executes that revision without reading a Model. [Execution Plans](./execution-plans.md) follows
+revision, including node identity, placement, parametrization and schema contracts, resources,
+ingestor and emitter plans, processor programs, and message-error routes. The runtime binds local
+resources and executes that revision without reading a Model. [Execution Plans](./execution-plans.md) follows
 construction, publication, incremental application, rebuilds, and recovery end to end.
 
 Each declared layer module carries a gated `nervix::layer` source contract alongside its ownership
@@ -225,8 +227,9 @@ deduplicators, reorderers, window processors, correlators, inferencers, WASM pro
 reingestors and emitters. It follows the complete input list and optional `COLLECT FOR`; on a
 correlator it follows the `RIGHT FROM` list and its collection policy. Omission means `ATTACHED`.
 Canonical rendering writes the clause explicitly there. The supported `SET ATTACHED | SET
-DETACHED` operations change the same property; this does not introduce an `ALTER` statement for
-window processors, correlators, inferencers or WASM processors.
+DETACHED` operations change the same property where a kind offers them; the `ALTER` of a window
+processor, correlator, inferencer or WASM processor changes only its error arms and does not offer
+them.
 
 An emitter's publishing `MODE` is one body clause: the mode with its own settings, then its retry
 policy, the optional `GIVE UP AFTER` and, where its entity takes one, the `ON LOST IN FLIGHT RESEND

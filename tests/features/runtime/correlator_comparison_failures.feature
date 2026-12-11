@@ -35,14 +35,12 @@ Feature: Correlator comparison failures
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor
         FROM settle_payments_endpoint MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
         RIGHT FROM settle_payments
@@ -157,14 +155,12 @@ Feature: Correlator comparison failures
       CREATE HTTP ENDPOINT INGESTOR settle_orders_ingestor FROM settle_orders_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING settle_order_codec
         TO settle_orders INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR settle_payments_ingestor
         FROM settle_payments_endpoint MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING settle_payment_codec
         TO settle_payments INHERIT ALL PARAMETRIZED BY settle_by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR settle_payments_to_orders
         LEFT FROM settle_orders
         RIGHT FROM settle_payments

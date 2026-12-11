@@ -74,6 +74,69 @@ async fn a_handoff_carries_an_inferencer_publication_newer_than_its_stored_snaps
     assert_eq!(carried, published);
 }
 
+#[nervix_primitives::test]
+async fn stopped_inference_releases_its_native_copy_after_the_final_checkpoint() {
+    let dir = tempdir().expect("temporary runtime state directory should open");
+    let db = Database::builder(dir.path())
+        .open()
+        .expect("database should open");
+    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+        .expect("runtime should open persisted state");
+    let placement = inferencer_placement("acme");
+    let store = runtime
+        .inner
+        .state_store
+        .as_ref()
+        .expect("a persisting runtime has a store");
+    let routing = &runtime.inner.state_replication_routing;
+    let state = Arc::new(ReplicatedInferencerState::from_generations(
+        placement.clone(),
+        crate::runtime::published_generation::PublishedGenerations::restored(0, None),
+    ));
+    runtime.publish_state_replication_route(&placement, ReplicatedState::Inferencer(state.clone()));
+
+    state.publish(None);
+    let older = state
+        .snapshot_after(None, runtime.executor())
+        .await
+        .expect("a publication should encode")
+        .expect("published once");
+    store
+        .persist_latest_snapshot(&placement, older.lsm, &older.payload)
+        .expect("write the older copy");
+    state.publish(None);
+    runtime.release_stopped_graph_state(&placement.domain);
+    assert!(routing.resolve(&placement).is_some());
+
+    let latest = state
+        .snapshot_after(None, runtime.executor())
+        .await
+        .expect("a publication should encode")
+        .expect("published again");
+    state.generations.record_persisted(latest.lsm);
+    store
+        .purge_entity(
+            &placement.domain,
+            RuntimeStateKind::Inferencer,
+            ModelKind::Inferencer,
+            &placement.identifier,
+        )
+        .expect("remove the previously selected checkpoint");
+    runtime.release_stopped_graph_state(&placement.domain);
+    assert!(routing.resolve(&placement).is_some());
+
+    store
+        .persist_latest_snapshot(&placement, latest.lsm, &latest.payload)
+        .expect("write the final copy");
+    runtime.release_stopped_graph_state(&placement.domain);
+    assert!(routing.resolve(&placement).is_none());
+    let stored = store
+        .latest_snapshot(&placement)
+        .expect("read the released state")
+        .expect("the final checkpoint remains");
+    assert_eq!(stored, latest);
+}
+
 /// A branch without a routed inference state, as in a stopped domain, carries the newest
 /// checkpoint on the source's storage, like every other placement the frozen maps did not hold.
 #[nervix_primitives::test]
@@ -143,8 +206,8 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
         .await
         .expect("decoding the empty generation is admitted");
     let decoded = executor
-        .run_cpu(
-            nervix_execution::CpuClass::Bulk,
+        .run(
+            nervix_execution::CpuForm::Inline,
             charge,
             move |_charge, cancellation| {
                 crate::inferencer_state_snapshot::Snapshot::decode(

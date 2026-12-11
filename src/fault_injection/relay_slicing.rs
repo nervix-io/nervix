@@ -27,6 +27,27 @@ pub(super) struct RelayCapabilityProbe {
 }
 
 impl FaultInjection {
+    pub fn interrupt_next_relay_body(&self, sender: ClusterNodeName, domain: String) {
+        self.inner
+            .interrupted_relay_bodies
+            .insert((sender, domain.to_ascii_lowercase()), ());
+    }
+
+    pub(crate) fn take_relay_body_interruption(
+        &self,
+        sender: &ClusterNodeName,
+        domain: &DomainName,
+    ) -> bool {
+        let removed = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one scenario consumes one relay body interruption for its exact sender and domain",
+            self.inner
+                .interrupted_relay_bodies
+                .remove(&(sender.clone(), domain.as_str().to_string())),
+        );
+        removed.is_some()
+    }
+
     pub fn pause_relay_before_grant(&self, domain: String) {
         self.inner.relay_before_grant_pauses.insert(
             domain.to_ascii_lowercase(),

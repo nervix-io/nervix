@@ -1064,6 +1064,7 @@ impl From<RelayAdmissionStatus> for RelayGrantDisposition {
         match status {
             RelayAdmissionStatus::Admitted => Self::Admitted,
             RelayAdmissionStatus::Rejected(reason) => Self::Rejected(reason),
+            RelayAdmissionStatus::BodyInterrupted => Self::BodyInterrupted,
             RelayAdmissionStatus::Cancelled => Self::Cancelled,
             RelayAdmissionStatus::Reserved
             | RelayAdmissionStatus::BodyReceived

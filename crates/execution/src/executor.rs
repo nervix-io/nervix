@@ -1,5 +1,4 @@
-//! The executor: every worker class, CPU semaphore and memory budget of a node behind one shared
-//! handle.
+//! The executor: every CPU semaphore and memory budget of a node behind one shared handle.
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
@@ -13,14 +12,10 @@ use thiserror::Error;
 
 use crate::{
     AdmissionError, BlockingCapacity, BlockingIoSnapshot, BlockingRuntime, Cancellation,
-    CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuClass,
-    CpuSemaphore, CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError,
-    HeldMemory, MemoryBudgetSnapshot, MemoryClass, OperationLimits, Reservation,
-    WorkerClassSnapshot, blocking,
-    cpu_semaphore::CpuPermits,
-    limits::ValidatedConfig,
-    memory::MemoryBudget,
-    workers::{QueueOwner, WorkerPool},
+    CapacityWaits, ChargedBytes, ConnectorBlockingPermit, ConnectorBlockingSnapshot, CpuSemaphore,
+    CpuSemaphoreSnapshot, ExecutionConfig, ExecutionConfigError, ExecutionError, HeldMemory,
+    MemoryBudgetSnapshot, MemoryClass, OperationLimits, Reservation, blocking,
+    cpu_semaphore::CpuPermits, limits::ValidatedConfig, memory::MemoryBudget,
 };
 
 /// What admits a job whose memory its caller cannot charge up front, such as code a library
@@ -37,6 +32,60 @@ use crate::{
     )
 )]
 pub const ADMISSION_TOKEN_BYTES: u64 = 1;
+
+/// Where one piece of CPU work runs.
+///
+/// Work that can yield is not submitted at all: it runs on the async worker that owns it, in
+/// bounded units with a yield between them. Of the work that cannot yield, what is small and
+/// bounded runs inline in its caller's poll, and whatever else consumes CPU runs on a protected
+/// blocking thread behind the semaphore of its kind: [`CpuSemaphore::DataPath`] for data-plane and
+/// interconnect work, [`CpuSemaphore::Control`] for heavy control-plane work and
+/// [`CpuSemaphore::Password`] for password work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CpuForm {
+    /// In the caller's own poll, on the async worker that runs it. Only work whose largest input
+    /// is small enough to take no longer than a cooperative unit runs this way.
+    Inline,
+    /// On a protected blocking thread, once the semaphore grants it a permit.
+    Behind(CpuSemaphore),
+    /// Inline while the job's charge is at most [`INLINE_JOB_BYTES`], and behind the semaphore
+    /// otherwise: for work, such as decoding or encoding one message, whose time follows the bytes
+    /// it holds and which is usually small.
+    BySize(CpuSemaphore),
+}
+
+/// The most a job of [`CpuForm::BySize`] may hold and still run inline. Decoding or encoding 64 KiB
+/// of the densest message shape measured, many small records, takes about 26 µs (45 µs at the
+/// 99th percentile), and copying, hashing or encoding Arrow columns of that size less; so an
+/// inline job keeps an async worker from other tasks for well under the 0.1 ms between yields a
+/// cooperative unit is allowed.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the cooperative unit of the bounded executor: work this size stays under the \
+                  0.1 ms an async worker may run between two yields, as measured and recorded in \
+                  docs/src/execution-primitives.md"
+    )
+)]
+pub const INLINE_JOB_BYTES: u64 = 64 * 1024;
+
+impl CpuForm {
+    /// Whether a job holding `bytes` runs inline only because its charge is small: its growth
+    /// must then stay small too.
+    pub(crate) fn inline_by_size(self, bytes: u64) -> bool {
+        matches!(self, Self::BySize(_)) && bytes <= INLINE_JOB_BYTES
+    }
+
+    /// The form a job holding `bytes` runs in: inline, or behind its semaphore.
+    fn resolved(self, bytes: u64) -> Option<CpuSemaphore> {
+        match self {
+            Self::Inline => None,
+            Self::Behind(semaphore) => Some(semaphore),
+            Self::BySize(semaphore) => (bytes > INLINE_JOB_BYTES).then_some(semaphore),
+        }
+    }
+}
 
 /// The node's execution and memory admission, shared by every owner that runs variable-size work.
 ///
@@ -64,11 +113,9 @@ struct AllowanceScope {
 #[derive(Debug)]
 struct ExecutorInner {
     limits: OperationLimits,
-    control_cpu: WorkerPool,
-    data_cpu: WorkerPool,
-    bulk_cpu: WorkerPool,
     data_path: CpuPermits,
     password: CpuPermits,
+    control: CpuPermits,
     blocking_runtime: BlockingRuntime,
     connector: blocking::ConnectorBlocking,
     ordinary_io: Arc<blocking::BlockingCallCounts>,
@@ -116,16 +163,14 @@ impl DeferredBlockingCleanup {
     }
 }
 
-/// Everything one class of the executor is currently doing, for metrics and for tests that need a
-/// progress guarantee rather than a sleep.
+/// Everything the executor's semaphores and memory classes are currently doing, for metrics and for
+/// tests that need a progress guarantee rather than a sleep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutorSnapshot {
     pub limits: OperationLimits,
-    pub control_cpu: WorkerClassSnapshot,
-    pub data_cpu: WorkerClassSnapshot,
-    pub bulk_cpu: WorkerClassSnapshot,
     pub data_path: CpuSemaphoreSnapshot,
     pub password: CpuSemaphoreSnapshot,
+    pub control: CpuSemaphoreSnapshot,
     pub management_memory: MemoryBudgetSnapshot,
     pub commands_memory: MemoryBudgetSnapshot,
     pub relay_memory: MemoryBudgetSnapshot,
@@ -139,20 +184,12 @@ pub struct ExecutorSnapshot {
 }
 
 impl ExecutorSnapshot {
-    /// What every independently owned worker class is doing, and its configured workers.
-    pub fn worker_classes(&self) -> [(CpuClass, WorkerClassSnapshot); 3] {
-        [
-            (CpuClass::Control, self.control_cpu),
-            (CpuClass::Data, self.data_cpu),
-            (CpuClass::Bulk, self.bulk_cpu),
-        ]
-    }
-
     /// What every CPU semaphore is doing, and its configured permits.
-    pub fn semaphores(&self) -> [(CpuSemaphore, CpuSemaphoreSnapshot); 2] {
+    pub fn semaphores(&self) -> [(CpuSemaphore, CpuSemaphoreSnapshot); 3] {
         [
             (CpuSemaphore::DataPath, self.data_path),
             (CpuSemaphore::Password, self.password),
+            (CpuSemaphore::Control, self.control),
         ]
     }
 
@@ -161,6 +198,7 @@ impl ExecutorSnapshot {
         match semaphore {
             CpuSemaphore::DataPath => self.data_path,
             CpuSemaphore::Password => self.password,
+            CpuSemaphore::Control => self.control,
         }
     }
 
@@ -179,15 +217,6 @@ impl ExecutorSnapshot {
             (MemoryClass::Credentials, self.credentials_memory),
         ]
     }
-
-    /// What one CPU class is doing.
-    pub fn cpu_class(&self, class: CpuClass) -> WorkerClassSnapshot {
-        match class {
-            CpuClass::Control => self.control_cpu,
-            CpuClass::Data => self.data_cpu,
-            CpuClass::Bulk => self.bulk_cpu,
-        }
-    }
 }
 
 impl Default for Executor {
@@ -200,9 +229,9 @@ impl Default for Executor {
 }
 
 impl Executor {
-    /// A handle on the same classes, budgets and allowances that tells `waits` while work submitted
-    /// through it waits for a worker of a class whose workers are all busy, or for room in a memory
-    /// class. It admits exactly as this handle does; only the telling is added.
+    /// A handle on the same semaphores, budgets and allowances that tells `waits` while work
+    /// submitted through it waits for a permit of a semaphore whose permits are all held, or for room
+    /// in a memory class. It admits exactly as this handle does; only the telling is added.
     pub fn reporting_waits_to(&self, waits: &CapacityWaits) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -233,16 +262,12 @@ impl Executor {
     }
 
     fn from_validated(validated: ValidatedConfig, blocking_runtime: BlockingRuntime) -> Self {
-        let cpu =
-            |class, count| WorkerPool::new(QueueOwner::Cpu(class), count, blocking_runtime.clone());
         Self {
             scope: None,
             inner: Arc::new(ExecutorInner {
-                control_cpu: cpu(CpuClass::Control, validated.workers.control_cpu),
-                data_cpu: cpu(CpuClass::Data, validated.workers.data_cpu),
-                bulk_cpu: cpu(CpuClass::Bulk, validated.workers.bulk_cpu),
                 data_path: CpuPermits::new(CpuSemaphore::DataPath, validated.permits.data_path),
                 password: CpuPermits::new(CpuSemaphore::Password, validated.permits.password),
+                control: CpuPermits::new(CpuSemaphore::Control, validated.permits.control),
                 connector: blocking::ConnectorBlocking::new(
                     validated.blocking.connector_permits().value().get(),
                 ),
@@ -371,53 +396,22 @@ impl Executor {
         Ok(ChargedBytes::from_owned(bytes, reservation))
     }
 
-    /// Run one CPU job on `class`'s workers, holding `reservation` until the work actually exits.
-    ///
-    /// In production and Shuttle builds the job runs off the async workers. In Turmoil builds a
-    /// bounded, simulation-approved CPU job runs as one task on the simulated scheduler. It is
-    /// handed the reservation it allocates under, and a [`Cancellation`] to check between its own
-    /// bounded units: when the caller stops awaiting, the flag is raised, but the charge stays held
-    /// until the job returns, because its allocation is still live.
-    ///
-    /// A job that finds every worker of `class` busy waits for one: workers take waiting jobs in
-    /// the order they asked, and nothing bounds how many jobs wait. The caller bounds its job's wait
-    /// by dropping the future, which withdraws the job and returns its charge.
-    pub async fn run_cpu<T>(
+    /// Run one CPU job that cannot yield in `form`, holding `reservation` until the work exits. An
+    /// inline job runs to its end in the caller's poll, and its cancellation is never raised; a job
+    /// behind a semaphore runs as [`Self::run_behind`] runs it.
+    pub async fn run<T>(
         &self,
-        class: CpuClass,
+        form: CpuForm,
         reservation: Reservation,
         job: impl FnOnce(Reservation, &Cancellation) -> T + Send + 'static,
     ) -> Result<T, Report<ExecutionError>>
     where
         T: Send + 'static,
     {
-        self.cpu_pool(class)
-            .run(self.waits.as_ref(), reservation, job)
-            .await
-    }
-
-    /// Run one CPU job that carries `state` for its caller, admitted as [`Self::run_cpu`] admits
-    /// a job. The job hands the state back with its outcome, and the state is the caller's again in
-    /// `home` whenever the job ends without the caller losing it: when the caller drops the future
-    /// before a worker takes the job, and when the job returns. A caller that moves state it must
-    /// keep into a job, such as an inferencer's native session, therefore keeps it however long
-    /// the job waits for a worker, and no worker is held for it meanwhile. Only a job that panicked,
-    /// or one a stopping runtime abandoned, takes the state with it.
-    pub async fn run_cpu_carrying<S, T>(
-        &self,
-        class: CpuClass,
-        reservation: Reservation,
-        state: S,
-        home: &mut Option<S>,
-        job: impl FnOnce(S, Reservation, &Cancellation) -> (S, T) + Send + 'static,
-    ) -> Result<T, Report<ExecutionError>>
-    where
-        S: Send + 'static,
-        T: Send + 'static,
-    {
-        self.cpu_pool(class)
-            .run_carrying(self.waits.as_ref(), reservation, state, home, job)
-            .await
+        match form.resolved(reservation.bytes()) {
+            None => Ok(job(reservation, &Cancellation::cooperative())),
+            Some(semaphore) => self.run_behind(semaphore, reservation, job).await,
+        }
     }
 
     /// Run one CPU job that cannot yield behind `semaphore`, holding `reservation` until the work
@@ -542,11 +536,9 @@ impl Executor {
     pub fn snapshot(&self) -> ExecutorSnapshot {
         ExecutorSnapshot {
             limits: self.inner.limits,
-            control_cpu: self.inner.control_cpu.snapshot(),
-            data_cpu: self.inner.data_cpu.snapshot(),
-            bulk_cpu: self.inner.bulk_cpu.snapshot(),
             data_path: self.inner.data_path.snapshot(),
             password: self.inner.password.snapshot(),
+            control: self.inner.control.snapshot(),
             management_memory: self.inner.management_memory.snapshot(),
             commands_memory: self.inner.commands_memory.snapshot(),
             relay_memory: self.inner.relay_memory.snapshot(),
@@ -652,23 +644,25 @@ impl Executor {
         }
     }
 
-    pub(crate) fn cpu_pool(&self, class: CpuClass) -> &WorkerPool {
-        match class {
-            CpuClass::Control => &self.inner.control_cpu,
-            CpuClass::Data => &self.inner.data_cpu,
-            CpuClass::Bulk => &self.inner.bulk_cpu,
-        }
+    /// Hold a permit of `semaphore` in the test itself, parking no thread, until the hold drops.
+    #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
+    pub(crate) async fn hold_permit(
+        &self,
+        semaphore: CpuSemaphore,
+    ) -> crate::cpu_semaphore::HeldPermit {
+        self.permits(semaphore).hold().await
     }
 
     fn permits(&self, semaphore: CpuSemaphore) -> &CpuPermits {
         match semaphore {
             CpuSemaphore::DataPath => &self.inner.data_path,
             CpuSemaphore::Password => &self.inner.password,
+            CpuSemaphore::Control => &self.inner.control,
         }
     }
 }
 
-/// Why a job run through [`Executor::run_cpu_growing`] produced no outcome. The cause beneath says
+/// Why a job run through [`Executor::run_behind_growing`] produced no outcome. The cause beneath says
 /// which charge or which execution failed.
 #[derive(Debug, Error)]
 pub enum ExecutionFailure {

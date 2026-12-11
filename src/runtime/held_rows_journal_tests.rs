@@ -120,7 +120,7 @@ fn releasing_every_entry_leaves_nothing_held_and_holding_again_starts_after_it()
 /// The entries and changes a reader walks to list what `journal` holds.
 fn walked(journal: &HeldRowsJournal<u64>) -> usize {
     let mut walked = match journal.base.as_deref() {
-        Some(base) => base.len(),
+        Some(base) => base.entries.len(),
         None => 0,
     };
     let mut group = journal.committed.as_deref();

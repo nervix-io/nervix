@@ -173,8 +173,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR produce USING MATERIALIZED STATE state EACH 100ms PARAMETRIZED BY by_tenant
         TO generated SET tenant = branch.tenant, value = relay_state.state.value, source = relay_state.state.source
           FLUSH IMMEDIATE;
@@ -328,8 +327,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "backup-materialized-stop-{{test_id}}.example.com" path "/state"
@@ -685,8 +683,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec TIMESTAMP AT occurred_at
         TO state INHERIT ALL PARAMETRIZED BY by_sequence SET sequence = message.sequence
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2030-01-01T00:00:00Z' TIME RATE 2.5;
       """
     Given client "driver" is connected to node "node-1"
@@ -753,8 +750,7 @@ Feature: Materialized backup and archived lifecycle resumption
       CREATE HTTP ENDPOINT ingress ON edge PATH '/state';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO state INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to host "backup-ipc-{{test_id}}.example.com" path "/state"

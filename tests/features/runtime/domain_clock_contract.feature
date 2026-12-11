@@ -35,11 +35,10 @@ Feature: Domain clock contract regressions
           SET sequence = message.sequence,
               observed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION http2_clock_subscription TO http2_clock_observations;
       """
-    When bulk execution on node "node-2" is occupied
+    When data-path execution on node "node-2" is saturated
     When these Plexus commands are executed
       """
       START AT '2000-01-01T00:00:00Z' TIME RATE <time_rate>;
@@ -79,7 +78,7 @@ Feature: Domain clock contract regressions
     And timestamp placeholder "node_1_http2_clock" is before "2000-01-01T01:00:00Z"
     And timestamp placeholder "node_3_http2_clock" is before "2000-01-01T01:00:00Z"
     And timestamp placeholders "node_1_http2_clock" and "node_3_http2_clock" differ by no more than <cross_node_bound>
-    When bulk execution on node "node-2" is released
+    When data-path execution is released on every node
     Then node "node-2" eventually observes a stable leader
 
     Examples:
@@ -123,8 +122,7 @@ Feature: Domain clock contract regressions
           SET sequence = message.sequence,
               observed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION authority_clock_subscription TO authority_clock_observations;
       """
     And domain clock progress for domain "{{domain}}" on node "node-2" is paused before delivery
@@ -371,8 +369,7 @@ Feature: Domain clock contract regressions
           SET sequence = message.sequence,
               observed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION joined_clock_subscription TO joined_clock_observations;
       """
     Then node "node-2" eventually accepts http traffic for host "joined-clock-{{test_id}}.example.com" path "/clock"
@@ -419,8 +416,7 @@ Feature: Domain clock contract regressions
         TO clock_source_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION clock_source_subscription TO clock_source_records;
       START;
       """
@@ -469,8 +465,7 @@ Feature: Domain clock contract regressions
         TO cadence_source_records
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START AT '2000-01-01T00:00:00Z' TIME RATE 4.0;
       """
     Given clock source recorder "{{test_id}}" is reset
@@ -521,8 +516,7 @@ Feature: Domain clock contract regressions
           SET due = message.due,
               executed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION cadence_subscription TO cadence_observations;
       START AT '2000-01-01T00:00:00Z' TIME RATE 10.0;
       """
@@ -572,8 +566,7 @@ Feature: Domain clock contract regressions
           SET due = message.due,
               executed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION rebound_subscription TO rebound_observations;
       START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
       """
@@ -628,8 +621,7 @@ Feature: Domain clock contract regressions
           SET sequence = message.sequence,
               observed_at = now()
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION clock_observations_subscription TO clock_observations;
       """
     When these Plexus commands are executed on the leader node
@@ -742,8 +734,7 @@ Feature: Domain clock contract regressions
         TO historical_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION historical_events_subscription TO historical_events;
       """
     When these Plexus commands are executed on the leader node
@@ -805,8 +796,7 @@ Feature: Domain clock contract regressions
         TO stamp_requests
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION stamp
         FROM stamp_requests
         UNPARAMETRIZED

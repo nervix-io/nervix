@@ -672,14 +672,7 @@ impl Application {
         startup.interconnect = Some(interconnect.clone());
 
         let consensus_settings = ConsensusSettings {
-            licensing: self.licensing_test_support.environment(
-                startup
-                    .runtime
-                    .executor()
-                    .limits()
-                    .management_event_bytes
-                    .as_u64(),
-            ),
+            licensing: self.licensing_test_support.environment(),
             cluster_name: cluster_id.clone(),
             node_id: node_id.clone(),
             interconnect_advertise_addr: interconnect_advertise_addr.clone(),
@@ -878,6 +871,7 @@ impl Application {
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
+            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
             cluster.prerequisites_view(),

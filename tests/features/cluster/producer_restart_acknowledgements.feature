@@ -37,8 +37,7 @@ Feature: Remote acknowledgements across a producer restart
           ON QUIESCE SUSPEND DECODE USING restart_ack_codec
         TO restart_ack_before_records INHERIT ALL
           PARAMETRIZED BY restart_ack_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR restart_ack_after_ingestor
         FROM restart_ack_kafka TOPIC 'restart_ack_after_in_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'restart_ack_after_group_{{test_id}}' START AT EARLIEST
@@ -46,22 +45,21 @@ Feature: Remote acknowledgements across a producer restart
           ON QUIESCE SUSPEND DECODE USING restart_ack_codec
         TO restart_ack_after_records INHERIT ALL
           PARAMETRIZED BY restart_ack_branch SET branch_name = message.branch_name
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER restart_ack_before_emitter
         FROM restart_ack_before_records
         ATTACHED
         TO restart_ack_kafka TOPIC 'restart_ack_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING restart_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC EMITTER restart_ack_after_emitter
         FROM restart_ack_after_records
         ATTACHED
         TO restart_ack_kafka TOPIC 'restart_ack_out_{{test_id}}'
           MODE ACK PARALLEL MAX 2 ACK TIMEOUT 5s
           RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING restart_ack_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And these Plexus commands are executed on the leader node

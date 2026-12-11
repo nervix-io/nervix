@@ -64,25 +64,29 @@ async fn branch(
         .assured("fixture admission");
     let entries = plan.bindings.len();
     let (snapshot, memory) = executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            let mut tensors = Vec::new();
-            for _ in 0..entries {
-                tensors.push(TensorSnapshot {
-                    shape: vec![2],
-                    values: Cow::Owned(bits.map(f32::from_bits).to_vec()),
-                });
-            }
-            let payload = Snapshot {
-                revision: 42,
-                branch: Some(BranchSnapshot {
-                    incarnation: 17,
-                    tensors,
-                }),
-            }
-            .encode(snapshot_bytes, cancellation)
-            .assured("current fixture encodes");
-            (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
-        })
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                let mut tensors = Vec::new();
+                for _ in 0..entries {
+                    tensors.push(TensorSnapshot {
+                        shape: vec![2],
+                        values: Cow::Owned(bits.map(f32::from_bits).to_vec()),
+                    });
+                }
+                let payload = Snapshot {
+                    revision: 42,
+                    branch: Some(BranchSnapshot {
+                        incarnation: 17,
+                        tensors,
+                    }),
+                }
+                .encode(snapshot_bytes, cancellation)
+                .assured("current fixture encodes");
+                (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
+            },
+        )
         .await
         .assured("bounded fixture encoding");
     let state = ReplicatedInferencerState::new(
@@ -159,36 +163,40 @@ async fn read_for(
         .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .assured("fixture admission");
     executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            let mut captured = Vec::new();
-            for fixture in &fixtures {
-                captured.push(fixture.branch.clone());
-            }
-            // The page asks for its branches in the fixtures' canonical order, so one forward
-            // pass over them serves every request.
-            let mut publications = fixtures.iter();
-            let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
-                let key = branch.key.as_ref().map(BranchKey::fingerprint);
-                for fixture in publications.by_ref() {
-                    if fixture.branch.key.as_ref().map(BranchKey::fingerprint) == key {
-                        return Ok(Some(fixture.clone()));
-                    }
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                let mut captured = Vec::new();
+                for fixture in &fixtures {
+                    captured.push(fixture.branch.clone());
                 }
-                Ok(None)
-            };
-            page::build(
-                page::CapturedBranches {
-                    branches: captured,
-                    catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
-                },
-                retain,
-                &plan,
-                after,
-                ProcessorStatePageBounds { rows, bytes, reply },
-                memory,
-                cancellation,
-            )
-        })
+                // The page asks for its branches in the fixtures' canonical order, so one forward
+                // pass over them serves every request.
+                let mut publications = fixtures.iter();
+                let retain = |branch: &CapturedBranch| -> ReadResult<Option<RetainedBranch>> {
+                    let key = branch.key.as_ref().map(BranchKey::fingerprint);
+                    for fixture in publications.by_ref() {
+                        if fixture.branch.key.as_ref().map(BranchKey::fingerprint) == key {
+                            return Ok(Some(fixture.clone()));
+                        }
+                    }
+                    Ok(None)
+                };
+                page::build(
+                    page::CapturedBranches {
+                        branches: captured,
+                        catalog: nervix_models::StateInspectionKeyCatalog::Unrequested,
+                    },
+                    retain,
+                    &plan,
+                    after,
+                    ProcessorStatePageBounds { rows, bytes, reply },
+                    memory,
+                    cancellation,
+                )
+            },
+        )
         .await
         .assured("bounded production page completes")
 }
@@ -212,7 +220,11 @@ async fn tensor_sections_preserve_every_float_bit_shape_port_and_header_beyond_t
         StateInspectionCounts {
             branches: 2,
             rows: 12,
-            bytes: 96
+            bytes: 96,
+            resident_memory: Some(nervix_models::ResidentStateMemory {
+                private_bytes: 96,
+                shared_input_bytes: 0,
+            }),
         }
     );
     assert_eq!(page.sections.len(), 7);
@@ -310,7 +322,11 @@ async fn single_tensor_pages_keep_complete_counts_and_refuse_a_foreign_branch_po
             StateInspectionCounts {
                 branches: 2,
                 rows: 4,
-                bytes: 32
+                bytes: 32,
+                resident_memory: Some(nervix_models::ResidentStateMemory {
+                    private_bytes: 32,
+                    shared_input_bytes: 0,
+                }),
             }
         );
         assert_eq!(page.offset, expected_offset);
@@ -422,21 +438,25 @@ async fn wide_branch(
     let elements = plan.bindings[0].elements;
     let axis = u64::try_from(elements).assured("a fixture axis fits u64");
     let (snapshot, memory) = executor
-        .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-            let payload = Snapshot {
-                revision: 42,
-                branch: Some(BranchSnapshot {
-                    incarnation: 17,
-                    tensors: vec![TensorSnapshot {
-                        shape: vec![axis],
-                        values: Cow::Owned(vec![fill; elements]),
-                    }],
-                }),
-            }
-            .encode(snapshot_bytes, cancellation)
-            .assured("current fixture encodes");
-            (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
-        })
+        .run(
+            nervix_execution::CpuForm::Inline,
+            memory,
+            move |memory, cancellation| {
+                let payload = Snapshot {
+                    revision: 42,
+                    branch: Some(BranchSnapshot {
+                        incarnation: 17,
+                        tensors: vec![TensorSnapshot {
+                            shape: vec![axis],
+                            values: Cow::Owned(vec![fill; elements]),
+                        }],
+                    }),
+                }
+                .encode(snapshot_bytes, cancellation)
+                .assured("current fixture encodes");
+                (PersistedRuntimeStateEntry { lsm: 42, payload }, memory)
+            },
+        )
         .await
         .assured("bounded fixture encoding");
     let state = ReplicatedInferencerState::new(

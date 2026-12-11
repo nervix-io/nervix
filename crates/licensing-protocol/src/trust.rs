@@ -15,7 +15,9 @@ use nervix_primitives::unmodeled::sync::LazyLock;
 use thiserror::Error;
 
 use crate::{
-    document::{Document, DocumentLimits, DocumentType, SignatureSet, UnverifiedDocument},
+    document::{
+        Document, DocumentLimits, DocumentType, SignatureSet, UnverifiedDocument, admit_bytes,
+    },
     documents::{
         Decision, EmbeddedTrustBundle, ProofOfLife, RootSet, RootSuccession, SignedTrustDocument,
         TrustBundleResponse, TrustDocuments, WorkingKeyAuthorization, WorkingKeyRevocation,
@@ -329,15 +331,21 @@ impl TrustState {
         if embedded.epochs.is_empty() {
             return Err(Report::new(TrustError::NoAnchors));
         }
-        // Validate borrowed lengths before retaining any signed input or deriving root identities.
-        // The total document count above also bounds these preflight walks.
+        // Charge the complete signed inventory before retaining copies or preparing root keys.
+        // This also bounds the number of fixed-width signatures the verification work can reach.
+        let mut signed_bytes = 0;
         for set in &embedded.successions {
-            set.check_bounds(limits)
+            let bytes = set
+                .check_bounds(limits)
+                .change_context(TrustError::Document)?;
+            signed_bytes = admit_bytes(signed_bytes, bytes, limits.bytes)
                 .change_context(TrustError::Document)?;
         }
         for document in &documents.documents {
-            document
+            let bytes = document
                 .check_bounds(limits)
+                .change_context(TrustError::Document)?;
+            signed_bytes = admit_bytes(signed_bytes, bytes, limits.bytes)
                 .change_context(TrustError::Document)?;
         }
         let mut state = Self {

@@ -396,13 +396,7 @@ impl EmitterConnectorState {
     /// connector can open, its decided entity supplies the initialization diagnostic label.
     pub(super) fn connector_label(&self, planned: &str) -> String {
         match self {
-            Self::Open(open) => open
-                .connector
-                .lifecycle()
-                .kind()
-                .connector()
-                .keyword()
-                .to_ascii_lowercase(),
+            Self::Open(open) => open.connector.lifecycle().kind().connector().to_string(),
             Self::Unavailable { .. } => planned.to_string(),
         }
     }
@@ -1695,7 +1689,7 @@ pub(super) async fn route_row_error(
                     domain: &context.domain,
                     node_kind: ModelKind::Emitter,
                     node: &ModelName::from(&context.emitter),
-                    arms: Some(ErrorArmsSite::Emitter),
+                    arms: Some(ErrorArmsSite::Node),
                     message: RelayMessage { key, record, acks },
                     error,
                     partial_output,

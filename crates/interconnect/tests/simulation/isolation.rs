@@ -16,7 +16,7 @@ use std::{
 
 use error_stack::Report;
 use futures_util::{StreamExt as _, future::join_all, stream};
-use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot, WorkerCounts};
+use nervix_execution::{CpuPermitCounts, ExecutionConfig, ExecutorSnapshot};
 use nervix_interconnect::{
     ConnectionDirection, IncomingByteStream, InterconnectStreamRequest, RelayAdmissionDecision,
     RelayAdmissionStatus, StreamHandlerError, StreamingResponse, TransferDirection,
@@ -116,7 +116,7 @@ impl InterconnectRequest for DiscoveryProbe {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Discovery;
 }
 
-/// A typed request on the bulk pool, encoded and decoded by the bulk CPU class.
+/// A small typed request on the bulk pool, encoded and decoded in the poll that handles it.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct BulkProbe;
 
@@ -158,18 +158,13 @@ impl InterconnectStreamRequest for ResourceStream {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Resource;
 }
 
-/// Worker and permit counts fixed independently of the machine, so every replay admits the same
-/// jobs.
+/// Permit counts fixed independently of the machine, so every replay admits the same jobs.
 fn executor() -> Executor {
     Executor::new(ExecutionConfig {
-        workers: WorkerCounts {
-            control_cpu: NonZeroUsize::MIN,
-            data_cpu: NonZeroUsize::MIN,
-            bulk_cpu: NonZeroUsize::MIN,
-        },
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
             password: NonZeroUsize::MIN,
+            control: NonZeroUsize::MIN,
         },
         connector_blocking_permits: Some(NonZeroUsize::MIN),
         ..ExecutionConfig::default()
@@ -229,8 +224,8 @@ struct HostBounds {
 
 impl HostBounds {
     /// No pool, stream partition or memory budget exceeds its configured bound, no node serves more
-    /// requests than its inbound connections carry streams, and no worker class runs more jobs
-    /// than it has workers.
+    /// requests than its inbound connections carry streams, and no CPU semaphore runs more jobs
+    /// than it has permits.
     fn check(self, host: &str, observation: &Observation) {
         for class in PoolClass::ALL {
             let connection_limit = self
@@ -274,12 +269,6 @@ impl HostBounds {
              {observation:?}"
         );
         let executor = &observation.executor;
-        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
-            assert!(
-                workers.running <= workers.workers,
-                "{host}: {observation:?}"
-            );
-        }
         for (_, permits) in executor.semaphores() {
             assert!(
                 permits.running <= permits.permits,
@@ -371,10 +360,6 @@ impl Observation {
         assert_eq!(self.transport.relay_attempts, 0, "{host}: {self:?}");
         assert_eq!(self.transport.relay_grants, 0, "{host}: {self:?}");
         let executor = &self.executor;
-        for workers in [executor.control_cpu, executor.data_cpu, executor.bulk_cpu] {
-            assert_eq!(workers.running, 0, "{host}: {self:?}");
-            assert_eq!(workers.waiting, 0, "{host}: {self:?}");
-        }
         for (_, permits) in executor.semaphores() {
             assert_eq!(permits.running, 0, "{host}: {self:?}");
             assert_eq!(permits.waiting, 0, "{host}: {self:?}");
@@ -921,7 +906,7 @@ impl HubHost {
     async fn run(mut self) -> Result<(), io::Error> {
         self.connect().await;
         self.saturate_stalled_management().await;
-        self.saturate_bulk_execution().await;
+        self.burst_bulk_requests().await;
         self.stall_bulk_flow_control().await;
         self.isolate_relay_channels().await;
         self.hold_stalled_link().await;
@@ -1154,9 +1139,10 @@ impl HubHost {
 
     /// A burst of shared bulk requests to one peer encodes one request at a time: each leases the
     /// peer's one shared bulk stream before it encodes, so the rest wait for that stream holding
-    /// no copy and no charge, while a control job in the same pass starts at once; every request
-    /// of the burst is answered once the class drains.
-    async fn saturate_bulk_execution(&mut self) {
+    /// no copy and no charge, while a liveness request in the same pass goes ahead. The requests
+    /// and their answers are small, so each is encoded and decoded in the poll that handles it and
+    /// none takes a data-path permit; every request of the burst is answered once the class drains.
+    async fn burst_bulk_requests(&mut self) {
         let before = self.observe();
         let in_flight_before =
             before.pending(ConnectionDirection::Outbound, RequestSubquota::Shared);
@@ -1171,8 +1157,6 @@ impl HubHost {
                 },
             )
             .await;
-        assert_eq!(one.executor.bulk_cpu.running, 1, "{one:?}");
-        assert_eq!(one.executor.bulk_cpu.waiting, 0, "{one:?}");
         let charge = one
             .executor
             .bulk_memory
@@ -1199,13 +1183,6 @@ impl HubHost {
             .await;
         assert!(poll_once(control.as_mut()).await.is_pending());
         let saturated = self.observe();
-        let bulk = saturated.executor.bulk_cpu;
-        assert_eq!(bulk.running, 1, "{saturated:?}");
-        assert_eq!(
-            bulk.waiting, 0,
-            "the burst beyond the request holding the stream waits for the stream, not the \
-             worker: {saturated:?}"
-        );
         assert_eq!(
             saturated.executor.bulk_memory.reserved_bytes,
             before
@@ -1223,38 +1200,43 @@ impl HubHost {
                 .assured("the burst is small"),
             "every request of the burst is in flight while it waits: {saturated:?}"
         );
-        assert_eq!(saturated.executor.control_cpu.running, 1, "{saturated:?}");
-        assert_eq!(saturated.executor.control_cpu.waiting, 0, "{saturated:?}");
+        assert_eq!(
+            saturated.executor.data_path.admitted, before.executor.data_path.admitted,
+            "neither the burst nor the liveness request waits for a data-path permit: \
+             {saturated:?}"
+        );
         self.trace.record(
             HUB,
             format!(
-                "one bulk request encoding, {} waiting for the stream; control job started",
+                "one bulk request encoding, {} waiting for the stream; liveness request sent",
                 BURST_REQUESTS - 1
             ),
         );
 
         let (results, liveness) = tokio::join!(burst, control);
-        let liveness = liveness.assured("control work runs beside a saturated bulk class");
+        let liveness = liveness.assured("liveness runs beside a burst of bulk requests");
         assert_eq!(liveness.peer, *self.transport.node_id());
         for (index, result) in results.iter().enumerate() {
             if let Err(error) = result {
-                panic!(
-                    "bulk request {index} of the burst is answered once the worker frees: \
-                     {error:?}"
-                );
+                panic!("bulk request {index} of the burst is answered: {error:?}");
             }
         }
+        let answered = self.observe();
+        assert_eq!(
+            answered.executor.data_path.admitted, before.executor.data_path.admitted,
+            "small requests and their answers take no data-path permit: {answered:?}"
+        );
         let bulk_before = before.executor.bulk_memory.reserved_bytes;
         self.wait_until("the bulk class drained", |observation| {
-            let bulk = observation.executor.bulk_cpu;
-            bulk.running == 0
-                && bulk.waiting == 0
-                && observation.executor.bulk_memory.reserved_bytes == bulk_before
+            observation.executor.bulk_memory.reserved_bytes == bulk_before
         })
         .await;
         self.trace.record(
             HUB,
-            format!("{BURST_REQUESTS} bulk requests answered; drained"),
+            format!(
+                "{BURST_REQUESTS} bulk requests and a liveness request answered without a \
+                 data-path permit; drained"
+            ),
         );
     }
 

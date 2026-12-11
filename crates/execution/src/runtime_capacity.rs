@@ -22,7 +22,7 @@ use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
 use thiserror::Error;
 use ubyte::ByteUnit;
 
-use crate::{BlockingCapacity, BlockingRuntime, CpuPermitCounts, WorkerCounts};
+use crate::{BlockingCapacity, BlockingRuntime, CpuPermitCounts};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RuntimeThreadOverrides {
@@ -155,7 +155,7 @@ impl SettingDefinition for RuntimeThreadStackSize {
 /// use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 /// let config = ExecutionConfig::default();
 /// let settings = RuntimeThreadSettings::resolve(
-///     RuntimeThreadOverrides::default(), None, config.workers, config.permits, None, None,
+///     RuntimeThreadOverrides::default(), None, config.permits, None, None,
 /// ).expect("the declared defaults fit");
 /// assert_eq!(settings.worker_threads().get(), 1);
 /// ```
@@ -167,7 +167,7 @@ impl SettingDefinition for RuntimeThreadStackSize {
 /// use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 /// let config = ExecutionConfig::default();
 /// let mut settings = RuntimeThreadSettings::resolve(
-///     RuntimeThreadOverrides::default(), None, config.workers, config.permits, None, None,
+///     RuntimeThreadOverrides::default(), None, config.permits, None, None,
 /// ).expect("the declared defaults fit");
 /// settings.worker_threads = settings.worker_threads;
 /// ```
@@ -208,14 +208,13 @@ impl RuntimeThreadSettings {
     pub fn resolve(
         overrides: RuntimeThreadOverrides,
         cpus: Option<NonZeroU64>,
-        workers: WorkerCounts,
         permits: CpuPermitCounts,
         connector_blocking_permits: Option<NonZeroUsize>,
         memory: Option<NonZeroU64>,
     ) -> Result<Self, Report<RuntimeThreadError>> {
         overrides.validate()?;
         let context = RuntimeThreadContext::new(cpus, memory)?;
-        let blocking = BlockingCapacity::resolve(workers, permits, connector_blocking_permits)
+        let blocking = BlockingCapacity::resolve(permits, connector_blocking_permits)
             .change_context(RuntimeThreadError::BlockingCapacity)?;
         let settings = Self {
             worker_threads: Setting::resolve(overrides.worker_threads, &context)?,
@@ -265,12 +264,6 @@ impl RuntimeThreadSettings {
 mod tests {
     use super::*;
 
-    fn workers() -> WorkerCounts {
-        crate::WorkerSettings::resolve(&crate::ExecutionOverrides::default(), NonZeroU64::new(8))
-            .expect("eight CPUs have a valid allocation")
-            .counts()
-    }
-
     fn permits() -> CpuPermitCounts {
         crate::PermitSettings::resolve(&crate::ExecutionOverrides::default(), NonZeroU64::new(8))
             .expect("eight CPUs have a valid allocation")
@@ -285,7 +278,6 @@ mod tests {
                 ..Default::default()
             },
             NonZeroU64::new(8),
-            workers(),
             permits(),
             None,
             NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
@@ -319,7 +311,6 @@ mod tests {
                 ..Default::default()
             },
             NonZeroU64::new(8),
-            workers(),
             permits(),
             None,
             None,
@@ -342,7 +333,6 @@ mod tests {
                 ..Default::default()
             },
             NonZeroU64::new(8),
-            workers(),
             permits(),
             None,
             NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
@@ -360,7 +350,6 @@ mod tests {
                 ..Default::default()
             },
             NonZeroU64::new(8),
-            workers(),
             permits(),
             None,
             None,

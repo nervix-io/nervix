@@ -8,7 +8,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_models::{DomainName, FieldName, ModelKind, ModelName, SchemaFingerprint, Timestamp};
 use nervix_primitives::{sync::blocking::Barrier, thread, time::Instant};
 

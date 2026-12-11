@@ -46,7 +46,7 @@ const ROWS_PER_BATCH: u64 = 2;
 const INSPECTIONS: usize = 2;
 
 /// One batch of `ROWS_PER_BATCH` rows whose order keys continue the arrival sequence at `first`.
-fn batch(first: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+fn batch(first: u64) -> (RelayRecordBatch, Arc<super::super::ReordererOrdering>) {
     let schema = test_schema(&[("sequence", ParseAsType::U64)]);
     let mut messages = Vec::new();
     let mut order = Vec::new();
@@ -63,19 +63,27 @@ fn batch(first: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
     }
     let batch = RelayRecordBatch::from_messages(schema, messages)
         .assured("every fixture row matches the fixture schema");
-    (batch, Arc::new(order))
+    (
+        batch,
+        Arc::new(super::super::ReordererOrdering::new(order, None)),
+    )
 }
 
 /// What a reorderer branch whose one route holds what `buffer` holds answers an inspection with.
 fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
     HeldRowsView::Reorderer(ReordererHeldRows {
+        pending_bytes: 0,
         key: None,
         max_time: Duration::from_secs(600),
         taken_at: Timestamp::from_unix_nanos(0),
-        routes: vec![ReordererRouteHeld {
-            batches: buffer.held_snapshot(),
-            flush: Some(RouteFlush::Unarmed),
-        }],
+        routes: Some(
+            [ReordererRouteHeld {
+                batches: buffer.held_snapshot(),
+                flush: Some(RouteFlush::Unarmed),
+            }]
+            .into_iter()
+            .collect(),
+        ),
     })
 }
 
@@ -127,7 +135,7 @@ enum BranchEnd {
 /// batch's end; and it ends on a stop or a drop.
 async fn branch_task(
     mut commands: mpsc::Receiver<ProcessorBranchCommand>,
-    mut input: mpsc::Receiver<(RelayRecordBatch, Arc<Vec<ReordererRowOrder>>)>,
+    mut input: mpsc::Receiver<(RelayRecordBatch, Arc<super::super::ReordererOrdering>)>,
     mut capacity: Capacity,
     ended: StdArc<AtomicBool>,
 ) -> (BranchEnd, ReordererOutputBuffer) {
@@ -224,7 +232,7 @@ fn assert_whole_batches_in_arrival_order(copy: BranchStateCopy) {
 struct ModelBranch {
     task: StdArc<ProcessorBranchTask>,
     commands: mpsc::Sender<ProcessorBranchCommand>,
-    batches: mpsc::Sender<(RelayRecordBatch, Arc<Vec<ReordererRowOrder>>)>,
+    batches: mpsc::Sender<(RelayRecordBatch, Arc<super::super::ReordererOrdering>)>,
     branch: nervix_primitives::task::JoinHandle<(BranchEnd, ReordererOutputBuffer)>,
     ended: StdArc<AtomicBool>,
 }
