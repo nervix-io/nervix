@@ -38,6 +38,15 @@ Feature: Internal TLS
     And node "node-1" eventually reports interconnect to "node-3" as "connected"
     And node "node-2" eventually reports interconnect to "node-3" as "connected"
 
+  Scenario Outline: Classical interconnect credentials obey the build's admission policy
+    When a <cluster_size> node Nervix cluster attempts to start with classical interconnect credentials
+    Then the classical interconnect credentials are allowed only by the ordinary build
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Invalid interconnect peer credentials are rejected
     Given a 1 node nervix cluster is started
     When an interconnect peer with "<fault>" credentials attempts to connect to node "node-1"
@@ -56,6 +65,9 @@ Feature: Internal TLS
     Given a 3 node nervix cluster is started
     When interconnect certificates are rotated to a new certificate authority
     And node "node-4" is added to the cluster
+    Then node "node-1" eventually reports interconnect to "node-4" as "connected"
+    And node "node-4" eventually reports interconnect to "node-2" as "connected"
+    When the cluster is restarted
     Then node "node-1" eventually reports interconnect to "node-4" as "connected"
     And node "node-4" eventually reports interconnect to "node-2" as "connected"
 
