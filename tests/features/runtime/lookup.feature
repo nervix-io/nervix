@@ -617,7 +617,10 @@ Feature: Resource-backed lookups
       | 1            |
       | 3            |
 
-  Scenario Outline: A line longer than the read buffer is counted while it is read and loads like any line
+  @held_memory
+  Scenario Outline: A lookup loaded from a long line counts until it is dropped
+    # The note contains 256 KiB. Allow twice that for Arrow buffer growth and 16 KiB for the
+    # other columns and allocation rounding.
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has resource directory "zip_codes_dir" with file "zip_codes.jsonl" holding these lines, "@PAD@" written as 256 KiB of padding
       """
@@ -652,6 +655,11 @@ Feature: Resource-backed lookups
       """
       entries: 2
       """
+    And the last command output owner is saved as placeholder "lookup_owner"
+    And node "{{lookup_owner}}" eventually reports held memory "state" between 262144 and 540672 bytes
+    And node "{{lookup_owner}}" eventually reports held memory "total" between 262144 and 540672 bytes
+    And node "node-1" eventually describes node "{{lookup_owner}}" holding "state" between 262144 and 540672 bytes
+    And node "node-1" eventually shows node "{{lookup_owner}}" holding "total" between 262144 and 540672 bytes
     When these Plexus commands are executed
       """
       LOOKUP zip_codes_by_zip KEY '10001';
@@ -660,6 +668,14 @@ Feature: Resource-backed lookups
       """
       "city":"New York"
       """
+    When these Plexus commands are executed on the leader node
+      """
+      DROP HASH MAP zip_codes_by_zip;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
+    And every node eventually reports held memory "total" between 0 and 0 bytes
+    And node "node-1" eventually describes every node holding "state" between 0 and 0 bytes
+    And node "node-1" eventually shows every node holding "total" between 0 and 0 bytes
 
     Examples:
       | cluster_size |

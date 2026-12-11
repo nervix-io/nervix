@@ -487,14 +487,16 @@ lifetimes when a broker stops answering.
   what they prepared from them, and generators' output. A buffer counts from the moment its batch
   is made or reaches its first counted holder until the buffer is freed, so memory that work
   outside these holders still keeps alive, such as a processor working on a batch, stays in it.
+  The total also covers resident state and the temporary reservation for a lookup's long line.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
   (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
   `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
   watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
   counts in both lines, and memory only other work keeps alive counts in none, so the lines need
   not add up to `nervix_held_memory_bytes`. No label names a branch.
-  The `state` holder covers stateful processors, materialized relay records and retained
-  publications. It includes distinct Arrow backing allocations held by state on this server.
+  The `state` holder covers stateful processors, materialized relay records, retained
+  publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
+  state on this server and a lookup reader's long-line reservation while the reader holds it.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`:
   resident state of a graph node on this server, with `domain`, `kind` and `node` labels.
   Shared input includes the full capacity of each backing allocation once across the live
