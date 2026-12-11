@@ -2,8 +2,9 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** One instance's connection, the inbox its pull requests deliver to, the pull request
-//!   outstanding on it within the consumer's `MaxRequestBatch` and `MaxRequestExpires`, gathering a
+//! - **Owns.** One instance's connection, the inbox its pull requests deliver to and how much it
+//!   holds, the pull request outstanding on it within that capacity and the consumer's
+//!   `MaxRequestBatch` and `MaxRequestExpires`, gathering a
 //!   requested batch with its physical deadline and cancellation handover, a transport failure
 //!   deferred until every gathered delivery has reached the host, the acknowledgement and negative
 //!   acknowledgement of a delivery as requests the server answers, the end of a wait on the
@@ -46,10 +47,54 @@ use super::ingestor::{
 };
 use crate::answer::{NatsAnswer, NatsRefusalWatch};
 
-/// What the consumer an instance pulls from lets one pull request ask for, as its operator
-/// configured it.
+/// The most messages one subscription of the driver holds: async-nats keeps each subscription's
+/// messages in a Tokio channel, whose capacity Tokio's semaphore bounds.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "async-nats keeps each subscription in a Tokio channel, which refuses a capacity \
+                  above Tokio's Semaphore::MAX_PERMITS, usize::MAX >> 3"
+    )
+)]
+const DRIVER_SUBSCRIPTION_CAPACITY_MAX: NonZeroUsize = match NonZeroUsize::new(usize::MAX >> 3) {
+    Some(capacity) => capacity,
+    None => panic!("usize::MAX >> 3 is positive on every target"),
+};
+
+/// The inbox one instance's pull requests deliver to: how many messages the driver's subscription
+/// to it holds before the instance reads them.
+///
+/// It holds every delivery one read of the host may take, its delivery window, and a pull request
+/// asks for no more than it holds, so the driver, which drops what does not fit a subscription,
+/// drops no delivery. A status that ends a request early takes the place of a delivery that never
+/// came, so it fits too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct NatsPullInbox {
+    capacity: NonZeroUsize,
+}
+
+impl NatsPullInbox {
+    /// The inbox of an instance whose reads take at most `window` deliveries: it holds all of them,
+    /// as far as a subscription of the driver can hold.
+    pub(super) fn for_window(window: NonZeroUsize) -> Self {
+        Self {
+            capacity: window.min(DRIVER_SUBSCRIPTION_CAPACITY_MAX),
+        }
+    }
+
+    /// The messages the driver's subscription to the inbox holds.
+    pub(super) fn capacity(self) -> NonZeroUsize {
+        self.capacity
+    }
+}
+
+/// What one pull request may ask for: as many deliveries as the instance's inbox holds, and what the
+/// consumer an instance pulls from allows, as its operator configured it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NatsPullLimits {
+    /// The inbox the deliveries arrive in, which no pull request asks beyond.
+    inbox: NatsPullInbox,
     /// The most deliveries one pull request may ask for, where the consumer sets a
     /// `MaxRequestBatch`.
     batch: Option<NonZeroUsize>,
@@ -59,9 +104,9 @@ pub(super) struct NatsPullLimits {
 }
 
 impl NatsPullLimits {
-    /// The limits `config` sets. JetStream reads a nonpositive `MaxRequestBatch` and a zero
-    /// `MaxRequestExpires` as no limit.
-    pub(super) fn of(config: &ConsumerConfig) -> Self {
+    /// The limits of a pull into `inbox` from a consumer configured as `config`. JetStream reads a
+    /// nonpositive `MaxRequestBatch` and a zero `MaxRequestExpires` as no limit.
+    pub(super) fn of(inbox: NatsPullInbox, config: &ConsumerConfig) -> Self {
         let batch = match usize::try_from(config.max_batch) {
             Ok(batch) => NonZeroUsize::new(batch),
             // A negative limit is JetStream's spelling of no limit, and one beyond the address
@@ -73,14 +118,19 @@ impl NatsPullLimits {
         } else {
             Some(config.max_expires)
         };
-        Self { batch, expires }
+        Self {
+            inbox,
+            batch,
+            expires,
+        }
     }
 
     /// The deliveries one pull request asks for when the host can take `wanted` of them.
     pub(super) fn batch_of(self, wanted: NonZeroUsize) -> NonZeroUsize {
+        let held = wanted.min(self.inbox.capacity());
         match self.batch {
-            Some(limit) => wanted.min(limit),
-            None => wanted,
+            Some(limit) => held.min(limit),
+            None => held,
         }
     }
 }
@@ -445,19 +495,27 @@ mod tests {
 
     use super::*;
 
+    /// The window of 64 deliveries the checks' host reads with.
+    const WINDOW: NonZeroUsize = match NonZeroUsize::new(64) {
+        Some(window) => window,
+        None => panic!("a window of 64 is positive"),
+    };
+
     fn limits(max_batch: i64, max_expires: Duration) -> NatsPullLimits {
-        NatsPullLimits::of(&ConsumerConfig {
-            max_batch,
-            max_expires,
-            ..ConsumerConfig::default()
-        })
+        NatsPullLimits::of(
+            NatsPullInbox::for_window(WINDOW),
+            &ConsumerConfig {
+                max_batch,
+                max_expires,
+                ..ConsumerConfig::default()
+            },
+        )
     }
 
     #[test]
     fn a_consumer_without_request_limits_lets_a_pull_ask_for_the_hosts_whole_window() {
-        let window = NonZeroUsize::new(64).assured("a fixed window of 64 is positive");
         for unlimited in [limits(0, Duration::ZERO), limits(-1, Duration::ZERO)] {
-            assert_eq!(unlimited.batch_of(window), window);
+            assert_eq!(unlimited.batch_of(WINDOW), WINDOW);
             assert_eq!(unlimited.expires, None);
         }
     }
@@ -465,11 +523,47 @@ mod tests {
     #[test]
     fn a_pull_asks_for_at_most_the_consumers_max_request_batch_and_waits_its_max_expires() {
         let limited = limits(8, Duration::from_secs(2));
-        let window = NonZeroUsize::new(64).assured("a fixed window of 64 is positive");
         let below = NonZeroUsize::new(3).assured("a fixed window of 3 is positive");
-        assert_eq!(limited.batch_of(window).get(), 8);
+        assert_eq!(limited.batch_of(WINDOW).get(), 8);
         assert_eq!(limited.batch_of(below), below);
         assert_eq!(limited.expires, Some(Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn an_inbox_holds_the_whole_window_as_far_as_a_driver_subscription_can() {
+        assert_eq!(NatsPullInbox::for_window(WINDOW).capacity(), WINDOW);
+        assert_eq!(
+            NatsPullInbox::for_window(NonZeroUsize::MIN).capacity(),
+            NonZeroUsize::MIN,
+            "a sequential instance's inbox holds the one delivery its pull asks for"
+        );
+        assert_eq!(
+            NatsPullInbox::for_window(NonZeroUsize::MAX).capacity(),
+            DRIVER_SUBSCRIPTION_CAPACITY_MAX,
+        );
+    }
+
+    #[test]
+    fn a_pull_asks_for_no_more_deliveries_than_its_inbox_holds() {
+        let inbox = NatsPullInbox::for_window(
+            NonZeroUsize::new(8).assured("a fixed window of 8 is positive"),
+        );
+        let unlimited = NatsPullLimits::of(inbox, &ConsumerConfig::default());
+        let below = NonZeroUsize::new(3).assured("a fixed window of 3 is positive");
+        assert_eq!(unlimited.batch_of(WINDOW), inbox.capacity());
+        assert_eq!(unlimited.batch_of(below), below);
+        let generous = NatsPullLimits::of(
+            inbox,
+            &ConsumerConfig {
+                max_batch: 32,
+                ..ConsumerConfig::default()
+            },
+        );
+        assert_eq!(
+            generous.batch_of(WINDOW),
+            inbox.capacity(),
+            "a consumer that allows more than the inbox holds still gets a pull the inbox holds"
+        );
     }
 
     fn message(status: Option<StatusCode>) -> NatsMessage {

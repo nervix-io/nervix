@@ -87,6 +87,16 @@ impl InspectionCounts {
     fn bytes(&self) -> u64 {
         self.counts.bytes
     }
+    fn private_state_bytes(&self) -> Option<u64> {
+        self.counts
+            .resident_memory
+            .map(|memory| memory.private_bytes)
+    }
+    fn shared_state_input_bytes(&self) -> Option<u64> {
+        self.counts
+            .resident_memory
+            .map(|memory| memory.shared_input_bytes)
+    }
 }
 
 #[derive(DataTypeFunctions, TypedData)]
@@ -258,6 +268,14 @@ impl InspectionCounts {
         counts.define_method("branches", method!(InspectionCounts::branches, 0))?;
         counts.define_method("rows", method!(InspectionCounts::rows, 0))?;
         counts.define_method("bytes", method!(InspectionCounts::bytes, 0))?;
+        counts.define_method(
+            "private_state_bytes",
+            method!(InspectionCounts::private_state_bytes, 0),
+        )?;
+        counts.define_method(
+            "shared_state_input_bytes",
+            method!(InspectionCounts::shared_state_input_bytes, 0),
+        )?;
         Ok(())
     }
 }

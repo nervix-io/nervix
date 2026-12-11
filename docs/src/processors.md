@@ -106,10 +106,10 @@ confirmed its rows as it admitted them, so a dropped window reports nothing it d
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the
-parametrizer. Each unit has its own supervisor, branch registry, collection and output buffers,
-retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry;
-account for all partitions when sizing a parametrized graph.
+owned unit per partition. A branch key selects the same partition index throughout the
+[parametrizer](parametrization.md). Each unit has its own supervisor, branch registry, collection
+and output buffers, retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply
+inside each unit's registry. Account for all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -513,6 +513,12 @@ changes. Those values and the shared `sequence` structure are visible through
 The [sampled-sequence walkthrough](quickstart-generators.md#collect-samples-for-a-fixed-tensor)
 shows how a generator, window and inferencer use these fields.
 
+The window's resident memory reading shows the private bytes of its retained entries, computed
+argument columns and accumulator structures, including sketches and delayed histogram removals.
+It reports projected arguments and retained input columns as shared input, using the full Arrow
+allocation size. The node keeps counting any input and argument allocations pinned by a publication
+until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
+
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments
@@ -840,7 +846,7 @@ Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
 declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per concrete key.
+`PARAMETRIZED BY` owns one per branch key.
 
 `REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
 even when the new version contains identical ONNX bytes. Applying the running domain's schedule

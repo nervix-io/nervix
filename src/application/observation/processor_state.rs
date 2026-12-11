@@ -1415,6 +1415,11 @@ impl SessionServiceImpl {
                         lines.push(format!("{prefix}branches: {}", counts.branches));
                         lines.push(format!("{prefix}{label}: {}", counts.rows));
                         lines.push(format!("{prefix}state bytes: {}", counts.bytes));
+                        super::inspection_pages::append_resident_memory(
+                            &mut lines,
+                            &prefix,
+                            counts.resident_memory,
+                        );
                         DescribeUnitResult::Counts(counts)
                     }
                     Err(reason) => {

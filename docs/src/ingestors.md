@@ -3139,9 +3139,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
-| Buffers | the connection's read buffer, grown to hold a whole message; only the server's max_payload bounds it: unbounded<br>deliveries a pull request brought ahead of the host, each at most the server's max_payload; the pull sets no byte limit: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>the pull's inbox subscription, which holds the requested deliveries; a request above its capacity would overflow it: driver default, 65,536 messages; when full, drops what does not fit without counting it |
+| Buffers | the connection's read buffer, grown to hold a whole message; only the server's max_payload bounds it: unbounded<br>deliveries a pull request brought ahead of the host, each at most the server's max_payload; the pull sets no byte limit: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>the pull's inbox subscription, which holds every delivery one pull request may bring; a pull request asks for no more: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
 | Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>A driver subscription holds at most 2^61 - 1 messages on a 64-bit node, so a pull request asks for no more than that.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3170,7 +3170,9 @@ ends the instance's pull as misconfigured, after the deliveries it already recei
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
-`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. A pull
+`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. The inbox
+the deliveries arrive on holds every delivery one pull request may bring, so the NATS client drops
+none of them before the ingestor reads them, however large `MAX` is. A pull
 request waits without expiry, or for the consumer's `MaxRequestExpires` where its operator set one,
 after which the next request asks again. A delivery is acknowledged once every route and error
 delivery its records unfolded into has completed, and the acknowledgement is a request the server
@@ -3371,6 +3373,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | UDP datagrams admitted after a fixed 65,535-byte receive scratch buffer: set by max_message_size; when full, drops and counts what does not fit<br>TCP and TLS connections the listener holds; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>TCP and TLS frame assembly (max_message_size + 11 bytes per connection, across at most max_connections connections): set by max_message_size; when exceeded, closes only that peer's session<br>completed TCP and TLS frames waiting for the intake queue (one frame per connection, at most max_message_size bytes, across at most max_connections connections): set by max_message_size; when full, holds back what fills it<br>frames read from TCP and TLS connections: set by node setting `--syslog-intake-queue-capacity`; when full, holds back what fills it |
 | Network waits | the TLS handshake of an accepted connection: `connect_timeout_ms`; 30s when omitted<br>reading a connection: `idle_timeout_ms`; unbounded when omitted |
 | Driver limits | Datagrams wait in the kernel's UDP receive buffer, which drops what does not fit. |

@@ -80,6 +80,9 @@ impl ReplicatedInferencerState {
         .change_context(RuntimePersistenceError::InferencerSnapshot)?;
         let plan = plan.clone();
         let revision = initial.lsm;
+        let held = executor
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::State);
         // Restoring a branch's model state answers no waiting caller, so a full queue holds the
         // restore back rather than failing the domain's start.
         let value = executor
@@ -94,7 +97,8 @@ impl ReplicatedInferencerState {
                     return Ok(None);
                 };
                 let generation = NativeGeneration::restore(branch.tensors, &plan, cancellation)
-                    .change_context(RuntimePersistenceError::InferencerSnapshot)?;
+                    .change_context(RuntimePersistenceError::InferencerSnapshot)?
+                    .account(&held, plan.bytes_per_branch);
                 Ok::<_, Report<RuntimePersistenceError>>(Some(InferencerGeneration {
                     incarnation: branch.incarnation,
                     generation: Arc::new(generation),

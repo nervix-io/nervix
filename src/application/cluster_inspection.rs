@@ -62,6 +62,7 @@ pub(super) fn observed_page(
         branches: 0,
         rows,
         bytes,
+        resident_memory: None,
     };
     let fingerprint = fingerprint(revision, &encoded);
     Ok(StateInspectionPage {

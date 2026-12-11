@@ -1739,7 +1739,12 @@ lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or
 setup's too. Each but `Unavailable` makes the resume a misconfiguration. One pull request
 at a time asks for at most the host's window, and at most the consumer's `MaxRequestBatch`, and
 waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
-the host stay within one window. Each delivery is settled individually: acknowledging sends `+ACK`
+the host stay within one window. The plan carries that window, `ACK PARALLEL`'s `MAX` or one under
+`ACK SEQUENTIAL`, and the connection gives the inbox the pull requests deliver to exactly that
+capacity instead of the driver's default subscription capacity. A pull request asks for no more
+than its inbox holds, and a status that ends a request early takes the place of a delivery that
+never came, so the inbox holds everything one request brings and the driver drops none of it. Each
+delivery is settled individually: acknowledging sends `+ACK`
 and rejecting sends `-NAK` to the delivery's own subject as a request, and each returns once the
 server answered, within the client's request timeout. Suspending or closing releases the pull.
 The driver enqueues the drain command. The connection task queues an unsubscribe frame and checks for
@@ -5104,7 +5109,12 @@ scheduled, so a capped hint reads shorter there.
   resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
   [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
-  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
+  the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
+  `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
+  it failed. That refusal's description, which names the key or the file and never what a file
+  holds, is how the start describes its failure to the host. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5139,6 +5149,12 @@ scheduled, so a capped hint reads shorter there.
   which is transient. Either leaves that insert's rows and every later one unanswered for the host's
   retry policy, with a declared exception attached as the external code, and a failed lookup as the
   typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  Every diagnostic, failure and rejection names the connector `CLICKHOUSE` and the emitter
+  `CLICKHOUSE TABLE` as their declarations display them, such as `CLICKHOUSE rejected record with
+  VIOLATED_CONSTRAINT`. A row over `MAX SIZE` is rejected naming the body it measured by the entity
+  and the format the body is written in, `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body`, and a
+  value its column cannot hold exactly is rejected naming its column beneath the lowercase
+  `clickhouse` namespace of the host's mapped-value diagnostics, such as `clickhouse.sample`.
 
   Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
@@ -5423,9 +5439,10 @@ An entity whose transport carries no answer at all declares `ExternalAnswers::No
 `EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
 Such an entity has nothing to classify, so it declares no outcome and no external code, which its
 declaration checks when it compiles. Every failed send or receive is transient, no record is
-rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
-it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm.
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL`, `ZEROMQ PUSH`,
+`SYSLOG LISTENER` and `SYSLOG COLLECTOR` declare it. A ZeroMQ peer never answers a frame.
+A Syslog peer never answers a record over UDP, TCP or TLS. The socket address identifies a
+transport endpoint.
 
 An entity whose outside system answers, but whose every answer judges a whole operation, never a
 single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
@@ -5697,7 +5714,10 @@ it does not classify network or server failures as validation outcomes. HTTP res
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
-and Arrow type retained beneath the publish context. It is not a per-record rejection. The task
+and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
+one row of which needs more placeholders than one statement binds fails the write as
+`Misconfigured`, with the mapped column count as a typed cause beneath it, since no insert can
+carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
 driver's error, before its next pass retries; a later writer's failure remains a separate

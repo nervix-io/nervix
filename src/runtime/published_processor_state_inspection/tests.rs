@@ -80,6 +80,8 @@ fn keys() -> (Vec<OpenBranch>, ReadPlan) {
         })
         .collect();
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 7,
         value: values,
     });
@@ -211,6 +213,9 @@ fn window() -> (
         RuntimeRecordBatch::from_record_batch(arguments, batch).expect("declared argument schema");
     let arguments = RuntimeRow::new(Arc::new(batch), 0, metadata).expect("one argument row");
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries: vec![WindowEntrySnapshot {
             sequence: 5,
             timestamp: Timestamp::from_unix_nanos(42),
@@ -255,6 +260,8 @@ async fn window_header_uses_the_live_admission_charge_and_does_not_advance_the_r
     let charge =
         u64::try_from(charge.finish().expect("bounded current state")).expect("bounded bytes");
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
@@ -307,34 +314,34 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     let bytes = encode_window_processor_snapshot(&snapshot, 9, &executor)
         .await
         .expect("current native window encodes");
-    let (bytes, layout) = WindowCheckpointLayout::open_owned(
-        &executor,
-        bytes,
-        |bytes| Some(bytes.as_slice()),
-        WindowSnapshotLifetime::Recorded,
-    )
-    .await
-    .expect("admitted metadata parses");
-    let layout = layout.expect("recorded branch lifetime");
+    let sealed = crate::runtime::window_state::SealedWindowSnapshot::new(bytes, None);
+    let checkpoint_bytes = sealed.private_bytes();
+    let source = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
+        revision: 9,
+        value: Some(WindowPublishedSnapshot::Sealed(sealed)),
+    });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
-    let mut decoded = decode_window_processor_layout(
-        &bytes,
+    let admitted = open_sealed_window(
         &executor,
+        source.clone(),
         WindowSnapshotSchemas {
             input: &input,
             arguments: &arguments,
         },
-        layout.layout,
     )
     .await
     .expect("bounded native column decoding");
-    decoded.metadata = Some(layout._memory);
     let page = page(
         vec![OpenBranch {
             key: None,
             registration: [7; 16],
             revision: 9,
-            state: OpenState::Window(WindowRead::Decoded(Box::new(decoded))),
+            state: OpenState::Window(WindowRead::Decoded {
+                admitted: Box::new(admitted),
+                source,
+            }),
         }],
         read_plan(plan, input),
         Timestamp::from_unix_nanos(43),
@@ -343,6 +350,13 @@ async fn sealed_window_rows_and_metadata_use_the_same_page_contract_as_resident_
     )
     .await;
     assert_eq!(page.counts.rows, 1);
+    assert_eq!(
+        page.counts.resident_memory,
+        Some(nervix_models::ResidentStateMemory {
+            private_bytes: checkpoint_bytes,
+            shared_input_bytes: 0,
+        })
+    );
     assert_eq!(page.sections.len(), 3);
     assert_eq!(
         page.sections[0].appended[0]
@@ -401,8 +415,12 @@ async fn a_sealed_window_is_too_large_for_a_page_only_when_its_class_could_never
         .expect("current native window encodes");
     let executor = Executor::default();
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
-        value: Some(WindowPublishedSnapshot::Sealed(sealed.clone())),
+        value: Some(WindowPublishedSnapshot::Sealed(
+            crate::runtime::window_state::SealedWindowSnapshot::new(sealed.clone(), None),
+        )),
     });
     let arguments = WindowArgumentColumns::snapshot_schema(&plan);
     let schemas = WindowSnapshotSchemas {
@@ -511,6 +529,9 @@ fn large_window(
     }
     let input = entries[0].record.batch().schema();
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: rows,
         incarnation: Some(7),
@@ -530,6 +551,8 @@ async fn a_window_page_beyond_the_bulk_class_ends_where_it_runs_out_and_the_rest
     // to exercise paging while the page's logical bounds admit every row.
     let (plan, snapshot, input) = large_window(300, 64 * 1024);
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });
@@ -625,6 +648,8 @@ async fn a_page_another_node_reads_sets_aside_its_reply_and_ends_sooner() {
         metadata_bytes += 4 + 8 + 4 + kind;
     }
     let generation = StdArc::new(Generation {
+        owner_bytes: 0,
+        _private: None,
         revision: 9,
         value: Some(WindowPublishedSnapshot::Live(snapshot)),
     });

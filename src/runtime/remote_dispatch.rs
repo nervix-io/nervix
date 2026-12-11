@@ -135,6 +135,16 @@ pub(super) enum RemoteDispatchError {
     },
     #[error("node '{target}' rejected relay admission")]
     AdmissionRejected { target: ClusterNodeName },
+    #[error("node '{target}' stopped relay body delivery {sequence} before admission")]
+    BodyInterrupted {
+        target: ClusterNodeName,
+        sequence: u64,
+    },
+    #[error("node '{target}' cancelled relay delivery {sequence} before admission")]
+    AdmissionCancelled {
+        target: ClusterNodeName,
+        sequence: u64,
+    },
     #[error("node '{target}' refused the relay grant: {refusal}")]
     GrantRefused {
         target: ClusterNodeName,
@@ -642,45 +652,85 @@ impl RemoteDispatcher {
     ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
         let mut interrupted =
             InterruptedRelayDelivery(channel.has_producer().then_some(channel.slot));
-        let result = async {
-            let result = self
+        let mut waits = RuntimeReconnectBackoff {
+            initial: payload.ack_timing.retry_interval(),
+            next: payload.ack_timing.retry_interval(),
+            max: payload.ack_timing.retry_ceiling(),
+            settings: nervix_connector::RetryBackoffSettings::default(),
+        };
+        let mut reopened_unopened = false;
+        let result = loop {
+            nervix_primitives::task::consume_budget().await;
+            let error = match self
                 .dispatch_admitted_relay_attempt(node_id, payload, channel, deadline)
-                .await;
-            let error = match result {
-                Ok(admitted) => return Ok(admitted),
+                .await
+            {
+                Ok(admitted) => break Ok(admitted),
                 Err(error) => error,
             };
-            if !matches!(
-                error.current_context(),
+            match error.current_context() {
+                RemoteDispatchError::BodyInterrupted { .. }
+                | RemoteDispatchError::AdmissionCancelled { .. } => {
+                    if Instant::now() >= deadline {
+                        break Err(error.change_context(
+                            RemoteDispatchError::AdmissionTotalTimeout {
+                                target: node_id.clone(),
+                                timeout: payload.ack_timing.remote_relay_total_timeout,
+                            },
+                        ));
+                    }
+                    // The receiver has made this position terminal before admission. Keep the
+                    // batch and its ACKs under the same channel gate, but use the next position.
+                    let retry_at = Instant::now()
+                        .checked_add(waits.take_next_delay())
+                        .assured("a wait bounded by the retry ceiling fits the monotonic clock")
+                        .min(deadline);
+                    nervix_primitives::select! {
+                        biased;
+                        () = channel.cancelled() => {
+                            break Err(error.change_context(RemoteDispatchError::BranchEvicted {
+                                target: node_id.clone(),
+                                sequence: payload.delivery.sequence,
+                            }));
+                        }
+                        () = sleep_until(retry_at) => {}
+                    }
+                    if Instant::now() >= deadline {
+                        break Err(error.change_context(
+                            RemoteDispatchError::AdmissionTotalTimeout {
+                                target: node_id.clone(),
+                                timeout: payload.ack_timing.remote_relay_total_timeout,
+                            },
+                        ));
+                    }
+                    payload.delivery = channel.slot.next_delivery_with_policy(payload.ack_timing);
+                    reopened_unopened = false;
+                }
                 RemoteDispatchError::GrantRefused {
                     refusal: RelayGrantRefusal::ChannelUnopened,
                     ..
+                } if payload.delivery.sequence != 0 && !reopened_unopened => {
+                    if Instant::now() >= deadline {
+                        break Err(error.change_context(
+                            RemoteDispatchError::AdmissionTotalTimeout {
+                                target: node_id.clone(),
+                                timeout: payload.ack_timing.remote_relay_total_timeout,
+                            },
+                        ));
+                    }
+                    // No run admitted the batch: none took its body without refusing it. A fresh
+                    // channel starts at zero, so it needs no further reopening attempt.
+                    Err::<RelayAdmitted, _>(error).discarded(
+                        "the unopened channel admitted no body; its one fresh-channel attempt \
+                         supplies the outcome",
+                    );
+                    channel.slot.reopen_delivery_channel();
+                    payload.delivery = channel.slot.next_delivery_with_policy(payload.ack_timing);
+                    reopened_unopened = true;
                 }
-            ) || payload.delivery.sequence == 0
-            {
-                return Err(error);
+                _ => break Err(error),
             }
-            if Instant::now() >= deadline {
-                return Err(
-                    error.change_context(RemoteDispatchError::AdmissionTotalTimeout {
-                        target: node_id.clone(),
-                        timeout: payload.ack_timing.remote_relay_total_timeout,
-                    }),
-                );
-            }
-            // No run admitted the batch: none took its body without refusing it. Retain this
-            // payload and its ACKs under the held channel gate. A fresh channel starts at zero, so
-            // it can need no further reopening attempt.
-            Err::<RelayAdmitted, _>(error).discarded(
-                "the unopened channel admitted no body; its one fresh-channel attempt supplies \
-                 the outcome",
-            );
-            channel.slot.reopen_delivery_channel();
-            payload.delivery = channel.slot.next_delivery_with_policy(payload.ack_timing);
-            self.dispatch_admitted_relay_attempt(node_id, payload, channel, deadline)
-                .await
-        }
-        .await;
+        };
         interrupted.0 = None;
         result
     }
@@ -706,6 +756,14 @@ impl RemoteDispatcher {
             }));
         }
         let delivery = payload.delivery;
+        #[cfg(feature = "testing")]
+        if self
+            .fault_injection
+            .take_relay_body_interruption(self.local_node_id(), &payload.domain)
+        {
+            self.interconnect
+                .interrupt_next_relay_body_for_test(payload.domain.clone());
+        }
         let mut cancellation_guard = self.interconnect.relay_cancellation_guard(
             node_id.clone(),
             delivery,
@@ -767,6 +825,7 @@ impl RemoteDispatcher {
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
+                    progress.earlier_run_may_have_admitted(),
                 )
                 .await;
             return match resolution {
@@ -808,6 +867,7 @@ impl RemoteDispatcher {
                     error,
                     &mut cancellation_guard,
                     payload.ack_timing,
+                    progress.earlier_run_may_have_admitted(),
                 )
                 .await;
             return match resolution {
@@ -841,6 +901,7 @@ impl RemoteDispatcher {
         original_error: Report<RemoteDispatchError>,
         cancellation_guard: &mut RelayCancellationGuard,
         timing: nervix_models::RemoteAckTiming,
+        earlier_run_may_have_admitted: bool,
     ) -> FailedRelayAdmissionResolution {
         let indeterminate = |original_error: Report<RemoteDispatchError>| {
             FailedRelayAdmissionResolution::Indeterminate(
@@ -870,6 +931,7 @@ impl RemoteDispatcher {
                 Ok(
                     status @ (RelayAdmissionStatus::Admitted
                     | RelayAdmissionStatus::Rejected(_)
+                    | RelayAdmissionStatus::BodyInterrupted
                     | RelayAdmissionStatus::Cancelled
                     | RelayAdmissionStatus::Retired
                     | RelayAdmissionStatus::Indeterminate),
@@ -928,9 +990,31 @@ impl RemoteDispatcher {
                         }),
                 )
             }
+            RelayAdmissionStatus::BodyInterrupted => {
+                cancellation_guard.disarm();
+                if earlier_run_may_have_admitted {
+                    indeterminate(original_error)
+                } else {
+                    FailedRelayAdmissionResolution::Failed(original_error.change_context(
+                        RemoteDispatchError::BodyInterrupted {
+                            target: node_id.clone(),
+                            sequence: delivery.sequence,
+                        },
+                    ))
+                }
+            }
             RelayAdmissionStatus::Cancelled => {
                 cancellation_guard.disarm();
-                FailedRelayAdmissionResolution::Failed(original_error)
+                if earlier_run_may_have_admitted {
+                    indeterminate(original_error)
+                } else {
+                    FailedRelayAdmissionResolution::Failed(original_error.change_context(
+                        RemoteDispatchError::AdmissionCancelled {
+                            target: node_id.clone(),
+                            sequence: delivery.sequence,
+                        },
+                    ))
+                }
             }
             RelayAdmissionStatus::Retired | RelayAdmissionStatus::Indeterminate => {
                 cancellation_guard.disarm();
@@ -1201,6 +1285,36 @@ impl RemoteDispatcher {
                         target: node_id.clone(),
                         bounds,
                     }));
+                }
+                TransportError::RelayBodyInterrupted => {
+                    if progress.earlier_run_may_have_admitted() {
+                        return Err(error.change_context(
+                            RemoteDispatchError::AdmissionIndeterminate {
+                                target: node_id.clone(),
+                                sequence: payload.delivery.sequence,
+                            },
+                        ));
+                    }
+                    return Err(error.change_context(RemoteDispatchError::BodyInterrupted {
+                        target: node_id.clone(),
+                        sequence: payload.delivery.sequence,
+                    }));
+                }
+                TransportError::RelayCancelled => {
+                    if progress.earlier_run_may_have_admitted() {
+                        return Err(error.change_context(
+                            RemoteDispatchError::AdmissionIndeterminate {
+                                target: node_id.clone(),
+                                sequence: payload.delivery.sequence,
+                            },
+                        ));
+                    }
+                    return Err(
+                        error.change_context(RemoteDispatchError::AdmissionCancelled {
+                            target: node_id.clone(),
+                            sequence: payload.delivery.sequence,
+                        }),
+                    );
                 }
                 TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)
                     if progress.undecided_run().is_some() =>

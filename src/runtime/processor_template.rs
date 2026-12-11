@@ -637,7 +637,7 @@ impl RelayProcessorTemplate {
                         aggregate: aggregate.clone(),
                         plan: plan.clone(),
                         compiled_aggregates: compiled_aggregates.clone(),
-                        state: restored.state,
+                        state: restored.state.account(replicated_state.held_state.as_ref()),
                         replicated_state,
                         // The branch resolves where its results start their roots once, here.
                         result_roots: WindowResultRoots::new(
@@ -653,8 +653,9 @@ impl RelayProcessorTemplate {
                     compiled_program,
                 } => {
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
+                    let line = super::state_memory::line(runtime.executor());
                     let output_buffers = (0..output_routes.routes.len())
-                        .map(|_| ReordererOutputBuffer::default())
+                        .map(|_| ReordererOutputBuffer::counted(&line))
                         .collect();
                     RelayProcessorOperationNode::Reorderer {
                         output_routes,
@@ -691,7 +692,9 @@ impl RelayProcessorTemplate {
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: CorrelatorBranchState::default(),
+                        state: CorrelatorBranchState::counted(&super::state_memory::line(
+                            runtime.executor(),
+                        )),
                     }
                 }
                 RelayProcessorOperationTemplate::Junction { output_routes } => {
