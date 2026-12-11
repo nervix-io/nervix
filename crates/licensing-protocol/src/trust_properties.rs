@@ -1,11 +1,122 @@
 //! Bounded malformed-wire and threshold-chain checks with real signatures.
 
+use std::num::NonZeroUsize;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 
 use crate::{
-    document::*, documents::*, keys::PublicKey, representation_properties::number, requests::*,
-    test_fixture::*, trust::*,
+    document::*,
+    documents::*,
+    keys::PublicKey,
+    representation_properties::{number, text},
+    requests::*,
+    test_fixture::*,
+    trust::*,
 };
+
+/// Every trust payload uses the same bounded RFC 7515 compact construction as the maintained
+/// signer. Returned signatures bind the complete input, the selected root and the typed payload.
+#[test]
+fn bolero_external_custodian_jws_handoff() {
+    let fixture = Fixture::new();
+    let root = &fixture.roots[0];
+    bolero::check!()
+        .with_iterations(128)
+        .with_max_len(256)
+        .for_each(|input| {
+            let serial = number(input);
+            let mut authorization = fixture.authorization();
+            authorization.serial = serial;
+            check_external_handoff(root, &authorization, input);
+
+            let revocation = WorkingKeyRevocation {
+                doc: RevocationKind::WorkingKeyRevocation,
+                protocol: 1,
+                serial,
+                issued_at: authorization.issued_at,
+                root_epoch: 0,
+                kid: fixture.working.key_id().clone(),
+                revoked_at: authorization.issued_at,
+                reason: text(input),
+            };
+            check_external_handoff(root, &revocation, input);
+
+            let succession = RootSuccession {
+                doc: SuccessionKind::RootSuccession,
+                protocol: 1,
+                serial,
+                issued_at: authorization.issued_at,
+                from_epoch: 0,
+                to_epoch: 1,
+                roots: fixture
+                    .roots
+                    .iter()
+                    .map(|root| root.public_key().clone())
+                    .collect(),
+                threshold: NonZeroUsize::new(2).assured("two roots"),
+                effective_at: authorization.issued_at,
+            };
+            check_external_handoff(root, &succession, input);
+
+            let proof = ProofOfLife {
+                doc: ProofOfLifeKind::ProofOfLife,
+                protocol: 1,
+                issued_at: authorization.issued_at,
+                root_epoch: 0,
+                kid: root.key_id().clone(),
+            };
+            check_external_handoff(root, &proof, input);
+        });
+}
+
+fn check_external_handoff<T: ExternalCustodianDocument + std::fmt::Debug + PartialEq>(
+    root: &DocumentSigner,
+    document: &T,
+    input: &[u8],
+) {
+    let prepared = ExternalSigningInput::prepare(document, root.public_key(), limits())
+        .assured("bounded typed trust document");
+    let reference = root
+        .sign(document, limits())
+        .assured("maintained signer accepts document");
+    let (reference_input, _) = reference.rsplit_once('.').assured("compact JWS");
+    assert_eq!(prepared.as_bytes(), reference_input.as_bytes());
+    let signature = nervix_crypto::jws::CompactJws::parse(reference.as_bytes())
+        .assured("reference compact JWS")
+        .decode_signature()
+        .assured("reference raw signature");
+    assert_eq!(
+        prepared
+            .complete(&signature)
+            .assured("valid external signature"),
+        reference
+    );
+    assert_eq!(
+        verify::<T>(&reference, root.public_key(), limits()).assured("verified typed payload"),
+        *document
+    );
+
+    let mut changed = signature.clone();
+    let index = usize::from(input.first().copied().unwrap_or(0)) % changed.len();
+    changed[index] ^= input.get(1).copied().unwrap_or(1).max(1);
+    assert!(prepared.complete(&changed).is_err());
+    assert!(
+        prepared
+            .complete(&signature[..signature.len() - 1])
+            .is_err()
+    );
+
+    let exact = DocumentLimits {
+        bytes: NonZeroUsize::new(reference.len()).assured("nonempty compact JWS"),
+        ..limits()
+    };
+    assert!(ExternalSigningInput::prepare(document, root.public_key(), exact).is_ok());
+    let short = DocumentLimits {
+        bytes: NonZeroUsize::new(reference.len() - 1).assured("nonempty shorter bound"),
+        ..limits()
+    };
+    assert!(ExternalSigningInput::prepare(document, root.public_key(), short).is_err());
+}
 
 #[test]
 fn bolero_jws_malformed() {

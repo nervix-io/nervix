@@ -36,31 +36,6 @@ def inventory() -> tuple[dict, list[dict]]:
     return data, proofs
 
 
-def check_record(record: dict, proof: dict, data: dict) -> None:
-    assert record["schema_version"] == "0.1.0"
-    assert record["kani_commit"] == data["kani_commit"]
-    assert record["tools"]["cbmc"].startswith(data["cbmc_version"])
-    assert data["rustc_commit"][:8] in record["tools"]["rustc"]
-    assert record["target"] == data["target"]
-    assert record["run_state"] == "COMPLETE" and record["outcome"]["kind"] == "COMPLETED"
-    assert record["harness_selection"]["matched_count"] == 1
-    assert not record["harness_selection"]["unmatched_filters"]
-    assert len(record["harnesses"]) == 1
-    harness = record["harnesses"][0]
-    assert harness["name"].endswith(proof["harness"]), harness["name"]
-    assert harness["file"] == proof["source"]
-    assert harness["outcome"] == {"kind": "COMPLETED", "verdict": "SUCCESS"}
-    assert harness["resolved_solver"] == proof["solver"]
-    assert harness["n_failed"] == 0 and not harness["unsupported_constructs"]
-    checks = harness["checks"]
-    assert checks["total"] > 0 and checks["success"] == checks["total"]
-    covers = harness["covers"]
-    assert covers["total"] == proof["witnesses"]
-    assert len(covers["satisfied"]) == proof["witnesses"]
-    incomplete = ("unsatisfiable", "unreachable", "undetermined", "error", "unknown", "other")
-    assert not any(covers[key] for key in incomplete)
-
-
 def metadata_files(build_dir: Path, target: str, package: str) -> set[Path]:
     package_build = build_dir / "kani" / target / "debug/build" / package
     return set(package_build.glob("*/out/*.kani-metadata.json"))
@@ -170,19 +145,16 @@ def run(selected: list[dict], all_proofs: list[dict], data: dict) -> None:
                 )
             if not json_file.exists():
                 raise RuntimeError(f"Kani wrote no evidence for {proof['id']}; see {log_file}")
-            record = json.loads(json_file.read_text())
-            try:
-                check_record(record, proof, data)
-            except (AssertionError, KeyError, TypeError) as error:
-                raise RuntimeError(f"Incomplete or failed proof {proof['id']}; see {json_file} and {log_file}") from error
-            subprocess.run(
+            evidence = subprocess.run(
                 [
                     str(evidence_reader), str(json_file), data["kani_commit"], data["cbmc_version"],
                     data["rustc_commit"][:8], target, proof["harness"], proof["source"],
                     proof["solver"], str(proof["witnesses"]), str(result_dir / f"{proof['id']}-typed.json"),
                 ],
-                check=True,
+                check=False,
             )
+            if evidence.returncode:
+                raise RuntimeError(f"Incomplete or failed proof {proof['id']}; see {json_file} and {log_file}")
             if process.returncode:
                 raise RuntimeError(f"Kani failed with {process.returncode}; see {log_file}")
             check_compiled_selection(verification, target, proof, previous_files)
