@@ -451,6 +451,7 @@ version = "0.1.0-dev"
 unexpected_cfgs = { level = "warn", check-cfg = [
   "cfg(tokio_unstable)",
   "cfg(nervix_lint)",
+  "cfg(kani)",
 ] }
 
 [workspace.lints.clippy]
