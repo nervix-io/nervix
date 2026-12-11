@@ -90,7 +90,8 @@ Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand) defines those of
 
 ### Selecting branches
 
-An omitted selector reads every branch, and the unparametrized execution when the entity has one.
+The [parametrizer](./parametrization.md) defines the fields of a branch key. An omitted selector
+reads every branch, and the unparametrized execution when the entity has one.
 `FOR UNPARAMETRIZED` is valid only for unparametrized state, and `FOR ALL BRANCHES` and `FOR BRANCH KEY`
 only for parametrized state. `FOR BRANCH KEY` names one complete key: it supplies every field of the
 parametrizer's key schema exactly once, each with a literal of the field's exact declared type, a

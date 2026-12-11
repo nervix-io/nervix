@@ -235,9 +235,9 @@ async fn a_relay_body_whose_sender_resets_its_stream_stops_waiting_for_the_full_
                 .relay_admission_status(&node_b, delivery, timing)
                 .await
                 .expect("the receiver answers the delivery's status"),
-            RelayAdmissionStatus::Rejected(_)
+            RelayAdmissionStatus::BodyInterrupted
         ),
-        "a body whose sender reset its stream is decided as not admitted"
+        "a body whose sender reset its stream is decided as interrupted before admission"
     );
 
     take_the_queued_control(&mut incoming_b).await;
