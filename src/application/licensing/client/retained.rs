@@ -108,10 +108,7 @@ impl Operation {
             .ok_or_else(|| Report::new(LicensingRequestError::Signing))?;
         let executor = client.service.inner.runtime.executor();
         let reservation = executor
-            .reserve(
-                MemoryClass::Management,
-                executor.limits().management_event_bytes.as_u64(),
-            )
+            .reserve(MemoryClass::Management, client.environment.document_bytes())
             .await
             .change_context(LicensingRequestError::Admission)?;
         signer

@@ -21,8 +21,8 @@ pub(crate) mod tests;
 use std::{fmt, num::NonZeroU64};
 
 use error_stack::{Report, ResultExt as _};
-use nervix_crypto::{ecdsa::EcdsaP256KeyPair, random};
-use nervix_execution::{Cancellation, CpuForm, Executor, MemoryClass};
+use nervix_crypto::{ml_dsa::MlDsa65KeyPair, random};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_licensing_protocol::{
     document::DocumentSigner,
     keys::{KeyId, PublicKey},
@@ -97,7 +97,7 @@ pub struct ClusterIdentity {
     pub ever_activated: bool,
     #[rkyv(with = archive::KeyIdentity)]
     pub kid: KeyId,
-    #[rkyv(with = archive::PublicCoordinates)]
+    #[rkyv(with = archive::RawPublicKey)]
     pub public_jwk: PublicKey,
 }
 
@@ -132,7 +132,7 @@ struct ClusterIdentityFields {
 pub(crate) struct ClusterKey {
     #[rkyv(with = archive::KeyIdentity)]
     pub(crate) kid: KeyId,
-    #[rkyv(with = archive::PublicCoordinates)]
+    #[rkyv(with = archive::RawPublicKey)]
     pub(crate) public_jwk: PublicKey,
     pub(crate) private_pkcs8: ClusterPrivateKey,
 }
@@ -235,7 +235,7 @@ impl ClusterIdentityRecord {
             .change_context(ClusterIdentityError::Admission)?;
         executor
             .run(
-                CpuForm::Inline,
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| Self::generate_key(created_at, cancellation),
             )
@@ -252,7 +252,7 @@ impl ClusterIdentityRecord {
             .change_context(ClusterIdentityError::Cancelled)?;
         let cluster_uid = uuid::Builder::from_random_bytes(random::bytes()).into_uuid();
         let private =
-            EcdsaP256KeyPair::generate_pkcs8().change_context(ClusterIdentityError::Generate)?;
+            MlDsa65KeyPair::generate_pkcs8().change_context(ClusterIdentityError::Generate)?;
         cancellation
             .check()
             .change_context(ClusterIdentityError::Cancelled)?;

@@ -411,7 +411,7 @@ No CPU work has priority over other CPU work: control work shares the CPUs with 
 
 | Form | Where it runs | What runs this way |
 | --- | --- | --- |
-| Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, key generation and signing, and small fixed encodes such as a snapshot header |
+| Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
 | Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan and the state-inspection census |
 | Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
 | Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
@@ -473,7 +473,7 @@ operator code: UDF calls, JAQ transformations, inferencer model runs and WASM gu
 
 Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
 WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
-and resources), licensing decision verification, restore archive parsing and planning and the
+and resources), licensing decision verification, generating a cluster identity or rotation key and signing a document with it (ML-DSA-65), restore archive parsing and planning and the
 restore conversions of deduplicator, window and materialized state, backup section conversions and
 captures, state-inspection captures, selections and encodes of processor, window, inferencer,
 materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as

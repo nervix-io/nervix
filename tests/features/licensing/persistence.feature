@@ -1,7 +1,7 @@
 Feature: Durable signed licensing state
   Every node verifies the current signed bytes at recovery and snapshot installation.
 
-  Scenario Outline: Activation survives restart on <cluster_size> nodes
+  Scenario Outline: Activation stays verified after a disconnected restart on <cluster_size> nodes
     Given an HTTPS licensing test service is available
     And a <cluster_size> node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -9,8 +9,14 @@ Feature: Durable signed licensing state
       ACTIVATE LICENSE PERSISTENT WITH KEY 'NVXK-TESTABCD-fixture-secret';
       """
     Then the committed license decision is saved as placeholder "durable_license"
-    When the cluster is restarted
+    When the licensing service becomes unreachable
+    And the cluster is restarted
     Then node "node-1" has the license decision saved as placeholder "durable_license"
+    And node "node-1" eventually describes this license without a selected domain
+      """
+      mode: activated
+      verification: verified
+      """
 
     Examples:
       | cluster_size |

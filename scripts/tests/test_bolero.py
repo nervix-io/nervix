@@ -727,7 +727,7 @@ class InventoryTests(unittest.TestCase):
             "domain-writes": 6,
             "client-config-schema": 33,
             "console-client-drafts": 33,
-            "cluster-identity-record-rkyv": 5,
+            "cluster-identity-record-rkyv": 6,
             "node-settings-command-line": 41,
             "node-losses": 4,
             "node-records": 37,

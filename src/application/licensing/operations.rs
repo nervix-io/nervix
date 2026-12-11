@@ -358,10 +358,7 @@ impl SessionServiceImpl {
         let received_at = clock::observe(self.inner.runtime.fault_injection());
         let executor = self.inner.runtime.executor();
         let reservation = executor
-            .reserve(
-                MemoryClass::Management,
-                executor.limits().management_event_bytes.as_u64(),
-            )
+            .reserve(MemoryClass::Management, environment.document_bytes())
             .await
             .change_context(LicensingOperationError::Admission)?;
         let received = executor

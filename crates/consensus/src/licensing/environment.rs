@@ -10,7 +10,7 @@ use std::{borrow::Cow, num::NonZeroUsize};
 use error_stack::ResultExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_licensing_protocol::{
-    document::DocumentLimits,
+    document::{DocumentLimits, LICENSING_ENVELOPE_BYTES},
     documents::{EmbeddedTrustBundle, TrustDocuments},
     trust::TrustState,
 };
@@ -39,26 +39,19 @@ pub struct LicensingEnvironment {
 
 impl Default for LicensingEnvironment {
     fn default() -> Self {
-        Self::production(
-            nervix_execution::OperationLimits::default()
-                .management_event_bytes
-                .as_u64(),
-        )
+        Self::production()
     }
 }
 
 impl LicensingEnvironment {
-    /// Document work is charged to the same management-event capacity on every member.
-    pub fn production(document_bytes: u64) -> Self {
+    /// All members use the same compiled licensing envelope and production trust anchors.
+    pub fn production() -> Self {
         Self {
             service: Url::parse(LICENSING_SERVICE)
                 .assured("compiled service is an absolute HTTPS URL"),
             bundle: Cow::Borrowed(EmbeddedTrustBundle::production()),
-            document_bytes: NonZeroUsize::new(
-                usize::try_from(document_bytes)
-                    .assured("the executor's validated management capacity fits this host"),
-            )
-            .assured("executor management capacity is nonzero"),
+            document_bytes: NonZeroUsize::new(LICENSING_ENVELOPE_BYTES)
+                .assured("the compiled licensing envelope is nonzero"),
         }
     }
 
@@ -77,6 +70,10 @@ impl LicensingEnvironment {
 
     pub fn service(&self) -> &Url {
         &self.service
+    }
+
+    pub fn document_bytes(&self) -> u64 {
+        u64::try_from(self.document_bytes.get()).assured("the licensing envelope fits u64")
     }
 
     pub fn limits(&self) -> DocumentLimits {
