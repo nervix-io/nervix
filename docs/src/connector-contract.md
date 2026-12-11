@@ -5072,7 +5072,12 @@ scheduled, so a capped hint reads shorter there.
   resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
   [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
-  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
+  the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
+  `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
+  it failed. That refusal's description, which names the key or the file and never what a file
+  holds, is how the start describes its failure to the host. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5107,6 +5112,12 @@ scheduled, so a capped hint reads shorter there.
   which is transient. Either leaves that insert's rows and every later one unanswered for the host's
   retry policy, with a declared exception attached as the external code, and a failed lookup as the
   typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  Every diagnostic, failure and rejection names the connector `CLICKHOUSE` and the emitter
+  `CLICKHOUSE TABLE` as their declarations display them, such as `CLICKHOUSE rejected record with
+  VIOLATED_CONSTRAINT`. A row over `MAX SIZE` is rejected naming the body it measured by the entity
+  and the format the body is written in, `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body`, and a
+  value its column cannot hold exactly is rejected naming its column beneath the lowercase
+  `clickhouse` namespace of the host's mapped-value diagnostics, such as `clickhouse.sample`.
 
   Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).

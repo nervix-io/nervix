@@ -995,6 +995,10 @@ host ownership transition; it does not recreate the top-level error from its for
 Postgres uses one options builder for offline validation and pool setup. A failed URL or driver
 option parse retains its typed cause beneath `EmitterOpenError::InvalidConfiguration`. The offline
 command displays the refused key, and the runtime displays a safe summary of the setup failure.
+A ClickHouse client entry the emitter cannot use, a missing required key, a refused value or a TLS
+file it cannot read or parse, keeps its typed `ClientConfigError`, `ClientConfigSchemaError` or
+`TlsClientConfigError` beneath `EmitterOpenError::InvalidConfiguration`, and the start is described
+by that refusal, which names the key or the file and never what the file holds.
 Syslog TLS material reports keep the file, certificate or rustls cause, and stream frame reports
 remain beneath the connection failure. Its configured accept capability maps socket failures into
 `SyslogListenerError::StreamAccept` before the listener returns them to the ingestor owner; the test
