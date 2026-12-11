@@ -132,21 +132,27 @@ of one, is a defect, and [the gate](#the-check-and-the-count) refuses it.
 
 ### Interconnect TLS
 
-The interconnect uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and
-`TLS_AES_128_GCM_SHA256`, and the `secp256r1`, `secp384r1` and `X25519MLKEM768` key
-exchange groups. It preserves AWS-LC's preference order among those members. The pinned rustls
-0.23.46 classifies the hybrid through its first, ML-KEM component when the backend is in FIPS mode;
-standalone X25519 and ChaCha20 are outside this set. Every client/server bundle checks its provider
-against the fixed set and keeps TLS 1.3, mutual certificate authentication and its certificate clock.
-This selects algorithms; the ordinary AWS-LC build is not a validated FIPS module.
+The interconnect uses TLS 1.3 with `TLS_AES_256_GCM_SHA384` and `TLS_AES_128_GCM_SHA256`. The
+ordinary build offers `secp256r1`, `secp384r1` and `X25519MLKEM768` in the pinned AWS-LC
+provider's order. The FIPS build offers only `X25519MLKEM768` and uses ML-DSA-65 for the
+certificate path and both peers' handshake signatures. The bundle checks the provisioned chain
+and its permitted purposes before installation. Both sides verify peer certificates with the
+bundle's certificate clock.
+
+The exchange has TLS supported-group value `0x11EC` ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)).
+The pinned rustls provider classifies this hybrid through the ML-KEM component, which contributes
+the first shared secret. ML-DSA-65 uses TLS signature scheme `0x0905`
+([IETF TLS ML-DSA draft 06](https://datatracker.ietf.org/doc/html/draft-ietf-tls-mldsa-06/)) and
+the X.509 algorithm identifier in [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html). The
+[release manifest](#fips-module-claims) governs any FIPS 140-3 validation claim for the module
+and deployment.
 
 The set is a fixed contract, not a setting. A node needs the interconnect to reach the cluster, and
 by the [Node Settings](node-settings.md#reachability-determines-layering) layering rule nothing it
 needs to reach the cluster depends on a value it learns only after reaching it, which is how a node
 learns a cluster parameter. A node-local value would let two peers disagree on the one channel they
-share, and the set offers no choice an operator needs: it holds only approved algorithms, and a
-rolling restart from the preceding full AWS-LC set still finds AES-GCM and P-256 on both sides. Its
-suites and groups therefore each declare `nervix::constant(fixed, ...)` with that reason, and the
+share. The fixed policy is selected by the build. Its suites and groups each declare
+`nervix::constant(fixed, ...)` with that reason, and the
 [outward policy](#outward-tls-policy) never reaches the interconnect, whatever it selects. [Cluster
 Interconnect](interconnect.md#listener-and-peer-topology) owns the listener, its mutual
 authentication and the certificate clock.
@@ -972,6 +978,7 @@ Its evidence:
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
+| FIPS interconnect authentication | `just test-signature-vectors fips` for the fixed provider, `just test-interconnect-scenarios fips` for one- and three-node admission and credential rotation, and `just test-interconnect-openssl` for independent TLS peers, intermediate certificates and certificate purposes. The OpenSSL check requires version 3.5 or later. See [FIPS interconnect credentials](interconnect.md#fips-interconnect-credentials) for provisioning and preflight. |
 | Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`, and `just test-kafka-sign-in fips` on the FIPS module: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |

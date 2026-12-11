@@ -24,33 +24,12 @@ fresh_fail() {
 # Issues the fresh nodes' certificates from the run's CA, each naming the fresh cluster and its
 # node, as generate_tls does for the original nodes.
 fresh_generate_tls() {
-    local tls_dir="${artifact_dir}/tls"
     local index
     for index in "${!fresh_nodes[@]}"; do
-        local node_id="${fresh_nodes[${index}]}"
-        local hostname="${fresh_hosts[${index}]}"
-        local extension="${tls_dir}/${node_id}.ext"
-        cat >"${extension}" <<EOF
-basicConstraints=critical,CA:FALSE
-keyUsage=critical,digitalSignature,keyEncipherment
-extendedKeyUsage=serverAuth,clientAuth
-subjectAltName=DNS:${hostname},URI:nervix://cluster/${CHAOS_FRESH_CLUSTER_ID}/node/${node_id}
-EOF
-        run_bounded 30 openssl req -newkey rsa:2048 -sha256 -nodes \
-            -subj "/CN=${hostname}" \
-            -keyout "${tls_dir}/${node_id}-key.pem" \
-            -out "${tls_dir}/${node_id}.csr" \
-            >>"${artifact_dir}/diagnostics/openssl-fresh-nodes.txt" 2>&1
-        run_bounded 30 openssl x509 -req -sha256 -days 2 \
-            -in "${tls_dir}/${node_id}.csr" \
-            -CA "${tls_dir}/ca.pem" \
-            -CAkey "${tls_dir}/ca-key.pem" \
-            -CAcreateserial \
-            -extfile "${extension}" \
-            -out "${tls_dir}/${node_id}.pem" \
-            >>"${artifact_dir}/diagnostics/openssl-fresh-nodes.txt" 2>&1
+        issue_interconnect_certificate "${CHAOS_FRESH_CLUSTER_ID}" "${fresh_nodes[${index}]}" \
+            "${fresh_hosts[${index}]}" "${artifact_dir}/diagnostics/openssl-fresh-nodes.txt"
     done
-    chmod 0644 "${tls_dir}/"*.pem
+    chmod 0644 "${artifact_dir}/tls/"*.pem
 }
 
 fresh_compose() {
