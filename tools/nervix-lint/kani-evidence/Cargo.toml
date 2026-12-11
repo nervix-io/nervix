@@ -1,8 +1,8 @@
 [package]
-name = "nervix-kani-evidence"
 edition.workspace = true
-version.workspace = true
 license.workspace = true
+name = "nervix-kani-evidence"
+version.workspace = true
 
 [dependencies]
 serde.workspace = true
