@@ -1736,15 +1736,22 @@ and refuses a push consumer and one whose acknowledgement policy is not explicit
 instance's verification, so it performs no separate one: a stream or consumer JetStream does not
 have is `EntityVerificationError::Missing` naming it, a lookup the server refuses is `Refused`, a
 lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or policy is the
-setup's too. Each but `Unavailable` makes the resume a misconfiguration. One pull request
-at a time asks for at most the host's window, and at most the consumer's `MaxRequestBatch`, and
-waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
-the host stay within one window. The plan carries that window, `ACK PARALLEL`'s `MAX` or one under
-`ACK SEQUENTIAL`, and the connection gives the inbox the pull requests deliver to exactly that
-capacity instead of the driver's default subscription capacity. A pull request asks for no more
-than its inbox holds, and a status that ends a request early takes the place of a delivery that
-never came, so the inbox holds everything one request brings and the driver drops none of it. Each
-delivery is settled individually: acknowledging sends `+ACK`
+setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NATS STREAM client's
+required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
+is smaller, the connector reports both values and waits for a configuration that can run.
+
+One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
+and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
+inbox holds the requested deliveries and the completion notices from the current and preceding
+requests. JetStream counts the original subject, acknowledgement subject, headers and payload.
+An exact fit ends the request at once. When the next delivery exceeds the remaining bytes,
+the connector requests one delivery alone. The driver applies the same subscription size limit
+and discards an oversized delivery incrementally. The connector sends `+TERM` for it and hands
+the host its permanent error after JetStream confirms the settlement. The host counts the
+oversized delivery and applies the ingestor's error policy. A delivery that fits the limit
+follows the ordinary intake path.
+
+Each ordinary delivery is settled individually: acknowledging sends `+ACK`
 and rejecting sends `-NAK` to the delivery's own subject as a request, and each returns once the
 server answered, within the client's request timeout. Suspending or closing releases the pull.
 The driver enqueues the drain command. The connection task queues an unsubscribe frame and checks for

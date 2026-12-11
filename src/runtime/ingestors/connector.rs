@@ -33,7 +33,9 @@ use nervix_connector::{
     IngestorSettlementOperation, IngestorSettlementOutcome, IngestorSuspendCause,
     PacedIngestorConnector, ParsedRetryPolicy, physical_time::actual_utc_now,
 };
-use nervix_models::{ConnectorOutcome, IngestorEntityCapabilities, PositionClass, QuiescedIntake};
+use nervix_models::{
+    ConnectorOutcome, IngestorEntityCapabilities, MessageErrorClass, PositionClass, QuiescedIntake,
+};
 use nervix_primitives::sync::CancellationToken;
 
 use super::{
@@ -2006,6 +2008,17 @@ impl IngestorLoopServices for RuntimeIngestorHost {
         self.interactions
             .oversized_payloads
             .inc_by(payloads.get().arch_into());
+    }
+
+    fn report_oversized_rejection(&self, error: &Report<IngestorError>) {
+        self.runtime.handle_general_error_for_acks(
+            &self.domain,
+            &NodeRef::new(ModelKind::Ingestor, &self.ingestor),
+            self.decode_rejections.policy(),
+            std::iter::empty(),
+            MessageErrorClass::LIMIT,
+            error,
+        );
     }
 
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
