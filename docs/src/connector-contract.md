@@ -1241,6 +1241,14 @@ The host supplies the accounting handle when the connector opens. Ingestors repo
 the owner releases the storage or hands it on. Each buffer's capacity and each wait still
 follow the entity's declaration.
 
+A connector that reads an answer's body whole reads it into the contract's `BoundedBody`. The
+body takes chunks as they arrive and refuses one that would take it past its bound, which the
+connector reports as its own failure of the read. The body's storage doubles as chunks arrive, or
+grows to what the next chunk needs when that is more, but stops at the bound, so neither what it
+holds nor what its line counts passes the bound however the chunks arrive. `HTTP REQUEST` and
+`PROMETHEUS QUERY` ingestors read whole response bodies within `MAX BODY SIZE` this way, and
+OTLP/HTTP emitters read an Export answer within its 4 MiB bound.
+
 HTTP and WebSocket endpoint declarations include the HTTP/1 request head they accept and its
 deadline. The WebSocket endpoint also declares its frame and assembled-message caps and the
 socket's idle deadline for the next read. A size violation uses `CloseSession`: the listener
