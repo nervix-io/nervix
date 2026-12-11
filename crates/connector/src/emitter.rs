@@ -1010,9 +1010,10 @@ pub type EmitterStartResult<T> = Result<T, Report<EmitterOpenError>>;
 
 /// Why a connector could not complete an emitter operation.
 ///
-/// These failures leave records unresolved. The host retries a misconfiguration at the declared
-/// maximum delay and every other failure on the ordinary backoff. The emitter's `GIVE UP AFTER`
-/// applies to all of them.
+/// These failures leave records unresolved. The host reports a setup refusal as `misconfigured:`
+/// and retries on the same growing cadence as other failures. The first retry waits `BACKOFF`,
+/// further failures grow the delay up to `MAX`, and success resets it. The emitter's
+/// `GIVE UP AFTER` applies to all of these failures.
 #[cfg_attr(
     nervix_lint,
     nervix::error_boundary(

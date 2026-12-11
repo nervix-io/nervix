@@ -115,8 +115,8 @@ Feature: Ingestor retry cadence
       | 1            |
       | 3            |
 
-  # The broker refuses authorization for every commit. The graph delivers each record, and the
-  # ingestor waits the retry policy's maximum before reading it again.
+  # The broker refuses every commit. The graph delivers the record, and the ingestor waits BACKOFF
+  # before trying again. Continued refusals grow the delay until it reaches MAX.
   @ingestor_retry_cadence
   Scenario Outline: An ingestor whose broker refuses its acknowledgements tries again on its declared RETRY POLICY, however short, on <cluster_size> nodes
     Given a mock Kafka broker serves topic "cadence_{{test_id}}"
