@@ -402,6 +402,8 @@ mod tests {
         let first = key("beta");
         let second = key("eta");
         let generation = StdArc::new(Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 7,
             value: vec![PublishedDeduplicatorKey {
                 key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),

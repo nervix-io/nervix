@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use ahash::HashMap;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_models::{
     CreateSchema, DomainName, FieldName, ModelKind, ModelName, ParseAsType, SchemaField,
     SchemaFingerprint, SchemaName, Timestamp,
@@ -218,9 +218,9 @@ fn established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_t
     );
     assert_eq!(state.branch_generation.load(Ordering::SeqCst), 1);
     let current = published.load_full().assured("published replacement");
-    assert_row(&current, &second);
+    assert_row(&current.row, &second);
     assert!(
-        Arc::ptr_eq(current.batch(), second.batch()),
+        Arc::ptr_eq(current.row.batch(), second.batch()),
         "publication shares the Arrow carrier"
     );
     assert_row(&captured.records()[0].row, &first);
@@ -907,4 +907,63 @@ fn inspection_and_backup_capture_share_carriers_within_the_resolved_metadata_bud
             .iter()
             .all(|captured| Arc::ptr_eq(captured.row.batch(), record.batch()))
     );
+}
+
+#[test]
+fn materialized_memory_follows_replaced_and_removed_records_while_a_capture_holds_them() {
+    use nervix_models::HeldMemoryHolder;
+
+    use crate::{runtime::Runtime, runtime_schema::HeldArrowPool};
+
+    let runtime = Runtime::new();
+    let executor = runtime.executor();
+    let pool = HeldArrowPool::of(executor);
+    let state_bytes = || {
+        runtime
+            .held_memory_report()
+            .bytes_of(HeldMemoryHolder::State)
+            .assured("the executor reports a state line")
+    };
+    let total = || runtime.held_memory_report().total_bytes;
+    let make = |value, time| {
+        let row = row(value, time, time);
+        row.batch().claim(&pool);
+        row
+    };
+    let first = make(1, 1);
+    let state = Arc::new(ReplicatedMaterializedRelayState::counted(
+        1,
+        placement(),
+        first.arrow_schema(),
+        &runtime,
+    ));
+    let mut originator = owner(&state);
+    let east = key("east");
+    let west = key("west");
+    assert_eq!(state_bytes(), 0);
+    originator
+        .update_last_by_timestamp(&east, first)
+        .assured("the assignment owns the relay");
+    let east_only = state_bytes();
+    originator
+        .update_last_by_timestamp(&west, make(2, 2))
+        .assured("the assignment owns the relay");
+    assert!(state_bytes() > east_only);
+    let capture = originator.read().capture();
+    originator
+        .update_last_by_timestamp(&east, make(3, 3))
+        .assured("the assignment owns the relay");
+    originator
+        .remove_key(&west)
+        .assured("the assignment owns the relay");
+    originator
+        .remove_key(&east)
+        .assured("the assignment owns the relay");
+    assert!(
+        total() > 0,
+        "the capture keeps the prior records and identities"
+    );
+    drop(capture);
+    assert_eq!(state_bytes(), 0);
+    assert_eq!(total(), 0);
 }

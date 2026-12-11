@@ -513,6 +513,12 @@ changes. Those values and the shared `sequence` structure are visible through
 The [sampled-sequence walkthrough](quickstart-generators.md#collect-samples-for-a-fixed-tensor)
 shows how a generator, window and inferencer use these fields.
 
+The window's resident memory reading shows the private bytes of its retained entries, computed
+argument columns and accumulator structures, including sketches and delayed histogram removals.
+It reports projected arguments and retained input columns as shared input, using the full Arrow
+allocation size. The node keeps counting any input and argument allocations pinned by a publication
+until the last reference is released. See [Resident memory](state-inspection.md#resident-memory).
+
 `MAX STATE SIZE <bytes>` caps the live state of each branch. It charges retained Arrow
 input and argument allocations, row handles, branch keys, and the reserved capacity of every
 sketch in every active pane. A row that would exceed the cap, or a row whose aggregate arguments

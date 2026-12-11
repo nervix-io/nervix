@@ -488,11 +488,19 @@ lifetimes when a broker stops answering.
   is made or reaches its first counted holder until the buffer is freed, so memory that work
   outside these holders still keeps alive, such as a processor working on a batch, stays in it.
 - `nervix_held_memory_by_holder_bytes`: what the holders of one kind hold now, by `holder`
-  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`). A
-  line counts the bytes a batch's columns carry, the visible part of each column and its
+  (`ingest`, `buffers`, `relays`, `waiting_for_room`, `deliveries`, `emitters`, `generators`,
+  `state`). A line counts the bytes a batch's columns carry, the visible part of each column and its
   watermark columns; a delivery counts the memory charge it holds. A batch that two kinds hold
   counts in both lines, and memory only other work keeps alive counts in none, so the lines need
   not add up to `nervix_held_memory_bytes`. No label names a branch.
+  The `state` holder covers stateful processors, materialized relay records and retained
+  publications. It includes distinct Arrow backing allocations held by state on this server.
+- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`:
+  resident state of a graph node on this server, with `domain`, `kind` and `node` labels.
+  Shared input includes the full capacity of each backing allocation once across the live
+  units of that graph node on the server. Each graph node retaining part of the same input
+  reports that allocation independently. The server reports its physical bytes once in
+  `nervix_held_memory_bytes`.
 - `nervix_execution_memory_capacity_bytes` and `nervix_execution_memory_reserved_bytes`: the
   transient memory reserved for one class, and what it is currently holding
 - `nervix_execution_memory_reservations_total` and `nervix_execution_memory_rejections_total`:

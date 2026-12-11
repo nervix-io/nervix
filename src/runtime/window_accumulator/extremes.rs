@@ -44,6 +44,12 @@ pub(in crate::runtime) struct RowExtremes {
 }
 
 impl RowExtremes {
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        let smallest = self.smallest.as_ref().map_or(0, VecDeque::capacity);
+        let largest = self.largest.as_ref().map_or(0, VecDeque::capacity);
+        super::super::state_memory::slots::<u64>(smallest + largest)
+    }
+
     pub(super) fn new(order: ExtremeOrder, functions: &SortedSet<WindowAggregateFunction>) -> Self {
         let mut smallest = None;
         let mut largest = None;

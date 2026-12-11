@@ -72,6 +72,12 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | WASM guest ABI and output timing | `WASM Processor Guests` |
 | Writing Rust WASM guests with the SDK | `Rust WASM Guest SDK` |
 
+For the memory stateful steps keep, use the private and shared resident counts in
+[State Inspection](../../../../docs/src/state-inspection.md#resident-memory). For a node-wide
+reading, use the `state` holder in `DESCRIBE CLUSTER` or `SHOW NODES`. A row slice can keep a
+whole input allocation alive. Each step reports the backing it retains and the physical node
+total counts each allocation once.
+
 For transaction preview scopes, operation and step impact, actual engagement, and retained
 inspection, read [Transaction Quiescence And Impact Inspection](https://docs.nervix.io/transaction-quiescence.html)
 directly. It is an architecture chapter and is outside the curated Plexus index.

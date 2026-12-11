@@ -16,7 +16,10 @@ use std::num::NonZeroU64;
 
 use ahash::HashSet;
 use meticulous::OptionExt as _;
+use nervix_execution::{HeldBytes, HeldLine};
 use nervix_primitives::sync::Arc;
+
+use super::state_memory::slots;
 
 /// Where a journal lists one entry it holds: entries are listed in the order they were held. The
 /// identity is never zero, so a holder keeps an optional one in eight bytes.
@@ -41,13 +44,15 @@ pub(super) struct HeldEntry(NonZeroU64);
 pub(super) struct HeldRowsJournal<E> {
     /// The identity the next held entry takes.
     next: u64,
-    base: Option<Arc<[(HeldEntry, E)]>>,
+    base: Option<Arc<JournalBase<E>>>,
     /// The groups of changes committed since the base was built, newest first.
     committed: Option<Arc<ChangeGroup<E>>>,
     /// The changes recorded since the last snapshot, oldest first, which the next one commits.
     pending: Vec<Change<E>>,
     held: usize,
     released_since_base: usize,
+    line: Option<HeldLine>,
+    pending_memory: Option<HeldBytes>,
 }
 
 impl<E> Default for HeldRowsJournal<E> {
@@ -59,8 +64,17 @@ impl<E> Default for HeldRowsJournal<E> {
             pending: Vec::new(),
             held: 0,
             released_since_base: 0,
+            line: None,
+            pending_memory: None,
         }
     }
+}
+
+/// A compacted journal base shared with the snapshots that have taken it.
+#[derive(Debug)]
+struct JournalBase<E> {
+    entries: Vec<(HeldEntry, E)>,
+    _private: Option<HeldBytes>,
 }
 
 /// The changes one snapshot committed, oldest first, and the groups committed before them.
@@ -68,6 +82,7 @@ impl<E> Default for HeldRowsJournal<E> {
 struct ChangeGroup<E> {
     changes: GroupChanges<E>,
     older: Option<Arc<ChangeGroup<E>>>,
+    _private: Option<HeldBytes>,
 }
 
 /// The changes of one group. An event most often takes or releases one entry, and a group of one
@@ -110,6 +125,20 @@ impl<E> Drop for ChangeGroup<E> {
 }
 
 impl<E: Clone> HeldRowsJournal<E> {
+    pub(super) fn counted(line: &HeldLine) -> Self {
+        Self {
+            line: Some(line.clone()),
+            pending_memory: Some(line.hold(0)),
+            ..Self::default()
+        }
+    }
+
+    fn measure_pending(&mut self) {
+        if let Some(memory) = &mut self.pending_memory {
+            memory.resize(slots::<Change<E>>(self.pending.capacity()));
+        }
+    }
+
     /// Holds `entry` after every entry held so far.
     pub(super) fn hold(&mut self, entry: E) -> HeldEntry {
         let held =
@@ -119,6 +148,7 @@ impl<E: Clone> HeldRowsJournal<E> {
             .checked_add(1)
             .assured("a holder takes fewer than 2^64 entries in its lifetime");
         self.pending.push(Change::Held(held, entry));
+        self.measure_pending();
         self.held = self
             .held
             .checked_add(1)
@@ -129,6 +159,7 @@ impl<E: Clone> HeldRowsJournal<E> {
     /// Releases `entry`, which this journal holds.
     pub(super) fn release(&mut self, entry: HeldEntry) {
         self.pending.push(Change::Released(entry));
+        self.measure_pending();
         self.held = self
             .held
             .checked_sub(1)
@@ -166,9 +197,18 @@ impl<E: Clone> HeldRowsJournal<E> {
                 ),
                 _ => GroupChanges::Many(std::mem::take(&mut self.pending)),
             };
+            let private = self.line.as_ref().map(|line| {
+                let slots = match &changes {
+                    GroupChanges::One(_) => 0,
+                    GroupChanges::Many(changes) => slots::<Change<E>>(changes.capacity()),
+                };
+                line.hold(shared_bytes::<ChangeGroup<E>>() + slots)
+            });
+            self.measure_pending();
             self.committed = Some(Arc::new(ChangeGroup {
                 changes,
                 older: self.committed.take(),
+                _private: private,
             }));
             // Releases since the base at most the entries held leave a reader at most three entries
             // or changes to walk for each entry held: the base, the holds since it and as many
@@ -208,21 +248,35 @@ impl<E: Clone> HeldRowsJournal<E> {
         self.base = if held.is_empty() {
             None
         } else {
-            Some(
-                held.into_iter()
-                    .map(|(id, entry)| (id, entry.clone()))
-                    .collect(),
-            )
+            let entries: Vec<_> = held
+                .into_iter()
+                .map(|(id, entry)| (id, entry.clone()))
+                .collect();
+            let private = self.line.as_ref().map(|line| {
+                line.hold(
+                    shared_bytes::<JournalBase<E>>() + slots::<(HeldEntry, E)>(entries.capacity()),
+                )
+            });
+            Some(Arc::new(JournalBase {
+                entries,
+                _private: private,
+            }))
         };
         self.committed = None;
         self.released_since_base = 0;
     }
 }
 
+fn shared_bytes<T>() -> u64 {
+    let bytes = crate::std_collection_memory::shared_allocation_bytes::<T>()
+        .assured("a journal publication fits in memory");
+    slots::<u8>(bytes)
+}
+
 /// The entries one journal held at one moment.
 #[derive(Debug)]
 pub(super) struct HeldRowsSnapshot<E> {
-    base: Option<Arc<[(HeldEntry, E)]>>,
+    base: Option<Arc<JournalBase<E>>>,
     committed: Option<Arc<ChangeGroup<E>>>,
     held: usize,
 }
@@ -254,7 +308,6 @@ impl<E> HeldRowsSnapshot<E> {
         self.held
     }
 
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.held == 0
     }
@@ -296,7 +349,7 @@ impl<E> HeldRowsSnapshot<E> {
         // base, then what was taken since in the order it was taken, is the order of holding.
         let mut held = Vec::with_capacity(self.held);
         if let Some(base) = &self.base {
-            for (id, entry) in base.iter() {
+            for (id, entry) in &base.entries {
                 if !released.contains(id) {
                     held.push((*id, entry));
                 }

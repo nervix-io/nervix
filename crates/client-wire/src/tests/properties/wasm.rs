@@ -297,6 +297,7 @@ impl WireValues<'_> {
             branches: self.arbitrary.entropy().any_u64(),
             rows: 0,
             bytes: 0,
+            resident_memory: None,
         };
         let mut inspected = Vec::with_capacity(units.len());
         for unit in units {

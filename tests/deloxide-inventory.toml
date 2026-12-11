@@ -7898,7 +7898,7 @@ scenario = "An inherited topology archive restores epochs, exact key origins and
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Inference inspection captures replica confirmations through the existing checkpoint replication progress lock while retaining immutable native publications. Tensor publication, Arrow copying, async admission and transport are outside Deloxide; this workload claims only the progress lock acquisition and the state-store installation locks."
+coverage = "Inference inspection captures replica confirmations through the checkpoint progress lock and reaches the state-store installation locks. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
@@ -7908,7 +7908,7 @@ scenario = "Stateful inference publishes typed tensor inspection pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: inference inspection captures replica confirmations through the existing checkpoint replication progress lock. Native publication, Arrow copying, async admission and transport are outside Deloxide."
+coverage = "Under scheduling stress: inference inspection captures replica confirmations through the checkpoint progress lock. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
@@ -8140,3 +8140,23 @@ package = "nervix-scenarios"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 tags = ["@entity_labels_publication", "@entity_labels_restore"]
 target = "test:scenarios"
+
+[[owner]]
+gap = "The live Task Execution Template suspends the diagnostic campaigns. Inference branch startup and teardown register and retire observations, and the materialized capacity workloads also build retained captures. The registry releases its guard before it reads a publication or drops a callback."
+path = "src/runtime/state_memory.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.runtime-settings-materialized-capacity",
+  "stress.runtime-settings-materialized-capacity",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The guard covers the count of branches and captures using one prepared initial tensor backing and is released before model execution or publication."
+path = "src/runtime/inferencer/stateful.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.inferencer-relocation",
+  "stress.inferencer-relocation",
+]

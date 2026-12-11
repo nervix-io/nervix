@@ -43,6 +43,7 @@ use super::{
         held_row_bytes, memory as page_memory, payload_columns, timestamp_column,
     },
     published_generation::Generation,
+    state_memory::{StateMemoryMeasure, slots as state_slots},
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
         WindowPublishedSnapshot, WindowSnapshotError, WindowSnapshotLifetime,
@@ -200,6 +201,7 @@ struct PublishedPage {
     previous_branch: Option<nervix_models::BranchKeyFingerprint>,
     last_branch: Option<nervix_models::BranchKeyFingerprint>,
     counts: StateInspectionCounts,
+    resident: StateMemoryMeasure,
     generation: u64,
     digest: nervix_crypto::digest::Sha256,
     keys: Vec<KeyRow>,

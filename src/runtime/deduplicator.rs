@@ -31,12 +31,50 @@ use super::{
     snapshot_staging::SnapshotStaging,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct DeduplicatorKey(Vec<ReorderKeyPart>);
+#[derive(Debug)]
+pub(super) struct DeduplicatorKey(Vec<ReorderKeyPart>, Option<nervix_execution::HeldBytes>);
+
+impl Clone for DeduplicatorKey {
+    fn clone(&self) -> Self {
+        // Copies are rollback values until they are installed. A published generation shares
+        // the original Arc, so it also shares the guard of the allocation it keeps alive.
+        Self::new(self.0.clone())
+    }
+}
+
+impl PartialEq for DeduplicatorKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for DeduplicatorKey {}
+
+impl std::hash::Hash for DeduplicatorKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl DeduplicatorKey {
     pub(super) fn new(parts: Vec<ReorderKeyPart>) -> Self {
-        Self(parts)
+        Self(parts, None)
+    }
+
+    fn account(mut self, line: Option<&nervix_execution::HeldLine>) -> Self {
+        self.1 = line.map(|line| line.hold(self.state_allocation_bytes()));
+        self
+    }
+
+    pub(super) fn state_allocation_bytes(&self) -> u64 {
+        let header = crate::std_collection_memory::shared_allocation_bytes::<Self>()
+            .assured("a shared key header fits in memory");
+        let mut bytes = super::state_memory::slots::<u8>(header)
+            + super::state_memory::slots::<ReorderKeyPart>(self.0.capacity());
+        for part in &self.0 {
+            bytes += part.private_heap_bytes();
+        }
+        bytes
     }
 
     /// The key's normalized parts, one per `DEDUPLICATE ON` expression.
@@ -132,6 +170,8 @@ pub(super) struct PublishedDeduplicatorKey {
 pub(super) struct DeduplicatorKeyspace {
     state: Arc<ReplicatedDeduplicatorState>,
     recent_keys: ExpiryMap<DeduplicatorKey, Timestamp>,
+    index_memory: Option<nervix_execution::HeldBytes>,
+    index_capacity: usize,
 }
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -347,7 +387,7 @@ impl From<&DeduplicatorKey> for DeduplicatorKeySnapshot {
 
 impl From<DeduplicatorKeySnapshot> for DeduplicatorKey {
     fn from(key: DeduplicatorKeySnapshot) -> Self {
-        Self(
+        Self::new(
             key.0
                 .into_iter()
                 .map(|part| match part {
@@ -408,10 +448,38 @@ impl ReplicatedDeduplicatorState {
         placement: RuntimeStatePlacement,
         initial: Option<PersistedRuntimeStateEntry>,
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
+        Self::from_checkpoint(placement, initial, None)
+    }
+
+    pub(super) fn counted(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        runtime: &super::Runtime,
+    ) -> error_stack::Result<Self, RuntimePersistenceError> {
+        let line = super::state_memory::line(runtime.executor());
+        Self::from_checkpoint(placement, initial, Some(&line)).map(|state| {
+            state.account(runtime, |generation, memory| {
+                memory.add_private(
+                    generation.owner_bytes + published_slots(generation.value.capacity()),
+                );
+                for entry in &generation.value {
+                    memory.add_private(entry.key.state_allocation_bytes());
+                }
+            })
+        })
+    }
+
+    fn from_checkpoint(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let generations = match initial {
             Some(initial) => {
-                let recent_keys = decode_deduplicator_snapshot(&initial.payload)?;
-                PublishedGenerations::restored(initial.lsm, Self::published_keys(&recent_keys))
+                let recent_keys = decode_keys(&initial.payload, line)?;
+                let keys = Self::published_keys(&recent_keys);
+                let held = line.map(|line| line.hold(published_slots(keys.capacity())));
+                PublishedGenerations::restored_with_memory(initial.lsm, keys, held)
             }
             None => PublishedGenerations::restored(0, Vec::new()),
         };
@@ -427,10 +495,14 @@ impl ReplicatedDeduplicatorState {
             // a key once, so every key is new to the keyspace rebuilt from them.
             recent_keys.insert_shared(published_key.key.clone(), published_key.seen_at);
         }
-        DeduplicatorKeyspace {
+        let mut keyspace = DeduplicatorKeyspace {
             state: state.clone(),
+            index_memory: state.held_state.as_ref().map(|line| line.hold(0)),
+            index_capacity: 0,
             recent_keys,
-        }
+        };
+        keyspace.measure_index();
+        keyspace
     }
 
     /// The keys a keyspace holds, oldest first, each shared with that keyspace.
@@ -506,17 +578,40 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
     }
 }
 
+fn published_slots(capacity: usize) -> u64 {
+    super::state_memory::slots::<PublishedDeduplicatorKey>(capacity)
+}
+
 impl DeduplicatorKeyspace {
+    fn measure_index(&mut self) {
+        if let Some(memory) = &mut self.index_memory {
+            let entries = ExpiryMap::<DeduplicatorKey, Timestamp>::ENTRY_ALLOCATION_BYTES;
+            // Removing entries can create tombstones while leaving the same table allocated.
+            self.index_capacity = self.index_capacity.max(self.recent_keys.index_capacity());
+            let index = crate::std_collection_memory::hash_set_bytes::<(
+                Arc<DeduplicatorKey>,
+                Arc<()>,
+            )>(self.index_capacity)
+            .assured("the resident expiry index fits in memory");
+            let bytes = super::state_memory::slots::<u8>(entries * self.recent_keys.len());
+            memory.resize(index + bytes);
+        }
+    }
+
     pub(super) fn state(&self) -> &Arc<ReplicatedDeduplicatorState> {
         &self.state
     }
 
     fn prune_expired(&mut self, now: Timestamp, max_time: Duration) {
+        let before = self.recent_keys.len();
         while let Some((_, seen_at)) = self.recent_keys.oldest() {
             if checked_add_duration_to_timestamp(*seen_at, max_time) > now {
                 break;
             }
             self.recent_keys.remove_oldest();
+        }
+        if self.recent_keys.len() != before {
+            self.state.generations.mark_live_dirty();
         }
     }
 
@@ -527,11 +622,14 @@ impl DeduplicatorKeyspace {
         max_time: Duration,
     ) -> bool {
         self.prune_expired(seen_at, max_time);
-        if !self.recent_keys.insert(key, seen_at) {
-            return false;
+        let inserted = self
+            .recent_keys
+            .insert(key.account(self.state.held_state.as_ref()), seen_at);
+        self.measure_index();
+        if inserted {
+            self.state.generations.mark_live_dirty();
         }
-        self.state.generations.mark_live_dirty();
-        true
+        inserted
     }
 
     /// Admits one batch's rows in row order, every one seen at `seen_at`. A row whose key is held
@@ -568,6 +666,7 @@ impl DeduplicatorKeyspace {
         for key in keys {
             self.recent_keys.remove(key);
         }
+        self.measure_index();
         self.state.generations.mark_live_dirty();
     }
 
@@ -580,7 +679,16 @@ impl DeduplicatorKeyspace {
             return;
         }
         let published = ReplicatedDeduplicatorState::published_keys(&self.recent_keys);
-        self.state.publish(published);
+        let held = self
+            .state
+            .held_state
+            .as_ref()
+            .map(|line| line.hold(published_slots(published.capacity())));
+        let index = self
+            .index_memory
+            .as_ref()
+            .map_or(0, nervix_execution::HeldBytes::bytes);
+        self.state.publish_with_memory(published, held, index);
     }
 }
 
@@ -606,8 +714,16 @@ pub(super) fn encode_deduplicator_snapshot(
     Ok(payload)
 }
 
+#[cfg(test)]
 pub(super) fn decode_deduplicator_snapshot(
     payload: &[u8],
+) -> error_stack::Result<ExpiryMap<DeduplicatorKey, Timestamp>, RuntimePersistenceError> {
+    decode_keys(payload, None)
+}
+
+fn decode_keys(
+    payload: &[u8],
+    line: Option<&nervix_execution::HeldLine>,
 ) -> error_stack::Result<ExpiryMap<DeduplicatorKey, Timestamp>, RuntimePersistenceError> {
     let archive = payload
         .strip_prefix(SNAPSHOT_HEADER)
@@ -616,7 +732,8 @@ pub(super) fn decode_deduplicator_snapshot(
         .change_context(RuntimePersistenceError::DecodeState)?;
     let mut recent_keys = ExpiryMap::new();
     for entry in snapshot.entries {
-        if !recent_keys.insert(entry.key.into(), entry.seen_at) {
+        let key = DeduplicatorKey::from(entry.key).account(line);
+        if !recent_keys.insert(key, entry.seen_at) {
             return Err(StoredStateIssue::DuplicateDeduplicatorKey.decode_failure());
         }
     }
@@ -845,6 +962,8 @@ mod tests {
         let mut keyspace = super::DeduplicatorKeyspace {
             state: empty_state(),
             recent_keys: restored,
+            index_memory: None,
+            index_capacity: 0,
         };
         let max_time = Duration::from_secs(180);
         let before_deadline = Timestamp::from_unix_nanos(180_999_999_999);

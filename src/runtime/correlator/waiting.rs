@@ -14,13 +14,14 @@
 )]
 
 use super::*;
+use crate::{runtime::state_memory::slots, std_collection_memory};
 
 impl CorrelatorPendingMessage {
     /// `message`, arriving at `received_at` with the materialized state it was evaluated with.
     pub(in crate::runtime) fn arriving(
         received_at: Timestamp,
         message: RelayMessage,
-        materialized_state: Arc<HashMap<String, RuntimeValue>>,
+        materialized_state: Arc<CorrelatorSideInputs>,
     ) -> Self {
         Self {
             received_at,
@@ -32,6 +33,88 @@ impl CorrelatorPendingMessage {
 }
 
 impl CorrelatorBranchState {
+    pub(in crate::runtime) fn counted(line: &nervix_execution::HeldLine) -> Self {
+        Self {
+            held_left: HeldRowsJournal::counted(line),
+            held_right: HeldRowsJournal::counted(line),
+            line: Some(line.clone()),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::runtime) fn pending_storage_bytes(&self) -> u64 {
+        let capacity = self.pending_left.capacity() + self.pending_right.capacity();
+        let input_index =
+            std_collection_memory::hash_set_bytes::<(usize, usize)>(self.waiting_inputs.capacity())
+                .assured("the index of waiting input batches fits in memory");
+        slots::<CorrelatorPendingMessage>(capacity) + input_index
+    }
+
+    pub(in crate::runtime) fn retained_side_input_bytes(&self) -> u64 {
+        self.waiting_input_bytes
+    }
+
+    /// Read the materialized values once per arriving batch. Rows waiting from that batch share
+    /// the map and its charge until the last row that needs it is released.
+    pub(in crate::runtime) fn side_inputs(
+        &self,
+        values: HashMap<String, RuntimeValue>,
+    ) -> Arc<CorrelatorSideInputs> {
+        let memory = self
+            .line
+            .as_ref()
+            .filter(|_| values.capacity() != 0)
+            .map(|line| {
+                let header =
+                    std_collection_memory::shared_allocation_bytes::<CorrelatorSideInputs>()
+                        .assured("an arrival's shared input header fits in memory");
+                let table = std_collection_memory::hash_set_bytes::<(String, RuntimeValue)>(
+                    values.capacity(),
+                )
+                .assured("an arrival's materialized field table fits in memory");
+                let bytes =
+                    values
+                        .iter()
+                        .fold(slots::<u8>(header) + table, |bytes, (name, value)| {
+                            bytes
+                                + slots::<u8>(name.capacity())
+                                + value
+                                    .heap_bytes()
+                                    .assured("a materialized field value fits in memory")
+                        });
+                line.hold(bytes)
+            });
+        Arc::new(CorrelatorSideInputs { values, memory })
+    }
+
+    fn hold_inputs(&mut self, inputs: &Arc<CorrelatorSideInputs>) {
+        if let Some(memory) = &inputs.memory {
+            let count = self
+                .waiting_inputs
+                .entry(Arc::as_ptr(inputs).addr())
+                .or_default();
+            if *count == 0 {
+                self.waiting_input_bytes += memory.bytes();
+            }
+            *count += 1;
+        }
+    }
+
+    fn release_inputs(&mut self, inputs: &Arc<CorrelatorSideInputs>) {
+        if let Some(memory) = &inputs.memory {
+            let identity = Arc::as_ptr(inputs).addr();
+            let count = self
+                .waiting_inputs
+                .get_mut(&identity)
+                .assured("the values were recorded when this row started waiting");
+            *count -= 1;
+            if *count == 0 {
+                self.waiting_inputs.remove(&identity);
+                self.waiting_input_bytes -= memory.bytes();
+            }
+        }
+    }
+
     /// A state whose records `left` and `right` already wait, each side in the given order.
     #[cfg(test)]
     pub(super) fn waiting_on(
@@ -84,7 +167,12 @@ impl CorrelatorBranchState {
     }
 
     /// Makes `pending` wait on `side`, after every record waiting there.
-    pub(super) fn wait_on(&mut self, side: CorrelatorSide, mut pending: CorrelatorPendingMessage) {
+    pub(in crate::runtime) fn wait_on(
+        &mut self,
+        side: CorrelatorSide,
+        mut pending: CorrelatorPendingMessage,
+    ) {
+        self.hold_inputs(&pending.materialized_state);
         let (waiting, held) = match side {
             CorrelatorSide::Left => (&mut self.pending_left, &mut self.held_left),
             CorrelatorSide::Right => (&mut self.pending_right, &mut self.held_right),
@@ -102,6 +190,7 @@ impl CorrelatorBranchState {
         side: CorrelatorSide,
         pending: &CorrelatorPendingMessage,
     ) {
+        self.release_inputs(&pending.materialized_state);
         let held = match side {
             CorrelatorSide::Left => &mut self.held_left,
             CorrelatorSide::Right => &mut self.held_right,
@@ -148,6 +237,8 @@ impl CorrelatorBranchState {
         released.extend(std::mem::take(&mut self.pending_right));
         self.held_left.clear();
         self.held_right.clear();
+        self.waiting_inputs.clear();
+        self.waiting_input_bytes = 0;
         released
     }
 }

@@ -22,6 +22,7 @@
 use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
+use meticulous::OptionExt as _;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
@@ -52,9 +53,21 @@ mod publication_tests;
 #[path = "materialized_state_cost_tests.rs"]
 mod cost_tests;
 
+pub(super) fn materialized_identity_bytes(key: &Option<BranchKey>) -> u64 {
+    let slot = super::state_memory::slots::<(
+        Option<BranchKey>,
+        Arc<ArcSwapOption<ResidentMaterializedRow>>,
+    )>(1);
+    let key = key.as_ref().map_or(0, |key| {
+        key.retained_bytes()
+            .assured("the branch identity fits in memory")
+    });
+    slot + key
+}
+
 type MaterializedBranches = GenericHashMap<
     Option<BranchKey>,
-    Arc<ArcSwapOption<RuntimeRow>>,
+    Arc<ArcSwapOption<ResidentMaterializedRow>>,
     RandomState,
     DefaultSharedPtr,
 >;
@@ -63,25 +76,54 @@ type MaterializedBranches = GenericHashMap<
 /// the owner retains its selection so a replacement never discovers state through the index.
 #[derive(Debug)]
 struct MaterializedBranchRecord {
-    record: StdArc<RuntimeRow>,
+    record: StdArc<ResidentMaterializedRow>,
     /// Also retained by readers and the membership publication after this owner's borrow ends.
-    published: Arc<ArcSwapOption<RuntimeRow>>,
+    published: Arc<ArcSwapOption<ResidentMaterializedRow>>,
+}
+
+#[derive(Debug)]
+struct ResidentMaterializedRow {
+    row: RuntimeRow,
+    identity: Option<Arc<nervix_execution::HeldBytes>>,
+    _private: Option<nervix_execution::HeldBytes>,
+}
+
+impl ResidentMaterializedRow {
+    fn new(
+        row: RuntimeRow,
+        identity: Option<Arc<nervix_execution::HeldBytes>>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> StdArc<Self> {
+        let size = crate::std_collection_memory::std_shared_allocation_bytes::<Self>()
+            .assured("a resident row header fits in memory");
+        let private = line.map(|line| line.hold(super::state_memory::slots::<u8>(size)));
+        StdArc::new(Self {
+            row,
+            identity,
+            _private: private,
+        })
+    }
 }
 
 impl MaterializedBranchRecord {
-    fn new(record: RuntimeRow) -> Self {
-        let record = StdArc::new(record);
+    fn new(
+        record: RuntimeRow,
+        key: &Option<BranchKey>,
+        line: Option<&nervix_execution::HeldLine>,
+    ) -> Self {
+        let identity = line.map(|line| Arc::new(line.hold(materialized_identity_bytes(key))));
+        let record = ResidentMaterializedRow::new(record, identity, line);
         Self {
             published: Arc::new(ArcSwapOption::from(Some(record.clone()))),
             record,
         }
     }
 
-    fn replace(&mut self, record: RuntimeRow) -> bool {
-        if !record.metadata().is_newer_than(self.record.metadata()) {
+    fn replace(&mut self, record: RuntimeRow, line: Option<&nervix_execution::HeldLine>) -> bool {
+        if !record.metadata().is_newer_than(self.record.row.metadata()) {
             return false;
         }
-        self.record = StdArc::new(record);
+        self.record = ResidentMaterializedRow::new(record, self.record.identity.clone(), line);
         self.published.store(Some(self.record.clone()));
         true
     }
@@ -102,7 +144,11 @@ pub(super) struct ReplicatedMaterializedRelayState {
             reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"
         )
     )]
-    entries: ArcSwap<MaterializedBranches>,
+    entries: Arc<ArcSwap<MaterializedBranches>>,
+    held_state: Option<nervix_execution::HeldLine>,
+    arrow: Option<crate::runtime_schema::HeldArrowPool>,
+    observations: Option<super::state_memory::StateMemoryObservations>,
+    _observe: Option<super::state_memory::ObserveStateMemory>,
     /// Advances whenever a branch appears in or leaves this state. A capture records it, so a
     /// snapshot sealed before an eviction cannot resurrect the branch that eviction dropped.
     branch_generation: AtomicU64,
@@ -134,12 +180,12 @@ pub struct MaterializedRelayStateRead {
 /// One published row and the branch origin read with it.
 pub(super) struct PublishedMaterializedRow {
     branch: Option<BranchKey>,
-    row: StdArc<RuntimeRow>,
+    row: StdArc<ResidentMaterializedRow>,
 }
 
 impl PublishedMaterializedRow {
     pub(super) fn row(&self) -> &RuntimeRow {
-        &self.row
+        &self.row.row
     }
 
     pub(super) fn same_publication(&self, other: &Self) -> bool {
@@ -188,13 +234,62 @@ impl ReplicatedMaterializedRelayState {
     ///
     /// A restored state adopts the revision and branch lifecycle its snapshot was captured at, so
     /// it continues that history instead of starting a new one beside it.
+    #[cfg(test)]
     pub(super) fn restored(
         inspection_instance: u64,
         placement: RuntimeStatePlacement,
         schema: StdArc<arrow_schema::Schema>,
         restored: RestoredMaterializedSnapshot,
     ) -> Self {
-        let state = Self::new(inspection_instance, placement, schema);
+        Self::new(inspection_instance, placement, schema).install_restored(restored)
+    }
+
+    pub(super) fn restored_counted(
+        inspection_instance: u64,
+        placement: RuntimeStatePlacement,
+        schema: StdArc<arrow_schema::Schema>,
+        restored: RestoredMaterializedSnapshot,
+        runtime: &super::Runtime,
+    ) -> Self {
+        Self::new(inspection_instance, placement, schema)
+            .account(runtime)
+            .install_restored(restored)
+    }
+
+    fn account(mut self, runtime: &super::Runtime) -> Self {
+        let measures = runtime.state_memory_observations();
+        let read = self.entries.clone();
+        self._observe = Some(
+            measures.observe(Some(self.placement.entity()), move |memory| {
+                let mut batches = ahash::HashSet::default();
+                for (key, entry) in read.load().iter() {
+                    if let Some(record) = entry.load_full() {
+                        memory.add_private(
+                            materialized_identity_bytes(key)
+                                + super::state_memory::slots::<u8>(
+                                    crate::std_collection_memory::std_shared_allocation_bytes::<
+                                        ResidentMaterializedRow,
+                                    >()
+                                    .assured("a resident row header fits in memory"),
+                                ),
+                        );
+                        let batch = record.row.batch();
+                        if batches.insert(Arc::as_ptr(batch)) {
+                            memory.include_input(batch);
+                        }
+                    }
+                }
+            }),
+        );
+        self.held_state = Some(super::state_memory::line(runtime.executor()));
+        self.arrow = Some(crate::runtime_schema::HeldArrowPool::of(runtime.executor()));
+        self.observations = Some(measures);
+        self
+    }
+
+    fn install_restored(self, restored: RestoredMaterializedSnapshot) -> Self {
+        let state = self;
+        state.claim_restored_buffers(&restored);
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -204,7 +299,11 @@ impl ReplicatedMaterializedRelayState {
         )]
         let mut entries = MaterializedBranches::default();
         for record in restored.records {
-            let branch = MaterializedBranchRecord::new(record.row);
+            let branch = MaterializedBranchRecord::new(
+                record.row,
+                &record.branch,
+                state.held_state.as_ref(),
+            );
             entries.insert(record.branch, branch.published);
         }
         state.entries.store(StdArc::new(entries));
@@ -221,6 +320,29 @@ impl ReplicatedMaterializedRelayState {
         state
     }
 
+    pub(super) fn counted(
+        inspection_instance: u64,
+        placement: RuntimeStatePlacement,
+        schema: StdArc<arrow_schema::Schema>,
+        runtime: &super::Runtime,
+    ) -> Self {
+        Self::new(inspection_instance, placement, schema).account(runtime)
+    }
+
+    fn claim_restored_buffers(&self, restored: &RestoredMaterializedSnapshot) {
+        if let Some(pool) = &self.arrow {
+            let mut allocation = crate::runtime_schema::ArrowBackings::default();
+            let mut batches = ahash::HashSet::default();
+            for record in &restored.records {
+                let batch = record.row.batch();
+                if batches.insert(Arc::as_ptr(batch)) {
+                    allocation.include_batch(batch.batch());
+                }
+            }
+            allocation.claim(pool);
+        }
+    }
+
     pub(super) fn new(
         inspection_instance: u64,
         placement: RuntimeStatePlacement,
@@ -231,7 +353,11 @@ impl ReplicatedMaterializedRelayState {
             placement,
             schema,
             assignment: StateAssignmentAuthority::default(),
-            entries: ArcSwap::from_pointee(MaterializedBranches::default()),
+            entries: Arc::new(ArcSwap::from_pointee(MaterializedBranches::default())),
+            held_state: None,
+            arrow: None,
+            observations: None,
+            _observe: None,
             branch_generation: AtomicU64::new(0),
             installed_fence: AtomicU64::new(0),
             current_lsm: LsmSequence::restored(0),
@@ -500,7 +626,8 @@ impl MaterializedRelayStateRead {
             if let Some(row) = published.load_full() {
                 records.push(MaterializedGenerationRecord {
                     branch: branch.clone(),
-                    row: (*row).clone(),
+                    row: row.row.clone(),
+                    _identity: row.identity.clone(),
                 });
             }
         }
@@ -513,6 +640,10 @@ impl MaterializedRelayStateRead {
             branch_generation,
             self.state.schema.clone(),
             records,
+        )
+        .account(
+            self.state.held_state.as_ref(),
+            self.state.observations.as_ref(),
         )
     }
 
@@ -642,7 +773,8 @@ impl MaterializedRelayStateRead {
         let published = self.published_record(key)?;
         Some(MaterializedGenerationRecord {
             branch: published.branch,
-            row: (*published.row).clone(),
+            row: published.row.row.clone(),
+            _identity: published.row.identity.clone(),
         })
     }
 
@@ -756,7 +888,7 @@ impl MaterializedRelayStateOriginator {
             return state
                 .assignment
                 .authorize(self.assignment, StateCapability::Originate, || {
-                    if branch.replace(record) {
+                    if branch.replace(record, state.held_state.as_ref()) {
                         Some(state.advance_revision())
                     } else {
                         None
@@ -766,7 +898,7 @@ impl MaterializedRelayStateOriginator {
         state
             .assignment
             .authorize_exclusive(self.assignment, StateCapability::Originate, || {
-                let branch = MaterializedBranchRecord::new(record);
+                let branch = MaterializedBranchRecord::new(record, key, state.held_state.as_ref());
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
                 let mut entries = (**state.entries.load()).clone();
                 entries.insert(key.clone(), branch.published.clone());
@@ -915,9 +1047,11 @@ impl MaterializedRelaySnapshotInstaller {
                     ));
                 }
                 #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "materialized or emitter state groups its data by branch; move it to the branch in https://app.clickup.com/t/86bd1z3bd"))]
+                let state = &self.read.state;
+                state.claim_restored_buffers(&restored);
                 let mut entries = MaterializedBranches::default();
                 for record in restored.records {
-                    let branch = MaterializedBranchRecord::new(record.row);
+                    let branch = MaterializedBranchRecord::new(record.row, &record.branch, state.held_state.as_ref());
                     entries.insert(record.branch, branch.published);
                 }
                 for published in self.read.state.entries.load().values() {
@@ -977,7 +1111,7 @@ impl MaterializedRelayStatePersistence {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_models::{DomainName, ModelKind, ModelName, RelayName};
 
     use super::{
@@ -1168,6 +1302,7 @@ mod tests {
                 1,
                 schema.clone(),
                 vec![MaterializedGenerationRecord {
+                    _identity: None,
                     branch: None,
                     row: first,
                 }],
@@ -1182,6 +1317,7 @@ mod tests {
                     branch_generation,
                     schema.clone(),
                     vec![MaterializedGenerationRecord {
+                        _identity: None,
                         branch: None,
                         row: test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
                     }],
