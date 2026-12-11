@@ -20,7 +20,9 @@ use nervix_client_core::NoticeKind;
 use nervix_primitives::time::timeout;
 
 use super::{ScenarioWorld, docstring, expand_placeholders, parse_duration_text};
-use crate::common::cluster::NatsConsumerPosition;
+use crate::common::cluster::{
+    NatsAcknowledgementAllowance, NatsConsumerDeliveries, NatsConsumerPosition,
+};
 
 /// The consumer exists before the scenario's ingestor reads it, as an operator provisions it.
 #[given(expr = "NATS JetStream durable pull consumer {string} exists on stream {string}")]
@@ -32,6 +34,86 @@ async fn durable_pull_consumer_exists(world: &mut ScenarioWorld, consumer: Strin
         .provision_nats_pull_consumer(&stream, &consumer)
         .await
         .assured("the scenario provisions its NATS JetStream consumer on its own stream");
+}
+
+/// The consumer exists before the scenario's ingestor reads it, as an operator who sizes it for a
+/// large window provisions it: up to `pending` deliveries await acknowledgement at once, and each
+/// awaits it for up to `wait` before the consumer delivers it again.
+#[given(
+    expr = "NATS JetStream durable pull consumer {string} exists on stream {string} and lets \
+            {int} deliveries await acknowledgement for {string} each"
+)]
+async fn durable_pull_consumer_awaiting(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    stream: String,
+    pending: i64,
+    wait: String,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    let wait = parse_duration_text(&wait).assured("the step supplies a valid duration");
+    world
+        .cluster()
+        .provision_nats_pull_consumer_awaiting(
+            &stream,
+            &consumer,
+            NatsAcknowledgementAllowance { pending, wait },
+        )
+        .await
+        .assured("the scenario provisions its NATS JetStream consumer on its own stream");
+}
+
+/// Every message is stored exactly once, because the steps after it count what the consumer
+/// delivered and acknowledged.
+#[given(expr = "{int} NATS JetStream messages are published to subject {string}")]
+async fn jetstream_messages_are_published(
+    world: &mut ScenarioWorld,
+    count: u64,
+    subject: String,
+    #[step] step: &Step,
+) {
+    let subject = expand_placeholders(world, &subject);
+    let payload = expand_placeholders(world, docstring(step));
+    world
+        .cluster()
+        .publish_nats_jetstream_repeatedly(&subject, &payload, count)
+        .await
+        .assured("a stream the scenario provisioned captures the subject and stores every message");
+}
+
+/// Every delivery advances a consumer's sequence, a redelivery included. A consumer whose last
+/// delivery has the same consumer and stream sequence as the stream's last message, and which
+/// acknowledged through it with nothing left, delivered each message exactly once.
+#[then(
+    expr = "within {string} NATS JetStream consumer {string} of stream {string} delivers each of \
+            its {int} messages once and acknowledges them all"
+)]
+async fn consumer_delivers_each_once(
+    world: &mut ScenarioWorld,
+    duration: String,
+    consumer: String,
+    stream: String,
+    count: u64,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    let duration = parse_duration_text(&duration).assured("the step supplies a valid duration");
+    let expected = NatsConsumerDeliveries {
+        position: NatsConsumerPosition {
+            pending: 0,
+            awaiting_acknowledgement: 0,
+            acknowledged_through: count,
+        },
+        last_consumer_sequence: count,
+        last_stream_sequence: count,
+        redelivered: 0,
+    };
+    world
+        .cluster()
+        .wait_for_nats_consumer_deliveries(&stream, &consumer, expected, duration)
+        .await
+        .assured("the NATS JetStream consumer delivers each message once");
 }
 
 /// The message is stored exactly once, because the steps after it count what the stream holds and

@@ -36,7 +36,11 @@
     )
 )]
 
-use std::{cell::OnceCell, fmt, num::NonZeroU64};
+use std::{
+    cell::OnceCell,
+    fmt,
+    num::{NonZeroU64, NonZeroUsize},
+};
 
 use async_nats::{
     Message as NatsMessage, Subject,
@@ -66,11 +70,13 @@ use thiserror::Error;
 
 use super::{
     CONSUMER_ENTITY, STREAM_ENTITY,
-    pull::{NatsPullLimits, NatsStreamPull},
+    pull::{NatsPullInbox, NatsPullLimits, NatsStreamPull},
 };
 use crate::{
     answer::{NatsAnswer, NatsRefusalWatch, NatsRefusals},
-    subject::{NatsMessageHeaders, NatsSubjectIngestorPlan, PENDING_LOSS_SIGNALS},
+    subject::{
+        NatsMessageHeaders, NatsSubjectIngestorPlan, NatsSubscriptionCapacity, PENDING_LOSS_SIGNALS,
+    },
 };
 
 /// What a NATS server answered when it refused a pull request, or ended it in a way a new one on
@@ -179,8 +185,8 @@ pub enum NatsStreamIngestorError {
 
 pub(super) type NatsStreamIngestorResult<T> = Result<T, Report<NatsStreamIngestorError>>;
 
-/// What one NATS STREAM ingestor reads: its resolved client entries, the stream, and the durable
-/// pull consumer of that stream an operator provisioned.
+/// What one NATS STREAM ingestor reads: its resolved client entries, the stream, the durable pull
+/// consumer of that stream an operator provisioned, and the delivery window its mode sets.
 ///
 /// The executor its client's credential work runs on reaches each instance through its host
 /// handle.
@@ -189,6 +195,9 @@ pub struct NatsStreamIngestorPlan {
     config: Vec<ClientConfigEntry>,
     stream: NatsStreamName,
     consumer: NatsConsumerName,
+    /// The most deliveries one read of an instance takes: `ACK PARALLEL`'s `MAX`, or one under
+    /// `ACK SEQUENTIAL`. The inbox an instance's pull requests deliver to holds that many.
+    window: NonZeroUsize,
 }
 
 impl NatsStreamIngestorPlan {
@@ -196,16 +205,19 @@ impl NatsStreamIngestorPlan {
         config: Vec<ClientConfigEntry>,
         stream: NatsStreamName,
         consumer: NatsConsumerName,
+        window: NonZeroUsize,
     ) -> Self {
         Self {
             config,
             stream,
             consumer,
+            window,
         }
     }
 
     /// Connects a client whose credential work runs on `executor`, verifies the consumer and
-    /// opens the inbox its pull requests deliver to.
+    /// opens the inbox its pull requests deliver to, which holds every delivery one pull request
+    /// of the plan's window may bring.
     ///
     /// The consumer is looked up, never created: a missing stream or consumer is reported by name
     /// until an operator provisions it. The lookup is the instance's verification of what it
@@ -214,10 +226,16 @@ impl NatsStreamIngestorPlan {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, mut refused) =
             NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes());
-        let client =
-            NatsSubjectIngestorPlan::client_from_config(executor, &self.config, lost, refusals)
-                .await
-                .change_context(NatsStreamIngestorError::Connect)?;
+        let inbox = NatsPullInbox::for_window(self.window);
+        let client = NatsSubjectIngestorPlan::client_from_config(
+            executor,
+            &self.config,
+            lost,
+            refusals,
+            NatsSubscriptionCapacity::Messages(inbox.capacity()),
+        )
+        .await
+        .change_context(NatsStreamIngestorError::Connect)?;
         let context = async_nats::jetstream::new(client.clone());
         let stream = context
             .get_stream_no_info(self.stream.as_str())
@@ -229,7 +247,7 @@ impl NatsStreamIngestorPlan {
             })?;
         let info = self.look_up(&stream, &mut refused).await?;
         self.check(&info.config)?;
-        let limits = NatsPullLimits::of(&info.config);
+        let limits = NatsPullLimits::of(inbox, &info.config);
         let config = pull::Config::try_from_consumer_config(info.config.clone()).verified(
             "the check above refused a consumer with a delivery subject, the one configuration a \
              pull consumer cannot hold",
@@ -771,7 +789,18 @@ mod tests {
         batch_timeout: None,
     };
 
+    /// The window of the instances these checks read: three deliveries, the most any of their
+    /// reads asks for.
+    const WINDOW: NonZeroUsize = match NonZeroUsize::new(3) {
+        Some(window) => window,
+        None => panic!("a window of three is positive"),
+    };
+
     fn plan(addr: &str) -> NatsStreamIngestorPlan {
+        plan_with_window(addr, WINDOW)
+    }
+
+    fn plan_with_window(addr: &str, window: NonZeroUsize) -> NatsStreamIngestorPlan {
         NatsStreamIngestorPlan::new(
             vec![ClientConfigEntry {
                 key: "addr".to_string(),
@@ -779,6 +808,7 @@ mod tests {
             }],
             NatsStreamName::try_from("orders").assured("a fixed stream name is valid"),
             NatsConsumerName::try_from("nervix").assured("a fixed consumer name is valid"),
+            window,
         )
     }
 
@@ -1443,6 +1473,89 @@ mod tests {
             .assured("the client sent no second pull request while the first was outstanding");
     }
 
+    /// The capacity async-nats gives each subscription of a connection whose options set none.
+    const DRIVER_DEFAULT_SUBSCRIPTION_CAPACITY: usize = 65_536;
+
+    /// A pull asks for the host's whole window, and its inbox holds every delivery the pull brings
+    /// while the host reads none of them. A window above the driver's default subscription
+    /// capacity loses no delivery, and the pull ends once a read took them all, so the next read
+    /// asks again.
+    #[nervix_primitives::test]
+    async fn an_inbox_holds_every_delivery_of_a_pull_above_the_drivers_default_capacity() {
+        let window = DRIVER_DEFAULT_SUBSCRIPTION_CAPACITY
+            .checked_add(1)
+            .assured("the driver's default capacity is far below usize::MAX");
+        let batch = u64::try_from(window).assured("the window fits the pull's JSON number");
+        let server = ScriptedServer::start().await;
+        let plan = plan_with_window(
+            &server.addr(),
+            NonZeroUsize::new(window).assured("the window is positive"),
+        );
+        let (delivered, all_delivered) = oneshot::channel::<()>();
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            expect_pull(&mut connection, batch).await;
+            let mut deliveries = Vec::with_capacity(window);
+            for sequence in 1..=batch {
+                deliveries.push((
+                    format!("$JS.ACK.orders.nervix.1.{sequence}.{sequence}.0.0"),
+                    sequence.to_string().into_bytes(),
+                ));
+            }
+            connection.deliver_all_for_reply(&inbox, deliveries).await;
+            // The client answers only once it read everything sent before the ping, so every
+            // delivery has reached the inbox before the host reads.
+            connection.ping_client().await;
+            delivered
+                .send(())
+                .assured("the test waits for every delivery to reach the client");
+            expect_pull(&mut connection, batch).await;
+            connection
+        });
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let request = IngestorBatchRequest {
+            max_messages: NonZeroUsize::new(window).assured("the window is positive"),
+            batch_timeout: Some(OBSERVATION_BOUND),
+        };
+        // A read the host cancelled sends its pull request and takes nothing.
+        let cancellation = IngestorReadCancellation::new();
+        cancellation.cancel();
+        let interrupted = timeout(
+            OBSERVATION_BOUND,
+            ingestor.next_batch(&host, request, &cancellation),
+        )
+        .await
+        .assured("a cancelled read ends at once")
+        .assured("a cancelled read is not a failure");
+        let IngestorBatch::Interrupted { gathered } = interrupted else {
+            panic!("a read the host cancelled ends as interrupted");
+        };
+        assert!(gathered.is_empty(), "nothing was delivered to take");
+        timeout(OBSERVATION_BOUND, all_delivered)
+            .await
+            .assured("the script delivers the whole pull within the bound")
+            .assured("the script reports that the client holds every delivery");
+
+        let taken = read(&mut ingestor, &host, request).await;
+        assert_eq!(
+            taken.len(),
+            window,
+            "the inbox held every delivery the pull brought"
+        );
+        let uncancelled = IngestorReadCancellation::new();
+        let next = ingestor.next_batch(&host, request, &uncancelled);
+        let connection = timeout(OBSERVATION_BOUND, async {
+            nervix_primitives::select! {
+                _ = next => panic!("no delivery follows the second pull"),
+                connection = script => connection,
+            }
+        })
+        .await
+        .assured("the next read asks again once it took the whole pull");
+        drop(connection.assured("the script sees the second pull"));
+    }
+
     #[nervix_primitives::test]
     async fn a_refused_pull_fails_the_read_and_leaves_the_instance_to_resume() {
         let server = ScriptedServer::start().await;
@@ -1805,6 +1918,7 @@ mod tests {
             ],
             NatsStreamName::try_from("orders").assured("a fixed stream name is valid"),
             NatsConsumerName::try_from("nervix").assured("a fixed consumer name is valid"),
+            WINDOW,
         );
         let host = FakeIngestorHost::on(executor.clone()).host();
         let mut ingestor = NatsStreamIngestor::open(plan, &host, 0)
@@ -1870,6 +1984,7 @@ mod tests {
                 &config,
                 lost,
                 NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes()).0,
+                NatsSubscriptionCapacity::Driver,
             ),
             server.accept(1024),
         )

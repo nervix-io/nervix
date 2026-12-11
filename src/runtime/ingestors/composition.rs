@@ -122,6 +122,15 @@ impl<Maximum: Into<NonZeroU64>> BrokerAcknowledgement<Maximum> {
             },
         }
     }
+
+    /// The most deliveries an instance holds unacknowledged under this policy, which is also the
+    /// most one of its reads takes: `ACK PARALLEL`'s `MAX`, or one under `ACK SEQUENTIAL`.
+    pub(super) fn window(self) -> NonZeroUsize {
+        match self {
+            Self::Sequential { .. } => NonZeroUsize::MIN,
+            Self::Parallel { max, .. } => addressable_count(max.into()),
+        }
+    }
 }
 
 /// The unit a start plan is composed for.
