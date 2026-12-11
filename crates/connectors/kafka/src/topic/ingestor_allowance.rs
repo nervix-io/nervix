@@ -160,6 +160,7 @@ impl KafkaTopicIngestor {
         {
             return pending().await;
         }
+        self.control.finish_rebalance(&self.consumer).await?;
         hold.paused.get_or_insert_with(BTreeSet::new);
 
         let topic = self.topic.clone();
@@ -230,6 +231,7 @@ impl KafkaTopicIngestor {
                     let mut context = Context::from_waker(&poll_waker);
                     match read.as_mut().poll(&mut context) {
                         Poll::Pending => {
+                            consumer.finish_rebalance();
                             budget.remaining()?;
                             let assignment = consumer.assignment().change_context_lazy(|| {
                                 KafkaTopicIngestorError::ReadAssignment {
@@ -248,9 +250,9 @@ impl KafkaTopicIngestor {
         }
     }
 
-    /// A settlement or lifecycle operation can follow a measured hold without another read.
-    /// Complete any callback already admitted by the hold before touching the consumer.
-    pub(super) async fn finish_allowance_poll(
+    /// A settlement or lifecycle operation can follow a cancelled read or hold without another
+    /// read. Give its poll or rebalance a chance to finish before touching the consumer.
+    pub(super) async fn finish_read_control(
         &mut self,
     ) -> Result<(), Report<KafkaTopicIngestorError>> {
         if let Some(hold) = &mut self.allowance_hold
@@ -259,7 +261,7 @@ impl KafkaTopicIngestor {
             self.control.wait_for_turn().await?;
             hold.poll_in_flight = false;
         }
-        Ok(())
+        self.control.finish_rebalance(&self.consumer).await
     }
 
     /// Release only this hold's pauses and wait for its admitted control poll before reading.

@@ -402,7 +402,7 @@ Feature: MySQL emission
     When the lock on MySQL table "first_held_{{test_id}}" is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      "error_code":"refused" | "error_message":"MySQL rejected record with SQLSTATE HY000 and code 3819" | "source_user_id":2 | "source_action":"POISON"
+      "error_code":"refused" | "error_message":"MYSQL rejected record with SQLSTATE HY000 and code 3819" | "source_user_id":2 | "source_action":"POISON"
       """
     And the MySQL table "poison_mysql_{{test_id}}" eventually holds exactly these rows
       """
