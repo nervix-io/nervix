@@ -116,7 +116,7 @@ class ValidationEntrypointTests(unittest.TestCase):
         self.assertIn("uses: actions/checkout@v4", checkout)
         self.assertIsNone(re.search(r"^          (ref|path|repository):", checkout, re.MULTILINE))
         validate = step_section(self.job, "Validate")
-        self.assertIn('          just validate-ci 4 "${SHARD}"\n', validate)
+        self.assertIn('          just validate-ci 2 "${SHARD}"\n', validate)
         self.assertIn("          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}\n", validate)
         for key in ("if", "continue-on-error", "working-directory"):
             with self.subTest(key=key):

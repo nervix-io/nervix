@@ -247,13 +247,13 @@ jobs:
         with:
           label: validate
 
-      # Memory limits this job, not CPUs: each recipe's Cargo already uses every CPU, so a recipe
-      # per CPU adds no speed, and on a run that compiled the server cold it overlapped enough
-      # Clippy compilations to pass the runner's 32 GB. Four recipes run at a time.
+      # Memory limits this job, not CPUs: each recipe's Cargo already uses every CPU. Four
+      # concurrent recipes exhausted the 32 GB runner while Clippy compiled server test modes;
+      # keep two recipes active so the same validations have room to finish.
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci 4 "${SHARD}"
+          just validate-ci 2 "${SHARD}"
         env:
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
