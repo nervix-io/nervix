@@ -57,8 +57,7 @@ Feature: The parametrization vocabulary on one revision
         FLUSH IMMEDIATE
         TO recent_readings INHERIT ALL
         PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_sequences FROM readings
         DEDUPLICATE ON input.sequence MAX TIME 1h PARAMETRIZED BY by_tenant
         TO unique_readings INHERIT ALL FLUSH IMMEDIATE;
@@ -408,8 +407,7 @@ Feature: The parametrization vocabulary on one revision
         TO recent_readings
           INHERIT ALL
           PARAMETRIZED BY by_recent_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       """
     When these Plexus commands are executed on the leader node
       """
