@@ -4100,15 +4100,21 @@ retained request lives with the buffer. Its rows are never mapped or converted a
 identify the rejected members.
 
 An OTLP/gRPC export whose receiver never answered because of a timeout or lost connection is
-retried. Tonic gives those failures a local cause. A gRPC response above the declared 4 MiB receive
-bound, including after decompression, can follow an accepted export. OTLP requires that response
-limit to end the export without an automatic resend. The connector distinguishes the local size
-error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking those codes
-when the collector actually sends them in response headers or trailers. The host removes the
-unreadable request from its retryable store, keeps its member rows prepared while it reports one
-shared `unavailable` / `publish` error without an external code for each, and can resume that error
-delivery after an interrupted drain. Later prepared requests remain ready for another write.
-OTLP/HTTP still retries a connection failure, a timeout and a lost response. An answered status,
+retried. Tonic gives those failures a local cause. A response above the declared 4 MiB receive
+bound, including after decompression, can follow an accepted export over either transport. OTLP
+requires a client to limit that response and to end the export without an automatic resend when it
+passes the limit. Tonic enforces the bound on a gRPC response. The connector distinguishes that
+local size error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking
+those codes when the collector actually sends them in response headers or trailers. The connector
+reads an OTLP/HTTP response itself, as it arrives and as Reqwest decompresses it: a response that
+declares a longer body fails before any of it is read, and one that declares none, or grows once
+decompressed, fails at the first chunk that takes it past the bound, so the connector never holds
+more of a response than the bound. It counts what it holds of a response on the emitter's
+held-memory line until it decodes it. The host removes the unreadable request from its retryable
+store, keeps its member rows prepared while it reports one shared `unavailable` / `publish` error
+without an external code for each, and can resume that error delivery after an interrupted drain.
+Later prepared requests remain ready for another write. OTLP/HTTP still retries a connection
+failure, a timeout, a lost response and a response it could not read. An answered status,
 the decimal gRPC status code
 or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
 for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External

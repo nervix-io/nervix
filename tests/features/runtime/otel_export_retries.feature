@@ -8,6 +8,9 @@ Feature: OTEL Export requests through unknown outcomes and refusals
   on its own reaches the error arms; the others are delivered. A request of one record the receiver
   refuses hands its record to the error arms and is never sent again. An answer that refuses the
   client as it is configured leaves the emitter misconfigured until the receiver takes its request.
+  An answer larger than the 4 MiB an emitter reads, including after decompression, over either
+  transport, follows a request the receiver may have taken: its records reach the error arms as
+  unavailable, and the request is never sent again.
 
   @otel_export_retries @emitter_payload_observations
   Scenario Outline: An OTEL Export request whose answer was lost is sent again byte for byte
@@ -133,9 +136,11 @@ Feature: OTEL Export requests through unknown outcomes and refusals
       | 3            | http/protobuf | 400           |
 
   @otel_export_retries @otel_oversized_reply
-  Scenario Outline: An oversized OTEL gRPC response reports uncertain delivery without repeating the export
-    Given OTLP receiver "collector" is running for "grpc"
-    And OTLP gRPC receiver "collector" answers its next log export with an oversized response
+  Scenario Outline: An oversized <encoding> OTEL Export response over <protocol> reports uncertain delivery without repeating the export
+    Given OTLP receiver "collector" is running for "<protocol>"
+    # Over HTTP the answer's body is one byte past the bound, or, gzip-compressed, a few kilobytes
+    # that only decompress past it. Over gRPC it is a log Export response just past the bound.
+    And OTLP receiver "collector" answers its next export with an oversized <encoding> response
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -167,7 +172,7 @@ Feature: OTEL Export requests through unknown outcomes and refusals
         ON GENERAL ERROR LOG;
       CREATE OTEL CLIENT otel_main CONFIG {
         'endpoint' = '{{otlp_receiver.collector}}',
-        'protocol' = 'grpc',
+        'protocol' = '<protocol>',
         'timeout_ms' = 5000
       };
       CREATE OTEL LOGS EMITTER otlp_logs FROM events
@@ -202,9 +207,13 @@ Feature: OTEL Export requests through unknown outcomes and refusals
     And OTLP receiver "collector" has captured exactly 2 export requests
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | protocol      | encoding        |
+      | 1            | grpc          | uncompressed    |
+      | 3            | grpc          | uncompressed    |
+      | 1            | http/protobuf | uncompressed    |
+      | 3            | http/protobuf | uncompressed    |
+      | 1            | http/protobuf | gzip-compressed |
+      | 3            | http/protobuf | gzip-compressed |
 
   @otel_export_retries
   Scenario Outline: An OTEL <signal> Export request the receiver refuses routes its record with the status code it answered
