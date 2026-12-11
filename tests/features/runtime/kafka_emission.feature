@@ -161,6 +161,67 @@ Feature: Kafka emission
       | 1            | NO ACK                         |
       | 3            | ACK SEQUENTIAL ACK TIMEOUT 30s |
 
+  # A topic deleted while an emitter writes to it fails the write that reaches it with the driver's
+  # own answer. Before its next attempt the emitter looks the topic up again, as it does before it
+  # first publishes, and reports the missing topic by name. The broker creates no topic, so neither
+  # the producer nor that lookup brings the deleted one back.
+  @kafka_emitter_topic_verification
+  Scenario Outline: Kafka emitter reports a topic deleted while it writes to it as missing
+    Given a scenario-owned Kafka broker with topic auto-creation disabled is running
+    And the scenario-owned Kafka broker has topic "vanishing_{{test_id}}"
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( seq I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE VHOST edge kafka-vanishing-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT events_endpoint ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR http_events
+        FROM events_endpoint MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{owned_kafka_addr}}',
+        'socket.timeout.ms' = '2000'
+      };
+      CREATE KAFKA TOPIC EMITTER publishing FROM events
+        TO kafka_main TOPIC 'vanishing_{{test_id}}'
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":1}
+      """
+    Then within "30s" the scenario-owned Kafka broker has stored these payloads of topic "vanishing_{{test_id}}", each at least once
+      """
+      {"seq":1}
+      """
+    When the scenario-owned Kafka broker deletes topic "vanishing_{{test_id}}"
+    And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"
+      """
+      {"seq":2}
+      """
+    Then within "120s" DESCRIBE EMITTER "publishing" on the leader node contains
+      """
+      misconfigured: topic 'vanishing_{{test_id}}' does not exist
+      """
+    And scenario-owned Kafka topic "vanishing_{{test_id}}" does not exist
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @kafka_client_authentication
   Scenario Outline: Kafka connectors report a refused password and recover when the operator changes just the password
     Given Kafka is running
@@ -1276,9 +1337,10 @@ Feature: Kafka emission
       | 1            |
       | 3            |
 
-  # Topic verification uses one connector call. After its one acknowledged record, the producer is
-  # empty and the finish returns at once. Destroying the producer while the broker holds its answers
-  # adds one connector call on the emitter's owner. The HTTP ingestor continues delivering.
+  # Opening the producer and verifying the topic each use one connector call. After its one
+  # acknowledged record, the producer is empty and the finish returns at once. Destroying the
+  # producer while the broker holds its answers adds one connector call on the emitter's owner.
+  # The HTTP ingestor continues delivering.
   @kafka_producer_retirement
   Scenario Outline: A Kafka emitter dropped on <cluster_size> nodes retires its producer on a connector worker while another ingestor delivers
     Given a mock Kafka broker serves topic "retired_out_{{test_id}}"
@@ -1326,7 +1388,7 @@ Feature: Kafka emission
       """
       messages_total sent relay=retired_events physical_node={{kafka_owner}} total=1
       """
-    And within "30s" node "{{kafka_owner}}" sees exactly 1 connector calls submitted
+    And within "30s" node "{{kafka_owner}}" sees exactly 2 connector calls submitted
     Given the mock Kafka broker holds every answer
     When these Plexus statements are executed on the leader node
       """
@@ -1340,7 +1402,7 @@ Feature: Kafka emission
       """
       "seq":42
       """
-    And within "120s" node "{{kafka_owner}}" sees exactly 2 connector calls completed
+    And within "120s" node "{{kafka_owner}}" sees exactly 3 connector calls completed
     When the mock Kafka broker releases its answers
     Then within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls waiting
     And within "60s" node "{{kafka_owner}}" sees exactly 0 connector calls running

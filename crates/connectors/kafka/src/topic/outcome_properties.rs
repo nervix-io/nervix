@@ -1,7 +1,8 @@
 //! Kafka outcome contract evidence from librdkafka's typed codes.
 //!
 //! Layer: test harness.
-//! - **Owns.** The correspondence between the native code, its name, and its declared outcome.
+//! - **Owns.** The correspondence between the native code, its name, its declared outcome, and
+//!   whether the table's authentication section declares it.
 //! - **Depends on.** The production classifier and librdkafka error vocabulary.
 //! - **Must not know.** Nervix retry schedules or graph placement.
 
@@ -12,19 +13,22 @@
 
 use nervix_models::{
     ConnectorOutcome::{self, Misconfiguration, RecordRejection, Transient},
-    EmitterDeclaration, ExternalErrorCode, IngestorDeclaration,
+    EmitterDeclaration, ExternalErrorCode, IngestorDeclaration, KAFKA_AUTHENTICATION_REFUSALS,
 };
 use rdkafka::error::RDKafkaErrorCode::{self, *};
 
 use super::{
     KafkaTopicEmitter,
-    outcomes::{emitter_outcome, ingestor_outcome},
+    outcomes::{emitter_outcome, ingestor_outcome, is_authentication_refusal},
 };
 
 struct Case {
     code: RDKafkaErrorCode,
     name: &'static str,
     outcome: ConnectorOutcome,
+    /// Whether the code refuses the client's credentials, which a lookup the refusal interrupted
+    /// reports in place of its own failure.
+    refuses_credentials: bool,
 }
 
 const fn case(code: RDKafkaErrorCode, name: &'static str, outcome: ConnectorOutcome) -> Case {
@@ -32,6 +36,17 @@ const fn case(code: RDKafkaErrorCode, name: &'static str, outcome: ConnectorOutc
         code,
         name,
         outcome,
+        refuses_credentials: false,
+    }
+}
+
+/// A code that refuses the client's credentials, which is a misconfiguration.
+const fn credential_case(code: RDKafkaErrorCode, name: &'static str) -> Case {
+    Case {
+        code,
+        name,
+        outcome: Misconfiguration,
+        refuses_credentials: true,
     }
 }
 
@@ -41,18 +56,10 @@ const CASES: &[Case] = &[
     case(MessageSizeTooLarge, "MSG_SIZE_TOO_LARGE", RecordRejection),
     case(InvalidTimestamp, "INVALID_TIMESTAMP", RecordRejection),
     case(InvalidRecord, "INVALID_RECORD", RecordRejection),
-    case(
-        SaslAuthenticationFailed,
-        "SASL_AUTHENTICATION_FAILED",
-        Misconfiguration,
-    ),
-    case(Authentication, "_AUTHENTICATION", Misconfiguration),
-    case(
-        UnsupportedSASLMechanism,
-        "UNSUPPORTED_SASL_MECHANISM",
-        Misconfiguration,
-    ),
-    case(IllegalSASLState, "ILLEGAL_SASL_STATE", Misconfiguration),
+    credential_case(SaslAuthenticationFailed, "SASL_AUTHENTICATION_FAILED"),
+    credential_case(Authentication, "_AUTHENTICATION"),
+    credential_case(UnsupportedSASLMechanism, "UNSUPPORTED_SASL_MECHANISM"),
+    credential_case(IllegalSASLState, "ILLEGAL_SASL_STATE"),
     case(
         TopicAuthorizationFailed,
         "TOPIC_AUTHORIZATION_FAILED",
@@ -111,6 +118,12 @@ fn assert_case(case: &Case) {
         ExternalErrorCode::new(case.name)
     };
     assert_eq!(KafkaTopicEmitter::broker_code_name(case.code), broker_code);
+    assert_eq!(
+        is_authentication_refusal(case.code),
+        case.refuses_credentials,
+        "{}",
+        case.name
+    );
 }
 
 #[test]
@@ -135,8 +148,16 @@ fn each_declared_kafka_code_matches_the_driver_name_and_outcome() {
             .filter(|case| case.outcome == Misconfiguration)
             .count()
     );
+    assert_eq!(
+        KAFKA_AUTHENTICATION_REFUSALS.len(),
+        CASES.iter().filter(|case| case.refuses_credentials).count()
+    );
     assert_eq!(emitter_outcome(None), Transient);
     assert_eq!(ingestor_outcome(None), Transient);
+    // librdkafka's sentinels name no error, so no section of the table can declare one.
+    for unnamed in [Begin, EndAll] {
+        assert!(!is_authentication_refusal(unnamed), "{unnamed:?}");
+    }
 }
 
 #[test]

@@ -648,9 +648,9 @@ impl IngestorConnector for NatsStreamIngestor {
         })
     }
 
-    /// Connects, looks the consumer up and opens the inbox when the instance holds no pull. A
-    /// missing stream or consumer, a refused login or lookup, and a consumer the ingestor cannot
-    /// read are the setup's, which the host shows and tries again at its slowest.
+    /// Connects, looks the consumer up and opens the inbox when the instance holds no pull. The
+    /// host shows a missing stream or consumer, a refused login or lookup, or an unreadable
+    /// consumer as `misconfigured:`. Retries grow from the initial reconnect delay to its maximum.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.pull.is_none() {
             let pulled = self.plan.pull(&self.executor).await;
