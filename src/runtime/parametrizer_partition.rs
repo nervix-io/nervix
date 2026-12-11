@@ -1025,16 +1025,19 @@ impl Runtime {
         // During cluster preparation, the previous epoch remains live on peers whose old
         // entry points have not switched yet. Its owner and table remain authoritative for
         // those old requests until activation retires them together.
-        nervix_primitives::expect_lint!(
+        let previous = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
             "one short lookup reads the previous installed epoch while preparation is in flight",
             self.inner
                 .previous_parametrizer_partitions
                 .get(&(key, subject.epoch)),
-        )
-        .filter(|service| service.subject == *subject)
-        .map(|service| service.value().clone())
-        .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+        );
+        if let Some(service) = previous
+            && service.subject == *subject
+        {
+            return Ok(service.value().clone());
+        }
+        Err(Report::new(BranchOwnershipError::Unavailable))
     }
 
     /// A follower can recover its view after it joins or misses a publication. This reads the
@@ -1704,12 +1707,7 @@ impl Runtime {
                 if *node_save.borrow() == NodeSave::Saving {
                     break;
                 }
-                let Some(service) = nervix_primitives::expect_lint!(
-                    nervix::sync_acquisition,
-                    "one maintenance lookup per declared scan or snapshot tick observes whether \
-                     this generation is still installed",
-                    runtime.branch_partition_service(&subject).ok(),
-                ) else {
+                let Ok(service) = runtime.branch_partition_service(&subject) else {
                     break;
                 };
                 if service.generation != generation {
