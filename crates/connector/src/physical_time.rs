@@ -98,7 +98,10 @@ impl PhysicalDeadlineCapability {
 /// Actual UTC enters the data plane only through the physical-time owner and is returned in the
 /// vocabulary timestamp type.
 pub fn actual_utc_now() -> Timestamp {
-    Timestamp::now()
+    use meticulous::ResultExt as _;
+
+    Timestamp::try_from(nervix_primitives::time::system_time())
+        .assured("node wall time fits the signed Unix-nanosecond coordinate")
 }
 
 #[cfg(test)]

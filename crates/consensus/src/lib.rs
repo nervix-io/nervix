@@ -1165,12 +1165,19 @@ impl std::fmt::Display for ConsensusResponse {
     }
 }
 
+#[cfg(feature = "turmoil")]
+type RaftRuntime =
+    openraft_rt::deterministic_rng::DeterministicRng<openraft_rt_tokio::TokioRuntime>;
+#[cfg(not(feature = "turmoil"))]
+type RaftRuntime = openraft_rt_tokio::TokioRuntime;
+
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = ConsensusCommand,
         R = ConsensusResponse,
         NodeId = ClusterNodeName,
-        Node = BasicNode
+        Node = BasicNode,
+        AsyncRuntime = RaftRuntime
 );
 
 type NervixRaft = Raft<TypeConfig, FjallStore>;
@@ -1188,6 +1195,8 @@ pub type SnapshotOf =
 
 #[derive(Clone)]
 pub struct ConsensusSettings {
+    #[cfg(feature = "turmoil")]
+    pub simulation_seed: u64,
     pub cluster_name: String,
     pub node_id: ClusterNodeName,
     pub interconnect_advertise_addr: NodeEndpoint,
@@ -2750,6 +2759,8 @@ pub struct Administrator {
 
 struct ConsensusState {
     raft: NervixRaft,
+    #[cfg(feature = "turmoil")]
+    simulation_seed: u64,
     // The Raft runtime independently owns the store as both log storage and state machine.
     store: FjallStore,
     opened_log: OpenedLog,
@@ -3356,15 +3367,18 @@ impl Consensus {
         let opened_log = OpenedLog::of(&store)
             .await
             .map_err(|error| Report::new(error).change_context(ConsensusError::Storage))?;
-        let raft = Raft::new(
+        let opening = Raft::new(
             settings.node_id.clone(),
             config,
             network,
             store.clone(),
             store.clone(),
-        )
-        .await
-        .map_err(|error| Report::new(error).change_context(ConsensusError::Startup))?;
+        );
+        #[cfg(feature = "turmoil")]
+        let opening = RaftRuntime::scope(settings.simulation_seed, opening);
+        let raft = opening
+            .await
+            .map_err(|error| Report::new(error).change_context(ConsensusError::Startup))?;
         let events = ConsensusEvents::new(*settings.operations.event_capacity.value());
         let metrics_raft = raft.clone();
         let metrics_events = events.clone();
@@ -3410,6 +3424,8 @@ impl Consensus {
         let consensus = Self {
             inner: Arc::new(ConsensusState {
                 raft,
+                #[cfg(feature = "turmoil")]
+                simulation_seed: settings.simulation_seed,
                 store,
                 opened_log,
                 local_node_id: settings.node_id,

@@ -1156,11 +1156,30 @@ pub struct Transport {
     pub(crate) inner: connection::TransportState,
 }
 
+/// Owns the registrations of a transport running on one simulated host.
+#[cfg(feature = "turmoil")]
+#[must_use = "hold the binding for the lifetime of the simulated host"]
+pub struct SimulatedHostBinding(connection::TransportState);
+
+#[cfg(feature = "turmoil")]
+impl Drop for SimulatedHostBinding {
+    fn drop(&mut self) {
+        self.0.release_host_registrations();
+    }
+}
+
 #[derive(Debug, Error)]
 #[error("this process exhausted its coordination identity sequence")]
 pub struct CoordinationIdentityAllocationError;
 
 impl Transport {
+    /// Give a simulated host's future ownership of its transport registrations. When Turmoil
+    /// drops the host, release callbacks that hold its services and those services' store handles.
+    #[cfg(feature = "turmoil")]
+    pub fn bind_to_simulated_host(&self) -> SimulatedHostBinding {
+        SimulatedHostBinding(self.inner.clone())
+    }
+
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
     /// `resolver`, which belongs to this node for as long as the transport runs.
     pub async fn bind(

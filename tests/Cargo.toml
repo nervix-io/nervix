@@ -17,8 +17,24 @@ path = "scenarios.rs"
 name = "harness_liveness"
 path = "harness_liveness.rs"
 
+[[test]]
+name = "whole_nodes_turmoil"
+path = "whole_nodes_turmoil.rs"
+required-features = ["turmoil"]
+
 [features]
 default = []
+turmoil = [
+  "nervix-client-core/turmoil",
+  "nervix-consensus/turmoil",
+  "nervix-dns/turmoil",
+  "nervix-execution/turmoil",
+  "nervix-interconnect/turmoil",
+  "nervix-model-harness/turmoil",
+  "nervix-primitives/turmoil",
+  "nervix-server/turmoil",
+  "nervix-storage-keys/turmoil",
+]
 # The suite's own process and every server process it starts run as diagnostic nodes. A diagnostic
 # artifact, never a release product.
 deloxide = [
@@ -82,6 +98,7 @@ h2 = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 httparse = { workspace = true }
+httpdate = { workspace = true }
 humantime = { workspace = true }
 # The HTTP receiver serves a client that negotiates HTTP/2 with hyper's HTTP/2 server.
 hyper = { workspace = true, features = ["http1", "http2", "server"] }
@@ -113,6 +130,7 @@ nervix-deadlock = { workspace = true }
 nervix-dns = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-interconnect = { workspace = true }
+nervix-model-harness = { workspace = true }
 nervix-models = { workspace = true, features = ["arrow"] }
 nervix-plexus = { workspace = true }
 # The runtime's timer tests advance a paused clock.

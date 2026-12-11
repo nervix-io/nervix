@@ -2062,7 +2062,7 @@ dependencies = [
 [[package]]
 name = "chitchat"
 version = "0.10.1"
-source = "git+https://github.com/nervix-io/chitchat.git?rev=381e6888e128d6d9b4279e2e2daaaba1c1f66c01#381e6888e128d6d9b4279e2e2daaaba1c1f66c01"
+source = "git+https://github.com/nervix-io/chitchat.git?rev=668d8becb065309585e2430536b688ba1557beb5#668d8becb065309585e2430536b688ba1557beb5"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6986,6 +6986,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tonic 0.13.1",
+ "tower-service",
  "tracing",
  "url",
  "uuid",
@@ -7786,6 +7787,8 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "openraft",
+ "openraft-rt",
+ "openraft-rt-tokio",
  "rcgen",
  "rkyv",
  "serde",
@@ -8085,6 +8088,7 @@ dependencies = [
  "shuttle",
  "tracing",
  "tracing-subscriber",
+ "turmoil",
 ]
 
 [[package]]
@@ -8228,6 +8232,7 @@ dependencies = [
  "tokio-util",
  "triomphe",
  "turmoil",
+ "uuid",
 ]
 
 [[package]]
@@ -8336,6 +8341,7 @@ dependencies = [
  "http",
  "http-body-util",
  "httparse",
+ "httpdate",
  "humantime",
  "hyper",
  "hyper-util",
@@ -8362,6 +8368,7 @@ dependencies = [
  "nervix-interconnect",
  "nervix-licensing-protocol",
  "nervix-licensing-test-service",
+ "nervix-model-harness",
  "nervix-models",
  "nervix-plexus",
  "nervix-primitives",
@@ -8450,6 +8457,7 @@ dependencies = [
  "hdrhistogram",
  "http",
  "http-body-util",
+ "httpdate",
  "humantime",
  "hyper",
  "hyper-util",
@@ -8561,6 +8569,7 @@ dependencies = [
  "tokio-tungstenite 0.24.0",
  "tonic 0.13.1",
  "tonic 0.14.9",
+ "tower",
  "tower-service",
  "tracing",
  "tracing-opentelemetry",

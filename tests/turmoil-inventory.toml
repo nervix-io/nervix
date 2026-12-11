@@ -18,6 +18,7 @@ tests = [
 marker = "simulation_checks"
 name = "execution"
 tests = [
+  "tests::simulation_checks::a_held_connector_permit_leaves_file_io_and_consensus_available",
   "workers::simulation_checks::cancelled_running_job_keeps_its_charge_until_exit",
   "workers::simulation_checks::dropped_waiting_jobs_return_their_charges_and_leave_no_waiting_job",
   "workers::simulation_checks::waiting_jobs_take_the_worker_in_the_order_they_asked",
@@ -107,4 +108,11 @@ tests = [
   "transport::materialized::inferencer_branch_state_transfers_reconnect_to_the_replacement_owner",
   "transport::materialized::collected_window_sequences_survive_partition_and_owner_replacement",
   "transport::materialized::materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks",
+]
+
+[[invocation]]
+name = "whole-nodes"
+tests = [
+  "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
+  "whole_nodes_run_the_graph_through_client_sessions",
 ]

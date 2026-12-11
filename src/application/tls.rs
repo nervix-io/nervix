@@ -66,9 +66,19 @@ pub(in crate::application) struct InterconnectTlsMaterial {
 
 impl InterconnectTlsPaths {
     pub(in crate::application) async fn read(&self) -> io::Result<InterconnectTlsMaterial> {
-        let ca = tokio::fs::read(&self.ca).await?;
-        let certificate = tokio::fs::read(&self.certificate).await?;
-        let private_key = tokio::fs::read(&self.private_key).await?;
+        async fn read_material(path: &Path) -> io::Result<Vec<u8>> {
+            #[cfg(not(feature = "turmoil"))]
+            {
+                tokio::fs::read(path).await
+            }
+            #[cfg(feature = "turmoil")]
+            {
+                std::fs::read(path)
+            }
+        }
+        let ca = read_material(&self.ca).await?;
+        let certificate = read_material(&self.certificate).await?;
+        let private_key = read_material(&self.private_key).await?;
         Ok(InterconnectTlsMaterial {
             ca,
             certificate,

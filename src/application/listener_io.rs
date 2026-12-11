@@ -257,10 +257,23 @@ impl<IO: AsyncWrite + Unpin> AsyncWrite for ListenerIo<IO> {
         Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
     }
 }
+#[cfg(not(feature = "turmoil"))]
 impl<IO: Connected> Connected for ListenerIo<IO> {
     type ConnectInfo = IO::ConnectInfo;
     fn connect_info(&self) -> Self::ConnectInfo {
         self.io.connect_info()
+    }
+}
+
+#[cfg(feature = "turmoil")]
+impl Connected for ListenerIo<nervix_primitives::net::TcpStream> {
+    type ConnectInfo = tonic::transport::server::TcpConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        Self::ConnectInfo {
+            local_addr: self.io.local_addr().ok(),
+            remote_addr: self.io.peer_addr().ok(),
+        }
     }
 }
 #[cfg(all(test, feature = "testing"))]
@@ -326,7 +339,48 @@ pub(super) fn http_builder(settings: ListenerSettings) -> hyper::server::conn::h
                 .assured("the header count setting checks usize representation"),
         )
         .keep_alive(settings.http_keepalive());
+    #[cfg(feature = "turmoil")]
+    builder.auto_date_header(false);
     builder
+}
+
+#[cfg(not(feature = "turmoil"))]
+pub(super) use hyper::service::service_fn as http_service_fn;
+
+/// Supply the Date header from the same clock as the rest of the simulated node.
+#[cfg(feature = "turmoil")]
+pub(super) fn with_simulated_response_date<B>(
+    mut response: http::Response<B>,
+) -> http::Response<B> {
+    response
+        .headers_mut()
+        .entry(http::header::DATE)
+        .or_insert_with(|| {
+            let date = httpdate::fmt_http_date(nervix_primitives::time::system_time());
+            http::HeaderValue::try_from(date).assured("an HTTP-date is an ASCII header value")
+        });
+    response
+}
+
+#[cfg(feature = "turmoil")]
+pub(super) fn http_service_fn<F, Fut, B, E>(
+    service: F,
+) -> impl hyper::service::Service<
+    http::Request<hyper::body::Incoming>,
+    Response = http::Response<B>,
+    Error = E,
+    Future: Send,
+> + Send
+where
+    F: Fn(http::Request<hyper::body::Incoming>) -> Fut + Send,
+    Fut: Future<Output = Result<http::Response<B>, E>> + Send,
+    B: hyper::body::Body,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    hyper::service::service_fn(move |request| {
+        let response = service(request);
+        async move { response.await.map(with_simulated_response_date) }
+    })
 }
 
 /// The largest HTTP/2 frame the gRPC listener accepts.

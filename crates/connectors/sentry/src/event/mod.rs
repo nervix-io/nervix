@@ -58,7 +58,7 @@ use nervix_connector::{
 use nervix_models::{
     ClientConfigEntry, MessageErrorOperation, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
-use nervix_primitives::time::Instant;
+use nervix_primitives::time::{Instant, uuid_v7};
 use reqwest::{
     Client as HttpClient,
     header::{CONTENT_TYPE, HeaderMap, HeaderValue},
@@ -404,7 +404,7 @@ impl RecordEmitter for SentryEventEmitter {
         // it is sent, as Sentry would refuse it.
         Self::encode_envelope(&payload, occurred_at, &self.platform).map_err(|error| {
             RaisedMessageError {
-                reference: uuid::Uuid::now_v7(),
+                reference: uuid_v7(),
                 class: error.current_context().class(),
                 message: format!("{error:#}"),
                 operation: MessageErrorOperation::Publish,

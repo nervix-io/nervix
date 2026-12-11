@@ -1295,28 +1295,7 @@ async fn a_growing_charge_counts_its_own_bytes_and_keeps_its_starting_room() {
 async fn a_consensus_job_waits_for_its_lane_and_runs_once_it_frees() {
     let executor = small_executor();
     let lane = executor.ordered_consensus_io();
-    let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-    let (release, released) = nervix_primitives::sync::oneshot::channel::<()>();
-    let occupying = executor
-        .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
-        .expect("the untouched bulk class has room");
-    let occupied = lane.clone();
-    let running = nervix_primitives::task::spawn(async move {
-        occupied
-            .run(occupying, move |_charge, _| {
-                started
-                    .send(())
-                    .expect("the test waits for the occupying job");
-                released
-                    .blocking_recv()
-                    .expect("the test releases the occupying job before it exits");
-            })
-            .await
-            .expect("the occupying job runs");
-    });
-    has_started
-        .await
-        .expect("the occupying job reports once it holds the one worker");
+    let held = lane.hold_worker();
     let first_charge = executor
         .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
         .expect("the bulk class has room for the first waiting job");
@@ -1346,11 +1325,8 @@ async fn a_consensus_job_waits_for_its_lane_and_runs_once_it_frees() {
         2,
         "every job that found the worker busy counts as waiting"
     );
-    release
-        .send(())
-        .expect("the occupying job holds its worker until the test releases it");
+    drop(held);
 
-    running.await.expect("the occupying job is joined");
     first
         .await
         .expect("the first waiting job is joined")
@@ -1364,7 +1340,7 @@ async fn a_consensus_job_waits_for_its_lane_and_runs_once_it_frees() {
         snapshot.waiting, 0,
         "a job a worker took no longer counts as waiting"
     );
-    assert_eq!(snapshot.completed, 3);
+    assert_eq!(snapshot.completed, 2, "each queued job completed once");
     assert_eq!(snapshot.running, 0);
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
@@ -1460,6 +1436,7 @@ async fn a_snapshot_reads_each_cpu_semaphore_by_its_name() {
     }
 }
 
+#[cfg(not(feature = "turmoil"))]
 async fn connector_blocking_isolation() {
     let executor = small_executor();
     let (started, has_started) = nervix_primitives::sync::oneshot::channel();
@@ -1484,17 +1461,7 @@ async fn connector_blocking_isolation() {
     has_started
         .await
         .expect("the connector reports its admission");
-    assert_eq!(executor.connector_blocking().available, 0);
-    executor
-        .run_blocking(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
-        .await
-        .expect("the held connector leaves room for an ordinary file operation");
-    executor
-        .ordered_consensus_io()
-        .run(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
-        .await
-        .expect("the held connector leaves the consensus lane available");
-    assert_eq!(executor.connector_blocking().available, 0);
+    file_and_consensus_make_progress_with_the_connector_held(&executor).await;
     release
         .send(())
         .expect("the connector remains held until both jobs finish");
@@ -1503,9 +1470,41 @@ async fn connector_blocking_isolation() {
     assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
 }
 
+#[cfg(not(feature = "turmoil"))]
 #[nervix_primitives::test]
 async fn a_blocked_connector_leaves_file_io_and_consensus_available() {
     connector_blocking_isolation().await;
+}
+
+async fn file_and_consensus_make_progress_with_the_connector_held(executor: &Executor) {
+    use meticulous::ResultExt as _;
+
+    assert_eq!(executor.connector_blocking().available, 0);
+    executor
+        .run_blocking(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
+        .await
+        .assured("the held connector leaves room for an ordinary file operation");
+    executor
+        .ordered_consensus_io()
+        .run(executor.charge_nothing(MemoryClass::Commands), |_, _| ())
+        .await
+        .assured("the held connector leaves the consensus lane available");
+    assert_eq!(executor.connector_blocking().available, 0);
+}
+
+#[cfg(feature = "turmoil")]
+mod simulation_checks {
+    use super::*;
+
+    #[nervix_primitives::test]
+    async fn a_held_connector_permit_leaves_file_io_and_consensus_available() {
+        let executor = small_executor();
+        let permit = executor.connector_blocking_permit().await;
+        file_and_consensus_make_progress_with_the_connector_held(&executor).await;
+        drop(permit);
+        assert_eq!(executor.connector_blocking().available, 1);
+        assert_eq!(executor.memory(MemoryClass::Commands).reserved_bytes, 0);
+    }
 }
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]

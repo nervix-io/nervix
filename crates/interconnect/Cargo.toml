@@ -23,7 +23,9 @@ shuttle = [
 ]
 turmoil = [
   "dep:turmoil",
+  "nervix-dns/turmoil",
   "nervix-execution/turmoil",
+  "nervix-model-harness/turmoil",
   "nervix-primitives/turmoil",
 ]
 

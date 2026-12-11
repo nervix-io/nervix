@@ -30,14 +30,14 @@ use std::{
     io,
     net::{Ipv6Addr, SocketAddr, SocketAddrV6},
     num::{NonZeroU64, NonZeroUsize},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use arch_into::ArchInto as _;
 use async_trait::async_trait;
 use chitchat::{
     Chitchat, ChitchatHandle, ChitchatId, ChitchatMessage, Deserializable as _, NodeState,
-    Serializable as _, spawn_chitchat,
+    Serializable as _,
     transport::{Socket as GossipSocket, Transport as GossipTransport},
 };
 use error_stack::{Report, ResultExt as _};
@@ -882,6 +882,8 @@ impl ClusterStateWatcher<'_> {
 
 #[derive(Clone)]
 pub struct ClusterSettings {
+    #[cfg(feature = "turmoil")]
+    pub gossip_seed: u64,
     pub cluster_id: String,
     #[cfg_attr(
         nervix_lint,
@@ -1442,7 +1444,7 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
     // peers on the address the earlier of them published, dialling a port nothing listens on.
     // Only the interconnect ports move across a restart, so the rest of the identity is equal and
     // the generation is the sole thing keeping the runs apart: it is taken in nanoseconds.
-    let since_epoch = match SystemTime::now().duration_since(UNIX_EPOCH) {
+    let since_epoch = match nervix_primitives::time::system_time().duration_since(UNIX_EPOCH) {
         Ok(duration) => duration,
         Err(error) => {
             Err::<(), _>(error).reported("read gossip incarnation wall clock");
@@ -1587,7 +1589,16 @@ pub async fn start_cluster(settings: ClusterSettings) -> io::Result<ClusterHandl
         prerequisites::initial_key_value(&settings.prerequisites),
     ];
 
-    let chitchat = spawn_chitchat(config, initial_key_values, &transport)
+    #[cfg(not(feature = "turmoil"))]
+    let starting = chitchat::spawn_chitchat(config, initial_key_values, &transport);
+    #[cfg(feature = "turmoil")]
+    let starting = chitchat::spawn_chitchat_with_seed(
+        config,
+        initial_key_values,
+        &transport,
+        settings.gossip_seed,
+    );
+    let chitchat = starting
         .await
         .map_err(|err| io::Error::other(format!("failed to start chitchat: {err}")))?;
 

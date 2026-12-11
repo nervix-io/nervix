@@ -19,7 +19,7 @@ use nervix_client_wire::{
     UploadReplyFrame, UploadStart, VerifiedFrame, WireEncodeError, grpc::UPLOAD_RESOURCE_PATH,
 };
 use nervix_models::{DomainName, ResourceName, ResourceUploadIdentity};
-use nervix_primitives::{stream::wrappers::ReceiverStream, sync::mpsc};
+use nervix_primitives::{stream::wrappers::ReceiverStream, sync::mpsc, time::uuid_v7};
 use nervix_recovery::Reported as _;
 use tempfile::TempPath;
 use tokio::{
@@ -80,7 +80,7 @@ impl Client {
             identifier,
             directory,
             domain,
-            ResourceUploadIdentity::parse(uuid::Uuid::now_v7().to_string())
+            ResourceUploadIdentity::parse(uuid_v7().to_string())
                 .assured("a UUID string satisfies the upload identity grammar"),
             on_progress,
         )

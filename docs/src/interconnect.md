@@ -53,13 +53,12 @@ one production behavior, which is what every node uses:
   primitive boundary, `nervix_primitives::net`, which are Tokio's operating-system sockets, and
   peer names resolve through the node's own resolver, described in
   [Peer Name Resolution](#peer-name-resolution). In the dedicated `turmoil` test build the boundary
-  selects Turmoil's simulated TCP, and the peer resolver answers from the simulated DNS table
-  through the lookup the boundary offers in that build alone, never constructing the node
-  resolver; TLS, HTTP/2, the envelope codec, and Arrow IPC above them are the same code in every
-  build.
+  selects Turmoil's simulated TCP and the node resolver answers from the simulated DNS table.
+  TLS, HTTP/2, the envelope codec and Arrow IPC run above those sockets through the same owners.
 - **Certificate time.** Each credential bundle carries the one UTC clock its certificates are judged
   by, as described in [Peer Identity And Authentication](#peer-identity-and-authentication).
-  Production bundles use the system clock.
+  A whole-node simulation uses the UTC clock of its simulated host. Production bundles use the
+  system clock.
 - **Identity entropy.** The process epoch and relay grant identifiers are drawn from the transport's
   configured entropy, which in production takes AWS-LC's secure random values through
   `nervix-crypto` ([Digests And Randomness](cryptography.md#digests-and-randomness)). A simulation

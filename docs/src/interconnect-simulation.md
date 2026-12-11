@@ -11,13 +11,21 @@ lifecycle, and quota accounting all run unchanged. The same seed and inputs make
 in the same simulated order, so a network failure that once exposed a defect can be run again
 exactly.
 
+The whole-node scenarios run three complete Nervix nodes under that same scheduler. Each host
+starts the server library through the application composition root, opens the node's own consensus
+and state stores, and serves the native client and authenticated interconnect listeners. The
+scenario uses a client session to create and run a graph, publish data and inquire about its state.
+Raft, membership, schedule application and relay delivery participate in the same run.
+
 This chapter owns that simulation: where its code lives, how it builds, what a simulated host
 controls, how a run is supervised, the fault model, how runs are compared and replayed, the
 scenarios and what each one proves, the commands, the CI budget, the qualification evidence, and the
 limits of every claim. Three rules hold throughout.
 
-- The simulation tests interconnect contracts. It never claims that a whole Nervix node, a consensus
-  group, gossip, the domain clock, a store, or an external system was simulated.
+- The transport scenarios isolate interconnect contracts. The whole-node scenarios exercise the
+  application paths their graphs and fault plans use. Their graphs use Nervix's own client
+  ingestors and emitters, generators or stand-ins on the simulated network. External systems
+  retain their own qualification suites.
 - A replay compares decisions, not bytes. A trace records identities, admission decisions, outcomes,
   and the simulated time at which they happened. It never records key material, certificate bytes,
   ciphertext, or payload values.
@@ -40,7 +48,7 @@ them substitutes for another.
 | --- | --- | --- | --- | --- |
 | Ordinary unit tests | `just test-interconnect`, `just test-execution` | Real Tokio runtime, paused or real time | Local logic of one owner: framing, codecs, quotas, identities | Behavior across a lossy network or between real processes |
 | Shuttle checks | `just test-shuttle` | Shuttle's scheduler over wrapped primitives; no elapsed time | That in-process protocols hold their invariant under every explored interleaving | Sockets, elapsed deadlines, or anything across hosts. See [Deterministic Concurrency Verification](./data-plane-concurrency.md#deterministic-concurrency-verification) |
-| Turmoil simulation | `just test-turmoil` | One Turmoil scheduler owns every host; each host has a paused Tokio clock that advances with simulated time | That the production transport keeps its deadlines, reconciliation, fencing, and resource bounds when links are delayed, partitioned, held, repaired, or a host restarts, and that the same seed replays the same decisions | Instruction-level races inside one job, kernel TCP behavior, durability, and whole-node behavior |
+| Turmoil simulation | `just test-turmoil` | One Turmoil scheduler with a paused Tokio clock per host | Repeatable decisions in the transport scenarios and in the whole-node scenarios that exercise election, replication, client commands, runtime state and process-incarnation changes | Instruction-level races, kernel TCP behavior, external systems, and crash durability |
 | Cucumber scenarios | `just test-scenarios --input <feature>` | Real nodes, real sockets, real time | Public behavior through Plexus, HTTP, the CLI, and cluster state, including real-process SIGKILL recovery | Exhaustive fault timing; failures are observed, not scheduled |
 
 ## Code Ownership
@@ -48,14 +56,17 @@ them substitutes for another.
 | Path | Kind | Owns |
 | --- | --- | --- |
 | `crates/primitives/src/net.rs`, `time.rs` and `task.rs` | Product seam | The primitive boundary's selection for the Turmoil build: Turmoil's sockets and the simulated `lookup_host` in `net`, Tokio's timers and instants in `time`, which follow each host's clock, and `task::spawn_cpu`, which drains an admitted CPU worker as a scheduler task, yielding between bounded job callbacks. Production takes Tokio's sockets and drains the worker on the blocking pool |
-| `crates/interconnect/src/peer_resolver.rs` | Product seam | Selects the `PeerResolver`: the node's Hickory resolver in production, the simulated host's DNS table through `nervix_primitives::net::lookup_host` in the Turmoil build |
-| `crates/interconnect/src/authentication.rs` | Product seam | `TransportClock`, the one UTC clock each TLS bundle judges certificates by. `TransportClock::system` in production, `TransportClock::from_provider` for a controlled environment |
+| `crates/dns` and `crates/interconnect/src/peer_resolver.rs` | Product seam | The node resolver uses Hickory in production and the simulated host's DNS table in Turmoil. The same resolver answers peer and native client lookups |
+| `crates/interconnect/src/authentication.rs` | Product seam | `TransportClock`, the one UTC clock each TLS bundle judges certificates by. Whole nodes take the selected host clock. Transport fixtures can supply a skewed clock |
+| `src/application/listener_io.rs` | Product seam | The selected wall clock for the `Date` header of simulated HTTP and gRPC responses |
 | `crates/interconnect/src/entropy.rs` | Product seam | `TransportEntropy`, the source of the process epoch and relay grant identifiers. `TransportEntropy::operating_system` in production, `TransportEntropy::from_source` for a controlled environment |
-| `crates/execution/src/workers.rs` | Product owner | Admission, charges and cancellation of every CPU-class job and of the consensus store's ordered lane; it drains CPU workers through `task::spawn_cpu`, the only caller the boundary check allows, and the consensus lane through `task::spawn_blocking`. Ordinary and connector blocking calls are dispatched by `crates/execution/src/blocking.rs` |
+| `crates/execution/src/workers.rs` and `crates/execution/src/blocking.rs` | Product owner | Admission, charges and cancellation of CPU and consensus work. The selected worker yields between bounded callbacks in Turmoil |
 | `crates/primitives/src/lib.rs` | Product seam | The compile error when two execution modes are selected together |
-| `crates/interconnect/tests/simulation/runner.rs` | Harness | Run configuration, the scheduler thread and its real-time bound, host supervision, first-panic capture, the simulated UTC clock, seeded entropy, and the semantic trace. The library's own simulation tests include it as `simulation_runner` |
+| `crates/interconnect/tests/simulation/runner.rs` | Harness | Run configuration, the scheduler thread and its real-time bound, host supervision, first-panic capture, seeded entropy, and the semantic trace. The library's own simulation tests include it as `simulation_runner` |
+| `crates/interconnect/tests/simulation/utc.rs` | Harness | A clock provider for transport certificate tests that need to shift a host's UTC |
 | `crates/interconnect/tests/simulation/scenario.rs` | Harness | Scenario identity, committed seeds, the seed sweep, fresh-process attempts, failure records, replay, and failure injection |
 | `crates/interconnect/tests/simulation.rs` | Harness | The `simulation` test target: runner checks, the DNS and CPU scenarios, and the fresh-process record and replay checks |
+| `tests/whole_nodes_turmoil.rs` | Harness | The `whole_nodes_turmoil` test target: application startup, client and state inspection, gossip and Raft under faults. It uses the same runner and scenario driver as the interconnect target |
 | `crates/interconnect/tests/simulation/transport.rs` | Harness | The certificate authority fixture, typed Arrow requests, host synchronization, and the exchange and link-fault scenarios |
 | `crates/interconnect/tests/simulation/relay.rs` | Harness | Relay reply loss, cancellation, receiver restart, and sender replacement with a retained intake |
 | `crates/interconnect/tests/simulation/backup.rs` | Harness | Authenticated backup capture and section fetch across a partition, repair, and owner restart during transfer |
@@ -71,11 +82,11 @@ them substitutes for another.
 | `crates/primitives/src/tests/simulated_host.rs` | Harness | The boundary's own check that sockets, name lookup, timers, and admitted CPU jobs belong to the simulated host whose task uses them |
 | `justfile` and the `turmoil` job in `.github/workflows/check.yaml` | Tooling | The recipes, budgets, validation, and CI artifact |
 
-Every product seam has exactly one production behavior, and the production value is the default a
-node uses. A seam exists so that a controlled environment can supply a value; it is not a switch
-between two production behaviors. The harness never reaches into product state: it constructs a
-transport through its public API, supplies a clock and an entropy source, and observes the result
-through requests, snapshots, and outcomes.
+The ordinary build uses the production socket, clock and entropy backends. The whole-node harness
+starts the application through its builder and reads node state through client requests. A
+scenario can arm the server's testing-only handoff pause to put a simulated failure at that step.
+The transport fixtures construct a transport through its public API and supply their own clock
+provider and entropy stream.
 
 ## Build Modes
 
@@ -86,11 +97,15 @@ chapter owns what the Turmoil hosts simulate, the faults and the completed scena
 The simulation is its own build. Its scheduler replaces the real network, so it can never share a
 compilation with the production or Shuttle builds.
 
+On a fresh checkout, run `just build-web-console` before building the whole-node scenarios. The
+server library embeds those assets for its console listener. The Turmoil CI job prepares the same
+assets before building the instrumented server.
+
 | Build | Selected by | Sockets and DNS | CPU jobs | Synchronization primitives | Tokio configuration |
 | --- | --- | --- | --- | --- | --- |
 | Normal | Default features | Tokio's operating-system sockets, which `nervix_primitives::net` selects, and the node's Hickory resolver | Tokio's blocking pool, through `task::spawn_cpu` | The ordinary primitives `nervix-primitives` re-exports: Tokio, Tokio Util, `parking_lot`, DashMap and the standard library's | Stable |
 | Shuttle | The `shuttle` feature of each owning package, forwarded to `nervix-primitives` | Tokio's, outside every model and never driven by the checks: a socket created inside a check fails it | `spawn_blocking` of Shuttle's modeled Tokio | The modeled primitives `nervix-primitives` selects: Shuttle's Tokio, timers, Tokio Util, `parking_lot`, DashMap and atomics, and its own scheduler-visible `Notify` and `watch` | Stable |
-| Turmoil | The `turmoil` feature of `nervix-interconnect`, which enables `nervix-execution/turmoil` and `nervix-primitives/turmoil` | Turmoil's simulated sockets and DNS table, which `nervix_primitives::net` selects | A task on the simulated host's scheduler, through `task::spawn_cpu`; storage jobs stay on the blocking pool | The ordinary primitives, on the simulated host that runs the caller, with timers that follow its clock | `--cfg tokio_unstable` |
+| Turmoil | The `turmoil` feature of `nervix-interconnect` for transport scenarios and of `nervix-scenarios` for whole-node scenarios | Turmoil's simulated sockets and DNS table, which `nervix_primitives::net` selects | CPU and ordered consensus jobs run on the simulated host. A synchronous file operation on that path finishes inside its scheduler step | The ordinary primitives on the caller's simulated host, with timers that follow its clock | `--cfg tokio_unstable` |
 | Turmoil with Shuttle, Loom or Deloxide | Both modes in one dependency graph, from one package or two | Fails to compile in `nervix-primitives` with a diagnostic naming both modes, so the deadlock detector never runs inside a simulation | | | |
 | Turmoil for the browser's target | The `turmoil` feature with `--target wasm32-unknown-unknown` | Fails to compile with the boundary's diagnostic that execution modes run on native targets only, before any simulator dependency is built | | | |
 
@@ -122,37 +137,30 @@ Validation keeps the modes apart:
   each. It builds each mode for the browser's target and requires the boundary's own diagnostic
   first, and builds the Plexus formatter, a product binary, with each mode and requires the
   diagnostic that a modeled build is a test artifact.
-- `just lint` runs Clippy over every target of both packages with the `turmoil` feature, beside the
-  production and Shuttle lints.
+- `just lint` checks the transport harness, whole-node harness and server library in their Turmoil
+  configurations beside the production and Shuttle lints.
 - `just test` runs the workspace with all features while excluding every package that offers a
   scheduler mode, runs those packages with default features, and then runs `just test-turmoil`.
 
 ## The Simulated Host
 
-A simulated host is a named Turmoil host running one production transport. Everything the transport
-owns is constructed inside the host: its credential bundle, executor, peer resolver, transport, and
-peer targets.
-Live sockets and transports are never shared between hosts. Hosts share only bounded readiness and
-completion signals with each other and with the observing client.
+A transport fixture starts one production transport on a named Turmoil host. A whole-node fixture
+starts the application composition on each named member and the native client on an observer
+host. Each member constructs and owns its listeners, store handles, executor and peer resolver.
+Harness signals tell the simulator when an observed condition has reached a fault step. The
+product's requests and replies travel through the selected sockets.
 
 ### Sockets And DNS
 
-In the Turmoil build the primitive boundary's `nervix_primitives::net` selects Turmoil's
-`TcpListener`, `TcpStream` and `UdpSocket`, and every transport is built with
-`PeerResolver::simulated`, which answers from the simulated host's DNS table through
-`nervix_primitives::net::lookup_host`, a lookup the boundary offers in that mode alone. The listener,
-every outbound dial, and peer resolution therefore use simulated TCP and DNS. A peer endpoint such as `server:7443` resolves to the address Turmoil
-assigned to the host named `server`, in IPv4 or IPv6 by configuration, and a name the table does not
-hold fails as a name that does not exist. The scenarios register peers at their advertised
-endpoints, so, as in production, every connection attempt resolves the peer's name again inside its
-setup deadline and dials the answer. Nothing in the simulated path opens an operating-system socket,
-constructs the production Hickory resolver, reads a resolver configuration or hosts file, or sends a
-DNS packet, so a fault scenario cannot escape to the real network and no resolver state is shared
-between hosts. The layers above the socket, `tokio-rustls`, `h2`, the envelope codec, and Arrow IPC,
-are the production code. These scenarios exercise the transport over simulated names; Hickory's DNS
-protocol, cache, and failure handling are checked by the resolver crate's own tests against local
-DNS authorities outside the simulation, as [Name Resolution](./name-resolution.md#evidence)
-describes.
+In the Turmoil build the primitive boundary selects simulated TCP and UDP. The node's resolver
+asks the simulated table for each name. A peer endpoint such as `server:7443` resolves to the
+address Turmoil assigned to the host named `server`, in IPv4 or IPv6 by configuration. An
+unregistered name produces a name-not-found failure. Connection attempts resolve the peer again
+within the existing setup deadline. The layers above the socket, including interconnect TLS,
+HTTP/2, the envelope codec and Arrow IPC, run on those same simulated links. The native client
+reaches the whole-node fixture's HTTP session listener using that same selected TCP and resolver.
+The [Name Resolution](./name-resolution.md#evidence) suite covers Hickory protocol, cache and
+failure handling against local name servers.
 
 ### Bounded CPU Execution
 
@@ -165,10 +173,10 @@ waiting for them, memory charges and cooperative cancellation follow the same po
 A waiting caller that leaves gives up its turn and its charge; a running job keeps its worker and
 charge until it exits, even when its caller leaves.
 
-Turmoil can vary the order of tasks around a job, but not instructions inside it. Races inside a job
-need Shuttle or real threads. Storage jobs still run on a real blocking thread and are outside the
-simulated path. Only bounded executor probes and interconnect codec jobs are approved for the
-simulation; storage jobs, external drivers, and unbounded CPU work are not.
+Turmoil can vary the order of tasks around a job. Races inside a callback need Shuttle or real
+threads. Whole-node tests also dispatch admitted synchronous storage jobs in a host task. The
+filesystem work finishes at that simulation step, and both job admission and its result travel
+through the same executor and storage owners.
 
 Because a CPU job's body is one scheduling step, a CPU job never waits for another task in this
 build: a job that blocked until a test released it would stop the only thread that release can run
@@ -179,8 +187,9 @@ drain regressions of `workers::dispatch_checks` and
 test pauses inside its own first attempt until a charge queues behind it. A check that needs a
 class's worker occupied, such as the capacity-wait checks and the busy CPU worker check, therefore
 holds it with the pool's test-only owner hold, `HeldWorker`, which marks the worker active without
-parking a thread and gives it back through the same transition as a job that ends. A storage job
-may still block, since it keeps its real blocking thread.
+parking a thread and gives it back through the same transition as a job that ends. A synchronous
+node storage operation can stall the simulated step while its filesystem operation finishes. The
+runner bounds such a stall in real time.
 
 ### Time
 
@@ -190,8 +199,8 @@ differently.
 | Time | Source on a simulated host | Read by |
 | --- | --- | --- |
 | Scheduler time | The timers and instants of `nervix_primitives::time`, which are Tokio's and follow the host runtime's paused clock, advanced by Turmoil one tick at a time | Every transport deadline: connection setup, liveness pings and probes, a caller's exchange deadline, reconnect backoff, relay grant lifetimes, certificate expiry |
-| Certificate UTC | The bundle's `TransportClock`, given a provider that reads the configured epoch plus simulated elapsed time, with an optional per-host skew | Rustls verification on both sides of a handshake, the transport's checks of its local and peer certificates, and the mapping of certificate expiry onto a monotonic drain deadline |
-| Domain time | Not simulated | Domain-clock authority and execution time, owned by [Domain Clock](./domain-clock.md) |
+| Physical UTC | The configured epoch plus simulated elapsed time. A transport certificate fixture can supply its own skew | Rustls verification on interconnect handshakes, HTTP and gRPC response dates, node-incarnation time, prerequisite observations, and the node's physical UTC owners |
+| Domain time | The application domain clock uses the simulated host's timer and physical UTC inputs under its committed authority | Clock attachment and execution time, owned by [Domain Clock](./domain-clock.md) |
 
 Outside a simulated host the simulated UTC clock has no reading, and a certificate check fails
 instead of falling back to the host wall clock. The certificate fixtures' epoch,
@@ -217,6 +226,10 @@ their real cryptographic randomness; it changes ciphertext and never a decision 
 The transport's concurrent maps use per-process hash seeds. Every walk over one of them that causes
 effects runs in semantic key order, as [Cluster Interconnect](./interconnect.md#simulation-boundary)
 lists, so map order cannot reach a decision.
+
+Whole-node fixtures give each incarnation its own transport, gossip and Raft streams derived from
+the scenario seed and host identity. Chitchat uses its stream for contact and update ordering.
+OpenRaft's seeded runtime supplies election draws and derives child task streams.
 
 ## The Runner
 
@@ -296,8 +309,8 @@ network or host event, and a scenario's claim is limited to the abstraction it u
 | `repair(a, b)`, `repair_oneway(from, to)` | Restores delivery. Dropped messages are not replayed | Every partition above |
 | `hold(a, b)` | Queues messages between two hosts instead of delivering them | Held authenticated exchange; receiver restart with a delayed reply; stalled-peer teardown |
 | `release(a, b)` | Delivers every held message at once | The same scenarios |
-| `crash(host)` | Drops the host's runtime and every task on it, running ordinary destructors | Receiver restart |
-| `bounce(host)` | Restarts a host by calling its software again | Receiver restart |
+| `crash(host)` | Drops the host's runtime and every task on it, running ordinary destructors | Receiver restart, member crash and leader loss during relocation |
+| `bounce(host)` | Restarts a host by calling its software again | Receiver restart and reopening a member's stores |
 
 The model has consequences that every scenario respects:
 
@@ -337,10 +350,12 @@ trace.
   drop.
 - A replay compares its outcome and its trace with the record, event by event.
 
-Two nondeterminism sources remain outside the trace by design. Rustls and AWS-LC randomness changes
-ciphertext and key bytes but no decision. Tokio numbers tasks across the whole process, and a
-runtime tears its tasks down in an order derived from those numbers, so when a simulated host
-crashes, the order in which its connections close depends on every task the process created before.
+Rustls and AWS-LC use randomness for certificates, connections and keys. The trace records the
+authentication decision and the peer instead of the bytes. A time-ordered UUID takes its timestamp
+from the simulated host and preserves creation order through its sequence. The trace records what
+the identifier refers to instead of its random bytes. Tokio tears down a runtime's tasks in an
+order derived from process-wide task numbers. When a simulated host crashes, its connections close
+in an order that depends on every task the process created before.
 Each attempt and each replay therefore runs in a fresh process, where that count starts from the
 same state. Tokio's per-runtime scheduling seed is not a residual source: Turmoil derives it from
 the simulation seed because the build sets `tokio_unstable`.
@@ -417,10 +432,10 @@ itself.
 
 | Command | What it runs | Bound and exit |
 | --- | --- | --- |
-| `just test-turmoil [budget_seconds]` | The primitive boundary's simulated-host checks, the `nervix-execution` library under the `turmoil` feature, the interconnect library's `wire::simulation_checks` and `authentication::simulation_tests`, and every case of the `simulation` target over its committed seeds | Builds first, then runs inside a real-time budget of 480 seconds by default; exits `124` naming the in-progress records when it expires. Reports how many tests each invocation and the whole suite discovered, selected, executed and completed, keeps each invocation's output under `target/turmoil-suite`, and fails when an invocation executed none, when a test `tests/turmoil-inventory.toml` registers did not run or ran ignored, and when a simulation test ran unregistered |
+| `just test-turmoil [budget_seconds]` | The simulated-host primitive checks, the execution and interconnect library checks, and both the transport and whole-node scenarios over committed seeds | Builds first, then runs for up to 480 seconds by default and exits `124` on expiry. Saves invocation counts and logs under `target/turmoil-suite` and checks discovery, execution and completion against `tests/turmoil-inventory.toml` |
 | `just test-turmoil-simulation [args]` | The `simulation` target alone, with libtest arguments, such as a test name and `--exact` | The per-run bounds only; fails when the selection executes no test |
 | `just test-turmoil-replay <record>` | Exactly the recorded package, target, test, and case, once, with the recorded inputs, in a fresh process | Exits nonzero when the replay fails, including when it reproduces the record, and when no case in the recorded test matches |
-| `just test-turmoil-replay-check` | Injects a failure at five simulated seconds into the partition-before-connect case, requires exactly one record, and requires its replay to report `turmoil replay: reproduced the recorded outcome and trace` | Fails when any of those does not hold |
+| `just test-turmoil-replay-check` | Injects a failure into a transport case and a whole-node case. Each must keep one record whose replay reproduces its outcome and trace | Fails when injection or replay cannot establish the recorded failure. CI reuses the verified executables from the coverage run |
 | `just test-turmoil-sweep [first] [count] [budget_seconds] [filter]` | Every case over `count` seeds from `first`, 64 from 1000 by default, each seed twice in fresh processes; a nonempty `filter` selects the tests whose names contain it | A real-time budget of 1,500 seconds by default; exits `124` when it expires, and fails when the sweep executes no test |
 | `just coverage-turmoil <output>` | The canonical `just test-turmoil` suite through the native coverage collector, copying a complete product-source LCOV report to `output` and retaining its collection evidence | The same per-run bounds, inventory validation and 480-second post-build suite budget as `just test-turmoil`; failed or interrupted collection cannot produce a complete report |
 
@@ -442,7 +457,9 @@ a fresh process, requires exactly one record, replays it in a second fresh proce
 recorded outcome and trace. `diverged_and_panicked_runs_leave_records` starts two deliberately
 failing scenarios, one whose trace names the process that ran it and one whose check after the
 simulation fails, and requires a diverged and a panicked record. `just test-turmoil-replay-check`
-does the same through the documented commands. The suite still contains no failing test: the
+uses the documented commands to record and replay injected failures in both the transport and
+whole-node scenarios. In the whole-node scenario, seed 41 reaches graph execution before the
+failure at ten simulated seconds. The suite still contains no failing test: the
 injection exists only in the environment of the processes those checks start, and the failing
 scenarios are ignored unless a check starts them.
 
@@ -519,8 +536,9 @@ and `tokio_unstable`, so it shares no compilation with them, and a failed case's
 artifact. The job builds the suite's test targets with `just coverage-native-extras-build
 test-turmoil` and publishes its kache cache, then runs `just coverage-native-extras test-turmoil`,
 which compiles nothing more and executes the canonical gating suite once under LLVM source
-instrumentation, and then runs `just test-turmoil-replay-check` independently. Replay qualification
-contributes no counters. The instrumented build lives under `target/native-coverage-build-turmoil`;
+instrumentation, and then uses those exact executables for `just test-turmoil-replay-check`. The
+replay verifies their build IDs and writes its profiles outside the coverage attempt. The
+instrumented build lives under `target/native-coverage-build-turmoil`;
 its failure records and suite logs, together with the ordinary replay's `target/turmoil-failures`,
 are uploaded as the `turmoil-failures` artifact when the job fails.
 
@@ -530,8 +548,9 @@ The `coverage-turmoil` artifact retains the product-source report, `completion.j
 failure evidence. Each fresh simulation process inherits `LLVM_PROFILE_FILE` with `%p-%m`,
 so its counters are merged with the parent and the other attempts rather than overwritten.
 The exporter matches every raw profile to a retained executable by build ID and includes
-Turmoil-selected product paths in primitives, execution and interconnect. It excludes dependencies,
-generated files and harness files below `tests`, `examples` or `benches` directories.
+Turmoil-selected product paths in primitives, execution, interconnect and the server library. It
+excludes dependencies, generated files and harness files below `tests`, `examples` or `benches`
+directories.
 
 After the suite and replay qualification pass, the job publishes an advisory **Turmoil patch
 coverage** comment through `just coverage-patch --scope turmoil`. Its marker is independent of
@@ -781,13 +800,18 @@ admission rule and the clock-skew probe are covered by the Cucumber prerequisite
 
 `Sim::crash` cancels the crashed host's Tokio tasks and drops its runtime. Destructors run, and the
 host's connections close in the order its tasks are torn down, which Tokio's task numbering sets.
+The application holds the transport registrations for that host's lifetime. Dropping the host
+releases callbacks that retain its stores. The fixture also releases its own consensus and executor
+handles for the crashed host.
 `Sim::bounce` calls the host's software again, which rebinds the listener and allocates a new
-process epoch. The simulated hosts have no filesystem and no background thread of their own.
+process epoch. Transport fixtures keep only volatile state. Whole-node fixtures supply a separate
+directory to each node. A restarted node reopens the same real files through normal application
+startup and rejoins the peers that kept running.
 
 A simulated restart therefore establishes the transport's volatile contract: a new process epoch
 fences in-memory delivery state, an unresolved delivery becomes indeterminate, and the transport
-never replays it into the new process. It establishes nothing about fsync, power loss, SIGKILL,
-partial writes, consensus or WASM checkpoint durability, or full-node recovery.
+never replays it into the new process. The whole-node scenarios establish application recovery
+under this lifecycle, including connections, elections and access to the committed graph.
 
 Those claims keep their real-process evidence.
 `tests/features/cluster/process_crash_recovery.feature` starts a server process and kills it with
@@ -795,6 +819,16 @@ SIGKILL before checking recovery, and the [Shutdown And Recovery](./shutdown.md)
 And Replication](./consensus-storage-and-replication.md), and [WASM State And
 Recovery](./wasm-state.md) chapters own the durable contracts it checks. A Turmoil host bounce is
 never cited as durability evidence.
+
+### Whole-Node Scenarios
+
+| Test | Seeds | Simulated duration / steps / real time | Observation |
+| --- | --- | --- | --- |
+| `whole_nodes_run_the_graph_through_client_sessions` | 41 | 300 s / 30,000 / 45 s | Three nodes elect a leader. A native client creates the graph and publishes an Arrow batch. Each node answers cluster status and an inspection of the deduplicator's key. The session listener dates its HTTP response in simulated time |
+| `whole_nodes_replay_partition_restart_and_leader_loss_during_relocation` | 41 | 300 s / 30,000 / 45 s | The majority commits with a peer isolated. That peer restarts using its files. A leader crash during a relocation triggers an election, and the surviving nodes move the deduplicator with its key |
+
+Each test's semantic trace records the actual leader, placement, command outcomes and fault
+steps. The runner compares two fresh processes for each committed seed.
 
 ## Adding A Bounded Scenario
 
@@ -853,6 +887,9 @@ qualification run found no further product defect and no behavior-affecting trac
 | Two runs of one seed in one process diverged after a simulated crash, because teardown order follows Tokio's process-wide task numbering | Every attempt and every replay runs in a fresh process | Seed 1036 of the receiver restart with a delayed relay response |
 | A panic in a host task surfaced only as Tokio's generic runtime-shutdown message | The runner reports the first panic of the scheduler thread, and supervises cleanup as its own phase | `simulation_host_task_panic_reports_its_own_message`, `simulation_cleanup_panic_fails_a_completed_run` |
 | The host isolation client dialled each host as soon as the client started. The seed orders hosts within a step, so under seed 7053 the first connection attempt reached `alpha` before `alpha` had bound its port, and the refused dial failed the run | Each host reports on a readiness signal once it listens, and the client dials only after both have reported | Seed 7053 of the host isolation case |
+| An incoming append stream started an OpenRaft worker outside the seed scope used at node startup | The follower starts that worker in its own seeded context when it accepts the stream | The whole-node startup scenario, seed 41 |
+| Version 7 UUIDs carried the machine's current timestamp in a virtual host | The primitive boundary uses the virtual clock and preserves issuance order within a millisecond | The simulated-host primitive conformance test |
+| A discarded host's transport registrations kept its registry open | The application's host binding releases the registrations when the simulation drops the host | The whole-node fault scenario, seed 41 |
 
 ## Guarantees And Limits
 
@@ -869,44 +906,19 @@ The simulation guarantees, for the audited path:
 - Every run, attempt, suite, and sweep ends inside a real-time bound, including one whose host
   blocks the scheduler thread.
 
-The audit behind those guarantees covered the boundary's selection of sockets, timers, and CPU jobs
-and the simulated resolver, the transport identities and certificate clocks, request and relay
-deadlines, the map walks with side effects, the bounded CPU executor, and the runner. Its limits:
+The audit covers the selected sockets, clocks and jobs, the resolver, the transport and the
+whole-node paths in the scenario inventory. Its limits:
 
 - The runner's real thread and wall clock decide only when a test fails, never how a request
   proceeds.
-- Execution storage jobs use a real blocking thread and are outside every case.
-- Default worker counts follow the host's CPU count, so a replay is established for the tested host
-  configuration, not independently of host capacity.
+- The whole-node fixture fixes reported capacities. Fjall still owns real files and maintenance
+  work. The simulation establishes the outcomes its node paths observe, without simulating the
+  filesystem or operating system.
 - Rustls and AWS-LC keep their randomness, so traces compare authenticated decisions, never
   ciphertext.
 - The TCP model neither retransmits nor models kernel timing, and Turmoil 0.7.2 has no disconnect
   control.
 - A simulated host crash is not evidence of durability, as described above.
-
-### Prerequisites For Whole-Cluster Simulation
-
-Running whole Nervix nodes under Turmoil needs more than substituting TCP. Each of these is an open
-prerequisite, not part of this simulation's claim:
-
-- **Raft and gossip entropy.** OpenRaft election timing and Chitchat gossip draw their own
-  randomness. Both would need a seeded owner without changing production entropy.
-- **Storage and crash semantics.** Fjall runs background threads and writes real files. A simulated
-  store would need defined filesystem, fsync, and crash behavior, kept apart from the real-process
-  durability evidence.
-- **Host attribution.** Work a node spawns, including blocking tasks, timers, DNS queries, and
-  sockets, must run on the host that owns it; code that escapes to another runtime or thread escapes
-  the simulation.
-- **Domain time.** Domain-clock authority, generations, and deadlines would need controlled time
-  that preserves the [Domain Clock](./domain-clock.md) contracts. Receiver-opened clock delivery
-  also needs the server's clock installer, committed authority mapping, installed-clock progress
-  and effective availability owner. A transport fixture exchanging attachment requests alone
-  does not execute that owner or establish attachment through a blocked graph installation;
-  those behaviors retain their Cucumber and production-owner Shuttle evidence.
-- **Connectors.** Every connector's I/O, acknowledgement, and commit boundary would need to be
-  classified as a simulated fixture or a real-process test.
-- **Host-independent capacities.** Execution worker counts would need fixed values, so admission
-  traces stop depending on the host's CPU count.
 
 Combining Shuttle's scheduler with Turmoil's network is a separate question. Shuttle owns the
 interleaving of in-process tasks and Turmoil owns a runtime per host; the two scheduler modes are

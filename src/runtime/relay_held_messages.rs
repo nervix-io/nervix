@@ -20,6 +20,7 @@
 )]
 
 use imbl::{OrdMap, OrdSet};
+use nervix_primitives::time::uuid_v7;
 
 use super::*;
 
@@ -59,7 +60,7 @@ impl RelayHeldMessages {
     /// The message ranges of a relay bound on a node whose held memory is `memory`.
     pub(super) fn new(memory: &nervix_execution::HeldMemory) -> Self {
         Self {
-            origin: uuid::Uuid::now_v7().into_bytes(),
+            origin: uuid_v7().into_bytes(),
             next: AtomicU64::new(0),
             live: ArcSwapOption::from(Some(StdArc::new(OrdMap::new()))),
             departures: ArcSwapOption::empty(),

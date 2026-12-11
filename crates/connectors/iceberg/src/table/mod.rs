@@ -115,7 +115,10 @@ use nervix_models::{
     ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
     IcebergTableName, Timestamp,
 };
-use nervix_primitives::{sync::StdArc, time::Instant};
+use nervix_primitives::{
+    sync::StdArc,
+    time::{Instant, uuid_v7},
+};
 pub use offline_config::{validate_catalog_configuration, validate_client_configuration};
 use parquet::file::properties::WriterProperties;
 use parquet_bounds::measured_file_size;
@@ -306,7 +309,7 @@ struct IcebergCommitPreparation {
 impl IcebergCommitPreparation {
     /// A commit of the `covered` leading staged batches, none of them written yet.
     fn new(covered: usize) -> Self {
-        Self::with_append_id(covered, uuid::Uuid::now_v7())
+        Self::with_append_id(covered, uuid_v7())
     }
 
     fn with_append_id(covered: usize, append_id: uuid::Uuid) -> Self {

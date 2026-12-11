@@ -154,15 +154,22 @@ impl BlockingRuntime {
     pub(crate) fn dispatch(
         &self,
         owner: crate::workers::QueueOwner,
-        mut next: impl FnMut() -> bool + Send + 'static,
+        next: impl FnMut() -> bool + Send + 'static,
     ) -> JoinHandle<()> {
         #[cfg(not(any(feature = "shuttle", feature = "loom", feature = "turmoil")))]
         if let Some(protected) = &self.protected {
+            let mut next = next;
             return task::spawn_blocking_on(&protected.handle, move || while next() {});
         }
         match owner {
             crate::workers::QueueOwner::Cpu(_) => task::spawn_cpu(next),
-            crate::workers::QueueOwner::Consensus => task::spawn_blocking(move || while next() {}),
+            #[cfg(feature = "turmoil")]
+            crate::workers::QueueOwner::Consensus => task::spawn_cpu(next),
+            #[cfg(not(feature = "turmoil"))]
+            crate::workers::QueueOwner::Consensus => {
+                let mut next = next;
+                task::spawn_blocking(move || while next() {})
+            }
         }
     }
 

@@ -157,6 +157,8 @@ impl MqttDialer {
     /// The driver names what it dials as `host:port` and leaves an IPv6 literal unbracketed, a
     /// form the URL grammar cannot read, so the port is what follows the last colon.
     async fn dial(&self, authority: &str, network: NetworkOptions) -> io::Result<TcpStream> {
+        #[cfg(feature = "turmoil")]
+        drop(network);
         let budget = OperationBudget::start(self.budget, LookupShare::Whole);
         let Some((host, port)) = authority.rsplit_once(':') else {
             return Err(io::Error::new(
@@ -187,7 +189,10 @@ impl MqttDialer {
             nervix_primitives::task::consume_budget().await;
             let address = attempt.address;
             let share = attempt.budget;
+            #[cfg(not(feature = "turmoil"))]
             let connecting = rumqttc_core::connect_socket_addr(address, network.clone());
+            #[cfg(feature = "turmoil")]
+            let connecting = TcpStream::connect(address);
             match timeout(share, connecting).await {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(error)) => {

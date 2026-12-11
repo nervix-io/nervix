@@ -574,18 +574,16 @@ servers consume the whole budget before a third is asked.
 | Build | Peer names | Connector and client names |
 | --- | --- | --- |
 | Normal | The node's resolver through `PeerResolver::new` | The node's resolver, or the client's own |
-| `turmoil` | `PeerResolver::simulated`, which answers from the simulated host's DNS table through the lookup the primitive boundary offers only in this build | Not part of the simulation |
+| `turmoil` | The node resolver reads the simulated host's DNS table through the primitive boundary | Native sessions and the modeled socket paths use the same simulated resolver |
 | `shuttle` | The production `PeerResolver`, but sockets are Tokio's and outside every model, and a Shuttle execution has no Tokio reactor, so no Shuttle check opens a socket or resolves a name | The same: no Shuttle check opens a connector or a session |
 | `loom` | Not modeled | Not modeled |
 | Browser | The web console runs no interconnect | The browser resolves; `nervix-dns` and Hickory are absent from the web console's dependency graph |
 
-The Turmoil build still compiles `nervix-dns` for its typed failures and its connection budget,
-but it never constructs a resolver, reads a resolver configuration or hosts file, or sends a DNS
-packet, so a simulated host cannot reach the real network and shares no resolver state with another
-host. A simulated name that the table does not hold fails as a name that does not exist, and a
-simulated lookup does not wait on the caller's budget. The simulation therefore exercises the
-production transport over names, while Hickory's protocol, cache and failure handling are checked
-against local DNS authorities outside it, as [Evidence](#evidence) describes.
+The Turmoil build supplies the simulated table as the resolver's configuration and answers
+immediately. A name absent from that table returns the typed name-not-found failure. This covers
+resolution for transport peers and native client sessions on the simulated network. Hickory's
+protocol, cache and failure handling are checked against local DNS authorities outside the
+simulation, as [Evidence](#evidence) describes.
 [Deterministic Interconnect Simulation](./interconnect-simulation.md#sockets-and-dns) owns that
 build.
 

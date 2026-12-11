@@ -7,6 +7,7 @@
 
 use std::time::Duration;
 
+use nervix_model_harness::turmoil;
 use rustls::{pki_types::UnixTime, time_provider::TimeProvider};
 
 /// How far one host's UTC clock reads from the simulation's UTC.

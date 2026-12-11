@@ -163,7 +163,7 @@ enum ServerAddress {
     /// A secure listener whose certificate the client asks not to verify, which no connection is
     /// opened to.
     Unverified,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "turmoil")))]
     Socket(PathBuf),
 }
 
@@ -271,7 +271,7 @@ impl RedisServer {
                     tls,
                 }
             }
-            #[cfg(unix)]
+            #[cfg(all(unix, not(feature = "turmoil")))]
             ConnectionAddr::Unix(path) => ServerAddress::Socket(path.clone()),
             _ => return Err(Report::new(RedisClientError::UnsupportedAddress)),
         };
@@ -331,7 +331,7 @@ impl RedisServer {
                 self.dial(&addresses, &transport, dialling, budget).await
             }
             ServerAddress::Unverified => Err(Report::new(RedisClientError::UnverifiedTls)),
-            #[cfg(unix)]
+            #[cfg(all(unix, not(feature = "turmoil")))]
             ServerAddress::Socket(path) => self.connect_socket(path, budget).await,
         }
     }
@@ -399,7 +399,7 @@ impl RedisServer {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "turmoil")))]
     async fn connect_socket(
         &self,
         path: &std::path::Path,

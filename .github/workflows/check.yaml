@@ -2816,11 +2816,9 @@ jobs:
     name: turmoil
     if: contains(github.event.pull_request.labels.*.name, 'turmoil')
     runs-on: boat-large
-    # The emergency guard around the build, the tests and the upload. The tests end themselves
-    # first: every run has its own real-time bound, and `just test-turmoil` gives all of them
-    # together an 8-minute budget, which ends a wedged run with status 124 and leaves the record
-    # upload its time.
-    timeout-minutes: 30
+    # The complete server's instrumented build shares the job's emergency bound with the tests
+    # and upload. `just test-turmoil` separately bounds all test execution to eight minutes.
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
@@ -2838,7 +2836,7 @@ jobs:
       - name: Install cargo tools
         uses: taiki-e/install-action@v2
         with:
-          tool: just@latest,wild-linker,cargo-llvm-cov
+          tool: just@latest,trunk,wild-linker,cargo-llvm-cov
 
       - name: Install Latest LLVM
         run: |
@@ -2905,6 +2903,7 @@ jobs:
       - name: Build the Turmoil simulations
         run: |
           just toolchains-install
+          just build-web-console
           just coverage-native-extras-build test-turmoil
 
       # The cache the build filled is published before the run starts: the run's outcome cannot lose
@@ -2928,7 +2927,7 @@ jobs:
           label: turmoil-failure-replay
 
       - name: Turmoil failure replay
-        run: just test-turmoil-replay-check
+        run: just test-turmoil-replay-check target/native-coverage/test-turmoil
 
       - name: Report Turmoil patch line coverage
         if: success()

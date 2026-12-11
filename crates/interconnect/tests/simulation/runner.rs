@@ -12,7 +12,6 @@ use std::{
     any::Any,
     cell::RefCell,
     fmt,
-    fmt::Write as _,
     future::Future,
     io,
     num::NonZeroUsize,
@@ -22,6 +21,7 @@ use std::{
 };
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_model_harness::turmoil;
 use nervix_primitives::{
     sync::{
         StdArc,
@@ -682,20 +682,20 @@ impl SemanticTrace {
     pub fn events(&self) -> Vec<TraceEvent> {
         self.events.lock().clone()
     }
+}
 
+impl fmt::Display for SemanticTrace {
     /// One line per event, in the order they were recorded.
-    pub fn render(&self) -> String {
-        let mut rendered = String::new();
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         for event in self.events.lock().iter() {
             writeln!(
-                rendered,
+                formatter,
                 "{:>10.3}s {:<8} {}",
                 event.at.as_secs_f64(),
                 event.host,
                 event.event
-            )
-            .assured("writing to a String cannot fail");
+            )?;
         }
-        rendered
+        Ok(())
     }
 }

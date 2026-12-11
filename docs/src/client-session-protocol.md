@@ -1357,6 +1357,12 @@ policy. Server-internal sessions to a peer's session service reuse the node's lo
 Browser WebSocket and fetch resolution remains owned by the browser.
 [Name Resolution](./name-resolution.md) describes the resolver, its bounds and its failures.
 
+The [whole-node Turmoil scenarios](./interconnect-simulation.md#whole-node-scenarios) open native
+sessions over the simulated TCP and DNS services. Their client uses an HTTP origin and the same
+gRPC session frames, authentication, command routing and reconnect policy. The session listener
+dates its HTTP responses from the simulated clock. The interconnect authenticates each peer with
+TLS against that same clock.
+
 ### Reconnecting A Session
 
 A lost session takes everything session-scoped with it. As soon as its frames stop, the Rust client

@@ -18,6 +18,12 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
+turmoil = [
+  "nervix-dns/turmoil",
+  "nervix-execution/turmoil",
+  "nervix-model-harness/turmoil",
+  "nervix-primitives/turmoil",
+]
 
 [dependencies]
 async-trait = { workspace = true }

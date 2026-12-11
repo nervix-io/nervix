@@ -17,6 +17,11 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
+turmoil = [
+  "nervix-dns/turmoil",
+  "nervix-model-harness/turmoil",
+  "nervix-primitives/turmoil",
+]
 
 [dependencies]
 arch-into = { workspace = true }

@@ -69,6 +69,13 @@ impl FaultInjection {
         );
     }
 
+    /// Release the handles a test keeps outside a simulated host when it discards that host.
+    #[cfg(feature = "turmoil")]
+    pub fn unregister_simulated_host(&self, node_id: &ClusterNodeName) {
+        self.unregister_consensus(node_id);
+        drop(self.inner.executions.remove(node_id));
+    }
+
     /// Fill every CPU worker of `class` on `node_id` and return once every occupying job is running.
     pub async fn occupy_execution(&self, node_id: &ClusterNodeName, class: CpuClass) {
         self.occupy(node_id, HeldPlace::Class(class)).await;

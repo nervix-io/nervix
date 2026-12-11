@@ -55,20 +55,22 @@ use std::{
 };
 
 use error_stack::Report;
+#[cfg(not(feature = "turmoil"))]
 use hickory_resolver::{
     TokioResolver,
     net::{NetError, runtime::TokioRuntimeProvider},
     proto::rr::Name,
 };
 use indexmap::IndexSet;
+#[cfg(not(feature = "turmoil"))]
 use meticulous::ResultExt as _;
-use nervix_primitives::{
-    sync::{Arc, Semaphore},
-    time::timeout,
-};
+use nervix_primitives::sync::Arc;
+#[cfg(not(feature = "turmoil"))]
+use nervix_primitives::{sync::Semaphore, time::timeout};
 
 mod configuration;
 mod dial;
+#[cfg(not(feature = "turmoil"))]
 mod hosts;
 mod hyper;
 mod lookup;
@@ -83,6 +85,7 @@ pub use dial::{AddressAttempt, LookupShare, OperationBudget};
 pub use lookup::{DnsLookupError, DnsLookupFailure, DnsLookupReport};
 pub use settings::*;
 
+#[cfg(not(feature = "turmoil"))]
 use crate::{configuration::LoadedConfiguration, hosts::HostsTable};
 
 /// One node's resolver. Clones share the configuration, the hosts file, the answer cache, and the
@@ -93,8 +96,11 @@ pub struct DnsResolver {
 }
 
 struct ResolverState {
+    #[cfg(not(feature = "turmoil"))]
     dns: TokioResolver,
+    #[cfg(not(feature = "turmoil"))]
     hosts: HostsTable,
+    #[cfg(not(feature = "turmoil"))]
     lookups: Semaphore,
     hook_budget: Duration,
 }
@@ -110,6 +116,7 @@ impl DnsResolver {
     /// The configuration and hosts files are read once, on the blocking pool, so a slow filesystem
     /// never stalls the caller's reactor. Neither file is read again: a changed file takes effect
     /// when the node next starts.
+    #[cfg(not(feature = "turmoil"))]
     pub async fn load(
         configuration: DnsConfiguration,
         settings: DnsSettings,
@@ -144,6 +151,25 @@ impl DnsResolver {
         })
     }
 
+    /// The simulation provides the resolver configuration for every simulated host.
+    #[cfg(feature = "turmoil")]
+    pub async fn load(
+        _configuration: DnsConfiguration,
+        settings: DnsSettings,
+    ) -> Result<Self, Report<DnsConfigurationError>> {
+        Ok(Self::simulated(settings))
+    }
+
+    /// Resolve names through the current simulated host's DNS table and the declared hook budget.
+    #[cfg(feature = "turmoil")]
+    pub fn simulated(settings: DnsSettings) -> Self {
+        Self {
+            inner: Arc::new(ResolverState {
+                hook_budget: *settings.hook_lookup_budget.value(),
+            }),
+        }
+    }
+
     /// Every address `host` resolves to now, each paired with `port`, in resolution order.
     ///
     /// The lookup ends within `budget`, including any wait for a lookup slot. A successful result
@@ -175,6 +201,7 @@ impl DnsResolver {
         self.resolve_addresses(host, self.inner.hook_budget).await
     }
 
+    #[cfg(not(feature = "turmoil"))]
     async fn resolve_addresses(
         &self,
         host: &str,
@@ -212,7 +239,31 @@ impl DnsResolver {
         Ok(addresses)
     }
 
+    #[cfg(feature = "turmoil")]
+    async fn resolve_addresses(
+        &self,
+        host: &str,
+        _budget: Duration,
+    ) -> Result<IndexSet<IpAddr>, Report<DnsLookupError>> {
+        let written = unbracketed(host);
+        let resolved = nervix_primitives::net::lookup_host((written, 0))
+            .await
+            .map_err(|error| {
+                Report::new(DnsLookupError::new(host, DnsLookupFailure::NameNotFound))
+                    .attach_printable(error)
+            })?;
+        let addresses = resolved.map(|socket| socket.ip()).collect::<IndexSet<_>>();
+        if addresses.is_empty() {
+            return Err(Report::new(DnsLookupError::new(
+                host,
+                DnsLookupFailure::NoAddresses,
+            )));
+        }
+        Ok(addresses)
+    }
+
     /// Ask the name servers for `name` once a lookup slot is free.
+    #[cfg(not(feature = "turmoil"))]
     async fn query(&self, name: Name) -> Result<IndexSet<IpAddr>, NetError> {
         let _slot = self
             .inner

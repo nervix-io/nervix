@@ -856,7 +856,8 @@ async fn emit_domain_clock_progress(
 }
 
 pub(in crate::application) fn current_timestamp() -> Timestamp {
-    Timestamp::now()
+    Timestamp::try_from(nervix_primitives::time::system_time())
+        .assured("node wall time fits the signed Unix-nanosecond coordinate")
 }
 
 pub(in crate::application) fn subtract_timestamp_duration(

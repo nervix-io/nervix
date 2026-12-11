@@ -37,7 +37,7 @@ use nervix_plexus::client_statement::{
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Mutex, StdArc as SharedClientArc},
-    time::{Instant, sleep},
+    time::{Instant, sleep, uuid_v7},
 };
 use tonic::transport::Channel;
 use url::Url;
@@ -618,7 +618,7 @@ impl Client {
         query: String,
         route: StatementRoute,
     ) -> ExecutionHandle {
-        let reference = CommandExecutionReference::parse(uuid::Uuid::now_v7().to_string()).assured(
+        let reference = CommandExecutionReference::parse(uuid_v7().to_string()).assured(
             "a hyphenated UUID is 36 ASCII hex digits and hyphens, within the execution reference \
              grammar",
         );
@@ -633,7 +633,7 @@ impl Client {
             reference,
             domain: self.domain().await,
             expectation,
-            upload_identity: ResourceUploadIdentity::parse(uuid::Uuid::now_v7().to_string())
+            upload_identity: ResourceUploadIdentity::parse(uuid_v7().to_string())
                 .assured("a UUID string satisfies the upload identity grammar"),
             observers: RequestObservers::default(),
         }
