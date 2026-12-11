@@ -3,10 +3,10 @@
 //!
 //! Outside the layer order: a scenario harness.
 //!
-//! - **Owns.** A broker a scenario stops and starts again, the producers it knows by id and whether
-//!   they are the ones it knew before, the records it stored, the answers with which a scenario's
-//!   mock broker ends an idempotent producer, and the records posted until an emitter is
-//!   misconfigured.
+//! - **Owns.** A broker a scenario stops and starts again, the topics an operator deletes from it,
+//!   the producers it knows by id and whether they are the ones it knew before, the records it
+//!   stored, the answers with which a scenario's mock broker ends an idempotent producer, and the
+//!   records posted until an emitter is misconfigured.
 //! - **Depends on.** The restartable broker fixture, the mock broker and a Kafka consumer of the
 //!   harness.
 //! - **Must not know.** How the Kafka connector keeps its producer, or its private state.
@@ -151,6 +151,34 @@ async fn start_owned_broker(world: &mut ScenarioWorld, auto_create_topics: bool)
         .placeholders
         .insert("owned_kafka_addr".to_owned(), address);
     world.kafka_producers.broker = Some(broker);
+}
+
+/// Deletes a topic of the scenario's own broker, as an operator does, and returns once the broker
+/// no longer lists it. Kafka removes a deleted topic in the background.
+#[when(expr = "the scenario-owned Kafka broker deletes topic {string}")]
+async fn when_owned_broker_deletes_topic(world: &mut ScenarioWorld, topic: String) {
+    let topic = expand_placeholders(world, &topic);
+    let broker = owned_broker(world);
+    broker
+        .delete_topic(&topic)
+        .await
+        .assured("the operator deletes the topic");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let exists = broker
+            .topic_exists(&topic)
+            .await
+            .assured("the scenario-owned broker lists its topics");
+        if !exists {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the scenario-owned broker still lists topic '{topic}' a minute after deleting it"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[then(expr = "scenario-owned Kafka topic {string} does not exist")]

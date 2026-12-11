@@ -11,7 +11,10 @@
 )]
 
 use nervix_connector::IngestorConnector as _;
-use nervix_models::{ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode};
+use nervix_models::{
+    ConnectorOutcome, ExternalOutcomeDeclaration, ExternalResponseCode,
+    KAFKA_AUTHENTICATION_REFUSALS,
+};
 use rdkafka::error::RDKafkaErrorCode;
 
 use super::{KafkaTopicEmitter, KafkaTopicIngestor};
@@ -49,14 +52,15 @@ pub(super) fn names_missing_topic(code: RDKafkaErrorCode) -> bool {
     )
 }
 
+/// Whether `code` refuses the client's credentials, as the authentication section of the Kafka
+/// outcome table declares it.
+///
 /// SASL may fail before a metadata request can be sent. librdkafka publishes that failure on
 /// the client's event queue separately from the interrupted metadata call.
 pub(super) fn is_authentication_refusal(code: RDKafkaErrorCode) -> bool {
-    matches!(
-        code,
-        RDKafkaErrorCode::Authentication
-            | RDKafkaErrorCode::SaslAuthenticationFailed
-            | RDKafkaErrorCode::UnsupportedSASLMechanism
-            | RDKafkaErrorCode::IllegalSASLState
-    )
+    let Some(name) = code.name() else {
+        return false;
+    };
+    let answer = ExternalResponseCode::Code(&name);
+    ExternalOutcomeDeclaration::outcome_of(KAFKA_AUTHENTICATION_REFUSALS, answer).is_some()
 }

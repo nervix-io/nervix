@@ -1893,7 +1893,7 @@ correlator holds keeps its share active.
 | Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
 | WASM processor | Pass-through, as its guest declares | An input the guest decides itself, as `acked`, `nacked` or a message error, is answered at the node, and an input it carries into output rows once those rows are in their relays. The success of either waits, besides, for the checkpoint of the callback that decided it | The merged shares of the inputs the guest carried into the row, so a guest may hand shares on through an aggregation of its own. A row that carries no input carries no share |
 | Window processor | Terminal | At admission into the window's state | A new root |
-| Generator | Origin | It reads materialized state and has no input rows | A new root for every row |
+| Generator | Origin | It reads materialized state and has no input rows | A new root for every row. The generator answers its share once the relay admits that row |
 | Emitter | Terminal | At its emitter completion point, which its publishing `MODE` selects; see [ACK Semantics And Effective Delivery](emitters.md#ack-semantics-and-effective-delivery) | It writes no rows into the graph |
 
 An error arm ends a failed row as a terminal node ends its input: the row is answered once the
@@ -1912,8 +1912,6 @@ a defect recorded on the task that repairs it:
   ([shares on a partial dispatch failure](https://app.clickup.com/t/86bd9e81n));
 - an emitter whose buffer ends or whose failed batch cannot be split, which answers rows it already
   delivered ([an emitter's resolved rows](https://app.clickup.com/t/86bd9e82v));
-- a generator, which never answers its own share of the rows a relay took
-  ([a generator's own share](https://app.clickup.com/t/86bd9e84e));
 - a WASM row that carries no input, which starts no root of its own, and the inputs a guest still
   holds when its branch ends ([WASM rows and held inputs](https://app.clickup.com/t/86bd9edhu));
 - the rows a reorderer holds and the records a correlator holds when a branch is evicted, stopped,

@@ -3237,8 +3237,8 @@ stays strict.
 
 **The graph.** `fixtures/correlator-comparison.plexus` runs in its own domain, `chaos_correlate`.
 Two Kafka ingestors of orders, one that acknowledges, in `MODE ACK PARALLEL MAX 64`, and one in
-`MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic,
-parametrized by the record's branch name. The
+`MODE NO ACK`, and a Kafka ingestor of payments in `MODE NO ACK` each read their own topic.
+The fixture uses the record's `branch_name` field as its branch key. The
 correlator `chaos_correlate_settle` pairs an order with a payment of its branch when
 `left.order_id = right.order_id AND right.amount / right.units > 0`, `MATCH EARLIEST`, with a `MAX
 TIME` of 30 minutes that no record reaches. It writes each pair as one record whose `event_id` names

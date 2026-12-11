@@ -12,18 +12,25 @@
     nervix::layer(engine, reason = "owns admitted Kafka driver control I/O")
 )]
 
-use std::time::Duration;
+use std::{
+    future::{Future as _, poll_fn},
+    pin::pin,
+    task::Poll,
+    time::Duration,
+};
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass};
+use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
 use nervix_primitives::{
     sync::{Semaphore, StdArc},
     task::JoinHandle,
     time::{Instant, timeout, timeout_at},
 };
-use rdkafka::{config::ClientConfig, error::KafkaResult};
+use rdkafka::{
+    config::ClientConfig, consumer::Consumer as _, error::KafkaResult, message::BorrowedMessage,
+};
 
 use super::{
     GroupCommitRequest, KafkaConsumer, KafkaTopicIngestorError, retirement::KafkaConsumerHandle,
@@ -47,6 +54,9 @@ pub(super) struct KafkaControl {
     timeout: Duration,
     /// A cancelled caller cannot let a later assignment or seek overtake its native mutation.
     turn: StdArc<Semaphore>,
+    /// The read took a rebalance from the driver. Even if that read ends, the next operation must
+    /// wait for the native answer before reading or settling anything else.
+    rebalance_pending: bool,
 }
 
 impl KafkaControl {
@@ -68,6 +78,7 @@ impl KafkaControl {
             executor,
             timeout: Duration::from_millis(u64::from(milliseconds)),
             turn: StdArc::new(Semaphore::new(CONSUMER_CONTROL_TURNS)),
+            rebalance_pending: false,
         })
     }
 
@@ -141,6 +152,90 @@ impl KafkaControl {
         Ok(())
     }
 
+    /// Poll records on the caller. rust-rdkafka yields on the poll that delivers a rebalance.
+    /// Catch that yield before another poll can take a record from a changing assignment.
+    pub(super) async fn receive<'a>(
+        &mut self,
+        consumer: &'a KafkaConsumerHandle,
+    ) -> Result<KafkaResult<BorrowedMessage<'a>>, Report<KafkaTopicIngestorError>> {
+        let mut receive = pin!(consumer.recv());
+        loop {
+            if self.rebalance_pending {
+                nervix_primitives::task::consume_budget().await;
+                self.finish_rebalance(consumer).await?;
+            }
+            let message = poll_fn(|context| match receive.as_mut().poll(context) {
+                Poll::Ready(message) => Poll::Ready(Some(message)),
+                Poll::Pending if consumer.context().has_pending_rebalance() => {
+                    self.rebalance_pending = true;
+                    Poll::Ready(None)
+                }
+                Poll::Pending => Poll::Pending,
+            })
+            .await;
+            if let Some(message) = message {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// The driver has no timer for a rebalance it already handed us. If a caller stops waiting
+    /// before the worker starts, the event stays in the consumer. If it stops while the worker
+    /// applies the event, the same control turn stays with the worker until the native call ends.
+    pub(super) async fn finish_rebalance(
+        &mut self,
+        consumer: &KafkaConsumerHandle,
+    ) -> Result<(), Report<KafkaTopicIngestorError>> {
+        self.finish_rebalance_with(
+            consumer,
+            |consumer| consumer.context().has_pending_rebalance(),
+            |consumer| consumer.finish_rebalance(),
+        )
+        .await
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "checks for a retained rebalance and applies it on the worker")
+    )]
+    async fn finish_rebalance_with<D: Clone + Send + 'static>(
+        &mut self,
+        consumer: &D,
+        pending: impl FnOnce(&D) -> bool,
+        finish: impl FnOnce(&D) + Send + 'static,
+    ) -> Result<(), Report<KafkaTopicIngestorError>> {
+        if !self.rebalance_pending {
+            return Ok(());
+        }
+        let turn = StdArc::clone(&self.turn)
+            .acquire_owned()
+            .await
+            .assured("the control owner never closes its semaphore");
+        if pending(consumer) {
+            let consumer = consumer.clone();
+            let operation = move |_: Reservation, _: &Cancellation| {
+                let _turn = turn;
+                finish(&consumer);
+            };
+            let charge = self
+                .executor
+                .reserve(
+                    MemoryClass::Commands,
+                    std::mem::size_of_val(&operation).arch_into(),
+                )
+                .await
+                .change_context(KafkaTopicIngestorError::ControlAdmission)?;
+            self.executor
+                .connector_blocking_permit()
+                .await
+                .run(charge, operation)
+                .await
+                .change_context(KafkaTopicIngestorError::ControlExecution)?;
+        }
+        self.rebalance_pending = false;
+        Ok(())
+    }
+
     /// The supervisor owns admission and the answer until the synchronous commit actually ends.
     /// Dropping its JoinHandle does not cancel it or release its worker prematurely. A full
     /// commands class holds the commit back inside the supervisor, whose caller's deadline bounds
@@ -169,6 +264,10 @@ impl KafkaControl {
         })
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "ingestor_control_shuttle_tests.rs"]
+mod shuttle_tests;
 
 pub(super) struct ControlBudget<'a> {
     deadline: Instant,

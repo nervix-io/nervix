@@ -106,13 +106,14 @@ confirmed its rows as it admitted them, so a dropped window reports nothing it d
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the
-parametrizer.
+owned unit per partition. A branch key selects the same partition index throughout the
+[parametrizer](parametrization.md).
 Each unit has its own supervisor, branch handles, collection and output buffers, retained state,
 and state replicas. The scheduled parametrizer partition owns the branch registry and makes the
 TTL and `MAX BRANCHES` decisions for its partition. A processor follows its published table and
 removes its local branch part when that owner removes or replaces the branch. At this revision the
-numeric maximum applies independently to each partition.
+numeric maximum applies independently to each partition. Account for all partitions when sizing
+a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -843,7 +844,7 @@ Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an
 generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
 state. The state identity includes the resource, pinned version, file and complete `STATE`
 declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per concrete key.
+`PARAMETRIZED BY` owns one per branch key.
 
 `REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
 even when the new version contains identical ONNX bytes. Applying the running domain's schedule

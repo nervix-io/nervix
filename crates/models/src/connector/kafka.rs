@@ -304,6 +304,16 @@ const KAFKA_DRIVER_RECONNECT: &str = "librdkafka uses reconnect.backoff.ms (100 
                                       reconnect.backoff.max.ms (10 s) to schedule its own broker \
                                       reconnects. The host's retry policy paces its next call.";
 
+const KAFKA_CLIENT_CREATION_ADMISSION: DeclaredWait = DeclaredWait {
+    wait: "connector admission and local TLS file reads during client creation",
+    bound: WaitBound::Unbounded,
+};
+
+const KAFKA_CLIENT_THREAD_START: DeclaredWait = DeclaredWait {
+    wait: "librdkafka threads initializing during client creation",
+    bound: WaitBound::Driver("60 s for the driver's threads to start"),
+};
+
 /// What the connector of a KAFKA TOPIC ingestor holds and how long it waits.
 const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
@@ -339,6 +349,16 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                 overflow: BufferOverflow::Backpressure,
             },
         },
+        DeclaredBuffer {
+            holds: "a consumer-group rebalance taken from the driver before its native reply",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Items {
+                    count: 1,
+                    unit: "partition list per Kafka consumer",
+                },
+                overflow: BufferOverflow::Backpressure,
+            },
+        },
         // A consumer runs one control operation at a time, under its control turn, and one
         // group commit at a time; an emitter's producer looks its partitions up one publish at a
         // time; a client's destruction runs only once those jobs gave its last handle back.
@@ -354,6 +374,8 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     waits: &[
+        KAFKA_CLIENT_CREATION_ADMISSION,
+        KAFKA_CLIENT_THREAD_START,
         DeclaredWait {
             wait: "name resolution",
             bound: WaitBound::Unbounded,
@@ -380,6 +402,11 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
         DeclaredWait {
+            wait: "taking up or giving up a consumer-group assignment, including connector \
+                   admission",
+            bound: WaitBound::Unbounded,
+        },
+        DeclaredWait {
             wait: "destroying a consumer that joined its group, for its LeaveGroup answer",
             bound: WaitBound::Driver("5 s per LeaveGroup request"),
         },
@@ -396,11 +423,14 @@ const KAFKA_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
          finishes. The broker confirms that exact unread starting offset before the reader can \
          retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader \
          after a topology commit admits the partition.",
-        "Connector control execution has two workers per node by default. librdkafka sends a \
+        "Connector control execution uses the node's connector semaphore. librdkafka sends a \
          commit again by itself while the group has no reachable coordinator, and a commit still \
          unanswered after its caller's 30 s deadline retains its worker and the ingestor's one \
          in-flight commit until the native call ends. Native subscribe, assign, pause, resume and \
-         unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.",
+         unsubscribe from explicit control calls have no cancellable deadline; their caller waits \
+         socket.timeout.ms at most. A group rebalance yields its poll until the connector worker \
+         finishes the native assignment or revocation, with no separate timer and no new fetch in \
+         between.",
         "While the host holds the loop, during a read allowance hold or while a payload waits for \
          a data-path permit, a consumer-group ingestor services its group from half of \
          max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes \
@@ -452,6 +482,8 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     waits: &[
+        KAFKA_CLIENT_CREATION_ADMISSION,
+        KAFKA_CLIENT_THREAD_START,
         DeclaredWait {
             wait: "commands memory and a connector worker before topic verification or PARTITION \
                    FROM BRANCH metadata (node backpressure)",
@@ -512,20 +544,43 @@ const KAFKA_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
     ],
 };
 
-/// The driver names these outcomes with rd_kafka_err2name. Broker codes are positive. The
-/// leading underscores identify errors librdkafka raises itself, which have no broker code.
-const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
-    use crate::ConnectorOutcome::{Misconfiguration, RecordRejection};
+// The driver names the answers of the Kafka outcome table with rd_kafka_err2name. Broker codes are
+// positive. The leading underscores identify errors librdkafka raises itself, which have no broker
+// code. The table is written in sections, and a connector that has to tell one section's answers
+// from the others' reads that section, never a list of its own.
+
+/// The refusals of a produced record itself, each of the one record the broker or librdkafka
+/// judged. Only a producer meets them.
+const KAFKA_RECORD_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::RecordRejection;
     &[
         kafka_outcome("INVALID_MSG", RecordRejection),
         kafka_outcome("INVALID_MSG_SIZE", RecordRejection),
         kafka_outcome("MSG_SIZE_TOO_LARGE", RecordRejection),
         kafka_outcome("INVALID_TIMESTAMP", RecordRejection),
         kafka_outcome("INVALID_RECORD", RecordRejection),
+    ]
+};
+
+/// The refusals of a Kafka client's credentials: its SASL handshake and authentication, and
+/// librdkafka's own authentication failure. They come as the client connects, before it sends a
+/// request, so librdkafka reports one on the client's event queue rather than as the answer to a
+/// request, and a request that waited for the connection ends without an answer of its own.
+pub const KAFKA_AUTHENTICATION_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::Misconfiguration;
+    &[
         kafka_outcome("SASL_AUTHENTICATION_FAILED", Misconfiguration),
         kafka_outcome("_AUTHENTICATION", Misconfiguration),
         kafka_outcome("UNSUPPORTED_SASL_MECHANISM", Misconfiguration),
         kafka_outcome("ILLEGAL_SASL_STATE", Misconfiguration),
+    ]
+};
+
+/// The answers to a connected client's requests that refuse what its role may do, or say that a
+/// topic or a partition it names does not exist.
+const KAFKA_ACCESS_REFUSALS: &[crate::ExternalOutcomeDeclaration] = {
+    use crate::ConnectorOutcome::Misconfiguration;
+    &[
         kafka_outcome("TOPIC_AUTHORIZATION_FAILED", Misconfiguration),
         kafka_outcome("GROUP_AUTHORIZATION_FAILED", Misconfiguration),
         kafka_outcome("CLUSTER_AUTHORIZATION_FAILED", Misconfiguration),
@@ -538,6 +593,21 @@ const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = {
     ]
 };
 
+/// The sections of the Kafka outcome table, in its order. A produced record's own refusals come
+/// first, so the ingestor's outcomes are the rows after them.
+const KAFKA_OUTCOME_SECTIONS: &[&[crate::ExternalOutcomeDeclaration]] = &[
+    KAFKA_RECORD_REFUSALS,
+    KAFKA_AUTHENTICATION_REFUSALS,
+    KAFKA_ACCESS_REFUSALS,
+];
+
+/// Every answer a Kafka entity declares an outcome for: the rows of each section, section after
+/// section.
+const KAFKA_OUTCOME_ROWS: [crate::ExternalOutcomeDeclaration;
+    kafka_outcome_count(KAFKA_OUTCOME_SECTIONS)] = kafka_outcome_table(KAFKA_OUTCOME_SECTIONS);
+
+const KAFKA_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = &KAFKA_OUTCOME_ROWS;
+
 const fn kafka_outcome(
     code: &'static str,
     outcome: crate::ConnectorOutcome,
@@ -548,8 +618,44 @@ const fn kafka_outcome(
     }
 }
 
-/// An ingestor handles the common setup refusals. The first five rows describe producer writes.
-const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] = KAFKA_OUTCOMES.split_at(5).1;
+/// How many rows `sections` hold together.
+const fn kafka_outcome_count(sections: &[&[crate::ExternalOutcomeDeclaration]]) -> usize {
+    let mut count = 0;
+    let mut section = 0;
+    while section < sections.len() {
+        count += sections[section].len();
+        section += 1;
+    }
+    count
+}
+
+/// The rows of `sections`, section after section, as one table of the `ROWS` rows they hold.
+///
+/// The table starts as copies of its first row, and every place of it is then written with its own
+/// row.
+const fn kafka_outcome_table<const ROWS: usize>(
+    sections: &[&[crate::ExternalOutcomeDeclaration]],
+) -> [crate::ExternalOutcomeDeclaration; ROWS] {
+    assert!(kafka_outcome_count(sections) == ROWS);
+    let mut table = [sections[0][0]; ROWS];
+    let mut filled = 0;
+    let mut section = 0;
+    while section < sections.len() {
+        let mut row = 0;
+        while row < sections[section].len() {
+            table[filled] = sections[section][row];
+            filled += 1;
+            row += 1;
+        }
+        section += 1;
+    }
+    table
+}
+
+/// An ingestor declares every section but a produced record's own refusals, which only a producer
+/// meets.
+const KAFKA_INGESTOR_OUTCOMES: &[crate::ExternalOutcomeDeclaration] =
+    KAFKA_OUTCOMES.split_at(KAFKA_RECORD_REFUSALS.len()).1;
 
 /// A Kafka record's position, key, timestamp and null-value state.
 /// The external partition coordinate, filled from the connector's native position.
