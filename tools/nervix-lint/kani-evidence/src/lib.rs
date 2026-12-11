@@ -175,7 +175,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lossless_evidence_representation() {
+    fn bolero_lossless_evidence_representation() {
         bolero::check!().with_type::<[u8; 16]>().for_each(|bytes| {
             let mut value: serde_json::Value = serde_json::from_str(include_str!("fixture.json"))
                 .expect("current evidence fixture parses");
@@ -191,7 +191,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_evidence_is_rejected() {
+    fn bolero_malformed_evidence_is_rejected() {
         bolero::check!().with_type::<u8>().for_each(|choice| {
             let mut value: serde_json::Value = serde_json::from_str(include_str!("fixture.json"))
                 .expect("current evidence fixture parses");
