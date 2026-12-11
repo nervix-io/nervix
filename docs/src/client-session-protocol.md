@@ -2956,6 +2956,12 @@ in unit order, so a client that ignores the records loses nothing. Such a `DESCR
 limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
 admission. The records' lines are a presentation; a client reads the typed facts.
 
+`StateInspectionCounts` carries the optional `resident_memory` table in both inspection
+envelopes and typed description records. Its two unsigned byte counts describe private state
+and the distinct backing allocations kept by shared input in the report's scope. Older replies
+without the table decode with the field absent. The node held-memory report adds the `state`
+holder. [Resident memory](state-inspection.md#resident-memory) defines what the counts include.
+
 During a repartition, `DESCRIBE PARAMETRIZER` sends `DescribeStarted` for the parametrizer and
 `DescribeParametrizerOwner` records for the nodes that answer. `DescribeDetailsRecord` carries
 additional description lines when the header needs more than one record. Each unit has its entity reference,

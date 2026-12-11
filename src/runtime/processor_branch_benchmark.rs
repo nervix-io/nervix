@@ -573,7 +573,7 @@ impl ProcessorBranchBenchmark {
 /// and the batch that pairs them, including the copy the branch task takes as each event begins.
 pub struct ReadyCopyBenchmark {
     batch: RelayRecordBatch,
-    order: Arc<Vec<super::ReordererRowOrder>>,
+    order: Arc<super::ReordererOrdering>,
     route: super::HeldRowsJournal<super::HeldReordererBatch>,
     side: super::HeldRowsJournal<super::HeldCorrelatorRecord>,
     records: Vec<super::RuntimeRow>,
@@ -605,7 +605,7 @@ impl ReadyCopyBenchmark {
             (0..rows).map(|_| AckSet::empty()).collect(),
         )
         .assured("benchmark batches carry one acknowledgement per row");
-        let order = Arc::new(
+        let order = Arc::new(super::ReordererOrdering::new(
             values
                 .iter()
                 .map(|value| super::ReordererRowOrder {
@@ -613,7 +613,8 @@ impl ReadyCopyBenchmark {
                     arrival_sequence: u64::try_from(*value).assured("small values fit u64"),
                 })
                 .collect(),
-        );
+            None,
+        ));
         let records = (0..rows)
             .map(|row| {
                 batch

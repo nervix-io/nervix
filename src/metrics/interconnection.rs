@@ -54,7 +54,7 @@ use prometheus::{
 };
 use strum::IntoEnumIterator as _;
 
-use crate::cluster::PrerequisitesView;
+use crate::{cluster::PrerequisitesView, runtime::state_memory::StateMemoryObservations};
 
 /// How often the reactor delay probe asks to be woken. Short enough that one blocked poll is
 /// visible in a scrape interval, long enough that the probe itself is not the load.
@@ -86,6 +86,7 @@ pub struct NodeObservations {
 
 struct NodeObservationsInner {
     executor: Executor,
+    state_memory: StateMemoryObservations,
     transport: Transport,
     consensus: Observer,
     prerequisites: PrerequisitesView,
@@ -93,8 +94,9 @@ struct NodeObservationsInner {
 }
 
 impl NodeObservations {
-    pub fn new(
+    pub(crate) fn new(
         executor: Executor,
+        state_memory: StateMemoryObservations,
         transport: Transport,
         consensus: Observer,
         prerequisites: PrerequisitesView,
@@ -102,6 +104,7 @@ impl NodeObservations {
         Self {
             inner: Arc::new(NodeObservationsInner {
                 executor,
+                state_memory,
                 transport,
                 consensus,
                 prerequisites,
@@ -243,6 +246,7 @@ const OPERATION_OUTCOME: &[&str] = &["operation", "outcome"];
 const OUTCOME: &[&str] = &["outcome"];
 const SEMAPHORE: &[&str] = &["semaphore"];
 const HOLDER: &[&str] = &["holder"];
+const GRAPH_NODE: &[&str] = &["domain", "kind", "node"];
 const NO_LABELS: &[&str] = &[];
 
 /// Every series this collector exposes, in the order it produces them.
@@ -446,6 +450,19 @@ const SERIES: &[SeriesSpec] = &[
         labels: HOLDER,
     },
     SeriesSpec {
+        name: "nervix_graph_node_private_state_bytes",
+        help: "Private resident state of a graph node on this server.",
+        kind: SeriesKind::Gauge,
+        labels: GRAPH_NODE,
+    },
+    SeriesSpec {
+        name: "nervix_graph_node_shared_state_input_bytes",
+        help: "Full backing bytes of the distinct Arrow input allocations held as state by a \
+               graph node on this server.",
+        kind: SeriesKind::Gauge,
+        labels: GRAPH_NODE,
+    },
+    SeriesSpec {
         name: "nervix_node_scheduler_delay_seconds_total",
         help: "Total delay this node's reactor added to work that was already runnable.",
         kind: SeriesKind::Counter,
@@ -565,11 +582,15 @@ impl InterconnectionCollector {
         let scheduler = sources.inner.scheduler.read();
         let drifting_nodes = sources.drifting_nodes();
 
-        let held = sources.inner.executor.held_memory().report();
+        let (held, graphs) = sources
+            .inner
+            .state_memory
+            .sample(sources.inner.executor.held_memory());
         let mut families = Families::new();
         transport_families(&mut families, &transport);
         execution_families(&mut families, &executor);
         held_memory_families(&mut families, &held);
+        graph_state_families(&mut families, &graphs);
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &history);
@@ -837,6 +858,37 @@ fn held_memory_families(families: &mut Families, held: &nervix_models::HeldMemor
             line.bytes.approx_into(),
         );
     }
+}
+
+fn graph_state_families(
+    families: &mut Families,
+    graphs: &std::collections::BTreeMap<
+        nervix_models::DomainNodeRef,
+        nervix_models::ResidentStateMemory,
+    >,
+) {
+    let mut private = families.open("nervix_graph_node_private_state_bytes");
+    for (node, memory) in graphs {
+        private.sample(
+            &graph_state_labels(node),
+            memory.private_bytes.approx_into(),
+        );
+    }
+    let mut shared = families.open("nervix_graph_node_shared_state_input_bytes");
+    for (node, memory) in graphs {
+        shared.sample(
+            &graph_state_labels(node),
+            memory.shared_input_bytes.approx_into(),
+        );
+    }
+}
+
+fn graph_state_labels(node: &nervix_models::DomainNodeRef) -> [(&'static str, &str); 3] {
+    [
+        ("domain", node.domain.as_str()),
+        ("kind", node.kind().as_str()),
+        ("node", node.identifier().as_str()),
+    ]
 }
 
 fn execution_families(families: &mut Families, executor: &nervix_execution::ExecutorSnapshot) {
@@ -1140,6 +1192,7 @@ mod tests {
         transport_families(&mut families, &idle_transport());
         execution_families(&mut families, &executor);
         held_memory_families(&mut families, &held);
+        graph_state_families(&mut families, &Default::default());
         scheduler_families(&mut families, &scheduler);
         consensus_families(&mut families, &log, &snapshots);
         command_execution_families(&mut families, &CommandExecutionHistory::default());

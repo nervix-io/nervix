@@ -220,7 +220,11 @@ async fn tensor_sections_preserve_every_float_bit_shape_port_and_header_beyond_t
         StateInspectionCounts {
             branches: 2,
             rows: 12,
-            bytes: 96
+            bytes: 96,
+            resident_memory: Some(nervix_models::ResidentStateMemory {
+                private_bytes: 96,
+                shared_input_bytes: 0,
+            }),
         }
     );
     assert_eq!(page.sections.len(), 7);
@@ -318,7 +322,11 @@ async fn single_tensor_pages_keep_complete_counts_and_refuse_a_foreign_branch_po
             StateInspectionCounts {
                 branches: 2,
                 rows: 4,
-                bytes: 32
+                bytes: 32,
+                resident_memory: Some(nervix_models::ResidentStateMemory {
+                    private_bytes: 32,
+                    shared_input_bytes: 0,
+                }),
             }
         );
         assert_eq!(page.offset, expected_offset);

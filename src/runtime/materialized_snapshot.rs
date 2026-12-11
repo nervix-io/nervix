@@ -289,6 +289,8 @@ pub(crate) struct MaterializedGeneration {
     branch_generation: u64,
     schema: StdArc<ArrowSchema>,
     records: Arc<Vec<MaterializedGenerationRecord>>,
+    _private: Option<Arc<nervix_execution::HeldBytes>>,
+    _observe: Option<Arc<super::state_memory::ObserveStateMemory>>,
 }
 
 /// One captured record: its branch identity and the shared row view holding its columns.
@@ -296,6 +298,15 @@ pub(crate) struct MaterializedGeneration {
 pub(crate) struct MaterializedGenerationRecord {
     pub(crate) branch: Option<BranchKey>,
     pub(crate) row: RuntimeRow,
+    pub(super) _identity: Option<Arc<nervix_execution::HeldBytes>>,
+}
+
+impl MaterializedGenerationRecord {
+    /// One resident record's row view, branch identity and membership slot.
+    pub(super) fn private_state_bytes(&self) -> u64 {
+        super::materialized_state::materialized_identity_bytes(&self.branch)
+            + super::state_memory::slots::<RuntimeRow>(1)
+    }
 }
 
 /// One sealed snapshot's bytes together with what a receiver checks them against.
@@ -540,7 +551,36 @@ impl MaterializedGeneration {
             branch_generation,
             schema,
             records: Arc::new(records),
+            _private: None,
+            _observe: None,
         }
+    }
+
+    pub(super) fn account(
+        mut self,
+        line: Option<&nervix_execution::HeldLine>,
+        observations: Option<&super::state_memory::StateMemoryObservations>,
+    ) -> Self {
+        self._private = line.map(|line| {
+            Arc::new(
+                line.hold(super::state_memory::slots::<MaterializedGenerationRecord>(
+                    self.records.capacity(),
+                )),
+            )
+        });
+        if let Some(observations) = observations {
+            let records = self.records.clone();
+            self._observe = Some(Arc::new(observations.observe(None, move |memory| {
+                let mut batches = ahash::HashSet::default();
+                for record in records.iter() {
+                    let batch = record.row.batch();
+                    if batches.insert(Arc::as_ptr(batch)) {
+                        memory.include_input(batch);
+                    }
+                }
+            })));
+        }
+        self
     }
 
     pub(crate) fn revision(&self) -> u64 {

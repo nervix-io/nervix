@@ -145,12 +145,22 @@ pub(super) fn encode_counts<'fbb>(
     counts: &StateInspectionCounts,
     encoder: &mut Encoder<'fbb>,
 ) -> WIPOffset<wire::StateInspectionCounts<'fbb>> {
+    let resident_memory = counts.resident_memory.map(|memory| {
+        wire::ResidentStateMemory::create(
+            encoder.fbb(),
+            &wire::ResidentStateMemoryArgs {
+                private_bytes: memory.private_bytes,
+                shared_input_bytes: memory.shared_input_bytes,
+            },
+        )
+    });
     wire::StateInspectionCounts::create(
         encoder.fbb(),
         &wire::StateInspectionCountsArgs {
             branches: counts.branches,
             rows: counts.rows,
             bytes: counts.bytes,
+            resident_memory,
         },
     )
 }
@@ -159,6 +169,12 @@ pub(super) fn decode_counts(counts: wire::StateInspectionCounts<'_>) -> StateIns
         branches: counts.branches(),
         rows: counts.rows(),
         bytes: counts.bytes(),
+        resident_memory: counts.resident_memory().map(|memory| {
+            nervix_models::ResidentStateMemory {
+                private_bytes: memory.private_bytes(),
+                shared_input_bytes: memory.shared_input_bytes(),
+            }
+        }),
     }
 }
 

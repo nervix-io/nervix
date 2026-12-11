@@ -40,6 +40,13 @@ One live branch can hold the following at each graph node that belongs to the br
 depth depends on arrivals during the system-owned 100 µs window. See the
 [authoritative flush rule and tuning guidance](plexus-overview.md).
 
+For deduplicators, reorderers, correlators, windows, materialized relays and inferencer state
+tensors, the node's `state` holder includes resident state and its in-memory publications.
+Keep the total and the per-step figures in view together. If a window and a correlator both
+retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
+once. The buffer stays in the total while an older publication still holds it. State stored in
+the embedded database sits outside the held-memory total.
+
 WASM code compilation is shared while mutable guest state is not. See
 [Module Sharing And Branch Memory](wasm-processor-guests.md#module-sharing-and-branch-memory).
 
@@ -345,6 +352,10 @@ defaults.
   storage.
   `DESCRIBE CLUSTER` and `SHOW NODES` show the same figures for every live node, each read when the
   command asks that node. See [Bounds and deadlines](connector-contract.md#bounds-and-deadlines).
+- `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`
+  show which graph steps retain state on each server. Use these when the `state` line grows.
+  Private bytes identify the state structures and allocations each step owns. Shared bytes
+  identify how much input the step keeps alive.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
   `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
   except ONNX Runtime, which allocates its sessions' models and working memory through the C

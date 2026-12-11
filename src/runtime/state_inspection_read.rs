@@ -399,6 +399,7 @@ impl Runtime {
                     .records
                     .iter()
                     .map(|record| MaterializedGenerationRecord {
+                        _identity: None,
                         branch: record.branch.clone(),
                         row: record.row.clone(),
                     })
@@ -788,6 +789,7 @@ impl PageSelection {
             &placement,
             sources,
             generation.records().len(),
+            matches!(stored, StoredSource::Live),
             reply,
         );
         for record in generation.records() {
@@ -840,6 +842,8 @@ struct PageWalk {
     catalog: nervix_models::StateInspectionKeyCatalog,
     fingerprint: nervix_crypto::digest::Sha256,
     counts: StateInspectionCounts,
+    resident: Option<super::state_memory::StateMemoryMeasure>,
+    batches: ahash::HashSet<usize>,
     selected: Vec<MaterializedGenerationRecord>,
     selected_bytes: u64,
     previous_branch: Option<BranchKeyFingerprint>,
@@ -858,6 +862,7 @@ impl PageWalk {
         placement: &super::RuntimeStatePlacement,
         sources: [u8; 32],
         records: usize,
+        live: bool,
         reply: Option<ReplySetAside>,
     ) -> Self {
         let MaterializedPageQuery {
@@ -892,6 +897,8 @@ impl PageWalk {
             catalog,
             fingerprint,
             counts: StateInspectionCounts::default(),
+            resident: live.then(super::state_memory::StateMemoryMeasure::default),
+            batches: ahash::HashSet::default(),
             selected: Vec::with_capacity(bounds.rows.min(records)),
             selected_bytes: 0,
             previous_branch: None,
@@ -925,6 +932,16 @@ impl PageWalk {
         }
         if self.excludes(branch) {
             return Ok(());
+        }
+        if let Some(resident) = &mut self.resident {
+            resident.add_private(record.private_state_bytes());
+            let batch = record.row.batch();
+            if self
+                .batches
+                .insert(nervix_primitives::sync::Arc::as_ptr(batch).addr())
+            {
+                resident.include_input(batch);
+            }
         }
         self.fingerprint_record(record, branch);
         let bytes =
@@ -1055,7 +1072,8 @@ impl PageWalk {
             catalog_form,
             catalog,
             fingerprint,
-            counts,
+            mut counts,
+            resident,
             selected,
             previous_branch,
             next,
@@ -1100,6 +1118,10 @@ impl PageWalk {
             StoredSource::Live => (StateInspectionStage::Live, None),
             StoredSource::Stored(stored) => (StateInspectionStage::Stored, stored),
         };
+        counts.resident_memory = Some(match resident {
+            Some(memory) => memory.report(),
+            None => Default::default(),
+        });
         Ok(MaterializedStateCapture {
             page: MaterializedInspectionPage {
                 fingerprint: fingerprint.finish(),

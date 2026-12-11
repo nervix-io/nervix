@@ -98,6 +98,7 @@ fn pending_page() -> ProcessorStatePageDescriptor {
             branches: 2,
             rows: 5,
             bytes: 50,
+            resident_memory: None,
         },
         offset: 3,
         last_branch: None,
@@ -1547,6 +1548,7 @@ fn tenant_generation(tenants: &[&str], payload: usize) -> MaterializedGeneration
         )])
         .assured("a one-field branch key is well formed");
         records.push(MaterializedGenerationRecord {
+            _identity: None,
             branch: Some(branch),
             row,
         });
@@ -1582,6 +1584,7 @@ fn materialized_descriptor(generation: &MaterializedGeneration) -> MaterializedS
             branches: records,
             rows: records,
             bytes: 64,
+            resident_memory: None,
         },
         offset: records,
         last_branch,

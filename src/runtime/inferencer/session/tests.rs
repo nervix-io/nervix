@@ -889,7 +889,7 @@ async fn abandoning_a_wait_for_a_held_permit_keeps_the_branch_session_and_its_st
 #[nervix_primitives::test]
 async fn a_native_refusal_reaches_the_log_without_tensor_values() {
     let executor = Executor::default();
-    let (prepared, _) = checked_running(&executor).await;
+    let (prepared, session) = checked_running(&executor).await;
     let logs = crate::captured_logs::CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -900,12 +900,11 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
         .finish();
     let dispatch = tracing::Dispatch::new(subscriber);
     let definition = prepared.clone();
-    let generation = prepared
-        .state
-        .as_ref()
-        .verified("the definition carries STATE")
-        .initial
-        .clone();
+    let generation = session
+        .carried()
+        .verified("the session carries STATE")
+        .generation();
+    drop(session);
     let path = model("checked_running_sum.onnx");
     let batch = features(&[[314159.0, 10.0]]);
     let limit = executor.limits().relay_decoded_bytes.as_u64();

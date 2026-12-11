@@ -20,9 +20,12 @@
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass};
+use meticulous::OptionExt as _;
+use nervix_execution::{
+    Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
+};
 use nervix_models::{InferencerStateInitial, InferencerTensorDimension, Timestamp};
-use nervix_primitives::sync::Arc;
+use nervix_primitives::sync::{Arc, blocking::Mutex};
 use nervix_roto::UdfExecutor;
 use ort::value::{DynValue, Tensor};
 
@@ -32,21 +35,20 @@ use crate::{
     runtime::{ReplicatedInferencerState, inferencer_state::InferencerGeneration},
 };
 
-/// One immutable generation of a branch's carried tensors, one per `STATE` entry in declaration
-/// order. The initial generation is shared by every new branch; a successor belongs to one branch.
-pub(in crate::runtime) struct NativeGeneration {
+/// The initial tensors prepared with the processor definition. Only branches and readers using
+/// these tensors as a carried generation hold them as graph state.
+pub(super) struct PreparedInitial {
     tensors: Vec<DynValue>,
+    bytes: u64,
+    users: Mutex<InitialUsers>,
 }
 
-impl std::fmt::Debug for NativeGeneration {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NativeGeneration")
-            .field("tensors", &self.tensors.len())
-            .finish_non_exhaustive()
-    }
+struct InitialUsers {
+    generations: usize,
+    held: HeldBytes,
 }
 
-impl NativeGeneration {
+impl PreparedInitial {
     /// The generation a branch starts from: zeros, or each entry's constant `INITIAL` value,
     /// checked to fit one snapshot section before any tensor is allocated.
     #[cfg_attr(
@@ -56,7 +58,7 @@ impl NativeGeneration {
             reason = "materializes initial tensors before publishing a processor revision"
         )
     )]
-    pub(in crate::runtime) async fn initial(
+    pub(super) async fn prepare(
         executor: &Executor,
         state: &InferencerStatePlan,
         udfs: Option<&UdfExecutor>,
@@ -97,6 +99,9 @@ impl NativeGeneration {
             .await
             .change_context(InferencerError::InitialExecution)?;
         let state = state.clone();
+        let held = executor
+            .held_memory()
+            .line(nervix_models::HeldMemoryHolder::State);
         executor
             .run(
                 CpuForm::BySize(CpuSemaphore::DataPath),
@@ -137,21 +142,114 @@ impl NativeGeneration {
                         }
                         tensors.push(tensor.into_dyn());
                     }
-                    Ok(Self { tensors })
+                    Ok(Self::new(tensors, &held, state.bytes_per_branch))
                 },
             )
             .await
             .change_context(InferencerError::InitialExecution)?
     }
 
+    fn new(tensors: Vec<DynValue>, held: &HeldLine, bytes: u64) -> Self {
+        Self {
+            tensors,
+            bytes,
+            users: Mutex::new(InitialUsers {
+                generations: 0,
+                held: held.hold(0),
+            }),
+        }
+    }
+}
+
+/// One generation using the definition's initial tensors. It keeps the shared charge through
+/// snapshots and reads of that generation, even after the branch advances or is removed.
+struct CarriedInitial(Arc<PreparedInitial>);
+
+impl CarriedInitial {
+    fn new(initial: &Arc<PreparedInitial>) -> Self {
+        let mut users = initial.users.lock();
+        users.generations = users
+            .generations
+            .checked_add(1)
+            .assured("each generation occupies memory");
+        users.held.resize(initial.bytes);
+        Self(initial.clone())
+    }
+}
+
+impl Drop for CarriedInitial {
+    fn drop(&mut self) {
+        let mut users = self.0.users.lock();
+        users.generations = users
+            .generations
+            .checked_sub(1)
+            .assured("a carried initial generation releases its own use");
+        if users.generations == 0 {
+            users.held.resize(0);
+        }
+    }
+}
+
+enum GenerationTensors {
+    Initial(CarriedInitial),
+    Owned(Vec<DynValue>),
+}
+
+/// One immutable generation of a branch's carried tensors, one per `STATE` entry in declaration
+/// order. The initial backing is shared by new branches; a successor belongs to one branch.
+pub(in crate::runtime) struct NativeGeneration {
+    tensors: GenerationTensors,
+    /// Lives with an owned generation, including when a checkpoint is its remaining owner.
+    held: Option<HeldBytes>,
+}
+
+impl std::fmt::Debug for NativeGeneration {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeGeneration")
+            .field("tensors", &self.tensors().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeGeneration {
+    fn carry_initial(initial: &Arc<PreparedInitial>) -> Self {
+        Self {
+            tensors: GenerationTensors::Initial(CarriedInitial::new(initial)),
+            held: None,
+        }
+    }
+
+    fn tensors(&self) -> &[DynValue] {
+        match &self.tensors {
+            GenerationTensors::Initial(initial) => &initial.0.tensors,
+            GenerationTensors::Owned(tensors) => tensors,
+        }
+    }
+
     /// The successor a model run produced, one validated state output per `STATE` entry.
     pub(super) fn from_successors(tensors: Vec<DynValue>) -> Self {
-        Self { tensors }
+        Self {
+            tensors: GenerationTensors::Owned(tensors),
+            held: None,
+        }
+    }
+
+    pub(in crate::runtime) fn account(mut self, line: &HeldLine, bytes: u64) -> Self {
+        self.held = Some(line.hold(bytes));
+        self
+    }
+
+    pub(in crate::runtime) fn held_bytes(&self) -> u64 {
+        match (&self.tensors, &self.held) {
+            (GenerationTensors::Initial(initial), _) => initial.0.bytes,
+            (GenerationTensors::Owned(_), Some(held)) => held.bytes(),
+            (GenerationTensors::Owned(_), None) => 0,
+        }
     }
 
     /// The tensor a model reads for `STATE` entry `index`.
     pub(super) fn input(&self, index: usize) -> &DynValue {
-        &self.tensors[index]
+        &self.tensors()[index]
     }
 
     /// Borrow one immutable tensor for a bounded observation without materializing other entries.
@@ -160,7 +258,7 @@ impl NativeGeneration {
         index: usize,
     ) -> error_stack::Result<(&[i64], &[f32]), InferencerError> {
         let tensor = self
-            .tensors
+            .tensors()
             .get(index)
             .ok_or_else(|| Report::new(InferencerError::StateTensor { index }))?;
         let (shape, values) = tensor
@@ -176,8 +274,8 @@ impl NativeGeneration {
         Vec<crate::inferencer_state_snapshot::TensorSnapshot<'_>>,
         InferencerError,
     > {
-        let mut snapshot = Vec::with_capacity(self.tensors.len());
-        for tensor in &self.tensors {
+        let mut snapshot = Vec::with_capacity(self.tensors().len());
+        for tensor in self.tensors() {
             cancellation
                 .check()
                 .change_context(InferencerError::Cancelled)?;
@@ -226,7 +324,7 @@ impl NativeGeneration {
                 .change_context(InferencerError::Initial)?;
             restored.push(restored_tensor.into_dyn());
         }
-        Ok(Self { tensors: restored })
+        Ok(Self::from_successors(restored))
     }
 }
 
@@ -260,16 +358,18 @@ impl CarriedState {
         metrics: crate::metrics::InferencerStateMetrics,
     ) -> Self {
         let published = publication.generations.load();
-        let mut generation = prepared.initial.clone();
-        let mut restored = false;
-        if let Some(value) = &published.value {
-            if value.incarnation == incarnation {
-                generation = value.generation.clone();
-                restored = true;
-            } else {
-                publication.publish(None);
+        let (generation, restored) = match &published.value {
+            Some(value) if value.incarnation == incarnation => (value.generation.clone(), true),
+            previous => {
+                if previous.is_some() {
+                    publication.publish(None);
+                }
+                (
+                    Arc::new(NativeGeneration::carry_initial(&prepared.initial)),
+                    false,
+                )
             }
-        }
+        };
         metrics.initialized(restored);
         Self {
             generation,

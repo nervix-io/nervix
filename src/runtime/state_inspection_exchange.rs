@@ -1309,6 +1309,7 @@ impl ReceivedMaterializedPage {
             .records
             .get(index)
             .map(|record| MaterializedGenerationRecord {
+                _identity: None,
                 branch: record.branch.clone(),
                 row: record.row.clone(),
             })
