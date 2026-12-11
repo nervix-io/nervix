@@ -103,7 +103,8 @@ pub enum MemoryClass {
     /// evaluate and dispatch through the relay pool while the source columns stay charged. What a
     /// state inspection keeps from one page to the next, such as its census of a moving partition, is
     /// charged here too: an operation takes this class first, so the inspection keeps it while it
-    /// waits for the memory its pages take.
+    /// waits for the memory its pages take. The linear memory and table of every live WASM guest
+    /// are charged here as well, for as long as the guest lives.
     StateRead,
     /// Optional retained materialized-source views. This pool has the relay pool's capacity but
     /// independent admission, so a cached view cannot hold up live relay work. Retention never

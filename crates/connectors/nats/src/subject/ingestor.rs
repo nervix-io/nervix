@@ -422,8 +422,8 @@ impl IngestorConnector for NatsSubjectIngestor {
         Ok(())
     }
 
-    /// Connects and subscribes when the instance holds no subscription. A login the server refuses
-    /// is the setup's, which the host shows and tries again at its slowest.
+    /// Connects and subscribes when the instance holds no subscription. The host shows a refused
+    /// login as `misconfigured:` and retries from the initial reconnect delay up to its maximum.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.subscription.is_none() {
             let subscribed = self.plan.subscribe(&self.executor).await;

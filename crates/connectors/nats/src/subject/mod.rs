@@ -289,8 +289,8 @@ impl CoreWrites {
         outcome
     }
 
-    /// The failure of a write the server refused in `refusal`: a misconfiguration, which leaves
-    /// the write's records for the host's retry at its slowest.
+    /// Reports the refused write as `misconfigured:` and leaves its records for the host to retry
+    /// with a delay that grows from `BACKOFF` to `MAX`.
     fn refused(refusal: NatsAnswer) -> Report<EmitterWriteError> {
         let description = refusal.to_string();
         Report::new(refusal)
@@ -606,9 +606,9 @@ impl NatsSubjectEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Nats(nervix_models::NatsEmitterEntity::Subject);
 
-    /// `error`, a connection the emitter's resume could not open, beneath the lifecycle's failure:
-    /// a misconfiguration where the server refused the connection as configured, which the host
-    /// tries again at its slowest, and otherwise a failed resume.
+    /// Keeps the cause of a connection failure when the emitter resumes. A refused setup is
+    /// `misconfigured:`, and the host retries with a delay that grows from `BACKOFF` to `MAX`.
+    /// Other connection failures are reported as a failed resume.
     pub(crate) fn resume_failure(
         error: Report<EmitterOpenError>,
     ) -> Report<nervix_connector::EmitterLifecycleError> {

@@ -310,7 +310,7 @@ fn counts(world: &mut ScenarioWorld, returned: usize, complete: u64) {
         .units
         .iter()
         .flat_map(|unit| &unit.sections)
-        .any(|section| section.schema.branch.is_some());
+        .any(|section| section.schema.parametrization.is_some());
     assert_eq!(
         page.counts.branches,
         if parametrized { complete } else { 0 }

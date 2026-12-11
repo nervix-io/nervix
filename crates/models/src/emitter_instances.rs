@@ -45,7 +45,7 @@ use crate::EmitterEntityKind;
 pub enum EmitterInstances {
     /// A fixed number of instances.
     Count(NonZeroU64),
-    /// One instance per partition of the branch every input relay shares.
+    /// One instance per partition of the parametrizer every input relay shares.
     PerPartition,
 }
 

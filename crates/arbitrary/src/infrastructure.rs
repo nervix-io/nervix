@@ -1,4 +1,4 @@
-//! The Models other entities stand on: relays, branches, virtual hosts, endpoints, signaling
+//! The Models other entities stand on: relays, parametrizers, virtual hosts, endpoints, signaling
 //! protocols, lookups and placements.
 
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -56,7 +56,7 @@ impl Arbitrary<'_> {
         let name = self.name();
         let schema = self.name();
         let ttl = self.duration();
-        let partitions = self.branch_partitions();
+        let partitions = self.parametrizer_partitions();
         let max_branches = self.positive_u64();
         CreateParametrizer {
             labels: Default::default(),
@@ -69,17 +69,19 @@ impl Arbitrary<'_> {
     }
 
     /// A current parametrizer declaration, including discovered and grouped inheritance.
-    pub fn branch_partitions(&mut self) -> ParametrizerPartitions {
+    pub fn parametrizer_partitions(&mut self) -> ParametrizerPartitions {
         match self.entropy.up_to(2) {
-            0 => ParametrizerPartitions::Direct(self.branch_partition_count()),
+            0 => ParametrizerPartitions::Direct(self.parametrizer_partition_count()),
             1 => ParametrizerPartitions::Inherited,
-            _ => ParametrizerPartitions::InheritedGrouped(self.branch_partition_count()),
+            _ => ParametrizerPartitions::InheritedGrouped(self.parametrizer_partition_count()),
         }
     }
 
     /// A resolved layout across the complete 16-bit count range.
-    pub fn resolved_branch_partitions(&mut self) -> nervix_models::ResolvedParametrizerPartitions {
-        let count = self.branch_partition_count();
+    pub fn resolved_parametrizer_partitions(
+        &mut self,
+    ) -> nervix_models::ResolvedParametrizerPartitions {
+        let count = self.parametrizer_partition_count();
         if self.entropy.flag() {
             nervix_models::ResolvedParametrizerPartitions::Inherited(count)
         } else {
@@ -87,7 +89,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn branch_partition_count(&mut self) -> NonZeroU16 {
+    fn parametrizer_partition_count(&mut self) -> NonZeroU16 {
         let count = self.entropy.boundary_biased(1..=u64::from(u16::MAX));
         let count = u16::try_from(count).verified("the range above ends at u16::MAX");
         NonZeroU16::new(count).verified("the range above starts at one")

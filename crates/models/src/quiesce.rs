@@ -96,9 +96,9 @@ pub enum DynamicModelUpdate {
     /// does not read the certificate, so no execution node changes; every node's HTTPS listener
     /// installs the new certificate instead.
     VhostTlsVersion { vhost: VhostName },
-    /// The partition transition of the branch dividing a node that keeps state per key retired:
-    /// every key lies in its partition. The node's units stop claiming keys where they run, and
-    /// the units that held only keys the previous count placed in them end.
+    /// The partition transition of the parametrizer dividing a node that keeps state per key
+    /// retired: every key lies in its partition. The node's units stop claiming keys where they
+    /// run, and the units that held only keys the previous count placed in them end.
     PartitionTransitionRetired { node: NodeRef },
 }
 
@@ -458,7 +458,7 @@ impl Model {
             }
             (Self::Vhost(base), Self::Vhost(candidate)) => vhost_change_aspects(base, candidate),
             (Self::Parametrizer(base), Self::Parametrizer(candidate)) => {
-                branch_change_aspects(base, candidate)
+                parametrizer_change_aspects(base, candidate)
             }
             (Self::Codec(base), Self::Codec(candidate)) => {
                 if base.name == candidate.name {
@@ -1147,7 +1147,7 @@ fn vhost_change_aspects(
     changes
 }
 
-fn branch_change_aspects(
+fn parametrizer_change_aspects(
     base: &crate::CreateParametrizer,
     candidate: &crate::CreateParametrizer,
 ) -> ModelChangeAspects {
@@ -1166,10 +1166,10 @@ fn branch_change_aspects(
         changes.push(ModelChangeAspect::ParametrizerLifecycle);
     }
     if base.partitions != candidate.partitions {
-        // The count decides which unit of every node the branch branches owns each key. A change
-        // begins the branch's next partition epoch: its nodes and the nodes writing to its relays
-        // pause while they take the new units, and every key the previous count placed elsewhere
-        // moves when its next record reaches its new partition.
+        // The count decides which unit of every node the parametrizer divides owns each key. A
+        // change begins the parametrizer's next partition epoch: its nodes and the nodes writing to
+        // its relays pause while they take the new units, and every key the previous count placed
+        // elsewhere moves when its next record reaches its new partition.
         changes.push(ModelChangeAspect::ParametrizerPartitions);
     }
     changes

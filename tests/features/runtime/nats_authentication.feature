@@ -3,7 +3,7 @@ Feature: NATS client authentication and permissions
   The brokers enforce token, user nkey and account-signed credentials independently. A server that
   refuses a client's login, or a logged-in client's subject or lookup, refuses what the client's
   setup asks for: every NATS entity shows that refusal as misconfigured, keeps what it holds and
-  tries again at its retry policy's MAX.
+  retries from its initial delay, with further failures growing the delay up to its maximum.
 
   @nats_authentication @deloxide_stress
   Scenario Outline: NATS ingestors and emitters authenticate with <method>

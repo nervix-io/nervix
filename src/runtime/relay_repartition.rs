@@ -1,4 +1,4 @@
-//! Replacing a relay's boundary services when its branch's partition count changes.
+//! Replacing a relay's boundary services when its parametrizer's partition count changes.
 //!
 //! Layer: data plane.
 //!
@@ -38,8 +38,8 @@ use super::{
     entity_swap_restore::{EntitySwapJournal, RelayRepartitionSwap},
 };
 
-/// How the previous partition count placed the keys of every relay of `revision` whose branch is in
-/// a partition transition.
+/// How the previous partition count placed the keys of every relay of `revision` whose parametrizer
+/// is in a partition transition.
 pub(super) fn relay_transitions(
     revision: &ExecutionRevision,
 ) -> super::HashMap<RelayName, RelayPartitioning> {
@@ -98,9 +98,9 @@ impl<'a> InstalledRegistrations<'a> {
 }
 
 impl Runtime {
-    /// Gives every relay whose branch's partition count `revision` changes new boundary services
-    /// for the new count, and returns those relays. The swap's gate holds every producer and
-    /// consumer of them; the swap replaces those entities next, and they register with the new
+    /// Gives every relay whose parametrizer's partition count `revision` changes new boundary
+    /// services for the new count, and returns those relays. The swap's gate holds every producer
+    /// and consumer of them; the swap replaces those entities next, and they register with the new
     /// services.
     pub(super) async fn repartition_relays(
         &self,

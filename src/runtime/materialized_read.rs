@@ -753,10 +753,10 @@ impl Runtime {
         if found.is_some() {
             return Ok(found);
         }
-        // While the relay's branch moves keys placed under its previous partition count, a key's
-        // row may still lie in the unit that count placed it in, until the key's own unit claims
-        // it. That row is the value the key had before the claim's first write, so reading it
-        // after the key's unit missed orders this read before that write; reading the key's unit
+        // While the relay's parametrizer moves keys placed under its previous partition count, a
+        // key's row may still lie in the unit that count placed it in, until the key's own unit
+        // claims it. That row is the value the key had before the claim's first write, so reading
+        // it after the key's unit missed orders this read before that write; reading the key's unit
         // again after the holder missed sees a row the claim installed in between.
         let Some(previous) = routing.relay_previous_partitioning(relay) else {
             return Ok(None);

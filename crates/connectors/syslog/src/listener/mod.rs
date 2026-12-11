@@ -25,10 +25,11 @@
 #![cfg_attr(
     nervix_lint,
     nervix::host_services(
+        executor,
         listener,
         tls_policy,
-        reason = "the Syslog listener ingestor binds the address its node gives its listeners and \
-                  accepts TLS connections under the node's outward TLS policy"
+        reason = "the Syslog listener binds its node's address, uses its TLS policy and reports \
+                  the framing allocations it owns"
     )
 )]
 
@@ -39,10 +40,10 @@ use bytes::{BufMut as _, buf::Limit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, IngestMessageHeaders, IngestMetadataRow,
-    IngestRowHeaders, IngestTransportPosition, IngestorBatch, IngestorBatchRequest,
-    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
-    IngestorResult, IngestorResume, NoIngestHeaders,
+    BrokerIngestorConnector, ConfiguredDeadline, HeldBytes, HeldLine, IngestMessageHeaders,
+    IngestMetadataRow, IngestRowHeaders, IngestTransportPosition, IngestorBatch,
+    IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost, IngestorMessage,
+    IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
 };
 use nervix_models::{
     ClientConfigEntry, SYSLOG_FRAME_LIMITS, SyslogFraming, SyslogListenerClient,
@@ -229,6 +230,14 @@ impl nervix_connector::IngestMessageMetadata for SyslogListenerIngestorMessage {
 struct ReceivedSyslogFrame {
     payload: Vec<u8>,
     peer: SyslogPeer,
+    _held: Option<HeldBytes>,
+}
+
+impl ReceivedSyslogFrame {
+    /// The queue's charge ends here. The host counts the payload after handoff.
+    fn into_message(self) -> SyslogListenerIngestorMessage {
+        SyslogListenerIngestorMessage::new(self.payload, self.peer)
+    }
 }
 
 /// What one receive took from a listener's transport.
@@ -246,10 +255,12 @@ enum SyslogListener {
 struct SyslogUdpListener {
     socket: UdpSocket,
     datagram: Vec<u8>,
+    _datagram_held: Option<HeldBytes>,
 }
 
 struct SyslogStreamListener {
     read_chunk_bytes: usize,
+    buffer_memory: Option<HeldLine>,
     /// An accept failure retires only this socket; established connection tasks and queued
     /// frames remain owned by the same ingestor until resume rebinds it.
     listener: Option<TcpListener>,
@@ -265,6 +276,7 @@ struct SyslogStreamListener {
 
 pub struct SyslogListenerIngestor {
     settings: SyslogListenerSettings,
+    buffer_memory: Option<HeldLine>,
     client: SyslogListenerClient,
     bind_addr: SocketAddr,
     connections: ConnectionDeadlines,
@@ -373,6 +385,7 @@ impl IngestorConnector for SyslogListenerIngestor {
                 client: plan.client,
                 bind_addr,
                 settings: plan.settings,
+                buffer_memory: host.held_buffer_line(),
                 connections: plan.connections,
                 tls_acceptor,
                 listener: None,
@@ -506,9 +519,15 @@ impl SyslogListenerIngestor {
                         source,
                     })
                 })?;
+                let datagram = vec![0_u8; 65_535];
+                let held = self
+                    .buffer_memory
+                    .as_ref()
+                    .map(|line| line.hold(buffer_bytes(datagram.capacity())));
                 Ok(SyslogListener::Udp(SyslogUdpListener {
                     socket,
-                    datagram: vec![0_u8; 65_535],
+                    datagram,
+                    _datagram_held: held,
                 }))
             }
             SyslogListenerTransport::Tcp { .. } | SyslogListenerTransport::Tls { .. } => {
@@ -530,6 +549,7 @@ impl SyslogListenerIngestor {
                 let (paused, _) = watch::channel(false);
                 Ok(SyslogListener::Stream(SyslogStreamListener {
                     read_chunk_bytes: self.settings.read_chunk_bytes(),
+                    buffer_memory: self.buffer_memory.clone(),
                     listener: Some(listener),
                     frame_tx,
                     frame_rx,
@@ -616,7 +636,11 @@ impl SyslogStreamListener {
                     let tx = self.frame_tx.clone();
                     let paused = self.paused.subscribe();
                     let connection_tls = tls_acceptor.clone();
-                    let read_chunk_bytes = self.read_chunk_bytes;
+                    let limits = StreamReadLimits {
+                        max_message_size,
+                        read_chunk_bytes: self.read_chunk_bytes,
+                        buffer_memory: self.buffer_memory.clone(),
+                    };
                     self.connections.spawn(async move {
                         // The connection holds its place until its task ends.
                         let _permit = permit;
@@ -627,7 +651,7 @@ impl SyslogStreamListener {
                             read_stream_connection(
                                 stream,
                                 peer,
-                                StreamReadLimits { max_message_size, read_chunk_bytes },
+                                limits,
                                 framing,
                                 deadlines.idle,
                                 tx,
@@ -638,7 +662,7 @@ impl SyslogStreamListener {
                             read_stream_connection(
                                 stream,
                                 SyslogPeer::Tcp(peer_addr),
-                                StreamReadLimits { max_message_size, read_chunk_bytes },
+                                limits,
                                 framing,
                                 deadlines.idle,
                                 tx,
@@ -652,10 +676,7 @@ impl SyslogStreamListener {
                     let Some(frame) = frame else {
                         return Err(Report::new(SyslogListenerError::IntakeQueueClosed));
                     };
-                    return Ok(SyslogReceived::Message(SyslogListenerIngestorMessage::new(
-                        frame.payload,
-                        frame.peer,
-                    )));
+                    return Ok(SyslogReceived::Message(frame.into_message()));
                 }
                 joined = self.connections.join_next(), if !self.connections.is_empty() => {
                     match joined {
@@ -689,11 +710,15 @@ async fn accept_tls(
     }
 }
 
-/// The frame allowance and the local growth bound a connection reads under.
-#[derive(Clone, Copy)]
+/// The frame limits and accounting handle a connection reads with.
 struct StreamReadLimits {
     max_message_size: NonZeroUsize,
     read_chunk_bytes: usize,
+    buffer_memory: Option<HeldLine>,
+}
+
+fn buffer_bytes(capacity: usize) -> u64 {
+    u64::try_from(capacity).assured("a buffer allocation fits u64 on supported targets")
 }
 
 #[cfg_attr(
@@ -715,8 +740,10 @@ async fn read_stream_connection(
     let StreamReadLimits {
         max_message_size,
         read_chunk_bytes,
+        buffer_memory,
     } = limits;
     let mut decoder = StreamFrameDecoder::new(max_message_size, framing, read_chunk_bytes);
+    let mut held = buffer_memory.as_ref().map(|line| line.hold(0));
     loop {
         nervix_primitives::task::consume_budget().await;
         if *paused.borrow() {
@@ -729,12 +756,16 @@ async fn read_stream_connection(
             .next_frame()
             .change_context(SyslogConnectionError::Frame)?
         {
+            let frame_held = buffer_memory
+                .as_ref()
+                .map(|line| line.hold(buffer_bytes(frame.capacity())));
             // Once decoded, this frame belongs to the intake handoff. A pause may stop the
             // following read, but must not cancel a send already waiting on the bounded queue.
             if tx
                 .send(ReceivedSyslogFrame {
                     payload: frame,
                     peer: peer.clone(),
+                    _held: frame_held,
                 })
                 .await
                 .is_err()
@@ -746,6 +777,9 @@ async fn read_stream_connection(
         let mut buffer = decoder
             .read_buffer()
             .change_context(SyslogConnectionError::Frame)?;
+        if let Some(held) = held.as_mut() {
+            held.resize(buffer_bytes(buffer.get_ref().capacity()));
+        }
         let read = nervix_primitives::select! {
             changed = paused.changed() => {
                 if changed.is_err() {

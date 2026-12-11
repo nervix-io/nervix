@@ -58,7 +58,7 @@ fn inspected() -> CommandOutcome {
                     name: "records".to_string(),
                     schema: RowSchema {
                         fields: vec![field("value", ParseAsType::U64)],
-                        branch: None,
+                        parametrization: None,
                     },
                     frames: vec![frame],
                     omitted_rows: 0,

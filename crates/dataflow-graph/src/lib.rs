@@ -2,8 +2,8 @@
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** What a graph is when it is described rather than run: nodes, edges, roles, branch
-//!   identity, per-node and per-branch statistics, and the ASCII rendering of the whole.
+//! - **Owns.** What a graph is when it is described rather than run: nodes, edges, roles,
+//!   parametrization, per-node and per-branch statistics, and the ASCII rendering of the whole.
 //! - **Depends on.** Serialization, error-reporting and rendering crates.
 //! - **Must not know.** How a graph is validated, scheduled or executed. The registry fills this
 //!   in; the console, the CLI and the API read it.
@@ -59,7 +59,7 @@ pub struct DataflowNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reconnect_wait_millis: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<DataflowBranch>,
+    pub parametrization: Option<DataflowParametrization>,
     #[serde(default, skip_serializing_if = "DataflowStatistics::is_empty")]
     pub statistics: DataflowStatistics,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -95,11 +95,11 @@ pub enum DataflowProcessorKind {
     Reingestor,
 }
 
-/// The branch a node runs under: the declared branch name, the schema of its key, and the key's
-/// field names. Nodes that run once, outside any branch, carry no branch at all.
+/// The parametrization a node runs under: the parametrizer's name, the schema of its key, and the
+/// key's field names. Nodes that run once, outside any branch, carry no parametrization at all.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DataflowBranch {
-    pub name: String,
+pub struct DataflowParametrization {
+    pub parametrizer: String,
     pub key_schema: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_fields: Vec<String>,
@@ -357,7 +357,7 @@ impl DataflowNode {
             status: DataflowNodeStatus::Ok,
             status_detail: None,
             reconnect_wait_millis: None,
-            branch: None,
+            parametrization: None,
             statistics: DataflowStatistics::default(),
             branches: Vec::new(),
         }
@@ -368,8 +368,11 @@ impl DataflowNode {
         self
     }
 
-    pub fn with_branch(mut self, branch: Option<DataflowBranch>) -> Self {
-        self.branch = branch;
+    pub fn with_parametrization(
+        mut self,
+        parametrization: Option<DataflowParametrization>,
+    ) -> Self {
+        self.parametrization = parametrization;
         self
     }
 
@@ -442,9 +445,9 @@ impl DataflowNodeRole {
         matches!(self, Self::Relay)
     }
 
-    /// Whether this node constructs outgoing branches, and therefore bounds the upstream side of
-    /// a branch group.
-    pub const fn constructs_branches(&self) -> bool {
+    /// Whether this node parametrizes its output, and therefore bounds the upstream side of
+    /// a parametrizer group.
+    pub const fn parametrizes_output(&self) -> bool {
         match self {
             Self::Ingestor { .. } => true,
             Self::Processor { processor } => processor.is_reingestor(),
@@ -453,7 +456,7 @@ impl DataflowNodeRole {
     }
 
     /// Whether this node collapses incoming branches, and therefore bounds the downstream side
-    /// of a branch group.
+    /// of a parametrizer group.
     pub const fn collapses_branches(&self) -> bool {
         match self {
             Self::Emitter { .. } => true,
@@ -584,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_typed_roles_and_branch_identity() {
+    fn round_trips_typed_roles_and_parametrization() {
         let graph = DataflowGraph {
             domain: "prod".to_string(),
             statistics: DataflowStatistics::default(),
@@ -596,8 +599,8 @@ mod tests {
                         processor: DataflowProcessorKind::Correlator,
                     },
                 )
-                .with_branch(Some(DataflowBranch {
-                    name: "by_tenant".to_string(),
+                .with_parametrization(Some(DataflowParametrization {
+                    parametrizer: "by_tenant".to_string(),
                     key_schema: "tenant_key".to_string(),
                     key_fields: vec!["tenant".to_string(), "region".to_string()],
                 })),
@@ -620,9 +623,12 @@ mod tests {
             node.role.processor(),
             Some(DataflowProcessorKind::Correlator)
         );
-        let branch = node.branch.as_ref().expect("branch identity must survive");
-        assert_eq!(branch.name, "by_tenant");
-        assert_eq!(branch.key_fields, vec!["tenant", "region"]);
+        let parametrization = node
+            .parametrization
+            .as_ref()
+            .expect("the parametrization must survive");
+        assert_eq!(parametrization.parametrizer, "by_tenant");
+        assert_eq!(parametrization.key_fields, vec!["tenant", "region"]);
         assert_eq!(decoded.edges[0].input_side, Some(DataflowInputSide::Left));
         assert_eq!(decoded.edges[0].routes, 3);
     }
@@ -650,10 +656,10 @@ mod tests {
             processor: DataflowProcessorKind::Junction,
         };
 
-        assert!(ingestor.constructs_branches() && !ingestor.collapses_branches());
-        assert!(reingestor.constructs_branches() && reingestor.collapses_branches());
-        assert!(emitter.collapses_branches() && !emitter.constructs_branches());
-        assert!(!junction.constructs_branches() && !junction.collapses_branches());
+        assert!(ingestor.parametrizes_output() && !ingestor.collapses_branches());
+        assert!(reingestor.parametrizes_output() && reingestor.collapses_branches());
+        assert!(emitter.collapses_branches() && !emitter.parametrizes_output());
+        assert!(!junction.parametrizes_output() && !junction.collapses_branches());
     }
 
     #[test]

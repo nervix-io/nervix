@@ -70,7 +70,7 @@ impl RawReport {
         let node = self.node(builder);
         let (branches_type, branches) = match &self.selected_keys {
             Some(keys) => {
-                let branch = builder.create_string("tenants");
+                let parametrizer = builder.create_string("tenants");
                 let fingerprints = keys
                     .iter()
                     .map(|key| fingerprint(builder, key))
@@ -79,7 +79,7 @@ impl RawReport {
                 let selected = wire::SelectedBranchCoverage::create(
                     builder,
                     &wire::SelectedBranchCoverageArgs {
-                        parametrizer: Some(branch),
+                        parametrizer: Some(parametrizer),
                         keys: Some(keys),
                     },
                 );

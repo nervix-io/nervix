@@ -3,7 +3,7 @@
 //! Test harness outside the product layer order.
 
 use nervix_models::{
-    ClusterNodeName, ConcreteBranchCoverage, ModelKind, NodeRef, ParseAsType, RebindResource,
+    BranchCoverage, ClusterNodeName, ModelKind, NodeRef, ParseAsType, RebindResource,
     RebindResourceMembers, RebindResourceSelection, ResourceId, StatePurge, StateResetImpact,
 };
 
@@ -15,7 +15,7 @@ use super::{
     *,
 };
 use crate::registry::test_fixtures::{
-    branch, branch_schema_with_types, named, relay_parametrized_by, schema,
+    branch_schema_with_types, named, parametrizer, relay_parametrized_by, schema,
     wasm_processor_parametrized_by,
 };
 
@@ -376,7 +376,7 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
         [
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
-            branch("by_tenant", "tenant_schema"),
+            parametrizer("by_tenant", "tenant_schema"),
             relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
             relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
             wasm_processor_parametrized_by(
@@ -435,7 +435,7 @@ fn a_wasm_rebinding_reports_a_guest_state_reset_over_every_branch() {
         &[StateResetImpact {
             node: ImpactNodeCoverage::execution(
                 node_ref(ModelKind::WasmProcessor, "filter_events"),
-                ConcreteBranchCoverage::AllOfParametrizer {
+                BranchCoverage::AllOfParametrizer {
                     parametrizer: named("by_tenant"),
                 },
             ),
@@ -457,7 +457,7 @@ fn a_wasm_rebinding_to_the_bound_version_reports_no_guest_state_reset() {
         [
             schema("event_schema"),
             branch_schema_with_types("tenant_schema", &[("tenant", ParseAsType::String)]),
-            branch("by_tenant", "tenant_schema"),
+            parametrizer("by_tenant", "tenant_schema"),
             relay_parametrized_by("raw_events", "event_schema", "by_tenant"),
             relay_parametrized_by("filtered_events", "event_schema", "by_tenant"),
             wasm_processor_parametrized_by(

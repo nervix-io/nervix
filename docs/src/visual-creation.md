@@ -276,10 +276,10 @@ dependencies; the targets fall into these groups:
 | Group | Depends on | Targets |
 | --- | --- | --- |
 | Fixed variants | Nothing | Domain pace, placement policy |
-| Domain catalogs | The domain | Schemas, each wire-schema format, branches, relays, codecs, VHOSTs, signaling protocols, resources, placement members |
+| Domain catalogs | The domain | Schemas, each wire-schema format, parametrizers, relays, codecs, VHOSTs, signaling protocols, resources, placement members |
 | Entity references | The domain | One target for each of the 15 ingestor connector and entity pairs and each of the 21 emitter pairs, the Iceberg catalog, decoding codecs, encoding codecs |
-| Record fields | The domain, then a relay, codec, branch or schema | Relay fields, codec output fields, branch key fields, schema fields |
-| Compatible relays | The domain, and the branch or the relays already chosen where the question needs them | Ingestor relays with no branch or one branch, a processor's further inputs, output and state relays, an emitter's further inputs, state and error relays, a generator's materialized relay |
+| Record fields | The domain, then a relay, codec, parametrizer or schema | Relay fields, codec output fields, branch key fields, schema fields |
+| Compatible relays | The domain, and the parametrization or the relays already chosen where the question needs them | Ingestor relays with one parametrization or none, a processor's further inputs, output and state relays, an emitter's further inputs, state and error relays, a generator's materialized relay |
 | Versions | The domain, then a resource | Completed versions and `LATEST` |
 
 ### Values And Presentation
@@ -345,14 +345,14 @@ carries the same values to the choice resolver. A relay question accepts:
 | Question | Accepts | REPL position | Choice target |
 | --- | --- | --- | --- |
 | Processor input | The first input's schema on exactly its parametrization | A processor's further `FROM` relay and a correlator side's further relay | A processor's further input relays, and a correlator side's timeout relay |
-| Processor branch | Exactly the parametrization of the source: the first input, the first left relay for a correlator's right side, the side's first relay for a correlator's timeout relay, or a generator's materialized relay | The route relay of a processor that keeps its input's branch, a relay a processor's error arms send to, a correlator's first `RIGHT FROM` relay and a correlator side's timeout relay | A processor's output and error relays |
+| Processor parametrization | Exactly the parametrization of the source: the first input, the first left relay for a correlator's right side, the side's first relay for a correlator's timeout relay, or a generator's materialized relay | The route relay of a processor that keeps its input's parametrization, a relay a processor's error arms send to, a correlator's first `RIGHT FROM` relay and a correlator side's timeout relay | A processor's output and error relays |
 | Processor state | Materialized state on exactly the first input's parametrization | A processor's `USING MATERIALIZED STATE` | A processor's materialized relay |
 | Emitter input | The first input's schema on any parametrization | An emitter's further `FROM` relay | An emitter's further input relays |
 | Emitter state | Materialized state on the one parametrization every input shares | An emitter's `USING MATERIALIZED STATE` | An emitter's materialized relay |
 | Emitter error | The one parametrization every input shares | A relay an emitter's error arms send to | An emitter's error relay |
-| On branch | Exactly one branch, or no branch | A relay an ingestor's error arms send to, with no branch | An ingestor's route relays and its error relay with no branch, and the first relay of each input list of a processor other than a reingestor, on the branch its form chose first |
-| Generator state | Materialized state on any parametrization | A generator's `USING MATERIALIZED STATE`, which its parametrization clause follows | None, because the form chooses the generator's branch first |
-| Materialized on branch | Materialized state on exactly one branch, or on no branch | None, because a generator's branch follows its relay | A generator's materialized relay, on the branch its form chose first |
+| On parametrization | Exactly one parametrization, or none | A relay an ingestor's error arms send to, which is unparametrized | An ingestor's route relays and its unparametrized error relay, and the first relay of each input list of a processor other than a reingestor, on the parametrization its form chose first |
+| Generator state | Materialized state on any parametrization | A generator's `USING MATERIALIZED STATE`, which its parametrization clause follows | None, because the form chooses the generator's parametrization first |
+| Materialized on parametrization | Materialized state on exactly one parametrization, or unparametrized | None, because a generator's parametrization follows its relay | A generator's materialized relay, under the parametrization its form chose first |
 
 The grammar labels these positions with their role: `ref:decoding_codec` and `ref:encoding_codec`,
 and for relays `ref:input_relay`, `ref:state_relay`, `ref:output_relay`, `ref:error_relay`,
@@ -391,9 +391,10 @@ for a fresh first page, so each list answers the draft as it now stands; while t
 disconnected, it marks those controls waiting instead. A control whose prerequisite is missing, such
 as a version list before a resource is selected, records why and sends nothing. Selecting an
 upstream value invalidates what depends on it, such as a resource's version, a codec's key and
-timestamp fields, a branch's relays, or a relay's state and route choices, and the edit that follows
-asks again. Forms therefore need no restoration across connections: lookups waiting on a connection
-end with it, and the open form asks again under the new generation once the new connection is ready.
+timestamp fields, a parametrizer's relays, or a relay's state and route choices, and the edit that
+follows asks again. Forms therefore need no restoration across connections: lookups waiting on a
+connection end with it, and the open form asks again under the new generation once the new
+connection is ready.
 
 ### What A Control Shows
 
@@ -517,11 +518,11 @@ It does not guarantee more than that:
   relay, and a generator's materialized relay from every relay with materialized state on any
   parametrization, because the clauses that narrow them further follow them. The relay positions of an
   `ALTER` statement are not compared with the relays its stored Model reads.
-- A correlator's timeout relay must be on the correlator's branch, and validation accepts any
-  schema that provides, field by field, what the side's records carry. No vocabulary question
-  decides that compatibility yet. REPL completion therefore offers every relay on the branch and
-  leaves the schema to validation, while the form's timeout picker asks the narrower *Processor
-  input* question and offers only relays with the side's own schema.
+- A correlator's timeout relay must have the correlator's parametrization, and validation accepts
+  any schema that provides, field by field, what the side's records carry. No vocabulary question
+  decides that compatibility yet. REPL completion therefore offers every relay with that
+  parametrization and leaves the schema to validation, while the form's timeout picker asks the
+  narrower *Processor input* question and offers only relays with the side's own schema.
 - Text completion offers only what the grammar names at the cursor, so a position that introduces a
   new name offers nothing.
 - The console uses choice lookups; among the client libraries, the Rust client exposes them, while

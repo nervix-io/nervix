@@ -1,5 +1,5 @@
-//! A processor unit's part in moving its branch's keys between units while the branch's partition
-//! count changes.
+//! A processor unit's part in moving its parametrizer's keys between units while the parametrizer's
+//! partition count changes.
 //!
 //! Layer: data plane.
 //!
@@ -175,7 +175,7 @@ pub(super) enum ClaimedKey {
     },
 }
 
-/// A processor unit's moves while its branch is in a partition transition.
+/// A processor unit's moves while its parametrizer is in a partition transition.
 pub(super) struct ProcessorPartitionMoves {
     transition: UnitPartitionTransition,
     entity: NodeRef,
@@ -1152,7 +1152,7 @@ async fn release_branch(
                 if let Some(batch) = pending.batch.take() {
                     for ack in batch.acks.iter() {
                         ack.no_ack(
-                            "the key moved to the partition its branch's count places it in",
+                            "the key moved to the partition its parametrizer's count places it in",
                         );
                     }
                 }

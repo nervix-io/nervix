@@ -353,7 +353,7 @@ fn typed_scope(world: &mut ScenarioWorld) {
     assert_eq!(page.units[0].unit, nervix_models::Unit::SINGLE);
     assert_eq!(page.units[0].origin.node.node_id(), &page.units[0].owner);
     for section in &page.units[0].sections {
-        assert!(section.schema.branch.is_none());
+        assert!(section.schema.parametrization.is_none());
         for frame in &section.frames {
             frame
                 .conform(&section.schema)
