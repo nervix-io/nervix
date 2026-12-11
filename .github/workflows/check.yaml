@@ -2848,6 +2848,14 @@ jobs:
           chmod +x llvm.sh
           sudo ./llvm.sh 23
 
+      # The whole-node build uses the same native connector dependencies as the scenario suite.
+      - name: Install apt deps
+        run: |
+          sudo apt-get update --allow-releaseinfo-change
+          sudo apt install -y \
+            libcurl4-openssl-dev \
+            protobuf-compiler
+
       # The interconnect's wire properties take their vocabulary values from the generator crate,
       # whose WASM protocol bindings are generated when it is built.
       - name: Setup flatc
