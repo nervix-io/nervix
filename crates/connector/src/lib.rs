@@ -47,6 +47,7 @@
 )]
 
 mod backoff_hint;
+mod bounded_body;
 mod client_config;
 mod client_deadline;
 mod client_places;
@@ -72,6 +73,7 @@ mod session_retirement;
 mod tls;
 
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
+pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
     ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
     OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, client_config_value,
