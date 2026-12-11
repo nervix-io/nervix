@@ -187,7 +187,7 @@ Feature: Kafka emission
         FROM events_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{owned_kafka_addr}}',
         'socket.timeout.ms' = '2000'
@@ -195,7 +195,7 @@ Feature: Kafka emission
       CREATE KAFKA TOPIC EMITTER publishing FROM events
         TO kafka_main TOPIC 'vanishing_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
-        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "kafka-vanishing-{{test_id}}.example.com" path "/events"

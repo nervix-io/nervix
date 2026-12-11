@@ -165,8 +165,7 @@ Feature: Generator node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TIMESTAMP NOW
         TO readings INHERIT ALL PARAMETRIZED BY tenants
-          SET tenant = message.tenant FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE GENERATOR synth USING MATERIALIZED STATE readings EACH 250ms
         PARAMETRIZED BY tenants TO generated_readings
           SET tenant = branch.tenant, amount = relay_state.readings.amount FLUSH IMMEDIATE;
@@ -176,7 +175,7 @@ Feature: Generator node
       CREATE HTTP REQUEST EMITTER published FROM generated_readings ATTACHED
         TO api METHOD 'POST' PATH '/generated'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated TO generated_readings;
       START;
       RELOCATE GENERATOR synth ONTO NODE node-1 IGNORE PREFERENCES;
