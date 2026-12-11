@@ -17,6 +17,14 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+#![cfg_attr(
+    nervix_lint,
+    nervix::host_services(
+        cancellation,
+        status,
+        reason = "the host watches a connector's terminal client fault and reports its status"
+    )
+)]
 
 use std::{pin::pin, time::Duration};
 
