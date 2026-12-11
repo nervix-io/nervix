@@ -164,8 +164,8 @@ libclang of `LLVM_VERSION` come from LLVM's release archive for the build platfo
 `LLVM_RELEASE` pins. The archive must match its pinned SHA-256 and carry a valid signature by the
 release key `LLVM_SIGNING_KEY` names, read from the vendored `scripts/vendor/llvm/release-keys.asc`.
 Only those tools are unpacked, under `/usr/lib/llvm-23`, and the build calls them as `clang-23`,
-`clang++-23`, `llvm-ar-23`, `llvm-nm-23` and `llvm-readelf-23`. sysbench, which the runner diagnostics run and Amazon Linux 2023 does
-not package, is built from its pinned release.
+`clang++-23`, `llvm-ar-23`, `llvm-nm-23` and `llvm-readelf-23`. sysbench, which the runner
+diagnostics run and Amazon Linux 2023 does not package, is built from its pinned release.
 
 The arm64 binaries are cross-compiled on the build platform against a sysroot of Amazon Linux 2023's
 own aarch64 packages: glibc with its static archives, kernel headers, GCC 14's runtime objects and

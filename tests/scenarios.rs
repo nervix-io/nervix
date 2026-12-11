@@ -180,7 +180,7 @@ use crate::common::{
     phase_deadline::{BeforeDeadline, PhaseDeadline},
     process_program::{
         ProcessProgram, SERVER_PROGRAM, build_tools_directory, dependency_lifecycle_helper_command,
-        scenario_executable,
+        scenario_executable, server_command,
     },
     rabbitmq_confirm_order::RabbitMqConfirmOrder,
     raw_session::{
@@ -868,6 +868,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What a server command a scenario ran to its end printed, and how it exited.
+    server_command_output: Option<std::process::Output>,
     server_process_cluster: Option<ServerProcessCluster>,
     /// The plaintext and TLS release servers the client-wire transport cost compares.
     client_wire_transport_servers: Option<TransportCostServers>,
@@ -5049,6 +5051,47 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
 ) {
     let option = ServerProcessOption::Environment { variable, value };
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
+}
+
+/// Runs this executable as the server with its `crypto-module` command alone: no node identity, no
+/// interconnect files and no setting, as in an image with no configuration.
+#[when("the nervix-server crypto-module command runs without any node option")]
+async fn when_server_crypto_module_command_runs(world: &mut ScenarioWorld) {
+    let output = server_command()
+        .arg("crypto-module")
+        .output()
+        .await
+        .assured("Linux runs this executable again under the server's name");
+    world.server_command_output = Some(output);
+}
+
+/// The command prints one JSON report, which must be the report this process reads from its own
+/// module: a server process is this executable, so both link the same module. Only the FIPS
+/// module runs in approved mode.
+#[then("the command reports the AWS-LC module this build links and exits with status 0")]
+fn then_command_reports_the_linked_module(world: &mut ScenarioWorld) {
+    let output = world
+        .server_command_output
+        .take()
+        .verified("the preceding step ran a server command");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "crypto-module ended with {}\nstdout: {stdout}\nstderr: {stderr}",
+        describe_exit(output.status)
+    );
+    let reported: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("crypto-module printed no JSON report: {error}\n{stdout}"));
+    let expected = serde_json::to_value(nervix_crypto::provider::read_module().report)
+        .assured("a module report holds only text and a flag, which JSON always encodes");
+    assert_eq!(reported, expected);
+    assert_eq!(
+        reported["approved_mode"] == serde_json::Value::Bool(true),
+        reported["mode"] == "fips",
+        "{reported}"
+    );
 }
 
 #[given("a nervix-server process enforces the FIPS model library policy with a replacement")]

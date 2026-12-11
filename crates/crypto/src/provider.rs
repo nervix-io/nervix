@@ -147,34 +147,123 @@ pub enum FipsModuleError {
 /// Returns the first check the module fails.
 #[cfg(feature = "fips")]
 pub fn verify_fips_module() -> error_stack::Result<ModuleStatus, FipsModuleError> {
-    // SAFETY: FIPS_mode takes no argument and reads the module's own state.
-    if unsafe { native::FIPS_mode() } != 1 {
-        return Err(Report::new(FipsModuleError::NotApproved));
+    let answers = FipsModuleAnswers {
+        // SAFETY: FIPS_mode takes no argument and reads the module's own state.
+        approved_mode: unsafe { native::FIPS_mode() } == 1,
+        // SAFETY: the integrity test takes no argument and hashes the module's own linked text.
+        integrity: unsafe { native::BORINGSSL_integrity_test() } == 1,
+        // SAFETY: the self-test entry point takes no argument and runs the module's known-answer
+        // tests.
+        self_test: unsafe { native::BORINGSSL_self_test() } == 1,
+        status: module_status(),
+    };
+    answers.judge()
+}
+
+/// What the linked module answered to each check a FIPS build makes of it.
+#[cfg(any(test, feature = "fips"))]
+#[derive(Debug)]
+struct FipsModuleAnswers {
+    approved_mode: bool,
+    integrity: bool,
+    self_test: bool,
+    status: ModuleStatus,
+}
+
+#[cfg(any(test, feature = "fips"))]
+impl FipsModuleAnswers {
+    /// The module these answers describe, or the first check it failed, in the order the security
+    /// policy's checks run: approved mode, the integrity test, the self-tests, then the version.
+    fn judge(self) -> error_stack::Result<ModuleStatus, FipsModuleError> {
+        if !self.approved_mode {
+            return Err(Report::new(FipsModuleError::NotApproved));
+        }
+        if !self.integrity {
+            return Err(Report::new(FipsModuleError::Integrity));
+        }
+        if !self.self_test {
+            return Err(Report::new(FipsModuleError::SelfTest));
+        }
+        if self.status.version != FIPS_MODULE_VERSION {
+            return Err(Report::new(FipsModuleError::Version {
+                reported: self.status.version,
+                expected: FIPS_MODULE_VERSION,
+            }));
+        }
+        Ok(self.status)
     }
-    // SAFETY: the integrity test takes no argument and hashes the module's own linked text.
-    if unsafe { native::BORINGSSL_integrity_test() } != 1 {
-        return Err(Report::new(FipsModuleError::Integrity));
-    }
-    // SAFETY: the self-test entry point takes no argument and runs the module's known-answer tests.
-    if unsafe { native::BORINGSSL_self_test() } != 1 {
-        return Err(Report::new(FipsModuleError::SelfTest));
-    }
-    let status = module_status();
-    if status.version != FIPS_MODULE_VERSION {
-        return Err(Report::new(FipsModuleError::Version {
-            reported: status.version,
-            expected: FIPS_MODULE_VERSION,
-        }));
-    }
-    Ok(status)
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "fips")]
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
+
+    fn passing_answers() -> FipsModuleAnswers {
+        FipsModuleAnswers {
+            approved_mode: true,
+            integrity: true,
+            self_test: true,
+            status: ModuleStatus {
+                mode: ModuleMode::Fips,
+                version: FIPS_MODULE_VERSION.to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_fips_module_that_answers_every_check_passes() {
+        let status = passing_answers()
+            .judge()
+            .assured("every check of these answers passes");
+        assert_eq!(status, passing_answers().status);
+    }
+
+    #[test]
+    fn the_first_failed_check_refuses_the_module() {
+        let refusal = |answers: FipsModuleAnswers| {
+            answers.judge().err().assured("these answers fail a check")
+        };
+        let not_approved = refusal(FipsModuleAnswers {
+            approved_mode: false,
+            integrity: false,
+            ..passing_answers()
+        });
+        assert!(matches!(
+            not_approved.current_context(),
+            FipsModuleError::NotApproved
+        ));
+        let integrity = refusal(FipsModuleAnswers {
+            integrity: false,
+            self_test: false,
+            ..passing_answers()
+        });
+        assert!(matches!(
+            integrity.current_context(),
+            FipsModuleError::Integrity
+        ));
+        let self_test = refusal(FipsModuleAnswers {
+            self_test: false,
+            ..passing_answers()
+        });
+        assert!(matches!(
+            self_test.current_context(),
+            FipsModuleError::SelfTest
+        ));
+        let another = refusal(FipsModuleAnswers {
+            status: ModuleStatus {
+                mode: ModuleMode::Fips,
+                version: "AWS-LC FIPS 4.0.0".to_owned(),
+            },
+            ..passing_answers()
+        });
+        assert_eq!(
+            another.current_context().to_string(),
+            "the linked AWS-LC module reports version \"AWS-LC FIPS 4.0.0\", not \"AWS-LC FIPS \
+             4.2.0\""
+        );
+    }
 
     #[test]
     fn the_linked_module_is_the_one_the_build_selects() {

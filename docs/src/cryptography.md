@@ -78,8 +78,8 @@ module's integrity test and its self-tests pass, and `awslc_version_string` repo
 `just validate-fips-module` holds equal to the manifest. A FIPS server runs it first in its
 [startup preflight](node-settings.md#the-startup-preflight) and refuses to start when a check
 fails. `provider::read_module` gives the module's report: its mode, its version string and whether
-it runs in approved mode. The `crypto-module` command of `nervix-server` and `nervix-cli` prints that
-report as one JSON object, such as
+it runs in approved mode. The `crypto-module` command of `nervix-server` and `nervix-cli` prints
+that report as one JSON object, such as
 `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}`. In a FIPS build the command
 verifies the module first and fails when a check refuses it. An ordinary build reports its module,
 `ordinary`, as not approved. The server answers the command before it reads any node option, so
@@ -678,9 +678,9 @@ server verifies at startup, must be the pinned version string, each target must 
 Dockerfile defines, and the crate's source, when Cargo has downloaded it, must bundle the pinned
 commit (`package.metadata.aws-lc-fips-sys.commit-hash`). A change of the crate therefore updates
 the manifest and the boundary in the same change: version, checksum, bundled commit, version string
-and prefix, with a new recheck. A new certificate or certificate update, an advisory and an answer from AWS or atsec
-are recorded in the manifest when they arrive, and a change of an image's Dockerfile, stage or
-operating system updates its target in the same change.
+and prefix, with a new recheck. A new certificate or certificate update, an advisory and an answer
+from AWS or atsec are recorded in the manifest when they arrive, and a change of an image's
+Dockerfile, stage or operating system updates its target in the same change.
 
 ### FIPS Images
 
@@ -689,13 +689,13 @@ operating system updates its target in the same change.
 stages of `Dockerfile.al2023` that the manifest's targets name. Their builder compiles the server,
 each of its CPU-dispatch payloads and the CLI with the `fips` feature and
 `AWS_LC_FIPS_SYS_USE_SYSTEM=0`. It refuses to produce the image unless each of them links
-`aws-lc-fips-sys` alone and the dispatch loader and the formatter, which do no cryptography, link no
-AWS-LC module. It records how the module was built in `/usr/share/nervix/fips/build.toml`: the crate
-version and checksum, and every `AWS_LC_FIPS_SYS_*` setting the crate's build script reported
-reading, with the value the build set. Beside `org.opencontainers.image.revision`, the image carries
-the labels `io.nervix.crypto.module`, the crate and its version such as `aws-lc-fips-sys 0.14.4`, and
-`io.nervix.fips.qualification=candidate`. The image stays a candidate until release qualification,
-and no label claims a validated module.
+`aws-lc-fips-sys` alone and the dispatch loader and the formatter, which do no cryptography, link
+no AWS-LC module. It records how the module was built in `/usr/share/nervix/fips/build.toml`: the
+crate version and checksum, and every `AWS_LC_FIPS_SYS_*` setting the crate's build script
+reported reading, with the value the build set. Beside `org.opencontainers.image.revision`, the
+image carries the labels `io.nervix.crypto.module`, the crate and its version such as
+`aws-lc-fips-sys 0.14.4`, and `io.nervix.fips.qualification=candidate`. The image stays a
+candidate until release qualification, and no label claims a validated module.
 
 The inspection reads each executable's symbols with `nm` and its dynamic section with `readelf`. An
 executable links a module when it defines that module's prefixed symbols, `aws_lc_fips_0_14_4_` for
@@ -703,10 +703,11 @@ executable links a module when it defines that module's prefixed symbols, `aws_l
 module other than its build's or two modules, when it defines libcrypto functions such as
 `EVP_EncryptInit_ex` or `RAND_bytes` globally without AWS-LC's prefix, which another statically
 linked libcrypto does, or when its dynamic section names a libssl, libcrypto or AWS-LC library. A
-FIPS executable must also define the module's prefixed `awslc_version_string` as `T`, linked into the
-executable. `just fips-image-inspect <image> [fips|ordinary]` runs the same inspection on any built
-image, which makes a wrong or mixed build reproducible: a build that enables only the boundary's
-`fips` feature links both modules and is refused, and an ordinary image passes only as `ordinary`.
+FIPS executable must also define the module's prefixed `awslc_version_string` as `T`, linked into
+the executable. `just fips-image-inspect <image> [fips|ordinary]` runs the same inspection on any
+built image, which makes a wrong or mixed build reproducible: a build that enables only the
+boundary's `fips` feature links both modules and is refused, and an ordinary image passes only as
+`ordinary`.
 
 `just fips-image-evidence <image> <target> <output>` writes the image's evidence for the [release
 check](#releases). Docker gives its digest, platform, revision label and build date, the image its
@@ -966,7 +967,7 @@ Its evidence:
 | The algorithm catalog, aliases and typed selections | `just test-crypto-policy` and the `tls-algorithm-selections` and `tls-algorithm-unknown-names` properties |
 | Outward policy publication and capture | `just test-tls-policy` and the production-owner Shuttle check `just test-outward-tls-publication` runs ([Data-Plane Concurrency](data-plane-concurrency.md#outward-tls-snapshot-capture)) |
 | Public behavior | `just test-outward-tls-policy`, the outward TLS policy scenarios on one and three nodes; `just test-crypto-scenarios`, the hashing, authentication and internal TLS scenarios; `tests/features/cluster/password_credentials.feature` |
-| Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
+| Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`, and `just test-kafka-sign-in fips` on the FIPS module: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |
 | The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` and `typed-gate-product-graph` properties |

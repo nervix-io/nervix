@@ -1842,6 +1842,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_module_report_needs_no_connection_option() {
+        let args = Args::try_parse_from(["nervix-cli", "crypto-module"])
+            .assured("the CLI accepts its module report command alone");
+        assert!(matches!(args.subcommand, Some(Command::CryptoModule)));
+    }
+
+    #[test]
     fn connection_capabilities_are_parsed_and_forwarded() {
         let args = Args::try_parse_from([
             "nervix-cli",

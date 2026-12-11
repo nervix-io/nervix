@@ -659,14 +659,18 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/outward_tls_policy.feature {{ quote(args) }}
 
 # Sign Kafka ingestors and emitters in over TLS with the certificate authority alone, a SCRAM-SHA-512
-# password and an OIDC token, without preparing unrelated paced client drivers.
-test-kafka-sign-in *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+# password and an OIDC token, without preparing unrelated paced client drivers, on one AWS-LC build:
+# `ordinary`, or `fips`, the server's FIPS build, whose librdkafka and the libcurl beneath its OIDC
+# token requests run on AWS-LC's FIPS module.
+test-kafka-sign-in build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-scenarios --test scenarios -- \
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
         {{ quote(args) }}
+
+server_build_features(build) := if build == "ordinary" { "" } else if build == "fips" { "--features nervix-server/fips" } else { error("the AWS-LC build is ordinary or fips, not " + build) }
 
 # Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
 test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report

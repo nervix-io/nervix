@@ -1214,8 +1214,8 @@ admitted. Against the same policy, after the volume, the node also checks that i
 shutdown budgets hold the domain drain and gate budgets, and that `NODE_UNAVAILABILITY_TIMEOUT`
 exceeds its `--control-plane-health-probe-interval` plus the probe timeout, a tenth of the timeout.
 Either refusal stops the start with the same exit status. A node that passes the preflight logs
-`the startup preflight passed` at `info` with its AWS-LC module's mode and version, its memory limit,
-its memory budgets, the size of both volumes, the restore-staging quota it resolved and the
+`the startup preflight passed` at `info` with its AWS-LC module's mode and version, its memory
+limit, its memory budgets, the size of both volumes, the restore-staging quota it resolved and the
 properties it detected.
 [Capacity Planning](capacity-planning.md#what-a-node-needs-to-start) sizes them.
 
