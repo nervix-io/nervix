@@ -87,10 +87,8 @@ mod client_tests;
 
 use pool_policy::MySqlPoolPolicy;
 
-const MYSQL: &str = "mysql";
-
-/// What `MAX SIZE` measures on a MySQL write, which an oversized row's rejection names.
-const MEASURED_REQUEST: &str = "MySQL insert";
+/// The connector every error, rejection and log of this emitter names, as its kind displays it.
+const MYSQL: ConnectorKind = MySqlPool::CONNECTOR;
 
 /// What separates one row's placeholders from the next in a multi-row insert.
 const ROW_SEPARATOR: &str = ", ";
@@ -139,7 +137,7 @@ impl ConfiguredPool {
             Err(_) => {
                 return Err(MySqlWriteError::report_deadline(
                     self.checkout,
-                    "checking out a MySQL connection",
+                    "checking out a connection",
                 ));
             }
         };
@@ -173,10 +171,7 @@ impl MySqlConnection {
                 // Cancelling mysql_async's command routine leaves the connection disconnected;
                 // its recycler discards it instead of waiting for this unanswered command.
                 Err(_) => {
-                    return Err(MySqlWriteError::report_deadline(
-                        deadline,
-                        "the MySQL insert",
-                    ));
+                    return Err(MySqlWriteError::report_deadline(deadline, "the insert"));
                 }
             },
             None => execution.await,
@@ -200,11 +195,10 @@ impl MySqlConnection {
             Some(deadline) => match timeout(deadline.bound(), preparation).await {
                 Ok(prepared) => prepared,
                 Err(_) => {
-                    return Err(MySqlWriteError::report_deadline(
-                        deadline,
-                        "preparing the MySQL insert",
-                    )
-                    .change_context(MySqlLookupError::Prepare));
+                    return Err(
+                        MySqlWriteError::report_deadline(deadline, "preparing the insert")
+                            .change_context(MySqlLookupError::Prepare),
+                    );
                 }
             },
             None => preparation.await,
@@ -242,7 +236,7 @@ impl MySqlConnection {
                 Err(_) => {
                     return Err(MySqlWriteError::report_deadline(
                         deadline,
-                        "reading the MySQL table's columns",
+                        "reading the table's columns",
                     )
                     .change_context(MySqlLookupError::Columns));
                 }
@@ -337,22 +331,30 @@ pub struct MySqlTableEmitter {
 
 #[derive(Debug, thiserror::Error)]
 enum MySqlWriteError {
-    #[error("MySQL ON CONFLICT DO NOTHING requires at least one VALUES column")]
+    #[error("{MYSQL} ON CONFLICT DO NOTHING requires at least one VALUES column")]
     MissingInsertColumn,
-    #[error("MySQL ON CONFLICT DO UPDATE requires at least one VALUES column")]
+    #[error("{MYSQL} ON CONFLICT DO UPDATE requires at least one VALUES column")]
     MissingUpdateColumn,
-    #[error("borrowing the MySQL connection failed")]
+    #[error("borrowing the {MYSQL} connection failed")]
     Pool,
-    #[error("checking out the MySQL connection failed")]
+    #[error("checking out the {MYSQL} connection failed")]
     CheckOut,
-    #[error("validating the MySQL connection failed")]
+    #[error("validating the {MYSQL} connection failed")]
     Validate,
-    #[error("the MySQL operation deadline expired")]
+    #[error("the {MYSQL} operation deadline expired")]
     Deadline,
-    #[error("MySQL insert failed with SQLSTATE {state} and code {code}")]
+    #[error("{MYSQL} insert failed with SQLSTATE {state} and code {code}")]
     Server { state: String, code: u16 },
-    #[error("MySQL insert failed")]
+    #[error("{MYSQL} insert failed")]
     Execute,
+    /// One row of the mapped columns needs more placeholders than one statement binds, so no
+    /// insert can carry it. The operator's mapping has to change, which the emitter declares a
+    /// misconfiguration.
+    #[error(
+        "a {MYSQL} insert of {columns} columns binds more than the {MYSQL_MAX_PLACEHOLDERS} \
+         placeholders one statement accepts"
+    )]
+    Placeholders { columns: usize },
 }
 
 /// Why the emitter's check of its table answered nothing it can keep.
@@ -360,11 +362,11 @@ enum MySqlWriteError {
 enum MySqlLookupError {
     /// Preparing the emitter's insert failed. MySQL's answer, the driver's cause or the deadline it
     /// ran out of is beneath.
-    #[error("preparing the MySQL insert failed")]
+    #[error("preparing the {MYSQL} insert failed")]
     Prepare,
     /// Reading the names of the table's columns failed. The driver's cause or the deadline it ran
     /// out of is beneath.
-    #[error("reading the MySQL table's columns failed")]
+    #[error("reading the {MYSQL} table's columns failed")]
     Columns,
 }
 
@@ -435,7 +437,7 @@ impl ServerAnswer {
     /// How the emitter describes a connection the server refused with this answer.
     fn refused_connection(&self) -> String {
         format!(
-            "MySQL refused the connection with error {} ({})",
+            "{MYSQL} refused the connection with error {} ({})",
             self.code, self.state
         )
     }
@@ -502,7 +504,7 @@ impl UnusableLogin {
             Self::Cleartext | Self::OldPassword => "which its address does not enable",
         };
         format!(
-            "MySQL asked the client to log in with '{}', {reason}",
+            "{MYSQL} asked the client to log in with '{}', {reason}",
             self.method()
         )
     }
@@ -582,6 +584,7 @@ impl MySqlWriteError {
             }),
             Self::MissingInsertColumn
             | Self::MissingUpdateColumn
+            | Self::Placeholders { .. }
             | Self::Pool
             | Self::CheckOut
             | Self::Validate
@@ -642,21 +645,20 @@ impl MySqlWriteError {
         };
         match server_error {
             Some((state, code)) => format!(
-                "MySQL rejected record with SQLSTATE {} and code {}",
+                "{MYSQL} rejected record with SQLSTATE {} and code {}",
                 state, code
             ),
-            None => "MySQL rejected record".to_string(),
+            None => format!("{MYSQL} rejected record"),
         }
     }
 
     /// The emitter's failure for `report`, a write to `table`, which keeps the server's code where
     /// the server answered, so a write the emitter gives up on names it as `error.external_code`.
     ///
-    /// An answer the emitter declares a misconfiguration, and a login the driver could not
-    /// complete with the authentication method MySQL asked for, fail the write as one, which its
-    /// host shows and retries at the retry policy's maximum delay; every other failure is
-    /// transient. An insert answered that its table is gone keeps the table beneath, by its
-    /// declared name, and a connection the server or the driver refused is described by why.
+    /// A declared setup refusal or an unsupported login method fails the write as
+    /// `misconfigured:`. The host shows this and retries with a delay that grows from `BACKOFF`
+    /// to `MAX`. Other failures reported here are transient. The report keeps the declared name
+    /// of a missing table and the reason a server or driver refused a connection.
     fn into_report(report: Report<Self>, table: &MySqlTableName) -> Report<EmitterWriteError> {
         let refusal = Refusal::beneath(&report);
         let reason = match report.current_context() {
@@ -664,13 +666,14 @@ impl MySqlWriteError {
                 Some(report.current_context().to_string())
             }
             Self::Server { state, code } => Some(format!(
-                "MySQL request failed with SQLSTATE {} and code {}",
+                "{MYSQL} request failed with SQLSTATE {} and code {}",
                 state, code
             )),
             // The pool describes a checkout neither the server nor the driver refused beneath this
             // context.
             Self::Pool | Self::CheckOut => refusal.as_ref().map(Refusal::refused_connection),
-            Self::Execute | Self::Validate | Self::Deadline => None,
+            // The column count is the context's own field, rendered with it.
+            Self::Execute | Self::Validate | Self::Deadline | Self::Placeholders { .. } => None,
         };
         let mut outcome = ConnectorOutcome::Transient;
         let mut external_code = None;
@@ -682,6 +685,7 @@ impl MySqlWriteError {
             Self::Server { code, .. } => TABLE_MISSING_ANSWERS.contains(code),
             Self::MissingInsertColumn
             | Self::MissingUpdateColumn
+            | Self::Placeholders { .. }
             | Self::Pool
             | Self::CheckOut
             | Self::Validate
@@ -689,12 +693,14 @@ impl MySqlWriteError {
             | Self::Execute => false,
         };
         let failed = match outcome {
-            ConnectorOutcome::Misconfiguration => {
-                EmitterWriteError::Misconfigured { connector: MYSQL }
-            }
+            ConnectorOutcome::Misconfiguration => EmitterWriteError::Misconfigured {
+                connector: MYSQL.keyword(),
+            },
             // A row's refusal ends no write: the insert isolates its rows instead.
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
-                EmitterWriteError::Publish { connector: MYSQL }
+                EmitterWriteError::Publish {
+                    connector: MYSQL.keyword(),
+                }
             }
         };
         let mut report = if missing_table {
@@ -846,13 +852,25 @@ impl MySqlPool {
         config: &[ClientConfigEntry],
         bounds: ClientPoolBounds,
     ) -> EmitterStartResult<Self> {
-        let invalid = || Report::new(EmitterOpenError::InvalidConfiguration { connector: MYSQL });
-        let initialized = || EmitterOpenError::Initialize { connector: MYSQL };
+        let invalid = || {
+            Report::new(EmitterOpenError::InvalidConfiguration {
+                connector: MYSQL.keyword(),
+            })
+        };
+        let initialized = || EmitterOpenError::Initialize {
+            connector: MYSQL.keyword(),
+        };
         let builder = Self::options(config)?;
-        let policy = MySqlPoolPolicy::read(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: MYSQL })?;
-        let operation_timeout = ConfiguredDeadline::timeout(config)
-            .change_context(EmitterOpenError::InvalidConfiguration { connector: MYSQL })?;
+        let policy = MySqlPoolPolicy::read(config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: MYSQL.keyword(),
+            },
+        )?;
+        let operation_timeout = ConfiguredDeadline::timeout(config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: MYSQL.keyword(),
+            },
+        )?;
         let minimum = usize::try_from(bounds.minimum()).map_err(|_| {
             invalid().attach_printable("POOL SIZE MIN exceeds this platform's pointer width")
         })?;
@@ -885,7 +903,7 @@ impl MySqlPool {
                 Err(_) => {
                     return Err(MySqlWriteError::report_deadline(
                         deadline,
-                        "initializing the MySQL connection",
+                        "initializing the connection",
                     )
                     .change_context(initialized()));
                 }
@@ -904,22 +922,25 @@ impl MySqlPool {
 
     /// The pool's failure to open for `failure`, the failed validation of its first connection.
     ///
-    /// Where the server refused the connection as the client is configured, which the emitter
-    /// declares a misconfiguration, or the driver could not log in with the authentication method
-    /// MySQL asked for, the pool cannot open until the operator repairs it, and its host retries at
-    /// the retry policy's maximum delay; any other failure leaves the pool to initialize again.
-    /// The server's answer stays the failure's code, and why the connection was refused describes
-    /// it.
+    /// When the server refuses the configured connection or the driver cannot use the requested
+    /// authentication method, the pool reports `misconfigured:` and needs an operator to repair
+    /// the setup. The host retries with a delay that grows from `BACKOFF` to `MAX`. Other failures
+    /// leave the pool to initialize again. The report keeps the server's code and the reason for
+    /// the refusal.
     fn open_failure(failure: Report<MySqlWriteError>) -> Report<EmitterOpenError> {
         let Some(refusal) = Refusal::beneath(&failure) else {
-            return failure.change_context(EmitterOpenError::Initialize { connector: MYSQL });
+            return failure.change_context(EmitterOpenError::Initialize {
+                connector: MYSQL.keyword(),
+            });
         };
         let context = match refusal.outcome() {
-            ConnectorOutcome::Misconfiguration => {
-                EmitterOpenError::DestinationMisconfigured { connector: MYSQL }
-            }
+            ConnectorOutcome::Misconfiguration => EmitterOpenError::DestinationMisconfigured {
+                connector: MYSQL.keyword(),
+            },
             ConnectorOutcome::RecordRejection | ConnectorOutcome::Transient => {
-                EmitterOpenError::Initialize { connector: MYSQL }
+                EmitterOpenError::Initialize {
+                    connector: MYSQL.keyword(),
+                }
             }
         };
         let mut report = failure.change_context(context);
@@ -934,12 +955,16 @@ impl MySqlPool {
         self.pool
             .connection()
             .await
-            .change_context(EmitterWriteError::NotInitialized { connector: MYSQL })
+            .change_context(EmitterWriteError::NotInitialized {
+                connector: MYSQL.keyword(),
+            })
     }
 
     /// Preserve the URL's TLS policy while installing the explicitly declared files.
     fn options(config: &[ClientConfigEntry]) -> EmitterStartResult<OptsBuilder> {
-        let invalid = || EmitterOpenError::InvalidConfiguration { connector: MYSQL };
+        let invalid = || EmitterOpenError::InvalidConfiguration {
+            connector: MYSQL.keyword(),
+        };
         let address =
             client_config_value(config, "addr", ConnectorKind::MySql).change_context(invalid())?;
         let options = Opts::from_url(&address).change_context(invalid())?;
@@ -988,7 +1013,9 @@ impl MySqlTableEmitter {
         } = config;
         let pool = host
             .pool::<MySqlPool>()
-            .change_context(EmitterOpenError::Initialize { connector: MYSQL })?;
+            .change_context(EmitterOpenError::Initialize {
+                connector: MYSQL.keyword(),
+            })?;
         Ok(Self {
             connections: Box::new(pool),
             table,
@@ -1288,9 +1315,9 @@ impl RowEmitter for MySqlTableEmitter {
             match MappedMySqlColumns::new(carrier.batch, rows.target_columns) {
                 Ok(columns) => carriers.push(columns),
                 Err(error) => {
-                    outcome.fail(
-                        error.change_context(EmitterWriteError::Publish { connector: MYSQL }),
-                    );
+                    outcome.fail(error.change_context(EmitterWriteError::Publish {
+                        connector: MYSQL.keyword(),
+                    }));
                     return outcome;
                 }
             }
@@ -1298,11 +1325,12 @@ impl RowEmitter for MySqlTableEmitter {
         let column_count = rows.target_columns.len();
         let Some(rows_per_statement) = MultiRowInsert::rows_per_statement(column_count) else {
             outcome.fail(
-                Report::new(EmitterWriteError::Misconfigured { connector: MYSQL })
-                    .attach_printable(format!(
-                        "a MySQL insert of {column_count} columns binds more than the \
-                         {MYSQL_MAX_PLACEHOLDERS} placeholders one statement accepts"
-                    )),
+                Report::new(MySqlWriteError::Placeholders {
+                    columns: column_count,
+                })
+                .change_context(EmitterWriteError::Misconfigured {
+                    connector: MYSQL.keyword(),
+                }),
             );
             return outcome;
         };
@@ -1324,7 +1352,7 @@ impl RowEmitter for MySqlTableEmitter {
             debug!(
                 table = self.table.as_str(),
                 subdivisions = requests.subdivisions,
-                "halved MySQL inserts that exceeded MAX SIZE"
+                "halved {MYSQL} inserts that exceeded MAX SIZE"
             );
         }
         for request in requests.requests {
@@ -1349,7 +1377,7 @@ impl RowEmitter for MySqlTableEmitter {
                     outcome.reject(oversize.rejected(
                         rows.position(member),
                         rows.occurred_at(member),
-                        MEASURED_REQUEST,
+                        format_args!("{} insert", Self::KIND),
                     ));
                     continue;
                 }
@@ -1563,7 +1591,7 @@ impl BoundValues {
 
 /// A mapped column this emitter cannot bind, named with the exact type it carries.
 #[derive(Debug, thiserror::Error)]
-#[error("MySQL VALUES column '{column}' has unsupported exact type {data_type}")]
+#[error("{MYSQL} VALUES column '{column}' has unsupported exact type {data_type}")]
 struct UnsupportedMappedColumn {
     column: String,
     data_type: arrow_schema::DataType,

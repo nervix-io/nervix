@@ -1477,12 +1477,20 @@ refusal fails the open. A join that fails without a refusal is `Subscribe` above
 A Kafka emitter keeps librdkafka's `KafkaError` when a producer failure ends admission or a
 delivery report leaves a confirmed publish's record unresolved. A setup refusal is
 `EmitterWriteError::Misconfigured` and other unresolved writes are `EmitterWriteError::Publish`.
+A write whose delivery report or refused record says its topic does not exist keeps
+`MissingExternalEntity` naming the topic between the misconfigured write and the driver's error.
+Any other answer stays as librdkafka gave it, even for a topic deleted under the write, which
+librdkafka can report as an unknown partition (`_UNKNOWN_PARTITION`); the topic check before the
+next attempt then names the missing topic.
 The Kafka declaration maps typed driver codes to their outcomes. Where a broker answered the
 record, `error.external_code` keeps librdkafka's name for the answer.
 The emitter uses a metadata request to check the topic before it publishes. A confirmed absence
 names the topic through `EntityVerificationError::Missing`. A refused login or topic access is
-`Refused`. An interrupted lookup is `Unavailable`. The report retains the driver's typed cause
-where available. These outcomes keep staged records available to the host's recovery policy.
+`Refused`. librdkafka reports a refused login on the client's event queue rather than as the
+lookup's answer, so a refusal whose code the authentication section of the Kafka outcome table
+declares explains a lookup it interrupted, above that lookup's own failure. Any other interrupted
+lookup is `Unavailable`. The report retains the driver's typed cause where available. These
+outcomes keep staged records available to the host's recovery policy.
 Temporary `QueueFull` applies confirmation-window backpressure in `ACK`; in `NO ACK` it is the
 producer failure that ends the attempt. A payload exceeding the entire native queue byte capacity
 is a record rejection naming the payload bytes and the capacity in either mode. An empty-window
