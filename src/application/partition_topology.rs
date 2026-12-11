@@ -49,12 +49,12 @@ use crate::registry::{
     partition_source_specs,
 };
 
-/// What one watcher observes for: an inherited branch and its producers, or one ingestor whose
-/// readers are dealt its source's partitions without an inherited branch (Kafka domain offsets and
-/// Pulsar `INSTANCES PER TRANSPORT PARTITION`).
+/// What one watcher observes for: an inherited parametrizer and its producers, or one ingestor
+/// whose readers are dealt its source's partitions without an inherited parametrizer (Kafka domain
+/// offsets and Pulsar `INSTANCES PER TRANSPORT PARTITION`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ObservationSubject {
-    Branch(ParametrizerName),
+    Parametrizer(ParametrizerName),
     Readers(IngestorName),
 }
 
@@ -114,7 +114,7 @@ fn watcher_specs(
                     .parametrizers
                     .iter()
                     .cloned()
-                    .map(ObservationSubject::Branch)
+                    .map(ObservationSubject::Parametrizer)
                     .collect()
             };
             for subject in subjects {

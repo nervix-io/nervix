@@ -1040,7 +1040,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::IngestParametrizedRelay
         | ChoiceTarget::BranchField
         | ChoiceTarget::ProcessorCompatibleInputRelay
-        | ChoiceTarget::ProcessorInputBranchRelay
+        | ChoiceTarget::ProcessorInputParametrizationRelay
         | ChoiceTarget::ProcessorMaterializedRelay
         | ChoiceTarget::GeneratorMaterializedRelay
         | ChoiceTarget::PlacementMember
@@ -1342,7 +1342,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::IngestParametrizedRelay
             | ChoiceTarget::BranchField
             | ChoiceTarget::ProcessorCompatibleInputRelay
-            | ChoiceTarget::ProcessorInputBranchRelay
+            | ChoiceTarget::ProcessorInputParametrizationRelay
             | ChoiceTarget::ProcessorMaterializedRelay
             | ChoiceTarget::GeneratorMaterializedRelay
             | ChoiceTarget::PlacementMember

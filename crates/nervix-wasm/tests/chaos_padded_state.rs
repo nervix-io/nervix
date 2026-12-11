@@ -180,7 +180,13 @@ fn saved_count(save: &[u8]) -> u64 {
 async fn the_padded_guest_saves_exactly_its_size_and_emits_nothing() {
     let compiled = compiled_guest().await;
     let mut alpha = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), None)
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            None,
+        )
         .await
         .assured("a new branch starts without saved state");
     let emitted = alpha
@@ -205,7 +211,13 @@ async fn the_padded_guest_saves_exactly_its_size_and_emits_nothing() {
 async fn a_restored_padded_guest_saves_the_bytes_it_was_handed() {
     let compiled = compiled_guest().await;
     let mut alpha = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), None)
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            None,
+        )
         .await
         .assured("a new branch starts without saved state");
     alpha
@@ -218,7 +230,13 @@ async fn a_restored_padded_guest_saves_the_bytes_it_was_handed() {
         .assured("the guest saves its padded state");
 
     let mut restored = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), Some(&saved))
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            Some(&saved),
+        )
         .await
         .assured("a branch restores a save of its size");
     let saved_again = restored
@@ -253,7 +271,13 @@ async fn the_padded_guest_refuses_a_save_of_another_size() {
         .get(..SAVE_BYTES - COUNT_BYTES)
         .assured("expected_save writes SAVE_BYTES bytes");
     let refused = compiled
-        .instantiate_branch(limits(), init("alpha"), context(), Some(short))
+        .instantiate_branch(
+            &nervix_execution::Executor::default(),
+            limits(),
+            init("alpha"),
+            context(),
+            Some(short),
+        )
         .await;
     let Err(error) = refused else {
         panic!("a save eight bytes short of the guest's size must be refused");

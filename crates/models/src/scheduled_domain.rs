@@ -64,7 +64,7 @@ impl ScheduledDomain {
         &self.schedule.domain
     }
 
-    /// This domain with `epochs` as the partition epochs of its branches.
+    /// This domain with `epochs` as the partition epochs of its parametrizers.
     #[must_use]
     pub fn with_partition_epochs(
         mut self,
@@ -126,8 +126,8 @@ impl ScheduledDomain {
             })
     }
 
-    /// The units `placed` keeps scheduled beyond its branch's current count, because they may still
-    /// hold keys its branch's previous count placed there: none outside a transition.
+    /// The units `placed` keeps scheduled beyond its parametrizer's current count, because they may
+    /// still hold keys its parametrizer's previous count placed there: none outside a transition.
     pub fn holding_units_of(&self, placed: PlacedNode<'_>) -> Vec<Unit> {
         self.schedule
             .holding_units_of(placed.node, placed.placement)
@@ -135,7 +135,7 @@ impl ScheduledDomain {
 
     /// This domain once `parametrizer`'s partition transition retired: no unit holds a key outside
     /// its partition any more, so the epoch keeps its count without a transition and every node that
-    /// keeps state per key for the branch loses the units it kept for the previous count.
+    /// keeps state per key for the parametrizer loses the units it kept for the previous count.
     #[must_use]
     pub fn with_partition_transition_retired(&self, parametrizer: &ParametrizerName) -> Self {
         let mut retired = self.clone();
@@ -268,7 +268,7 @@ impl<'a> PlacedNode<'a> {
     }
 
     /// Whether the scheduled units match the current declaration together with `holding`, the
-    /// units a partition transition of this node's branch keeps scheduled beyond the current
+    /// units a partition transition of this node's parametrizer keeps scheduled beyond the current
     /// count. Ingestor units also depend on resolved construction references and are validated by
     /// their entrypoint plan, and the units of an emitter that declares instances depend on its
     /// inputs' partitions and are validated by its execution plan.
@@ -375,8 +375,8 @@ impl NodeSchedule {
     }
 
     /// The complete parametrization the registry resolved for this node, and the units it
-    /// decides: a relay of a branch with several partitions is scheduled as one `Partition` unit
-    /// per partition. Fixed-count ingestors declare `Instance` units; the registry supplies a
+    /// decides: a relay of a parametrizer with several partitions is scheduled as one `Partition`
+    /// unit per partition. Fixed-count ingestors declare `Instance` units; the registry supplies a
     /// transport-partition ingestor's resolved units with [`Self::with_units`]. Units are unplaced
     /// until [`Self::placed_on`] or [`NodePlacement::place_unit`] places them.
     #[must_use]

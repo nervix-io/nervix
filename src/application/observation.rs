@@ -1547,7 +1547,9 @@ impl SessionServiceImpl {
                         let epoch = placed
                             .node
                             .partition_parametrizer()
-                            .and_then(|branch| domain.schedule.partition_epochs.get(branch));
+                            .and_then(|parametrizer| {
+                                domain.schedule.partition_epochs.get(parametrizer)
+                            });
                         (
                             Some(placed.cloned()),
                             placed.node.has_inherited_partition_state(epoch),

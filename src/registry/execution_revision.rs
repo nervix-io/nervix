@@ -111,7 +111,7 @@ pub(crate) struct ExecutionNode {
     pub(crate) ownership_state_components: Vec<OwnershipStateComponent>,
     pub(crate) gate_relays: Vec<nervix_models::RelayName>,
     pub(crate) executes_on_every_cluster_node: bool,
-    /// The transition this node's branch is in while keys placed under its previous partition
+    /// The transition this node's parametrizer is in while keys placed under its previous partition
     /// count may lie outside their partition, for a node that keeps state per key.
     pub(crate) partition_transition: Option<NodePartitionTransition>,
 }
@@ -214,8 +214,8 @@ impl ExecutionNode {
         }
     }
 
-    /// Whether this node is scheduled as `unit` only for the keys its branch's previous partition
-    /// count placed there.
+    /// Whether this node is scheduled as `unit` only for the keys its parametrizer's previous
+    /// partition count placed there.
     pub(crate) fn is_holding_unit(&self, unit: Unit) -> bool {
         match &self.partition_transition {
             Some(transition) => transition.is_holding(unit),
@@ -346,8 +346,8 @@ pub(crate) struct ExecutionRevision {
     pub(crate) processors: ParametrizedNodeSpecs,
     pub(crate) message_errors: ErrorArmsSpecs,
     owned_models: OwnedModels,
-    /// The partition epoch of every branch whose count changed since it was created; a branch
-    /// absent here is in its first epoch, with every key in its partition.
+    /// The partition epoch of every parametrizer whose count changed since it was created; a
+    /// parametrizer absent here is in its first epoch, with every key in its partition.
     pub(crate) partition_epochs: BTreeMap<ParametrizerName, ParametrizerPartitionEpoch>,
     pub(crate) partition_topology: nervix_models::PartitionTopology,
 }
@@ -702,7 +702,7 @@ pub(crate) enum DynamicExecutionUpdate {
         policy: FlushPolicy,
     },
     VhostTlsVersion,
-    /// The partition transition of the branch dividing `node` retired: the node's units stop
+    /// The partition transition of the parametrizer dividing `node` retired: the node's units stop
     /// claiming keys in place, and the units that held only the previous count's keys end.
     PartitionTransitionRetired {
         node: NodeRef,
@@ -1206,9 +1206,9 @@ mod tests {
                     .assured("the schedule declares its key schema")
                     .clone();
                 let Model::Parametrizer(mut parametrizer) =
-                    crate::registry::test_fixtures::branch("by_value", "event")
+                    crate::registry::test_fixtures::parametrizer("by_value", "event")
                 else {
-                    unreachable!("the branch fixture constructs a branch");
+                    unreachable!("the parametrizer fixture constructs a parametrizer");
                 };
                 parametrizer.partitions =
                     nervix_models::ParametrizerPartitions::Direct(partitions.count());

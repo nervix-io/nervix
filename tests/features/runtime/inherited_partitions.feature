@@ -1,6 +1,6 @@
 @inherited_partitions
-Feature: Branches inherit their external producers' partitions
-  An inherited branch keeps the external partition as its routing provenance. Readers that follow
+Feature: Parametrizers inherit their external producers' partitions
+  A parametrizer with inherited partitions keeps the external partition as its routing provenance. Readers that follow
   partitions are placed with the corresponding relay partition, including after topology changes.
 
   Scenario Outline: An inherited partition declaration keeps its canonical form across restart
@@ -136,7 +136,7 @@ Feature: Branches inherit their external producers' partitions
       | 1            | 16 INHERITED | 16        | 1      | 7               | 12, 13, 14, 15 |
       | 3            | 16 INHERITED | 16        | 3      | 7               | 12, 13, 14, 15 |
 
-  Scenario Outline: An HTTP producer cannot construct an inherited branch
+  Scenario Outline: An HTTP producer cannot parametrize rows by an inherited parametrizer
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

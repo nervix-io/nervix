@@ -239,7 +239,14 @@ impl BranchTemplate {
         };
         let init = module.branch_init(input_relay, &input_schema, &output_schemas);
         let mut live = compiled
-            .instantiate_branch(module, *limits, init, execution_now, None)
+            .instantiate_branch(
+                runtime.executor(),
+                module,
+                *limits,
+                init,
+                execution_now,
+                None,
+            )
             .await
             .change_context_lazy(fresh)?;
         live.guest

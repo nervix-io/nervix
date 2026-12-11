@@ -2701,7 +2701,7 @@ impl Runtime {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "installs a retained inference state at branch construction"
+            reason = "installs a retained inference state when a branch is created"
         )
     )]
     pub(in crate::runtime) async fn replicated_inferencer_state(

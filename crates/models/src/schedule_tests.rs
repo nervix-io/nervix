@@ -279,7 +279,7 @@ fn a_node_is_defined_otherwise_by_anything_but_its_labels() {
     assert!(before.nodes_defined_otherwise_than(&before).is_empty());
 }
 
-/// A branch's partition count of one to sixteen partitions, the boundaries included.
+/// A parametrizer's partition count of one to sixteen partitions, the boundaries included.
 fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParametrizerPartitions {
     let count = arbitrary.entropy().boundary_biased(1..=16);
     let count = u16::try_from(count).assured("a count of at most sixteen fits u16");
@@ -288,8 +288,8 @@ fn generated_partitions(arbitrary: &mut Arbitrary<'_>) -> crate::ResolvedParamet
     )
 }
 
-/// The partition epochs of up to two branches: each in a later epoch, settled or in a transition
-/// from another count.
+/// The partition epochs of up to two parametrizers: each in a later epoch, settled or in a
+/// transition from another count.
 fn generated_partition_epochs(
     arbitrary: &mut Arbitrary<'_>,
 ) -> std::collections::BTreeMap<crate::ParametrizerName, crate::ParametrizerPartitionEpoch> {

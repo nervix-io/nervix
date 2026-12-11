@@ -1966,7 +1966,7 @@ mod tests {
         let handle = subscriptions.next_handle(named(name));
         let schema = RowSchema {
             fields: user_id_fields(),
-            branch: None,
+            parametrization: None,
         };
         let (_, encoder) = SubscriptionRowOpening::new(
             handle.clone(),
