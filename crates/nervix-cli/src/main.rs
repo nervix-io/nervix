@@ -32,6 +32,7 @@ use std::{
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use error_stack::{Report as StackReport, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_core::{
     AutocompleteOutcome, AutocompleteSuggestion, Client, ClientError as CoreClientError,
     CommandExecutionReference, ConnectDns, ConnectOptions, DomainClockAttachDisposition,
@@ -185,6 +186,9 @@ enum Command {
         /// Target shell
         shell: Shell,
     },
+    /// Print the AWS-LC module this executable runs as JSON: its mode, its version and whether it
+    /// runs in approved mode. A FIPS build verifies the module first and fails when a check refuses it
+    CryptoModule,
     /// Subscribe to one relay and print events until it ends or the observer is interrupted
     Subscribe {
         /// Session-local subscription name
@@ -309,6 +313,8 @@ struct GrpcCompleter {
 enum ClientError {
     #[error("invalid client connection capabilities")]
     InvalidConnectionCapabilities,
+    #[error("the AWS-LC module this executable runs failed its verification")]
+    CryptoModule,
     /// The client's report of why no session opened is beneath.
     #[error("failed to connect to the server")]
     Connect,
@@ -499,6 +505,19 @@ impl GrpcCompleter {
     }
 }
 
+/// Print the AWS-LC module this executable runs as one JSON object, and fail when a FIPS build's
+/// module fails a check: its report then says it does not run in approved mode.
+fn report_crypto_module() -> Result<RunEnd, StackReport<ClientError>> {
+    let reading = nervix_crypto::provider::read_module();
+    let report = serde_json::to_string(&reading.report)
+        .assured("a module report holds only text and a flag, which JSON always encodes");
+    println!("{report}");
+    match reading.refusal {
+        Some(refusal) => Err(refusal.change_context(ClientError::CryptoModule)),
+        None => Ok(RunEnd::Completed),
+    }
+}
+
 #[nervix_primitives::main]
 async fn main() -> Result<RunEnd, StackReport<ClientError>> {
     let args = Args::parse();
@@ -508,6 +527,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             print_completions(shell);
             return Ok(RunEnd::Completed);
         }
+        Some(Command::CryptoModule) => return report_crypto_module(),
         Some(Command::Subscribe {
             name,
             relay,

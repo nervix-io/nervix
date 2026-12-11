@@ -1157,9 +1157,13 @@ Before it binds a listener or opens a store, a node checks the environment it is
 It refuses to start at the first check that fails, exiting with status `1` and
 `the startup preflight refused this node` above the cause:
 
-1. It validates explicit execution and receive bounds before detection. The native process resolves
+1. A FIPS server verifies its AWS-LC module: AWS-LC's runtime check reports approved mode, the
+   module's integrity test and self-tests pass, and the module reports the version string the FIPS
+   module manifest pins ([Cryptography](cryptography.md#the-boundary)). An ordinary server has no
+   such check and reads its module's mode and version for the log.
+2. It validates explicit execution and receive bounds before detection. The native process resolves
    CPU capacity once before constructing its runtime; in-process starts resolve it during preflight.
-2. It resolves its memory limit: `--memory-limit` when given, otherwise the smallest memory limit
+3. It resolves its memory limit: `--memory-limit` when given, otherwise the smallest memory limit
    of its control group and the groups above it, in the unified hierarchy or the version 1 memory
    hierarchy, or its physical memory when no group limit is smaller. It derives the execution
    settings, client byte credit, omitted receive limits and memory-pressure watermarks from these
@@ -1170,25 +1174,26 @@ It refuses to start at the first check that fails, exiting with status `1` and
    configured node and consensus database caches must fit known memory. The databases' memtables
    are not part of this total.
    A failed detector leaves capacity unknown and uses the declared capacity-independent defaults.
-3. It creates its database directory and its temporary directory when they are absent, proves each
+4. It creates its database directory and its temporary directory when they are absent, proves each
    writable with a probe file it removes again, and measures the total size of the volume each
    lives on.
-4. It resolves its restore-staging quota against the total size of the volume that holds the
+5. It resolves its restore-staging quota against the total size of the volume that holds the
    database directory: `--restore-staging-max-bytes` when given, otherwise the smaller of 128 GiB
    and that size, and requires the quota to fit that size. The snapshot staging quota fits the
    measured temporary volume. Omitted snapshot staging is the smaller of 128 GiB and that
    volume's capacity. Each quota is compared with the size on its own,
    and nothing the volume already holds is subtracted. Explicit values are refused when they do not
    fit, never reduced. The immutable node claim and runtime use these same resolved values.
-5. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
+6. It loads its name resolver, as [Name Resolution](name-resolution.md#resolver-lifetime)
    describes.
-6. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
+7. Once every check passed, it detects its [properties](#detected-properties), waiting at most its
    `--node-detection-timeout`. Detection never refuses the start.
 
 Each refusal names the setting or directory it judged, with the values involved:
 
 | Check | Refusal |
 | --- | --- |
+| AWS-LC module, in a FIPS server | `the AWS-LC module of this FIPS server failed its start-up verification`, above `the linked AWS-LC module does not run in approved mode`, `the linked AWS-LC module failed its integrity test`, `the linked AWS-LC module failed a self-test` or `the linked AWS-LC module reports version "…", not "AWS-LC FIPS 4.2.0"` |
 | Memory budgets | `the execution memory budgets of 229.27MiB exceed node memory 32MiB`, for the executor pools alone, or `memory-limit (500MiB) cannot hold the node's memory budgets of 507.16MiB`, for the complete total |
 | Memory watermark | `memory-high-watermark (4GiB) exceeds memory-limit (3GiB)` |
 | Directories | `the database directory <path> cannot be created`, `the temporary directory <path> is not writable` |
@@ -1209,8 +1214,9 @@ admitted. Against the same policy, after the volume, the node also checks that i
 shutdown budgets hold the domain drain and gate budgets, and that `NODE_UNAVAILABILITY_TIMEOUT`
 exceeds its `--control-plane-health-probe-interval` plus the probe timeout, a tenth of the timeout.
 Either refusal stops the start with the same exit status. A node that passes the preflight logs
-`the startup preflight passed` at `info` with its memory limit, its memory budgets, the size of both
-volumes, the restore-staging quota it resolved and the properties it detected.
+`the startup preflight passed` at `info` with its AWS-LC module's mode and version, its memory limit,
+its memory budgets, the size of both volumes, the restore-staging quota it resolved and the
+properties it detected.
 [Capacity Planning](capacity-planning.md#what-a-node-needs-to-start) sizes them.
 
 Clock skew is the one environmental check that needs a peer, so a node makes it as it joins, as

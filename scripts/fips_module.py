@@ -11,8 +11,18 @@ AWS, the certificate holder, or atsec, the lab, could settle a question. The FIP
 section of docs/src/cryptography.md explains every field and verdict.
 
 `check` holds the manifest to the repository: Cargo.lock selects exactly the pinned crate version
-and checksum, the symbol prefix follows that version, every target names a stage its Dockerfile
-defines, and the crate's source, when Cargo has downloaded it, bundles the pinned AWS-LC commit.
+and checksum, the symbol prefix follows that version, the crypto boundary verifies the version
+string the manifest pins, every target names a stage its Dockerfile defines, and the crate's
+source, when Cargo has downloaded it, bundles the pinned AWS-LC commit.
+
+`inspect --build fips|ordinary [--require-module] PATH...` or `inspect --build ... --image IMAGE`
+reads each executable's symbols and dynamic section and refuses one that links an AWS-LC module
+other than its build's, two modules, another libcrypto or a cryptography library it loads, or,
+in a FIPS build, lacks the module's statically linked version symbol. `build-record --target-dir
+DIR` writes how a FIPS build built its module, from the settings the crate's build script reported
+reading; the FIPS image builder runs both. `evidence --image IMAGE --target ID` records a built FIPS
+image's evidence for `release`, with Docker: what the image is, the build record it carries, and
+how each executable that links the module links it and what it reports when it runs.
 
 `release --as-of DATE [--target ID]... [--image FILE]...` decides, for each target, whether a
 release on that date may claim the validated module. An active certificate for the module's linkage
@@ -29,8 +39,9 @@ Management Manual's porting rule on any other host running the listed operating 
 `ported-with-confirmation` on a host operating system a recorded written confirmation names, and
 otherwise no claim, with every reason.
 
-Both print a report, or JSON with `--json`, and exit 0 when every judged claim holds, 1 when one
-does not, and 2 for a usage, manifest or file error. Run them as `python3 -m scripts.fips_module`.
+`release` and `deployment` print a report, or JSON with `--json`, and exit 0 when every judged claim
+holds, 1 when one does not, and 2 for a usage, manifest or file error; `inspect` exits 1 when an
+executable departs from its build's one module. Run them as `python3 -m scripts.fips_module`.
 """
 
 from __future__ import annotations
@@ -39,7 +50,9 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -48,6 +61,9 @@ from pathlib import Path
 
 MANIFEST = Path("tests/fips-module.toml")
 LOCKFILE = Path("Cargo.lock")
+# The crypto boundary's declaration of the version a FIPS build's module must report at start.
+BOUNDARY_SOURCE = Path("crates/crypto/src/provider.rs")
+BOUNDARY_VERSION = re.compile(r'^pub const FIPS_MODULE_VERSION: &str = "([^"]*)";$', re.MULTILINE)
 
 COMMIT = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -619,6 +635,7 @@ def check_repository(manifest: Manifest, root: Path, cargo_home: Path | None = N
     notes: list[str] = []
     _check_lock(manifest.module, root, problems)
     _check_prefix(manifest.module, problems)
+    _check_boundary_version(manifest.module, root, problems)
     for target in manifest.targets:
         _check_stage(target, root, problems)
     _check_crate_source(manifest.module, cargo_home or _cargo_home(), problems, notes)
@@ -663,6 +680,28 @@ def _check_prefix(module: Module, problems: list[str]) -> None:
         problems.append(
             f"the symbol prefix {module.symbol_prefix} does not follow {module.crate} {module.crate_version}, "
             f"which prefixes {expected}"
+        )
+
+
+def _check_boundary_version(module: Module, root: Path, problems: list[str]) -> None:
+    """The version a FIPS server's start verifies its module reports is the one the manifest pins."""
+
+    try:
+        source = (root / BOUNDARY_SOURCE).read_text(encoding="utf-8")
+    except OSError as error:
+        problems.append(f"{BOUNDARY_SOURCE} cannot be read: {error}")
+        return
+    declared = BOUNDARY_VERSION.findall(source)
+    if len(declared) != 1:
+        problems.append(
+            f"{BOUNDARY_SOURCE} declares FIPS_MODULE_VERSION {len(declared)} times; it declares once the version "
+            f"a FIPS build's module must report"
+        )
+        return
+    if declared[0] != module.version_string:
+        problems.append(
+            f"{BOUNDARY_SOURCE} verifies that a FIPS build's module reports {declared[0]!r}, but the manifest pins "
+            f"{module.version_string!r}: change both with the module's crate"
         )
 
 
@@ -1218,6 +1257,501 @@ def deployment_record(as_of: date, verdict: DeploymentVerdict) -> dict[str, obje
     }
 
 
+# An AWS-LC module's symbol prefix, which names its crate and version: aws_lc_0_47_0_ for aws-lc-sys
+# 0.47.0 and aws_lc_fips_0_14_4_ for aws-lc-fips-sys 0.14.4.
+MODULE_PREFIX = re.compile(r"aws_lc_(fips_)?([0-9]+)_([0-9]+)_([0-9]+)_")
+ORDINARY_CRATE = "aws-lc-sys"
+BUILDS = ("fips", "ordinary")
+# libcrypto functions an executable defines globally without AWS-LC's prefix when it statically links
+# another libcrypto beside the module. AWS-LC prefixes its own libcrypto; its libssl keeps the
+# OpenSSL names, so SSL_* functions say nothing, and a second libssl would collide with them.
+OPENSSL_API = ("CRYPTO_malloc", "EVP_DigestInit_ex", "EVP_EncryptInit_ex", "RAND_bytes", "SHA256_Init")
+# A shared library that implements cryptography: OpenSSL's libssl or libcrypto, or another AWS-LC.
+CRYPTO_LIBRARY = re.compile(r"lib(ssl|crypto|aws_lc[a-z0-9_]*)\.so")
+# `nm` types of a symbol the executable does not define: undefined, and weak undefined.
+UNDEFINED = frozenset({"U", "w", "v"})
+ELF_MAGIC = b"\x7fELF"
+
+
+@dataclass(frozen=True, order=True)
+class LinkedModule:
+    """An AWS-LC module an executable links, as its symbol prefix names it."""
+
+    crate: str
+    version: str
+
+    @property
+    def prefix(self) -> str:
+        stem = self.crate.removesuffix("-sys").replace("-", "_")
+        return f"{stem}_{self.version.replace('.', '_')}_"
+
+    def render(self) -> str:
+        return f"{self.crate} {self.version}"
+
+
+@dataclass(frozen=True)
+class ExecutableInspection:
+    """What one executable links and loads, and every way that departs from its build's one module."""
+
+    path: str
+    modules: tuple[LinkedModule, ...]
+    # The `nm` type of the build's module's prefixed awslc_version_string, when it links that module.
+    version_symbol: str | None
+    needed: tuple[str, ...]
+    problems: tuple[str, ...]
+
+
+def parse_symbols(text: str) -> dict[str, str]:
+    """Each symbol `nm -P` lists with its type, the defining entry when a name is listed twice."""
+
+    symbols: dict[str, str] = {}
+    for line in text.splitlines():
+        fields = line.split()
+        # A portable line is `name type [value [size]]`; nm prints no other line for an executable.
+        if len(fields) < 2 or len(fields[1]) != 1:
+            continue
+        name, kind = fields[0], fields[1]
+        if symbols.get(name, "U") in UNDEFINED:
+            symbols[name] = kind
+    return symbols
+
+
+def parse_needed(text: str) -> tuple[str, ...]:
+    """The shared libraries `readelf -d` lists as needed."""
+
+    return tuple(re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", text))
+
+
+def inspect_executable(path: str, symbols_text: str, dynamic_text: str, expected: LinkedModule,
+                       require_module: bool) -> ExecutableInspection:
+    """Judge one executable against the one module its build links.
+
+    It may link that module alone, statically, or no AWS-LC module at all when it does no
+    cryptography and the caller does not require the module; it links no second module and defines
+    and loads no other OpenSSL-compatible library.
+    """
+
+    symbols = parse_symbols(symbols_text)
+    linked: set[LinkedModule] = set()
+    for name, kind in symbols.items():
+        prefix = MODULE_PREFIX.match(name)
+        if kind in UNDEFINED or prefix is None:
+            continue
+        crate = "aws-lc-fips-sys" if prefix.group(1) else ORDINARY_CRATE
+        linked.add(LinkedModule(crate, ".".join(prefix.group(2, 3, 4))))
+    modules = tuple(sorted(linked))
+    problems: list[str] = []
+    if len(modules) > 1:
+        listed = ", ".join(module.render() for module in modules)
+        problems.append(f"{path} links {len(modules)} AWS-LC modules, {listed}; its build links one, {expected.render()}")
+    elif modules and modules[0] != expected:
+        problems.append(f"{path} links {modules[0].render()}, but its build links {expected.render()}")
+    elif not modules and require_module:
+        problems.append(f"{path} links no AWS-LC module, but its build links {expected.render()} into it")
+    version_symbol = None
+    # The security policy's check: the FIPS module's version function linked into the executable.
+    # An ordinary build links only the module functions it calls, which need not include it.
+    if expected in linked and expected.crate != ORDINARY_CRATE:
+        version_symbol = symbols.get(expected.prefix + VERSION_SYMBOL)
+        if version_symbol != STATIC_SYMBOL:
+            problems.append(
+                f"{path}: {expected.prefix}{VERSION_SYMBOL} is {version_symbol or 'absent'}, not a statically linked "
+                f"text symbol ({STATIC_SYMBOL})"
+            )
+    foreign = []
+    for name in OPENSSL_API:
+        kind = symbols.get(name)
+        # A global definition: nm writes a local symbol's type in lowercase.
+        if kind is not None and kind.isupper() and kind not in UNDEFINED:
+            foreign.append(name)
+    if foreign:
+        problems.append(
+            f"{path} defines {', '.join(foreign)} outside AWS-LC's prefix: it links another OpenSSL-compatible library"
+        )
+    needed = parse_needed(dynamic_text)
+    loaded = [library for library in needed if CRYPTO_LIBRARY.match(library)]
+    if loaded:
+        problems.append(f"{path} loads {', '.join(loaded)}, a cryptography library beside its module")
+    return ExecutableInspection(path, modules, version_symbol, needed, tuple(problems))
+
+
+def build_module(build: str, manifest: Manifest, root: Path) -> LinkedModule:
+    """The one module a build links: the manifest's FIPS module, or the ordinary module Cargo.lock selects."""
+
+    if build == "fips":
+        return LinkedModule(manifest.module.crate, manifest.module.crate_version)
+    try:
+        lock = tomllib.loads((root / LOCKFILE).read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise FipsError(f"{LOCKFILE} cannot be read: {error}") from error
+    versions = sorted(
+        str(package.get("version"))
+        for package in lock.get("package", [])
+        if isinstance(package, dict) and package.get("name") == ORDINARY_CRATE
+    )
+    if len(versions) != 1:
+        raise FipsError(f"{LOCKFILE} selects {len(versions)} versions of {ORDINARY_CRATE}; the ordinary build links one")
+    return LinkedModule(ORDINARY_CRATE, versions[0])
+
+
+def inspection_record(inspection: ExecutableInspection) -> dict[str, object]:
+    return {
+        "path": inspection.path,
+        "modules": [module.render() for module in inspection.modules],
+        "version_symbol": inspection.version_symbol,
+        "needed": list(inspection.needed),
+        "problems": list(inspection.problems),
+    }
+
+
+def _elf_files(paths: Sequence[Path]) -> list[Path]:
+    """The ELF files the paths name: each file, and every ELF file inside each directory."""
+
+    found: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            found.extend(candidate for candidate in sorted(path.rglob("*")) if _is_elf(candidate))
+        elif _is_elf(path):
+            found.append(path)
+        else:
+            raise FipsError(f"{path} is not an ELF file")
+    if not found:
+        raise FipsError("the paths name no ELF file to inspect")
+    return found
+
+
+def _is_elf(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as file:
+        return file.read(len(ELF_MAGIC)) == ELF_MAGIC
+
+
+def _tool_output(command: Sequence[str]) -> str:
+    try:
+        return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise FipsError(f"{' '.join(command)} failed: {error}") from error
+
+
+def _run_inspect(manifest: Manifest, root: Path, build: str, paths: Sequence[Path], require_module: bool,
+                 tools: Mapping[str, str], as_json: bool) -> int:
+    expected = build_module(build, manifest, root)
+    inspections = []
+    for path in _elf_files(paths):
+        symbols = _tool_output([tools["nm"], "-P", str(path)])
+        dynamic = _tool_output([tools["readelf"], "-d", str(path)])
+        inspections.append(inspect_executable(str(path), symbols, dynamic, expected, require_module))
+    return _report_inspections(inspections, as_json)
+
+
+def _run_inspect_image(manifest: Manifest, root: Path, build: str, image: str, platform: str,
+                       tools: Mapping[str, str], as_json: bool) -> int:
+    expected = build_module(build, manifest, root)
+    with tempfile.TemporaryDirectory() as directory:
+        workdir = Path(directory)
+        _copy_from_image(tools["docker"], image, platform, (*IMAGE_EXECUTABLES, IMAGE_BUNDLE), workdir)
+        inspections = _inspect_image_executables(workdir, expected, tools)
+    return _report_inspections(inspections, as_json)
+
+
+def _report_inspections(inspections: Sequence[ExecutableInspection], as_json: bool) -> int:
+    if as_json:
+        print(json.dumps([inspection_record(inspection) for inspection in inspections], indent=2))
+    else:
+        for inspection in inspections:
+            linked = ", ".join(module.render() for module in inspection.modules) or "no AWS-LC module"
+            symbol = f", {VERSION_SYMBOL} {inspection.version_symbol}" if inspection.version_symbol else ""
+            print(f"{inspection.path}: {linked}{symbol}")
+    problems = [problem for inspection in inspections for problem in inspection.problems]
+    for problem in problems:
+        print(f"fips module inspection problem: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+# A setting the FIPS crate's build script reads, as it reports it to Cargo: AWS_LC_FIPS_SYS_USE_SYSTEM,
+# or its form for one target, such as AWS_LC_FIPS_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu.
+REPORTED_SETTING = re.compile(r"^cargo::?rerun-if-env-changed=(AWS_LC_FIPS_SYS_[A-Za-z0-9_]+)$", re.MULTILINE)
+
+
+def build_script_outputs(target_dir: Path, crate: str) -> list[Path]:
+    """What each build of the crate's build script under a Cargo target directory printed.
+
+    Cargo keeps it at `build/<crate>/<hash>/run/stdout`, and at `build/<crate>-<hash>/output` before
+    its build directory layout.
+    """
+
+    outputs = sorted(target_dir.glob(f"**/build/{crate}/*/run/stdout"))
+    outputs.extend(sorted(target_dir.glob(f"**/build/{crate}-*/output")))
+    return outputs
+
+
+def build_record(manifest: Manifest, root: Path, target_dir: Path, environment: Mapping[str, str]) -> str:
+    """The [module] table of a FIPS build's image evidence, as TOML: the crate the build's Cargo.lock
+    selected and every setting the crate's build script reported reading that the build set, with
+    its value."""
+
+    module = manifest.module
+    problems: list[str] = []
+    _check_lock(module, root, problems)
+    if problems:
+        raise FipsError(problems[0])
+    outputs = build_script_outputs(target_dir, module.crate)
+    if not outputs:
+        raise FipsError(f"{target_dir} holds no build of {module.crate}, so no build settings can be recorded")
+    reported: set[str] = set()
+    for output in outputs:
+        reported.update(REPORTED_SETTING.findall(output.read_text(encoding="utf-8", errors="replace")))
+    settings = {name: environment[name] for name in sorted(reported) if name in environment}
+    lines = [
+        "# How the FIPS module of this build was built: the [module] table of its image evidence.",
+        "[module]",
+        f"crate_version = {json.dumps(module.crate_version)}",
+        f"crate_checksum = {json.dumps(module.crate_checksum)}",
+        "",
+        "[module.build_settings]",
+    ]
+    lines.extend(f"{name} = {json.dumps(value)}" for name, value in settings.items())
+    return "\n".join(lines) + "\n"
+
+
+def _run_build_record(manifest: Manifest, root: Path, target_dir: Path, output: Path | None) -> int:
+    record = build_record(manifest, root, target_dir, os.environ)
+    if output is None:
+        sys.stdout.write(record)
+    else:
+        output.write_text(record, encoding="utf-8")
+    return 0
+
+
+# Where a Nervix image keeps its executables: cargo-sonic's loader, which picks the payload of the
+# host's CPU from the bundle beside it, the CLI and the formatter; and, in a FIPS image, the record of
+# how its module was built.
+IMAGE_EXECUTABLES = ("/usr/local/bin/nervix-server", "/usr/local/bin/nervix-cli", "/usr/local/bin/nervix-plexus-format")
+IMAGE_BUNDLE = "/usr/local/bin/nervix-server.bundle"
+IMAGE_BUILD_RECORD = "/usr/share/nervix/fips/build.toml"
+# Executables that do the product's cryptography, so a FIPS image links its module into each: every
+# payload of the server's bundle, and the CLI.
+CRYPTOGRAPHIC = (IMAGE_BUNDLE + "/", "/usr/local/bin/nervix-cli")
+REVISION_LABEL = "org.opencontainers.image.revision"
+# The CUDA image's runtime libraries, as its packages and ONNX Runtime's library name them.
+CUDA_PACKAGES = {"cuda": "cuda-cudart-", "cudnn": "libcudnn9-cuda-"}
+ONNXRUNTIME_LIBRARY = re.compile(r"libonnxruntime\.so\.([0-9]+(?:\.[0-9]+)+)$")
+
+
+@dataclass(frozen=True)
+class ExecutableFacts:
+    """One executable of an image: how it links, and, when it links the module, what it reports."""
+
+    inspection: ExecutableInspection
+    # The executable's `crypto-module` JSON, and whether that command succeeded.
+    report: Mapping[str, object] | None
+    succeeded: bool
+
+
+@dataclass(frozen=True)
+class ImageFacts:
+    """What Docker says about a built image and what its files say, for its evidence."""
+
+    image: str
+    metadata: Mapping[str, object]
+    os_release: str
+    build_record: str
+    executables: tuple[ExecutableFacts, ...]
+    # The CUDA image's installed package versions and ONNX Runtime library names.
+    packages: Mapping[str, str]
+    libraries: tuple[str, ...]
+
+
+def _os_release(text: str) -> dict[str, str]:
+    values = {}
+    for line in text.splitlines():
+        name, separator, value = line.partition("=")
+        if separator:
+            values[name.strip()] = value.strip().strip('"')
+    return values
+
+
+def _toml_value(value: object) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, date):
+        return value.isoformat()
+    return json.dumps(str(value))
+
+
+def image_evidence(manifest: Manifest, target_id: str, facts: ImageFacts) -> str:
+    """The image evidence TOML the release check reads, from one built FIPS image's facts.
+
+    Refuses an image whose executables link anything but the FIPS module, or that lacks what its
+    evidence must record; records each executable's own report of its module as observed.
+    """
+
+    target = manifest.target(target_id)
+    if not target.fips_build:
+        raise FipsError(f"target {target.id} is no FIPS build, so its image carries no FIPS evidence")
+    problems = [problem for executable in facts.executables for problem in executable.inspection.problems]
+    if problems:
+        raise FipsError("the image's executables do not link the FIPS module alone: " + "; ".join(problems))
+    metadata = facts.metadata
+    labels = metadata.get("Config", {}).get("Labels") or {}
+    created = str(metadata.get("Created", ""))
+    os_release = _os_release(facts.os_release)
+    try:
+        record = tomllib.loads(facts.build_record)
+    except tomllib.TOMLDecodeError as error:
+        raise FipsError(f"{IMAGE_BUILD_RECORD} is not TOML: {error}") from error
+    module = record.get("module")
+    if not isinstance(module, dict) or not isinstance(module.get("build_settings"), dict):
+        raise FipsError(f"{IMAGE_BUILD_RECORD} holds no [module] table with its build_settings")
+    fields: dict[str, object] = {
+        "target": target.id,
+        "image": facts.image,
+        "digest": metadata.get("Id", ""),
+        "platform": f"{metadata.get('Os', '')}/{metadata.get('Architecture', '')}",
+        "revision": labels.get(REVISION_LABEL, ""),
+        "os_id": os_release.get("ID", ""),
+        "os_version_id": os_release.get("VERSION_ID", ""),
+    }
+    lines = [f"{name} = {_toml_value(value)}" for name, value in fields.items()]
+    try:
+        lines.append(f"built_on = {_toml_value(date.fromisoformat(created[:10]))}")
+    except ValueError as error:
+        raise FipsError(f"the image's creation time {created!r} is not a date") from error
+    lines += ["", "[module]"]
+    lines += [f"{name} = {_toml_value(module.get(name, ''))}" for name in ("crate_version", "crate_checksum")]
+    settings = ", ".join(f"{name} = {_toml_value(value)}" for name, value in module["build_settings"].items())
+    lines.append(f"build_settings = {{ {settings} }}")
+    claimed = [executable for executable in facts.executables if executable.inspection.modules]
+    for executable in claimed:
+        inspection = executable.inspection
+        report = executable.report or {}
+        lines += [
+            "",
+            "[[executable]]",
+            f"path = {_toml_value(inspection.path)}",
+            f"version_symbol = {_toml_value(inspection.version_symbol or '')}",
+            f"approved_mode = {_toml_value(executable.succeeded and report.get('approved_mode') is True)}",
+            f"reported_version = {_toml_value(report.get('version', ''))}",
+        ]
+    missing = [
+        executable.inspection.path
+        for executable in facts.executables
+        if executable.inspection.path.startswith(CRYPTOGRAPHIC) and not executable.inspection.modules
+    ]
+    if missing:
+        raise FipsError(f"{', '.join(missing)} link no AWS-LC module, but a FIPS image links its module into each")
+    if target.accelerator == "cuda":
+        accelerator = {"kind": "cuda"}
+        for field, prefix in CUDA_PACKAGES.items():
+            versions = sorted({version for name, version in facts.packages.items() if name.startswith(prefix)})
+            if len(versions) != 1:
+                raise FipsError(f"the CUDA image holds {len(versions)} versions of {prefix}*: {versions}")
+            accelerator[field] = versions[0]
+        onnxruntime = sorted({match.group(1) for name in facts.libraries if (match := ONNXRUNTIME_LIBRARY.search(name))})
+        if len(onnxruntime) != 1:
+            raise FipsError(f"the CUDA image holds {len(onnxruntime)} ONNX Runtime libraries: {onnxruntime}")
+        accelerator["onnxruntime"] = onnxruntime[0]
+        lines += ["", "[accelerator]"] + [f"{name} = {_toml_value(value)}" for name, value in accelerator.items()]
+    text = "\n".join(lines) + "\n"
+    reasons = _image_reasons(manifest, target, date.max, tomllib.loads(text))
+    if reasons:
+        raise FipsError("the image's evidence is incomplete: " + "; ".join(reason.text for reason in reasons))
+    return text
+
+
+def _last_json(text: str) -> Mapping[str, object] | None:
+    """The JSON object an executable's `crypto-module` printed as its last line, if it printed one."""
+
+    lines = [line for line in text.splitlines() if line.strip()]
+    if not lines:
+        return None
+    try:
+        value = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _copy_from_image(docker: str, image: str, platform: str, paths: Sequence[str], workdir: Path) -> None:
+    """Copy files out of an image, each to its own path under the working directory."""
+
+    container = _tool_output([docker, "create", "--platform", platform, image]).strip()
+    try:
+        for path in paths:
+            destination = workdir / path.lstrip("/")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _tool_output([docker, "cp", f"{container}:{path}", str(destination)])
+    finally:
+        _tool_output([docker, "rm", container])
+
+
+def _inspect_image_executables(workdir: Path, expected: LinkedModule,
+                               tools: Mapping[str, str]) -> list[ExecutableInspection]:
+    """Inspect an image's executables, copied under the working directory, by their paths in the
+    image: each cryptographic one must link the build's module, and none may link another."""
+
+    inspections = []
+    copied = [workdir / path.lstrip("/") for path in (*IMAGE_EXECUTABLES, IMAGE_BUNDLE)]
+    for local in _elf_files(copied):
+        path = "/" + str(local.relative_to(workdir))
+        symbols = _tool_output([tools["nm"], "-P", str(local)])
+        dynamic = _tool_output([tools["readelf"], "-d", str(local)])
+        inspections.append(inspect_executable(path, symbols, dynamic, expected, path.startswith(CRYPTOGRAPHIC)))
+    return inspections
+
+
+def _image_facts(manifest: Manifest, image: str, target: Target, tools: Mapping[str, str], workdir: Path) -> ImageFacts:
+    """Gather an image's evidence facts with Docker: its metadata, its files, how each executable
+    links, and what each executable that links the module reports when it runs in the image."""
+
+    docker = tools["docker"]
+    try:
+        metadata = json.loads(_tool_output([docker, "image", "inspect", image]))[0]
+    except (json.JSONDecodeError, IndexError) as error:
+        raise FipsError(f"docker describes no image {image}") from error
+    _copy_from_image(docker, image, target.platform, (*IMAGE_EXECUTABLES, IMAGE_BUNDLE, "/etc/os-release",
+                                                       IMAGE_BUILD_RECORD), workdir)
+    expected = LinkedModule(manifest.module.crate, manifest.module.crate_version)
+    run = [docker, "run", "--rm", "--platform", target.platform]
+    executables = []
+    for inspection in _inspect_image_executables(workdir, expected, tools):
+        path = inspection.path
+        report, succeeded = None, False
+        if inspection.modules:
+            completed = subprocess.run([*run, "--entrypoint", path, image, "crypto-module"], capture_output=True, text=True)
+            report, succeeded = _last_json(completed.stdout), completed.returncode == 0
+        executables.append(ExecutableFacts(inspection, report, succeeded))
+    packages: dict[str, str] = {}
+    libraries: tuple[str, ...] = ()
+    if target.accelerator == "cuda":
+        listing = _tool_output([*run, "--entrypoint", "rpm", image, "-qa", "--queryformat", "%{NAME} %{VERSION}\\n"])
+        for line in listing.splitlines():
+            name, _, version = line.partition(" ")
+            packages[name] = version
+        libraries = tuple(_tool_output([*run, "--entrypoint", "ls", image, "-1", "/usr/local/lib"]).split())
+    return ImageFacts(
+        image=image,
+        metadata=metadata,
+        os_release=(workdir / "etc/os-release").read_text(encoding="utf-8"),
+        build_record=(workdir / IMAGE_BUILD_RECORD.lstrip("/")).read_text(encoding="utf-8"),
+        executables=tuple(executables),
+        packages=packages,
+        libraries=libraries,
+    )
+
+
+def _run_evidence(manifest: Manifest, image: str, target_id: str, tools: Mapping[str, str], output: Path | None) -> int:
+    target = manifest.target(target_id)
+    with tempfile.TemporaryDirectory() as directory:
+        evidence = image_evidence(manifest, target.id, _image_facts(manifest, image, target, tools, Path(directory)))
+    if output is None:
+        sys.stdout.write(evidence)
+    else:
+        output.write_text(evidence, encoding="utf-8")
+    return 0
+
+
 def _date(text: str) -> date:
     try:
         return date.fromisoformat(text)
@@ -1295,12 +1829,54 @@ def main(arguments: Sequence[str] | None = None) -> int:
     deployment.add_argument("--host", type=Path, required=True, help="the host's evidence file")
     deployment.add_argument("--target", help="the image's target, when its evidence does not name it")
     deployment.add_argument("--json", action="store_true", help="print the verdict as JSON")
+    inspect = commands.add_parser(
+        "inspect", help="refuse executables that link an AWS-LC module other than their build's, or a second one"
+    )
+    inspect.add_argument("--build", choices=BUILDS, required=True, help="the build the executables come from")
+    inspect.add_argument("--require-module", action="store_true", help="every executable links the build's module")
+    inspect.add_argument("--nm", default="nm", help="the nm program, such as llvm-nm-23")
+    inspect.add_argument("--readelf", default="readelf", help="the readelf program, such as llvm-readelf-23")
+    inspect.add_argument("--json", action="store_true", help="print each executable's inspection as JSON")
+    inspect.add_argument("--image", help="inspect this image's executables, which it copies out with docker")
+    inspect.add_argument("--platform", default="linux/amd64", help="the image's platform, with --image")
+    inspect.add_argument("--docker", default="docker", help="the docker program, with --image")
+    inspect.add_argument("paths", nargs="*", type=Path, help="executables, or directories of them")
+    record = commands.add_parser(
+        "build-record", help="record how a FIPS build built the module, for its image evidence's [module] table"
+    )
+    record.add_argument("--target-dir", type=Path, required=True, help="the build's Cargo target directory")
+    record.add_argument("--output", type=Path, help="the file to write, by default standard output")
+    evidence = commands.add_parser("evidence", help="record a built FIPS image's evidence for the release check")
+    evidence.add_argument("--image", required=True, help="the image reference, such as nervix:fips")
+    evidence.add_argument("--target", required=True, help="the manifest target the image is for")
+    evidence.add_argument("--output", type=Path, help="the file to write, by default standard output")
+    evidence.add_argument("--docker", default="docker", help="the docker program")
+    evidence.add_argument("--nm", default="nm", help="the nm program, such as llvm-nm-23")
+    evidence.add_argument("--readelf", default="readelf", help="the readelf program, such as llvm-readelf-23")
     options = parser.parse_args(arguments)
     try:
         path = options.manifest or options.root / MANIFEST
         manifest = parse_manifest(path.read_text(encoding="utf-8"))
         if options.command == "check":
             return _run_check(manifest, options.root)
+        if options.command == "evidence":
+            tools = {"docker": options.docker, "nm": options.nm, "readelf": options.readelf}
+            return _run_evidence(manifest, options.image, options.target, tools, options.output)
+        if options.command == "build-record":
+            return _run_build_record(manifest, options.root, options.target_dir, options.output)
+        if options.command == "inspect":
+            tools = {"docker": options.docker, "nm": options.nm, "readelf": options.readelf}
+            if options.image is not None:
+                if options.paths or options.require_module:
+                    raise FipsError("--image inspects the image's own executables; name no paths or --require-module")
+                return _run_inspect_image(
+                    manifest, options.root, options.build, options.image, options.platform, tools, options.json
+                )
+            if not options.paths:
+                raise FipsError("name the executables to inspect, or an --image")
+            return _run_inspect(
+                manifest, options.root, options.build, options.paths, options.require_module, tools, options.json
+            )
         as_of = _date(options.as_of)
         if options.command == "release":
             return _run_release(manifest, as_of, options.target, options.image, options.json)

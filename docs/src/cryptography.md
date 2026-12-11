@@ -5,19 +5,22 @@ and the providers it builds by purpose; the algorithm policy, with the interconn
 and the outward TLS policy; digests, randomness, password credentials, signing and symmetric
 encryption; the register of non-security hashes; the inventory of cryptography outside AWS-LC in
 the product graph; the check and the `non_aws_lc_crypto` count that hold these rules; the steps the
-later FIPS 140-3 migration takes and what it will refuse; the FIPS module manifest and what a
-release and a deployment may claim about the validated module; and the guarantees, limits and
+FIPS 140-3 migration takes and what it will refuse; the FIPS module manifest, the FIPS images and
+what a release and a deployment may claim about the validated module; and the guarantees, limits and
 evidence of all of it. The
 Cryptography section of `AGENTS.md` states the rules every change follows, and this chapter
 defines them.
 
-Nervix is preparing for FIPS 140-3; it is not a FIPS build. The preparation moved every
-cryptographic decision Nervix owns onto one AWS-LC boundary while the stored shapes those decisions
-reach were still cheap to change, so that the migration only has to replace the module underneath.
-The rules bind every change from the moment they land, including work in flight on other branches:
-`just ratchet`, which `just validate` and CI's checks run, refuses authored cryptography outside
-AWS-LC and a count of product dependencies above its baseline ([The Check And The
-Count](#the-check-and-the-count)).
+Nervix is preparing for FIPS 140-3. The preparation moved every cryptographic decision Nervix owns
+onto one AWS-LC boundary while the stored shapes those decisions reach were still cheap to change,
+so that the migration only has to replace the module underneath. The FIPS build, the `fips` feature
+of `nervix-server` and `nervix-cli`, now links AWS-LC's FIPS module in place of the ordinary one,
+and the images it produces are candidates: no image claims the validated module until release
+qualification admits it ([FIPS Module Claims](#fips-module-claims)). The rules bind every change
+from the moment they land, including work in flight on other branches: `just ratchet`, which
+`just validate` and CI's checks run, refuses authored cryptography outside AWS-LC, a second AWS-LC
+module in the ordinary or the FIPS build and a count of product dependencies above its baseline
+([The Check And The Count](#the-check-and-the-count)).
 
 ## The Boundary
 
@@ -64,8 +67,23 @@ module throughout its dependency graph and run the boundary's vectors there. The
 feature makes that selection beneath it: `aws-lc-rs` on `aws-lc-fips-sys`, the rustls FIPS
 provider, and the native SHA-256 context on the same module, so the build links that module alone
 and `module_mode` reports `ModuleMode::Fips`, which the boundary's own test asserts for each
-configuration. The licensing service's FIPS configuration enables the feature; no Nervix build
-does.
+configuration. The licensing service's FIPS configuration enables the feature, and so does Nervix's
+FIPS build: `nervix-server`'s `fips` feature enables it beside librdkafka's FIPS backend ([The FIPS
+Migration](#the-fips-migration)), and `nervix-cli`'s enables it for the CLI.
+
+In a FIPS build, `provider::verify_fips_module` proves the linked module is the one the build
+claims before anything relies on it: AWS-LC's runtime FIPS check reports approved mode, the
+module's integrity test and its self-tests pass, and `awslc_version_string` reports
+`provider::FIPS_MODULE_VERSION`, the version string `tests/fips-module.toml` pins, which
+`just validate-fips-module` holds equal to the manifest. A FIPS server runs it first in its
+[startup preflight](node-settings.md#the-startup-preflight) and refuses to start when a check
+fails. `provider::read_module` gives the module's report: its mode, its version string and whether
+it runs in approved mode. The `crypto-module` command of `nervix-server` and `nervix-cli` prints that
+report as one JSON object, such as
+`{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}`. In a FIPS build the command
+verifies the module first and fails when a check refuses it. An ordinary build reports its module,
+`ordinary`, as not approved. The server answers the command before it reads any node option, so
+it runs in an image with no configuration.
 
 ## Providers By Purpose
 
@@ -76,7 +94,7 @@ does.
 | Digest comparison | `nervix_crypto::digest::equal` compares equal-width digest arrays through AWS-LC's constant-time comparison. |
 | ECDSA signatures and keys | `nervix_crypto::ecdsa` owns P-256/SHA-256 fixed `r‖s` signing and verification, PKCS#8 v1 key generation/import/export, and uncompressed public-point coordinates. The consensus cluster identity generates its key through it. |
 | JWS documents | `nervix_crypto::jws` owns the maintained JWS library's AWS-LC provider, ES256 signing and verification, and RFC 7638 SHA-256 thumbprints. The [licensing protocol](./licensing-protocol.md) owns the documents it signs. |
-| Backend status | `nervix_crypto::provider::module_mode` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode`, independently of TLS algorithm selection. |
+| Backend status | `nervix_crypto::provider` reports the linked AWS-LC module's runtime FIPS status as `ModuleMode` and its version string, independently of TLS algorithm selection, and in a FIPS build verifies its approved mode, integrity test, self-tests and version. |
 | Secure randomness | `nervix_crypto::random` obtains bytes and unsigned 64-bit values from AWS-LC's operating-system-seeded generator, for interconnect entropy, password salts and the cluster identity's UID. |
 | Password derivation | `nervix_crypto::password` uses AWS-LC PBKDF2-HMAC-SHA-512 and its constant-time verifier. |
 | Key derivation | `nervix_crypto::kdf` uses AWS-LC's SP 800-108 counter-mode KBKDF with HMAC-SHA-256; the [storage key provider](storage-keys.md#the-derivation-input) owns the fixed input it derives from. |
@@ -498,8 +516,9 @@ Libraries bring:
 
 Native libraries that a crate of the graph builds from source are outside the count, which reads
 crate names. librdkafka takes its TLS, the HMAC of SASL SCRAM and the signatures of OAUTHBEARER
-client assertions from the product's one AWS-LC, and libcurl, which librdkafka uses for
-OAUTHBEARER token requests, takes TLS and randomness from rustls on `aws-lc-rs`. They also bring:
+client assertions from the product's one AWS-LC, the FIPS module in the FIPS build, and libcurl,
+which librdkafka uses for OAUTHBEARER token requests, takes TLS and randomness from rustls on
+`aws-lc-rs`. They also bring:
 
 | Code | Path | Use | Purpose | FIPS mode |
 | --- | --- | --- | --- | --- |
@@ -562,12 +581,29 @@ link it, so it says which dependency brought the second one, and no count or bas
 graph without a module is refused too, since the product's cryptography comes from AWS-LC and such
 a graph was not read correctly.
 
+The gate reads the FIPS build as well: the same graph with `nervix-server`'s `fips` feature, for
+both release targets. Cargo's features are additive, so that graph still holds `aws-lc-sys`: rustls
+and rustls-webpki enable `aws-lc-rs`'s ordinary backend beside its FIPS one. Each crate that links
+AWS-LC decides what is linked. `aws-lc-rs`, the boundary and the Kafka fork's `rdkafka-sys` each
+select `aws-lc-fips-sys` under their `fips` feature and reference `aws-lc-sys` nowhere else, so its
+library never reaches a link. The gate therefore refuses a FIPS graph unless it resolves exactly
+one version of `aws-lc-fips-sys` and at most one of `aws-lc-sys`, and every package that depends on
+either crate is one of those selectors, with its `fips` feature enabled on both release targets and
+a dependency on `aws-lc-fips-sys`. A new crate that depends on `aws-lc-sys`, a selector whose `fips`
+feature the build leaves off, or a second version of either crate is refused with the packages
+concerned. The selectors are declared once in `nervix-ratchet gate` beside the module names. The
+[FIPS images](#fips-images) check the same outcome in the executables the build links.
+
 `just ratchet --show non_aws_lc_crypto` lists every counted edge, pointing at the dependent's
 `Cargo.lock` entry. `tools/nervix-lint/ratchet` tests pin the check, the count and the gate: an
 authored site fails the gate with its location and source line and cannot rewrite the baseline, the
 count holds only graph edges, an added dependency on `sha2` or `argon2` and a dependency that brings
 `ring` each add a site, and a second AWS-LC module is refused, whether a second version, the FIPS
-crate beside the default one or a module that differs on one release target. Source fixtures in
+crate beside the default one or a module that differs on one release target. Their FIPS-build
+fixtures pass a graph that selects the FIPS module through every linking crate and refuse a crate
+that links the ordinary module, misaligned versions, a missing FIPS module and a selector without
+`fips` on one release target, and the registered `typed-gate-product-graph` property checks that
+every generated tree's edges and features are read back exactly. Source fixtures in
 `tools/nervix-lint/report` cover imports, renames, globs, `self` and `super` paths, inactive
 configurations, the `nervix_lint` configuration and its expectations, macros, the boundary, tooling
 paths and look-alikes, and the registered `typed-non-aws-lc-crypto` property checks every generated
@@ -578,21 +614,20 @@ authored location and the complete source and site representations.
 The preparation leaves the migration to replace the module underneath the boundary and to refuse
 what FIPS 140-3 does not approve. On top of it, the migration:
 
-1. **Links the FIPS module.** `aws-lc-rs` takes its FIPS feature on `aws-lc-fips-sys`, the rustls
-   FIPS provider replaces the ordinary one, and librdkafka builds against that same
-   `aws-lc-fips-sys`. The fork's build reads the metadata of whichever AWS-LC crate its backend
-   selects, so building librdkafka on the FIPS crate is a backend the fork adds, not a rewrite of
-   its build. The boundary's `fips` feature already makes its own part of that selection, for
-   `aws-lc-rs`, rustls and its native digest; the migration enables it for `nervix-server` beside
-   librdkafka's backend. The product still links one module, now `aws-lc-fips-sys`, which [the
-   gate](#the-check-and-the-count) admits in place of `aws-lc-sys`.
-2. **Adds the toolchain.** `aws-lc-fips-sys` builds AWS-LC's FIPS module from source, which needs Go
-   and Perl beside CMake and a C toolchain on every host that builds a release image, as
-   `just test-signature-vectors fips` already does locally. The crate builds the module with its
-   own options and the image builder's clang, not by its security policy's section 11.1 method; a
-   claim rests on the assumption, recorded in [FIPS Module Claims](#fips-module-claims), that this
-   build is an accepted installation of the validated module. A build option that changes the
-   compiled module further, such as that crate's size-optimized build, may void its validation.
+1. **Links the FIPS module.** Done: `nervix-server`'s `fips` feature enables the boundary's
+   `fips` feature, for `aws-lc-rs` on `aws-lc-fips-sys`, the rustls FIPS provider and its native
+   digest, and the Kafka connector's, whose `rust-rdkafka` fork builds librdkafka, and the Rustls
+   backend of the libcurl beneath its OAUTHBEARER token requests, on that same `aws-lc-fips-sys`.
+   The fork's `fips` backend takes precedence over its `aws-lc` one, as `aws-lc-rs`'s does. The FIPS
+   build links one module, `aws-lc-fips-sys`, which [the gate](#the-check-and-the-count) holds
+   across its graph and the [FIPS images](#fips-images) in every executable they ship.
+2. **Adds the toolchain.** Done for the image builder: `aws-lc-fips-sys` builds AWS-LC's FIPS module
+   from source, which needs Go beside CMake, Perl and a C toolchain on every host that builds a
+   release image, as `just test-signature-vectors fips` does locally. The crate builds the module
+   with its own options and the image builder's clang, not by its security policy's section 11.1
+   method; a claim rests on the assumption, recorded in [FIPS Module Claims](#fips-module-claims),
+   that this build is an accepted installation of the validated module. A build option that changes
+   the compiled module further, such as that crate's size-optimized build, may void its validation.
 3. **Refuses a non-approved policy.** A FIPS build refuses to start, and refuses a commit, when a
    resolved TLS policy names an algorithm FIPS 140-3 does not approve. The record holds resolved
    typed lists, never an alias, so the refusal judges members. Signature schemes, which the
@@ -612,7 +647,8 @@ what FIPS 140-3 does not approve. On top of it, the migration:
    rule, or nothing. A deployment the check does not admit runs the approved algorithms but claims
    no validated module. `provider::module_mode` reports `ModuleMode::Fips` on the FIPS module.
 
-Until then, the ordinary build is preparation, with no FIPS-validation claim.
+Until then, the ordinary build is preparation and the FIPS build makes candidates, neither with a
+FIPS-validation claim.
 
 ## FIPS Module Claims
 
@@ -637,13 +673,51 @@ validated module, even while it runs the approved algorithms.
 
 `just validate-fips-module`, which `just validate` and CI's checks run, holds the manifest to the
 repository: `Cargo.lock` must select exactly the pinned crate version and checksum, the symbol
-prefix must follow that version, each target must name a stage its Dockerfile defines, and the
-crate's source, when Cargo has downloaded it, must bundle the pinned commit
-(`package.metadata.aws-lc-fips-sys.commit-hash`). A change of the crate therefore updates the
-manifest in the same change: version, checksum, bundled commit, version string and prefix, with a
-new recheck. A new certificate or certificate update, an advisory and an answer from AWS or atsec
+prefix must follow that version, the boundary's `provider::FIPS_MODULE_VERSION`, which a FIPS
+server verifies at startup, must be the pinned version string, each target must name a stage its
+Dockerfile defines, and the crate's source, when Cargo has downloaded it, must bundle the pinned
+commit (`package.metadata.aws-lc-fips-sys.commit-hash`). A change of the crate therefore updates
+the manifest and the boundary in the same change: version, checksum, bundled commit, version string
+and prefix, with a new recheck. A new certificate or certificate update, an advisory and an answer from AWS or atsec
 are recorded in the manifest when they arrive, and a change of an image's Dockerfile, stage or
 operating system updates its target in the same change.
+
+### FIPS Images
+
+`just docker-build-fips` builds the CPU FIPS image for linux/amd64 or linux/arm64, and
+`just docker-build-cuda-fips` the CUDA one for linux/amd64, from the `cpu-fips` and `cuda-fips`
+stages of `Dockerfile.al2023` that the manifest's targets name. Their builder compiles the server,
+each of its CPU-dispatch payloads and the CLI with the `fips` feature and
+`AWS_LC_FIPS_SYS_USE_SYSTEM=0`. It refuses to produce the image unless each of them links
+`aws-lc-fips-sys` alone and the dispatch loader and the formatter, which do no cryptography, link no
+AWS-LC module. It records how the module was built in `/usr/share/nervix/fips/build.toml`: the crate
+version and checksum, and every `AWS_LC_FIPS_SYS_*` setting the crate's build script reported
+reading, with the value the build set. Beside `org.opencontainers.image.revision`, the image carries
+the labels `io.nervix.crypto.module`, the crate and its version such as `aws-lc-fips-sys 0.14.4`, and
+`io.nervix.fips.qualification=candidate`. The image stays a candidate until release qualification,
+and no label claims a validated module.
+
+The inspection reads each executable's symbols with `nm` and its dynamic section with `readelf`. An
+executable links a module when it defines that module's prefixed symbols, `aws_lc_fips_0_14_4_` for
+`aws-lc-fips-sys` 0.14.4 and `aws_lc_0_47_0_` for `aws-lc-sys` 0.47.0. It is refused when it links a
+module other than its build's or two modules, when it defines libcrypto functions such as
+`EVP_EncryptInit_ex` or `RAND_bytes` globally without AWS-LC's prefix, which another statically
+linked libcrypto does, or when its dynamic section names a libssl, libcrypto or AWS-LC library. A
+FIPS executable must also define the module's prefixed `awslc_version_string` as `T`, linked into the
+executable. `just fips-image-inspect <image> [fips|ordinary]` runs the same inspection on any built
+image, which makes a wrong or mixed build reproducible: a build that enables only the boundary's
+`fips` feature links both modules and is refused, and an ordinary image passes only as `ordinary`.
+
+`just fips-image-evidence <image> <target> <output>` writes the image's evidence for the [release
+check](#releases). Docker gives its digest, platform, revision label and build date, the image its
+operating system and its module's build record. For every executable that links the module, the
+evidence records the version symbol and what the executable itself reports through its
+`crypto-module` command when it runs in the image. For the CUDA image it adds the CUDA and cuDNN
+package versions and ONNX Runtime's library version. The recipe refuses an image whose executables
+do not link the FIPS module alone, and evidence the release check would find incomplete.
+`just fips-image-sbom <image> <output>` writes the image's software bill of materials as SPDX JSON
+with a pinned syft release: its Amazon Linux packages and the Rust crates `cargo auditable` records
+in each executable.
 
 ### Releases
 
@@ -676,13 +750,13 @@ kind for tools. A target may claim the validated module only when all of these h
    | `platform`, `os_id`, `os_version_id` | The image's platform and its `/etc/os-release` `ID` and `VERSION_ID`, each matching the target |
    | `revision`, `built_on` | The full Nervix revision it was built from, and the build date, no later than the release |
    | `[module]` `crate_version`, `crate_checksum`, `build_settings` | The crate the build's `Cargo.lock` selected, matching the manifest, and every `AWS_LC_FIPS_SYS_*` setting its build script reported, with its value |
-   | `[[executable]]` `path`, `version_symbol`, `approved_mode`, `reported_version` | For every executable and CPU-dispatch payload: the `nm` type of the prefixed `awslc_version_string` (`T`, linked into the executable), whether it started in approved mode with its self-tests and integrity test passed, and the version string it reported |
+   | `[[executable]]` `path`, `version_symbol`, `approved_mode`, `reported_version` | For every executable that links the module, each CPU-dispatch payload of the server and the CLI: the `nm` type of the prefixed `awslc_version_string` (`T`, linked into the executable), whether it started in approved mode with its self-tests and integrity test passed, and the version string it reported |
    | `[accelerator]` `kind`, `cuda`, `cudnn`, `onnxruntime` | The CUDA image's runtime libraries; a CPU image records none |
 
    These stand in for the checks section 11.1 of the security policy names: `bssl isfips`
    printing 1, which needs the `bssl` tool the crate does not build, `awslc_version_string`
-   reporting the certified version, and `nm` showing the version symbol as `T`. The build that
-   enables the FIPS module records this evidence for each image it produces.
+   reporting the certified version, and `nm` showing the version symbol as `T`.
+   `just fips-image-evidence` records this evidence for each [FIPS image](#fips-images).
 
 ### Deployments
 
@@ -827,10 +901,15 @@ qualification.
 
 ## Guarantees, Limits And Evidence
 
-The preparation guarantees:
+The preparation and the FIPS build guarantee:
 
 - Nervix-authored cryptography comes from `nervix-crypto` on AWS-LC: the check refuses any other
   authored use, and the product links exactly one AWS-LC module.
+- The FIPS build links AWS-LC's FIPS module alone: the gate refuses a FIPS graph in which another
+  crate links AWS-LC or a module crate resolves a second version, and the FIPS image builder refuses
+  an executable that links another module or cryptography library.
+- A FIPS server binds no listener and opens no store until its module has reported approved mode,
+  passed its integrity test and self-tests and reported the version string the manifest pins.
 - Every security digest, security random value, password credential and signature Nervix computes
   comes from AWS-LC through the boundary, and every non-approved hash Nervix computes has a
   recorded non-security purpose.
@@ -869,7 +948,13 @@ Its limits:
   lists their cryptography.
 - No certificate lists the module source the FIPS builds pin, and a claim for the crate's build
   rests on an assumption AWS or atsec has not confirmed ([FIPS Module Claims](#fips-module-claims)).
-  The release check reads recorded evidence: it does not inspect an image or a host itself.
+  The FIPS images are candidates until release qualification. The release check reads recorded
+  evidence: it does not inspect an image or a host itself.
+- The FIPS build compiles `aws-lc-sys` without linking it, since Cargo's features are additive. The
+  gate holds which crates could link it, and the image inspection shows that none does.
+- The image inspection reads each executable's symbols and dynamic section. It sees no library a
+  process loads at run time, such as ONNX Runtime and its execution providers; [FIPS Release
+  Security Services](#fips-release-security-services) records those loads.
 
 Its evidence:
 
@@ -884,7 +969,9 @@ Its evidence:
 | Kafka sign-in on the product's AWS-LC | `just test-kafka-sign-in`: a Kafka ingestor and emitter read and write over librdkafka's TLS with a certificate authority alone, with a SCRAM-SHA-512 password, and with an OAUTHBEARER token librdkafka fetches over HTTPS through libcurl, on one and three nodes; a wrong password, a client secret the token endpoint refuses and a token issued for another audience each report an authentication failure and deliver nothing |
 | Password credentials | the `password-credentials` and `password-credentials-malformed` properties |
 | Real-process recovery | the three-node `leader-crash` chaos scenario's outward TLS observations, which `verify-outward-tls-evidence.sh` judges and `just test-chaos-outward-tls` self-tests ([External Cluster Chaos](cluster-chaos.md#crash-scenarios)) |
-| The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` property |
+| The check, the count and the gate | `just ratchet` in `just validate`, the `tools/nervix-lint` tests and the `typed-non-aws-lc-crypto` and `typed-gate-product-graph` properties |
+| The FIPS build's one module | `just ratchet`'s FIPS-build rule; inside the FIPS image builder, the inspection of the server's loader and every dispatch payload, the CLI and the formatter, which refuses the image; `just fips-image-inspect` on a built image, which refuses a build that enables only the boundary's `fips` feature; the inspection, build-record and evidence fixtures of `scripts/tests/test_fips_module.py` |
+| Startup verification of the module | `just test-signature-vectors fips`, whose provider tests check the module's approved mode, integrity test, self-tests and version on the FIPS module and its report on both builds; `just validate-fips-module`, which holds `provider::FIPS_MODULE_VERSION` equal to the manifest; the `crypto-module` report of every executable in the image evidence |
 | The FIPS module manifest and the claims it decides | `just validate-fips-module` in `just validate` and CI's checks: the manifest against `Cargo.lock`, the crate's bundled commit and each target's Dockerfile stage, and the positive and negative manifest, image and host fixtures of `scripts/tests/test_fips_module.py`; `just fips-module-release` and `just fips-module-deployment` |
 | FIPS security-service evidence | `just validate-fips-module` runs the inventory check and the positive and negative artifact fixtures of `scripts/tests/test_fips_services.py`. Run `just fips-services-release` against the reviewed artifacts of the exact release candidate. |
 

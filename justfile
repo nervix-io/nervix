@@ -6281,20 +6281,57 @@ docker-build-diagnostic selection="deloxide-order" llvm_version="23" tag="nervix
         {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} \
         {{ quote(selection) }}
 
+# Build the FIPS candidate image of the CPU runtime for amd64 or arm64: the server, each of its
+# CPU-dispatch payloads and the CLI built on AWS-LC's FIPS module, which the builder inspects before
+# the image exists, with the record of how the module was built. It is labelled with its module and
+# as a candidate until release qualification; see docs/src/cryptography.md.
+docker-build-fips llvm_version="23" tag="nervix:fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cpu-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Build the FIPS candidate image of the CUDA runtime, for linux/amd64, as docker-build-fips does the
+# CPU one.
+docker-build-cuda-fips llvm_version="23" tag="nervix:cuda-fips" platform="linux/amd64" push="false" cache_from="" cache_to="":
+    just docker-build-linux cuda-fips {{ quote(llvm_version) }} \
+        {{ quote(tag) }} {{ quote(platform) }} {{ quote(push) }} {{ quote(cache_from) }} {{ quote(cache_to) }} "" "" "" fips
+
+# Refuse a built image whose executables link an AWS-LC module other than their build's, a second
+# module or another cryptography library: `fips` for a FIPS image, `ordinary` for any other.
+fips-image-inspect image build="fips" platform="linux/amd64" nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module inspect --build {{ quote(build) }} --image {{ quote(image) }} \
+        --platform {{ quote(platform) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Record a built FIPS image's evidence for `just fips-module-release`: its digest, revision, platform,
+# operating system, module build and, for every executable that links the module, the version
+# symbol and what the executable reports when it runs in the image.
+fips-image-evidence image target output nm="llvm-nm-23" readelf="llvm-readelf-23":
+    python3 -m scripts.fips_module evidence --image {{ quote(image) }} --target {{ quote(target) }} \
+        --output {{ quote(output) }} --nm {{ quote(nm) }} --readelf {{ quote(readelf) }}
+
+# Write an image's software bill of materials as SPDX JSON, with the pinned syft release: its Amazon
+# Linux packages and the Rust crates `cargo auditable` records in each executable.
+fips-image-sbom image output:
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
+        "anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a" \
+        "docker:{{ image }}" -o spdx-json > {{ quote(output) }}
+
 # Build one target of Dockerfile.al2023. A local build (NERVIX_LOCAL_BUILD) compiles what a local
 # chaos recipe packages: the local-artifacts target exports its files to `output`, and the
-# chaos-client target packages a debug wheel.
+# chaos-client target packages a debug wheel. The FIPS targets, cpu-fips and cuda-fips, build their
+# executables on AWS-LC's FIPS module (crypto_module `fips`), and their labels name the module and
+# mark them candidates until release qualification.
 [private]
-docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="":
+docker-build-linux image_target llvm_version tag platform push cache_from cache_to diagnostic_selection local_build="" output="" crypto_module="":
     #!/usr/bin/env bash
     set -euo pipefail
-    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }} in
-        cpu:: | cuda:: | chaos-client:: | diagnostic:deloxide: | diagnostic:deloxide-order: | diagnostic:deloxide-stress:) ;;
-        chaos-client::chaos-client) ;;
-        local-artifacts::debug | local-artifacts::release) ;;
-        local-artifacts::deloxide | local-artifacts::deloxide-order | local-artifacts::deloxide-stress) ;;
+    case {{ quote(image_target) }}:{{ quote(diagnostic_selection) }}:{{ quote(local_build) }}:{{ quote(crypto_module) }} in
+        cpu::: | cuda::: | chaos-client::: | diagnostic:deloxide:: | diagnostic:deloxide-order:: | diagnostic:deloxide-stress::) ;;
+        cpu-fips:::fips | cuda-fips:::fips) ;;
+        chaos-client::chaos-client:) ;;
+        local-artifacts::debug: | local-artifacts::release:) ;;
+        local-artifacts::deloxide: | local-artifacts::deloxide-order: | local-artifacts::deloxide-stress:) ;;
         *)
-            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}' and local build '{{ local_build }}'" >&2
+            echo "the {{ image_target }} image cannot be built with diagnostic selection '{{ diagnostic_selection }}', local build '{{ local_build }}' and crypto module '{{ crypto_module }}'" >&2
             exit 1
             ;;
     esac
@@ -6316,7 +6353,7 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ "${normalized_platform}" == "linux/aarch64" ]]; then
         normalized_platform="linux/arm64"
     fi
-    if [[ {{ quote(image_target) }} == "cuda" && "${normalized_platform}" != "linux/amd64" ]]; then
+    if [[ {{ quote(image_target) }} == cuda* && "${normalized_platform}" != "linux/amd64" ]]; then
         echo "CUDA images require linux/amd64; ONNX Runtime publishes no GPU archive for ${normalized_platform}" >&2
         exit 1
     fi
@@ -6339,6 +6376,12 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
     if [[ -n {{ quote(cache_to) }} ]]; then
         cache_flags+=(--cache-to={{ quote(cache_to) }})
     fi
+    label_flags=(--label "org.opencontainers.image.revision=${revision}")
+    if [[ {{ quote(crypto_module) }} == "fips" ]]; then
+        # The module the manifest pins, as the image's evidence and the release check name it.
+        module="$(python3 -c 'import tomllib; module = tomllib.load(open("tests/fips-module.toml", "rb"))["module"]; print(module["crate"], module["crate_version"])')"
+        label_flags+=(--label "io.nervix.crypto.module=${module}" --label "io.nervix.fips.qualification=candidate")
+    fi
     # The remote compiler cache is optional: without its settings the builder keeps its cache in its
     # local store alone.
     docker buildx build \
@@ -6356,8 +6399,9 @@ docker-build-linux image_target llvm_version tag platform push cache_from cache_
         --build-arg "KACHE_S3_SECRET_KEY=${KACHE_S3_SECRET_KEY:-}" \
         --build-arg NERVIX_DIAGNOSTIC_SELECTION={{ quote(diagnostic_selection) }} \
         --build-arg NERVIX_LOCAL_BUILD={{ quote(local_build) }} \
+        --build-arg NERVIX_CRYPTO_MODULE={{ quote(crypto_module) }} \
         --build-arg "NERVIX_SOURCE_REVISION=${revision}" \
-        --label "org.opencontainers.image.revision=${revision}" \
+        "${label_flags[@]}" \
         "${cache_flags[@]}" \
         "${output_flags[@]}" \
         .

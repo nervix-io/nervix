@@ -89,7 +89,7 @@ ENV AARCH64_SYSROOT=/usr/aarch64-amazon-linux/sys-root
 # clang selects its installation for libstdc++ and the C runtime objects. Python 3.13 takes the
 # python3 name the build's scripts use, which need at least 3.12; dnf keeps the system's Python 3.9
 # by its full path. The full GnuPG replaces the image's minimal one, which has no agent to import
-# keys with.
+# keys with. Go, beside CMake and Perl, builds AWS-LC's FIPS module from aws-lc-fips-sys's source.
 RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowerasing \
     autoconf \
     automake \
@@ -105,6 +105,7 @@ RUN dnf --releasever=latest install -y --setopt=install_weak_deps=False --allowe
     glibc-devel \
     glibc-static \
     gnupg2 \
+    golang \
     gzip \
     libaio-devel \
     libtool \
@@ -190,12 +191,14 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --profile minimal --default-toolchain "${RUST_VERSION}" \
     && rustup component add clippy
 
-# Amazon Linux 2023 packages no LLVM newer than 18, so LLVM_VERSION's compiler, linker, archiver and
-# libclang come from LLVM's release archive of the build platform. The archive must match its pinned
-# checksum and carry a valid signature by the pinned LLVM release key, read from the release keys
-# LLVM publishes. Only the parts the build uses are unpacked, under /usr/lib/llvm-${LLVM_VERSION},
-# with the names the build calls: clang-${LLVM_VERSION}, clang++-${LLVM_VERSION} and
-# llvm-ar-${LLVM_VERSION}, while -fuse-ld=lld finds lld beside clang. A link that a build drives
+# Amazon Linux 2023 packages no LLVM newer than 18, so LLVM_VERSION's compiler, linker, archiver,
+# symbol and ELF readers and libclang come from LLVM's release archive of the build platform. The
+# archive must match its pinned checksum and carry a valid signature by the pinned LLVM release key,
+# read from the release keys LLVM publishes. Only the parts the build uses are unpacked, under
+# /usr/lib/llvm-${LLVM_VERSION}, with the names the build calls: clang-${LLVM_VERSION},
+# clang++-${LLVM_VERSION}, llvm-ar-${LLVM_VERSION}, and llvm-nm-${LLVM_VERSION} and
+# llvm-readelf-${LLVM_VERSION}, with which a FIPS build inspects the executables of either
+# architecture, while -fuse-ld=lld finds lld beside clang. A link that a build drives
 # itself for aarch64, such as CMake's compiler check, passes no -fuse-ld: clang then looks for
 # aarch64-unknown-linux-gnu-ld, which is lld here, as Debian's cross binutils supplied one. The
 # archive needs zstd's 1 GiB window.
@@ -227,12 +230,17 @@ RUN case "${BUILDARCH}" in \
         "${llvm_archive}/bin/ld.lld" \
         "${llvm_archive}/bin/lld" \
         "${llvm_archive}/bin/llvm-ar" \
+        "${llvm_archive}/bin/llvm-nm" \
         "${llvm_archive}/bin/llvm-ranlib" \
+        "${llvm_archive}/bin/llvm-readelf" \
+        "${llvm_archive}/bin/llvm-readobj" \
         "${llvm_archive}/lib/clang/${LLVM_VERSION}/include" \
         "${llvm_archive}/lib/libclang.so*" \
     && ln -s "${llvm_prefix}/bin/clang-${LLVM_VERSION}" "/usr/local/bin/clang-${LLVM_VERSION}" \
     && ln -s "${llvm_prefix}/bin/clang++" "/usr/local/bin/clang++-${LLVM_VERSION}" \
     && ln -s "${llvm_prefix}/bin/llvm-ar" "/usr/local/bin/llvm-ar-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/llvm-nm" "/usr/local/bin/llvm-nm-${LLVM_VERSION}" \
+    && ln -s "${llvm_prefix}/bin/llvm-readelf" "/usr/local/bin/llvm-readelf-${LLVM_VERSION}" \
     && ln -s "${llvm_prefix}/bin/ld.lld" /usr/local/bin/aarch64-unknown-linux-gnu-ld \
     && clang-${LLVM_VERSION} --version | grep -q "^clang version ${LLVM_RELEASE} " \
     && rm -rf "${GNUPGHOME}" /tmp/llvm.tar.zst /tmp/llvm.tar.zst.sig /tmp/llvm-release-keys.asc
@@ -285,6 +293,9 @@ COPY scripts/kache_remote.py ./scripts/kache_remote.py
 COPY scripts/publish_kache_report.py ./scripts/publish_kache_report.py
 COPY scripts/wasm_bindgen.py ./scripts/wasm_bindgen.py
 COPY scripts/runner_diagnostics.py scripts/record_runner_load.py ./scripts/
+# A FIPS build inspects its executables and records how its module was built against the manifest.
+COPY scripts/fips_module.py ./scripts/fips_module.py
+COPY tests/fips-module.toml ./tests/fips-module.toml
 
 ENV CARGO_PROFILE_RELEASE_LTO=fat
 ENV CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
@@ -300,6 +311,10 @@ ENV KACHE_REMOTE_KEY_LISTING=false
 # toolchain layer above with the image builds: a declared argument enters the cache key of each
 # later RUN.
 ARG NERVIX_LOCAL_BUILD
+# `fips` builds the release executables of the FIPS images on AWS-LC's FIPS module, the server's and
+# the CLI's `fips` features, into /artifacts/fips; empty builds the ordinary release. Declared here
+# for the same reason.
+ARG NERVIX_CRYPTO_MODULE
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
@@ -311,7 +326,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && export KACHE_CONFIG=/tmp/kache.toml \
     && python3 scripts/kache_remote.py configure "${KACHE_CONFIG}" \
     && export KACHE_DAEMON_IDLE_TIMEOUT=0 \
-    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}" \
+    && export KACHE_MANIFEST_KEY="docker-${TARGETARCH}${NERVIX_DIAGNOSTIC_SELECTION:+-${NERVIX_DIAGNOSTIC_SELECTION}}${NERVIX_LOCAL_BUILD:+-local-${NERVIX_LOCAL_BUILD}}${NERVIX_CRYPTO_MODULE:+-${NERVIX_CRYPTO_MODULE}}" \
     && export KACHE_NAMESPACE="${KACHE_MANIFEST_KEY}" \
     && kache daemon start \
     && trap 'build_status=$?; python3 scripts/publish_kache_report.py /tmp/kache-report || true; kache stats || true; kache daemon stop >/dev/null 2>&1 || true; exit "${build_status}"' EXIT \
@@ -361,14 +376,31 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     "") \
       case "${NERVIX_DIAGNOSTIC_SELECTION}" in \
       "") \
-        cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server \
-        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
+        case "${NERVIX_CRYPTO_MODULE}" in \
+        "") release_features=; release_artifacts=/artifacts/release ;; \
+        fips) \
+          release_features=fips; release_artifacts=/artifacts/fips \
+          && export AWS_LC_FIPS_SYS_USE_SYSTEM=0 ;; \
+        *) echo "unknown NERVIX_CRYPTO_MODULE=${NERVIX_CRYPTO_MODULE}" >&2; exit 1 ;; \
+        esac \
+        && cargo sonic --target-cpus="${SONIC_TARGET_CPUS}" --parallelism="${SONIC_PARALLELISM}" --loader bundle --auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server ${release_features:+--features ${release_features}} \
+        && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli ${release_features:+--features ${release_features}} \
         && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-plexus-format \
-        && mkdir -p /artifacts/release \
-        && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" /artifacts/release/nervix-server \
-        && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" /artifacts/release/nervix-server.bundle \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" /artifacts/release/nervix-cli \
-        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" /artifacts/release/nervix-plexus-format;; \
+        && mkdir -p "${release_artifacts}" \
+        && cp "/app/target/sonic/${RUST_TARGET}/release/nervix-server" "${release_artifacts}/nervix-server" \
+        && cp -R "/app/target/sonic/${RUST_TARGET}/release/nervix-server.bundle" "${release_artifacts}/nervix-server.bundle" \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-cli" "${release_artifacts}/nervix-cli" \
+        && cp "/app/target/${RUST_TARGET}/release/nervix-plexus-format" "${release_artifacts}/nervix-plexus-format" \
+        && if [ "${NERVIX_CRYPTO_MODULE}" = fips ]; then \
+          python3 -m scripts.fips_module inspect --build fips --require-module \
+            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+            "${release_artifacts}/nervix-server.bundle" "${release_artifacts}/nervix-cli" \
+          && python3 -m scripts.fips_module inspect --build fips \
+            --nm "llvm-nm-${LLVM_VERSION}" --readelf "llvm-readelf-${LLVM_VERSION}" \
+            "${release_artifacts}/nervix-server" "${release_artifacts}/nervix-plexus-format" \
+          && python3 -m scripts.fips_module build-record --target-dir /app/target \
+            --output "${release_artifacts}/fips-build.toml"; \
+        fi;; \
       deloxide | deloxide-order | deloxide-stress) \
         cargo auditable build --release --target "${RUST_TARGET}" --package nervix-server --bin nervix-server --features "${NERVIX_DIAGNOSTIC_SELECTION}" \
         && cargo auditable build --release --target "${RUST_TARGET}" --package nervix-cli \
@@ -620,6 +652,22 @@ USER nervix:nervix
 
 CMD ["/usr/local/bin/nervix-server"]
 
+# cuda-fips is the CUDA image of the FIPS build, from a builder run with NERVIX_CRYPTO_MODULE=fips:
+# the same CUDA/cuDNN base with the executables built on AWS-LC's FIPS module, which the builder
+# inspected, and the record of how the module was built. It stays a candidate, and its build
+# recipe labels it so, until release qualification.
+FROM runtime-cuda AS cuda-fips
+
+COPY --link --from=builder /artifacts/fips/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/fips/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/fips/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/fips/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+COPY --link --from=builder /artifacts/fips/fips-build.toml /usr/share/nervix/fips/build.toml
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
 # diagnostic packages the Deloxide diagnostic server, never a release: a test artifact of the
 # selection NERVIX_DIAGNOSTIC_SELECTION names, which its label declares, with the ordinary CLI and
 # formatter and the evidence report tool beside it. The chaos runner reads the label and judges
@@ -634,6 +682,20 @@ COPY --link --from=builder /artifacts/diagnostic/nervix-server /usr/local/bin/ne
 COPY --link --from=builder /artifacts/diagnostic/nervix-cli /usr/local/bin/nervix-cli
 COPY --link --from=builder /artifacts/diagnostic/nervix-plexus-format /usr/local/bin/nervix-plexus-format
 COPY --link --from=builder /artifacts/diagnostic/nervix-deadlock-report /usr/local/bin/nervix-deadlock-report
+
+USER nervix:nervix
+
+CMD ["/usr/local/bin/nervix-server"]
+
+# cpu-fips is the CPU image of the FIPS build, from a builder run with NERVIX_CRYPTO_MODULE=fips,
+# as cuda-fips is the CUDA one.
+FROM runtime-cpu AS cpu-fips
+
+COPY --link --from=builder /artifacts/fips/nervix-server /usr/local/bin/nervix-server
+COPY --link --from=builder /artifacts/fips/nervix-server.bundle /usr/local/bin/nervix-server.bundle
+COPY --link --from=builder /artifacts/fips/nervix-cli /usr/local/bin/nervix-cli
+COPY --link --from=builder /artifacts/fips/nervix-plexus-format /usr/local/bin/nervix-plexus-format
+COPY --link --from=builder /artifacts/fips/fips-build.toml /usr/share/nervix/fips/build.toml
 
 USER nervix:nervix
 

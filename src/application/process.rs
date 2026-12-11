@@ -15,6 +15,7 @@ use clap::Parser as _;
 use error_stack::Report;
 #[cfg(not(feature = "shuttle"))]
 use error_stack::ResultExt as _;
+use meticulous::ResultExt as _;
 
 use super::{
     AppError, Application, Args, Command, TerminationSignals, TracingGuard,
@@ -30,6 +31,10 @@ use super::{RuntimeThreadOverrides, RuntimeThreadSettings, init_tracing};
 /// no such entry point.
 #[cfg(not(feature = "shuttle"))]
 pub fn run_server_process() -> Result<(), Report<AppError>> {
+    // Reading the module starts no thread and needs no runtime, signal, setting or node option.
+    if Args::requests_crypto_module(std::env::args_os()) {
+        return report_crypto_module();
+    }
     let args = Args::parse();
     // Registered before any other thread exists, so neither SIGINT nor SIGTERM can end the process
     // by its default action at any later point in its life.
@@ -141,11 +146,28 @@ pub async fn run_cli(
     termination_signals: TerminationSignals,
     tracing: &TracingGuard,
 ) -> Result<(), Report<AppError>> {
-    if let Some(Command::Completions { shell }) = args.subcommand.clone() {
-        print_completions(shell);
-        return Ok(());
+    match args.subcommand.clone() {
+        Some(Command::Completions { shell }) => {
+            print_completions(shell);
+            return Ok(());
+        }
+        Some(Command::CryptoModule) => return report_crypto_module(),
+        None => {}
     }
     let application = Application::try_from(args)?;
     termination_signals.supervise(application.shutdown.clone())?;
     application.run_with_tracing(Some(tracing), None).await
+}
+
+/// Print the AWS-LC module this executable runs as one JSON object, and fail when a FIPS build's
+/// module fails a check: its report then says it does not run in approved mode.
+fn report_crypto_module() -> Result<(), Report<AppError>> {
+    let reading = nervix_crypto::provider::read_module();
+    let report = serde_json::to_string(&reading.report)
+        .assured("a module report holds only text and a flag, which JSON always encodes");
+    println!("{report}");
+    match reading.refusal {
+        Some(refusal) => Err(refusal.change_context(AppError::CryptoModule)),
+        None => Ok(()),
+    }
 }

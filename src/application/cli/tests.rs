@@ -310,6 +310,45 @@ fn the_complete_server_command_has_distinct_argument_identities() {
 }
 
 #[test]
+fn the_module_report_needs_none_of_the_node_options() {
+    assert!(Args::requests_crypto_module([
+        "nervix-server",
+        "crypto-module"
+    ]));
+    let node = [
+        "nervix-server",
+        "--node-id",
+        "node-1",
+        "--interconnect-tls-ca",
+        "ca.pem",
+        "--interconnect-tls-cert",
+        "node.pem",
+        "--interconnect-tls-key",
+        "node-key.pem",
+    ];
+    assert!(Args::requests_crypto_module(
+        node.iter().chain(&["crypto-module"])
+    ));
+    // The node's own command line, the other subcommand and a refused command line ask for none.
+    assert!(!Args::requests_crypto_module(node));
+    assert!(!Args::requests_crypto_module([
+        "nervix-server",
+        "completions",
+        "bash"
+    ]));
+    assert!(!Args::requests_crypto_module([
+        "nervix-server",
+        "crypto-module",
+        "--no-such-option"
+    ]));
+    assert!(!Args::requests_crypto_module(["nervix-server", "--help"]));
+    assert!(matches!(
+        test_args(&["crypto-module"]).subcommand,
+        Some(Command::CryptoModule)
+    ));
+}
+
+#[test]
 fn durations_render_in_the_largest_unit_that_holds_them_exactly() {
     let rendered = |duration: Duration| HumanDuration(duration).to_string();
 
