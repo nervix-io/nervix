@@ -708,14 +708,19 @@ relocate_leader_loss_round() {
 # RECORDS from each source, so it adds twice that many outputs and RECORDS window results.
 relocate_leader_loss_delivered_through() {
     local rounds="$1"
-    local acked_end unacked_end acked_committed unacked_committed output_end windows_end
-    acked_end="$(topic_end_offset chaos_move_acked_input)" || return 1
-    unacked_end="$(topic_end_offset chaos_move_unacked_input)" || return 1
-    acked_committed="$(burst_load_committed chaos_move_acked chaos_move_acked_input)" || return 1
-    unacked_committed="$(burst_load_committed chaos_move_unacked chaos_move_unacked_input)" || return 1
+    local source topic end committed
+    for source in acked unacked; do
+        topic="chaos_move_${source}_input"
+        end="$(topic_end_offset "${topic}")" || return 1
+        # A source that sent nothing has nothing to confirm, and its group may not exist yet.
+        if ((end > 0)); then
+            committed="$(burst_load_committed "chaos_move_${source}" "${topic}")" || return 1
+            ((committed == end)) || return 1
+        fi
+    done
+    local output_end windows_end
     output_end="$(topic_end_offset "${relocate_leader_loss_output_topic}")" || return 1
     windows_end="$(topic_end_offset "${relocate_leader_loss_window_topic}")" || return 1
-    ((acked_committed == acked_end && unacked_committed == unacked_end)) || return 1
     ((output_end >= rounds * 2 * relocate_leader_loss_records)) || return 1
     ((windows_end >= rounds * relocate_leader_loss_records))
 }

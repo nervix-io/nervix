@@ -269,6 +269,12 @@ relocate_leader_loss_settled "${tmp_dir}/failed-recovery" \
     stub_committed[chaos_move_acked_input]=3000
     relocate_leader_loss_delivered_through 2 \
         || fail 'records of the round under way kept the rounds before it from being seen delivered'
+    # Before the first round no source sent anything, and neither consumer group exists yet.
+    stub_end=([chaos_move_acked_input]=0 [chaos_move_unacked_input]=0 [chaos_move_output]=0
+        [chaos_move_windows]=0)
+    burst_load_committed() { return 1; }
+    relocate_leader_loss_delivered_through 0 \
+        || fail 'the first round waited for consumer groups that do not exist before any record'
 ) || fail 'the delivery of the rounds before a round was misjudged'
 
 # Placement off the leader: every unit of every domain on node-1, and the window processor away from
