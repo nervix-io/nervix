@@ -30,12 +30,12 @@ Feature: Row emitters store each value exactly or refuse its row
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE POSTGRES CLIENT postgres_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{postgres_addr}}' };
       CREATE POSTGRES TABLE EMITTER to_pg FROM readings TO postgres_client TABLE 'floats_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "tenant" = input.tenant, "id" = input.id, "ratio" = input.ratio AS F64 }
-        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     When endpoint request "alpha nan" is posted on node "node-1" host "store-{{test_id}}.example.com" path "/readings"
@@ -94,7 +94,7 @@ Feature: Row emitters store each value exactly or refuse its row
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <client>;
       CREATE <entity> EMITTER to_store FROM readings TO store_client TABLE 'floats_{{test_id}}'
         <mode>
@@ -102,8 +102,7 @@ Feature: Row emitters store each value exactly or refuse its row
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
           SET tenant = input.tenant, id = input.id, error_class = error.class,
-            error_operation = error.operation, error_message = error.message
-        ON GENERAL ERROR LOG;
+            error_operation = error.operation, error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
@@ -167,15 +166,14 @@ Feature: Row emitters store each value exactly or refuse its row
         FROM intake MODE ACK MAX 32 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING reading_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE MONGODB CLIENT mongodb_client POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = '{{mongodb_addr}}', 'database' = 'nervix' };
       CREATE MONGODB COLLECTION EMITTER to_mongodb FROM readings TO mongodb_client COLLECTION 'instants_{{test_id}}'
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
         VALUES { "tenant" = input.tenant, "id" = input.id, "at" = input.at AS DATETIME }
         BATCH MAX MESSAGES 10 MAX SIZE 1MiB FLUSH IMMEDIATE
         ON VALIDATION ERROR SEND TO refusals
-          SET tenant = input.tenant, id = input.id, error_class = error.class, error_message = error.message
-        ON GENERAL ERROR LOG;
+          SET tenant = input.tenant, id = input.id, error_class = error.class, error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
@@ -242,14 +240,12 @@ Feature: Row emitters store each value exactly or refuse its row
       CREATE ICEBERG TABLE EMITTER counted_out FROM counts TO s3_main TABLE 'counted_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/counted_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-      VALUES { 'id' = input.id, 'count' = input.count } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id, 'count' = input.count } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """
     And these Plexus commands fail with "VALUES key 'counts' is a list of U64, which ICEBERG TABLE declares rejected: Iceberg has no unsigned 64-bit type"
       """
       CREATE ICEBERG TABLE EMITTER counted_out FROM counts TO s3_main TABLE 'counted_{{test_id}}' NAMESPACE '{{domain}}'
       LOCATION 's3://nervix-iceberg/tables/counted_{{test_id}}'
       CATALOG iceberg_catalog COMMIT EACH 100ms MAX SIZE 1MiB MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
-      VALUES { 'id' = input.id, 'counts' = input.counts } FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-      ON GENERAL ERROR LOG;
+      VALUES { 'id' = input.id, 'counts' = input.counts } FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       """

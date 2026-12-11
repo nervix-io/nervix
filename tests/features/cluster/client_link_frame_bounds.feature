@@ -25,8 +25,7 @@ Feature: Client link frames within both nodes' relay bounds
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -35,8 +34,7 @@ Feature: Client link frames within both nodes' relay bounds
           METHOD 'POST' PATH '/records'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # Only the leader serves a console session, so node-1 leads and serves both sessions, while
@@ -88,8 +86,7 @@ Feature: Client link frames within both nodes' relay bounds
           MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT sink_api CONFIG {
         'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
       };
@@ -98,8 +95,7 @@ Feature: Client link frames within both nodes' relay bounds
           METHOD 'POST' PATH '/records'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Given WebSocket session "app" is connected to node "node-1"
@@ -122,12 +118,11 @@ Feature: Client link frames within both nodes' relay bounds
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER output FROM outbox
         TO SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 2MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 2MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE RELAY outbox ONTO NODE node-2 IGNORE PREFERENCES;
@@ -163,12 +158,11 @@ Feature: Client link frames within both nodes' relay bounds
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER output FROM outbox
         TO SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE EMITTER output ONTO NODE node-1 IGNORE PREFERENCES;
@@ -198,8 +192,7 @@ Feature: Client link frames within both nodes' relay bounds
       CREATE CLIENT PRODUCER INGESTOR input
         FROM SCHEMA records MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outbox INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY outbox ONTO NODE node-1 IGNORE PREFERENCES;

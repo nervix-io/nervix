@@ -23,8 +23,7 @@ Feature: WebSocket client ingestor scheduling
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -85,8 +84,7 @@ Feature: WebSocket client ingestor scheduling
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       SHOW CLUSTER STATUS;
@@ -130,8 +128,7 @@ Feature: WebSocket client ingestor scheduling
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       SHOW CLUSTER STATUS;
@@ -179,8 +176,7 @@ Feature: WebSocket client ingestor scheduling
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       SHOW CLUSTER STATUS;

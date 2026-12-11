@@ -33,7 +33,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
         'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
       };
@@ -41,7 +41,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION copy FROM outgoing PARAMETRIZED BY by_tenant
         TO copied INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION copied_events TO copied;
@@ -127,7 +127,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER order_rows FROM incoming BY input.seq MAX TIME 10m
         PARAMETRIZED BY by_tenant TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION copy FROM incoming PARAMETRIZED BY by_tenant
@@ -206,14 +206,14 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO left_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR right_ingestor
         FROM kafka_main TOPIC 'drop_right_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'drop_right_group_{{test_id}}' START AT EARLIEST
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO right_events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE CORRELATOR match_pairs
         LEFT FROM left_events
         RIGHT FROM right_events
@@ -287,7 +287,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION resolve FROM incoming
         PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE settings REQUIRED WAIT
@@ -355,7 +355,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR counted FROM incoming
         WIDTH 3 MESSAGES STEP 3 MESSAGES PARAMETRIZED BY by_tenant
         TO summaries SET tenant = FIRST(input.tenant), samples = COUNT(input.value);
@@ -414,7 +414,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR regroup FROM incoming
         TO regrouped INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -481,7 +481,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR regroup FROM incoming
         TO first_buffered INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
           FLUSH EACH 1h MAX BATCH SIZE 1MiB
@@ -556,7 +556,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR regroup FROM incoming
         TO regrouped INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
@@ -627,7 +627,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP ENDPOINT INGESTOR notifications FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER held_notifications
         FROM incoming
         BY input.sequence
@@ -801,7 +801,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP CLIENT down_api CONFIG {
         'endpoint' = '{{http_receiver.down}}', 'timeout_ms' = 5000
       };
@@ -809,7 +809,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO down_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then Kafka consumer group "drop_relay_group_{{test_id}}" eventually has 1 consumers
@@ -876,19 +876,18 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR incoming FROM intake MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT delivery_api CONFIG {
         'endpoint' = '{{http_receiver.delivery}}', 'timeout_ms' = 5000
       };
       CREATE HTTP REQUEST EMITTER confirming FROM outgoing ATTACHED
         TO delivery_api METHOD 'POST' PATH '/confirming'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP REQUEST EMITTER observing FROM outgoing DETACHED
         TO delivery_api METHOD 'POST' PATH '/observing'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY outgoing ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE EMITTER confirming ONTO NODE <confirming_node> IGNORE PREFERENCES;
@@ -950,7 +949,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP ENDPOINT INGESTOR incoming
         FROM intake MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND AFTER RESUME DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT held_api CONFIG {
         'endpoint' = '{{http_receiver.held}}', 'timeout_ms' = 120000
       };
@@ -958,7 +957,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
         ATTACHED
         TO held_api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When endpoint request "first" is posted on node "node-1" host "drop-{{test_id}}.example.com" path "/events"
@@ -1074,7 +1073,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_events FROM incoming
         DEDUPLICATE ON input.id
         MAX TIME 10m
@@ -1171,7 +1170,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
           MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING ingest_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup_txns FROM incoming
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m

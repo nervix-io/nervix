@@ -46,7 +46,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -55,7 +55,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
       };
@@ -64,8 +64,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
-          SET record = input.record, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET record = input.record, error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION received_subscription TO received_events;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
@@ -139,7 +138,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -148,7 +147,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
       };
@@ -158,8 +157,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
-          SET record = input.record, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET record = input.record, error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION received_subscription TO received_events;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
@@ -229,7 +227,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM events_endpoint MODE ACK MAX 8 ACK TIMEOUT 120s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING intake_codec
         TO events INHERIT ALL PARAMETRIZED BY by_branch SET branch = message.branch
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
         'protocol' = 'tcp',
         'addr' = '{{syslog_ingest_addr}}'
@@ -238,7 +236,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO received_events SET branch = message.branch, record = message.record UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp', 'addr' = '{{syslog_cut}}'
       };
@@ -247,8 +245,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
           ENCODE USING event_codec
         INHERIT ALL FLUSH IMMEDIATE
         ON ANY ERROR SEND TO failed_events
-          SET record = input.record, error_code = error.class, operation = error.operation
-        ON GENERAL ERROR LOG;
+          SET record = input.record, error_code = error.class, operation = error.operation;
       CREATE SUBSCRIPTION received_subscription TO received_events;
       CREATE SUBSCRIPTION failed_subscription TO failed_events;
       START;
@@ -305,7 +302,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       """
       CREATE SYSLOG COLLECTOR EMITTER unsaid FROM events TO forwarder
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -336,7 +333,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       CREATE SYSLOG COLLECTOR EMITTER datagrams FROM events TO forwarder
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -362,7 +359,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
       CREATE SYSLOG CLIENT stream CONFIG { 'protocol' = 'tcp', 'addr' = '127.0.0.1:5515' };
       CREATE SYSLOG COLLECTOR EMITTER moving FROM events TO datagrams
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus commands fail
       """
@@ -422,7 +419,7 @@ Feature: An emitter's statement says what happens to the messages of a transfer 
         MODE ACK SEQUENTIAL ACK TIMEOUT 1s RETRY POLICY BACKOFF 100ms MAX 500ms
           ON LOST IN FLIGHT RESEND
           ENCODE USING event_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """

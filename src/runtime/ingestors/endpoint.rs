@@ -462,7 +462,7 @@ pub(super) mod tests {
                     },
                 ),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             })));
         }
@@ -587,7 +587,7 @@ pub(super) mod tests {
     }
 
     /// A body its codec refuses is accepted and consumed as a decode rejection, which the
-    /// ingestor's `ON GENERAL ERROR LOG` reports with the codec's whole chain, counts and describes.
+    /// ingestor's `` reports with the codec's whole chain, counts and describes.
     #[nervix_primitives::test]
     async fn a_body_its_codec_refuses_is_consumed_as_a_decode_rejection() {
         let domain = domain("default");
@@ -632,7 +632,7 @@ pub(super) mod tests {
         assert_eq!(
             message.message,
             format!(
-                "ingestor 'event_ingestor' general error in domain 'default': decode rejection \
+                "ingestor 'event_ingestor' message error in domain 'default': decode rejection \
                  {rejection}"
             )
         );
@@ -1284,7 +1284,7 @@ pub(super) mod tests {
         let message = message.message;
         assert!(
             message.starts_with(
-                "ingestor 'event_ingestor' general error in domain 'default': decode rejection "
+                "ingestor 'event_ingestor' message error in domain 'default': decode rejection "
             ),
             "the drain reports a decode rejection: {message}"
         );

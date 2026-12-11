@@ -39,8 +39,7 @@ Feature: Checked numeric execution
         TO operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION compute
         FROM operands
         UNPARAMETRIZED
@@ -141,8 +140,7 @@ Feature: Checked numeric execution
         TO narrow_operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION compute_narrow
         FROM narrow_operands
         UNPARAMETRIZED
@@ -240,8 +238,7 @@ Feature: Checked numeric execution
         TO measurements
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION derive
         FROM measurements
         UNPARAMETRIZED
@@ -321,8 +318,7 @@ Feature: Checked numeric execution
         TO operands
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE REINGESTOR partition_operands
         FROM operands
         TO partitioned_operands
@@ -348,8 +344,7 @@ Feature: Checked numeric execution
         FLUSH EACH 100ms MAX BATCH SIZE 1MiB
         ON ANY ERROR SEND TO numeric_errors
         SET input_id = input.id,
-            error_message = error.message
-        ON GENERAL ERROR LOG;
+            error_message = error.message;
       CREATE SUBSCRIPTION partitioned_operands_subscription TO partitioned_operands;
       CREATE SUBSCRIPTION numeric_errors_subscription TO numeric_errors;
       START;

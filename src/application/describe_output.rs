@@ -399,10 +399,6 @@ pub(in crate::application) fn format_ingestor_describe_output(
         }
     ));
     lines.push(format!(
-        "errors: {}",
-        ingestor.general_error_policy.to_canonical_plexus()
-    ));
-    lines.push(format!(
         "streams: {}",
         ingestor
             .output_routes
@@ -500,6 +496,7 @@ pub(in crate::application) fn format_ingestor_describe_output(
     if let IngestorInput::Client(_) = &ingestor.input {
         lines.extend(format_client_producer_lines(summary));
     }
+    lines.extend(format_error_arm_lines("", &ingestor.error_arms)?);
     lines.extend(format_processor_output_lines(&ingestor.output_routes)?);
     let memory_backpressure_state = if summary.memory_backpressure_paused {
         "active"
@@ -962,6 +959,7 @@ pub(in crate::application) fn format_deduplicator_describe_output(
         ),
         format!("  max time: {}", deduplicator.max_time),
     ]);
+    lines.extend(format_error_arm_lines("", &deduplicator.error_arms)?);
     lines.extend(format_processor_output_lines(&deduplicator.output_routes)?);
     append_entity_label_lines(&mut lines, &deduplicator.labels);
     Ok(lines.join("\n"))
@@ -995,6 +993,7 @@ pub(in crate::application) fn format_junction_describe_output(
         ),
         "branch-local: true".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &junction.error_arms)?);
     lines.extend(format_processor_output_lines(&junction.output_routes)?);
     append_entity_label_lines(&mut lines, &junction.labels);
     Ok(lines.join("\n"))
@@ -1023,6 +1022,7 @@ pub(in crate::application) fn format_reingestor_describe_output(
             }
         ),
     ]);
+    lines.extend(format_error_arm_lines("", &reingestor.error_arms)?);
     lines.extend(format_processor_output_lines(&reingestor.output_routes)?);
     append_entity_label_lines(&mut lines, &reingestor.labels);
     Ok(lines.join("\n"))
@@ -1076,6 +1076,7 @@ pub(in crate::application) fn format_correlator_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &correlator.error_arms)?);
     lines.extend(format_processor_output_lines(&correlator.output_routes)?);
     append_entity_label_lines(&mut lines, &correlator.labels);
     Ok(lines.join("\n"))
@@ -1120,6 +1121,7 @@ pub(in crate::application) fn format_reorderer_describe_output(
         "persistent state: false".to_string(),
         "replicated state: false".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &reorderer.error_arms)?);
     lines.extend(format_processor_output_lines(&reorderer.output_routes)?);
     append_entity_label_lines(&mut lines, &reorderer.labels);
     Ok(lines.join("\n"))
@@ -1218,10 +1220,6 @@ pub(in crate::application) fn format_emitter_describe_output(
         emitter.flush_policy.to_canonical_plexus()
     ));
     lines.extend(format_error_arm_lines("", &emitter.error_arms)?);
-    lines.push(format!(
-        "errors: {}",
-        emitter.general_error_policy.to_canonical_plexus()
-    ));
     lines.extend([
         format!(
             "from: {}",
@@ -1343,6 +1341,7 @@ pub(in crate::application) fn format_window_processor_describe_output(
         "branch-local: true".to_string(),
         format!("aggregate structures: {}", aggregate.demands().len()),
     ]);
+    lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     let references = aggregate.demand_reference_counts();
     for demand in aggregate.demands() {
@@ -1394,6 +1393,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
         "persistent state: true".to_string(),
         "replicated state: true".to_string(),
     ]);
+    lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
     // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
     // branch entries behind them.

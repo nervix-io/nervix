@@ -552,7 +552,7 @@ Feature: Placement policies
         FROM placement_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING placement_event_codec
         TO placement_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION corridor_source FROM placement_input UNPARAMETRIZED
         TO placement_stage INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION corridor_emitter FROM placement_stage UNPARAMETRIZED
@@ -806,7 +806,7 @@ Feature: Placement policies
         FROM placement_timeout_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING placement_timeout_codec
         TO placement_timeout_input INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION placement_timeout_junction FROM placement_timeout_input UNPARAMETRIZED
         TO placement_timeout_output INHERIT ALL FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT placement_timeout_sink CONFIG {
@@ -817,7 +817,7 @@ Feature: Placement policies
       CREATE ZEROMQ PUSH EMITTER placement_timeout_emitter FROM placement_timeout_output
         TO placement_timeout_sink MODE NO ACK RETRY POLICY BACKOFF 10ms MAX 100ms
           ENCODE USING placement_timeout_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """

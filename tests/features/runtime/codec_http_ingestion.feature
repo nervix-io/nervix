@@ -57,8 +57,7 @@ Feature: HTTP codec ingestion
         TO json_values
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION json_values_subscription TO json_values;
       START;
       """
@@ -204,8 +203,7 @@ Feature: HTTP codec ingestion
         TO exact_values
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION exact_values_subscription TO exact_values;
       START;
       """
@@ -254,8 +252,7 @@ Feature: HTTP codec ingestion
         TO single_values
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION single_values_subscription TO single_values;
       START;
       """
@@ -307,8 +304,7 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -370,8 +366,7 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
       """
@@ -425,8 +420,7 @@ Feature: HTTP codec ingestion
         TO shaped_metrics_stream
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION shaped_metrics_stream_subscription TO shaped_metrics_stream;
       START;
       """
@@ -495,8 +489,7 @@ Feature: HTTP codec ingestion
         TO strict_notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR loose_notifications_ingestor
         FROM loose_ingress MODE NO ACK
@@ -504,8 +497,7 @@ Feature: HTTP codec ingestion
         TO loose_notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE SUBSCRIPTION strict_notifications_subscription TO strict_notifications;
       CREATE SUBSCRIPTION loose_notifications_subscription TO loose_notifications;
@@ -564,8 +556,7 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         PARAMETRIZED BY by_metrics_ingestor
         SET device = message.device
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION metrics_stream_subscription TO metrics_stream;
         START;
       """
@@ -614,8 +605,7 @@ Feature: HTTP codec ingestion
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant, user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """

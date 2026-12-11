@@ -1101,9 +1101,10 @@ impl IngestorLoopServices for RefusingGraphHost {
                 dispatched.push(roots.dispatched());
                 continue;
             }
-            // The root is created and resolved in one step, so the batch is recorded resolved once
-            // its root exists: a drain that reads the batch resolved reads that root afterwards.
-            roots.consumed();
+            // A refused payload's root resolves once the ingestor's own arms are done with it, here
+            // at once, so the batch is recorded resolved once its root exists: a drain that reads
+            // the batch resolved reads that root afterwards.
+            roots.dispatched().ack_success();
             if self.unresolved.fetch_sub(1, Ordering::SeqCst) == 1 {
                 self.progress
                     .resolved_batches

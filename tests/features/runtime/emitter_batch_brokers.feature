@@ -40,15 +40,13 @@ Feature: Batching across broker and message emitters
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER unbatched FROM events
         TO <connector_body>
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <emitter_kind> EMITTER batched FROM events
         TO <connector_body>
           ENCODE USING event_codec
@@ -59,8 +57,7 @@ Feature: Batching across broker and message emitters
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -146,8 +143,7 @@ Feature: Batching across broker and message emitters
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events
           INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER keyed FROM events
         TO <connector_body>
@@ -155,8 +151,7 @@ Feature: Batching across broker and message emitters
         INHERIT ALL
         INVOKE write_header('source', output.source)
         BATCH MAX MESSAGES 10 MAX SIZE 1KiB
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     # The two tenants arrive interleaved and leave in separate branch carriers. Within a tenant a
@@ -222,8 +217,7 @@ Feature: Batching across broker and message emitters
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
         'region' = 'us-east-1',
@@ -243,8 +237,7 @@ Feature: Batching across broker and message emitters
               error_reference = error.reference,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -312,8 +305,7 @@ Feature: Batching across broker and message emitters
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       <client>
       CREATE <emitter_kind> EMITTER limited FROM events
         TO <connector_body>
@@ -329,8 +321,7 @@ Feature: Batching across broker and message emitters
               operation = error.operation,
               error_message = error.message,
               external_code = error.external_code,
-              no_external_code = is_null(error.external_code)
-        ON GENERAL ERROR LOG;
+              no_external_code = is_null(error.external_code);
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -408,8 +399,7 @@ Feature: Batching across broker and message emitters
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT emitter CONFIG { 'addr' = '{{pulsar_addr}}' };
       CREATE PULSAR TOPIC EMITTER policed FROM events
         TO emitter TOPIC 'policed_{{test_id}}'
@@ -424,8 +414,7 @@ Feature: Batching across broker and message emitters
               error_reference = error.reference,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """
@@ -489,8 +478,7 @@ Feature: Batching across broker and message emitters
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS CLIENT emitter CONFIG {
         'endpoint' = '{{sqs_endpoint}}',
         'region' = 'us-east-1',
@@ -510,8 +498,7 @@ Feature: Batching across broker and message emitters
           SET seq = input.seq,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION rejected_events_subscription TO rejected_events;
       START;
       """

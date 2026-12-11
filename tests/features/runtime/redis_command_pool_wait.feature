@@ -28,7 +28,7 @@ Feature: Redis command-pool backpressure
       CREATE HTTP ENDPOINT INGESTOR accept_events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING incoming
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REDIS CLIENT destination POOL SIZE MIN 1 MAX 1 CONFIG {
         'addr' = '{{redis_held_publish}}', 'connect_timeout_ms' = 2000
       } EMITTER {
@@ -36,10 +36,10 @@ Feature: Redis command-pool backpressure
       };
       CREATE REDIS PUBSUB EMITTER first FROM events TO destination CHANNEL 'first'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s
-        ENCODE USING outgoing INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE REDIS PUBSUB EMITTER second FROM events TO destination CHANNEL 'second'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s
-        ENCODE USING outgoing INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE PLACEMENT first_local FROM events TO first REQUIRE COLOCATION;
       CREATE PLACEMENT second_local FROM events TO second REQUIRE COLOCATION;
       CREATE PLACEMENT pool_test_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';

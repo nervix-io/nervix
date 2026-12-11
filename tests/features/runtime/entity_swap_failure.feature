@@ -26,11 +26,11 @@ Feature: A failed entity swap keeps the running domain
       CREATE HTTP ENDPOINT INGESTOR acknowledged FROM ack_endpoint MODE ACK MAX 8 ACK TIMEOUT 2m
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING readings_codec
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR unacknowledged FROM no_ack_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING readings_codec
         TO readings_without_receipts INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR reading_window FROM readings, readings_without_receipts
         WIDTH 2 MESSAGES STEP 2 MESSAGES
         PARAMETRIZED BY by_tenant
@@ -164,8 +164,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -175,8 +174,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -190,8 +188,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node
@@ -380,8 +377,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE KAFKA TOPIC INGESTOR swap_unacked
         FROM swap_kafka TOPIC 'swap_unacked_{{test_id}}'
           OFFSET BY CONSUMER GROUP 'swap_unacked_{{test_id}}' START AT EARLIEST
@@ -391,8 +387,7 @@ Feature: A failed entity swap keeps the running domain
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR swap_dedup FROM swap_events
         DEDUPLICATE ON input.event_id
         MAX TIME 10m
@@ -406,8 +401,7 @@ Feature: A failed entity swap keeps the running domain
           RETRY POLICY BACKOFF 200ms MAX 5s
           ENCODE USING swap_event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When these Plexus commands are executed on the leader node

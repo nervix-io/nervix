@@ -1,15 +1,15 @@
 //! The record of a payload its ingestor's codec or connector definitively refused to decode, and
-//! how the ingestor's general error policy reports it.
+//! how a payload that failed before it became rows reaches its ingestor's own error arms.
 //!
 //! Layer: data plane.
 //! - **Owns.** Turning one codec refusal of an ingestor payload, or one message a paced poll read
 //!   but its connector could not decode, into its decode rejection, naming the transport position
-//!   its ingest metadata row carries, and reporting the rejection under the ingestor's
-//!   `ON GENERAL ERROR` policy.
-//! - **Depends on.** The codec's report, the ingestor's ingest metadata row, the message-error
-//!   vocabulary and the node's runtime event bus.
-//! - **Must not know.** The payload's bytes, the ingestor's driver, or how the host settles the
-//!   payload's position on its transport.
+//!   its ingest metadata row carries, and offering a payload that failed before it became rows to
+//!   its ingestor's own error arms with its bytes and transport facts.
+//! - **Depends on.** The codec's report, the ingestor's ingest metadata row, the domain's routing
+//!   publication and the error arm handling.
+//! - **Must not know.** The ingestor's driver, or how the host settles the payload's position on
+//!   its transport.
 
 #![cfg_attr(
     nervix_lint,
@@ -22,7 +22,12 @@ use nervix_connector::{IngestMetadataRow, IngestTransportPosition};
 use nervix_models::ConnectorKind;
 use uuid::Uuid;
 
-use super::*;
+use super::{
+    ingest_group::RefusedPayloadBytes,
+    ingest_metadata::IngestMetadataBuilders,
+    message_error_arms::{FailedPayload, UnfinishedErrorEnding},
+    *,
+};
 
 /// Where on its transport a refused payload was read, as its ingestor's ingest metadata row names
 /// it, owned so that it outlives the message.
@@ -172,6 +177,23 @@ impl DecodeRejection {
     }
 }
 
+impl DecodeRejection {
+    /// The message error the rejection raises on its ingestor, whose message begins
+    /// `decode rejection`.
+    pub(super) fn raised(&self) -> RaisedMessageError {
+        RaisedMessageError {
+            reference: self.reference,
+            class: Self::CLASS,
+            message: format!("decode rejection {self}"),
+            operation: Self::OPERATION,
+            operation_index: None,
+            fields: self.fields.clone(),
+            occurred_at: self.occurred_at,
+            external_code: None,
+        }
+    }
+}
+
 impl fmt::Display for DecodeRejection {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -204,104 +226,177 @@ fn collect_refused_fields(report: &Report<CodecError>, fields: &mut Vec<FieldPat
     }
 }
 
-/// What one ingestor's intake on this node consumes the payloads its codec refuses with, resolved
-/// once when the intake starts: the ingestor's general error policy, the node's count of such
-/// payloads and the status `DESCRIBE INGESTOR` reads the last of them from.
+/// What one ingestor's intake on this node consumes the payloads its codec refuses with, bound
+/// when the intake starts: the routing publication of the domain execution the ingestor belongs
+/// to, whose ingestor's own error arms handle and count each refusal, the metadata the ingestor's
+/// programs and arms read, the node's count of such payloads and the status `DESCRIBE INGESTOR`
+/// reads the last of them from.
 #[derive(Clone)]
 pub(super) struct DecodeRejections {
-    policy: GeneralErrorPolicy,
+    routing: SharedDomainRouting,
+    metadata: Arc<IngestMetadataProjection>,
     count: prometheus::IntCounter,
     status: Arc<IngestorStatus>,
-    /// The ingestor's error counters, which count every decode rejection under its class.
-    errors: NodeMessageErrors,
+}
+
+/// The payload a decode rejection stands for, as the ingestor's arms read it.
+pub(super) struct RefusedPayload<'a> {
+    /// The payload's bytes, which the ingestor keeps only where an arm reads `error.payload`.
+    pub(super) bytes: Option<bytes::Bytes>,
+    /// The payload's transport facts, when the ingestor read it from a transport.
+    pub(super) metadata: Option<&'a IngestMetadataRow<'a>>,
+    /// What the payload's acknowledgement waits for: what the ingestor's arms send of it.
+    pub(super) acks: AckSet,
 }
 
 impl DecodeRejections {
     pub(super) fn new(
-        policy: GeneralErrorPolicy,
+        routing: SharedDomainRouting,
+        metadata: Arc<IngestMetadataProjection>,
         count: prometheus::IntCounter,
         status: Arc<IngestorStatus>,
-        errors: NodeMessageErrors,
     ) -> Self {
         Self {
-            policy,
+            routing,
+            metadata,
             count,
             status,
-            errors,
         }
     }
 
-    pub(super) fn policy(&self) -> &GeneralErrorPolicy {
-        &self.policy
+    /// Whether the payloads the ingestor's codec refuses keep their bytes for its own arms: only
+    /// while an arm of its current list reads `error.payload`.
+    pub(super) fn refused_bytes(&self, ingestor: &IngestorName) -> RefusedPayloadBytes {
+        refused_payload_bytes(
+            &self.routing,
+            &NodeRef::new(ModelKind::Ingestor, ingestor.clone()),
+        )
     }
 
-    /// Consumes the payload `rejection` stands for: reports it under the policy of `ingestor`,
-    /// counts it, and publishes it as the ingestor's last decode rejection on this node.
-    pub(super) fn consume(
+    /// Consumes the payload `rejection` stands for: offers its error to the ingestor's own arms,
+    /// counts it, and publishes it as the ingestor's last decode rejection on this node. Whatever
+    /// the arms do, the payload is consumed: presenting it again would repeat the refusal, so the
+    /// arms only keep what they send of it, and `refused.acks` resolves once they have.
+    pub(super) async fn consume(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         ingestor: &IngestorName,
         rejection: DecodeRejection,
+        refused: RefusedPayload<'_>,
     ) {
-        runtime.report_decode_rejection(domain, ingestor, &self.policy, &rejection);
+        let error = rejection.raised();
+        let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+        offer_refused_payload(
+            runtime,
+            RefusalContext {
+                routing: &self.routing,
+                domain,
+                node: &node,
+                metadata: &self.metadata,
+            },
+            refused,
+            error,
+        )
+        .await;
         self.count.inc();
-        self.errors
-            .count(DecodeRejection::CLASS, DecodeRejection::OPERATION);
         self.status.record_decode_rejection(rejection);
     }
 }
 
-impl Runtime {
-    /// Reports `rejection` under the `ON GENERAL ERROR` policy of `ingestor`, whose codec refused
-    /// the payload.
-    ///
-    /// No policy fails the payload, because presenting it again would repeat the refusal: its
-    /// ingestor consumes it whatever the policy says. `IGNORE` reports nothing, and `LOG` publishes
-    /// the rejection as a runtime event and logs its fields. Either way the record stays visible
-    /// in `DESCRIBE INGESTOR`, which the ingestor host publishes it to.
-    pub(in crate::runtime) fn report_decode_rejection(
-        &self,
-        domain: &DomainName,
-        ingestor: &IngestorName,
-        policy: &GeneralErrorPolicy,
-        rejection: &DecodeRejection,
-    ) {
-        match policy {
-            GeneralErrorPolicy::Ignore => {
-                debug!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    refused_by = %rejection.refused_by,
-                    "consumed a payload its codec or connector refused under an IGNORE general \
-                     error policy"
-                );
-            }
-            GeneralErrorPolicy::Log => {
-                self.inner.events.report_node_error(
-                    format!(
-                        "ingestor '{}' general error in domain '{}': decode rejection {rejection}",
-                        ingestor.as_str(),
-                        domain.as_str(),
-                    ),
-                    ReportedError {
-                        class: DecodeRejection::CLASS,
-                        node: NodeRef::new(ModelKind::Ingestor, ingestor.clone()),
-                    },
-                );
-                warn!(
-                    domain = domain.as_str(),
-                    node_kind = ModelKind::Ingestor.as_str(),
-                    node = ingestor.as_str(),
-                    error_reference = %rejection.reference,
-                    error_class = DecodeRejection::CLASS.as_str(),
-                    error_operation = DecodeRejection::OPERATION.as_ref(),
-                    refused_by = %rejection.refused_by,
-                    rejection = %rejection,
-                    "runtime node consumed a payload its codec or connector refused"
-                );
-            }
+/// Where a payload that failed before it became rows is offered to its ingestor's own arms.
+pub(super) struct RefusalContext<'a> {
+    /// The routing publication of the domain execution the ingestor belongs to.
+    pub(super) routing: &'a SharedDomainRouting,
+    pub(super) domain: &'a DomainName,
+    pub(super) node: &'a NodeRef,
+    /// The metadata the ingestor's programs and arms read of each payload.
+    pub(super) metadata: &'a Arc<IngestMetadataProjection>,
+}
+
+/// Offers `error`, of a payload that failed before it became rows, to the ingestor's own arms
+/// under the domain's current routing, and consumes the payload whatever they do.
+pub(super) async fn offer_refused_payload(
+    runtime: &Runtime,
+    context: RefusalContext<'_>,
+    refused: RefusedPayload<'_>,
+    error: RaisedMessageError,
+) {
+    let RefusalContext {
+        routing,
+        domain,
+        node,
+        metadata,
+    } = context;
+    let RefusedPayload {
+        bytes,
+        metadata: row,
+        acks,
+    } = refused;
+    let routing = routing.load_full();
+    let ingest_metadata = match row {
+        Some(row) => refused_payload_metadata(metadata, row),
+        None => None,
+    };
+    let occurred_at = error.occurred_at;
+    let taken_in = RuntimeRecordMetadata::from_ingested_at_watermarks(occurred_at, occurred_at);
+    runtime
+        .handle_payload_message_error(
+            MessageErrorSourceContext {
+                routing: Some(&routing),
+                domain,
+                node_kind: node.kind,
+                node: &node.identifier,
+                execution_now: occurred_at,
+            },
+            FailedPayload {
+                acks: &acks,
+                metadata: &taken_in,
+                ingest_metadata: ingest_metadata.as_ref(),
+                bytes: bytes.as_ref(),
+            },
+            error,
+            UnfinishedErrorEnding::Consume,
+        )
+        .await;
+}
+
+/// Whether a payload `node` refuses before it becomes rows keeps its bytes for the node's own arms,
+/// under the domain's current routing.
+pub(super) fn refused_payload_bytes(
+    routing: &SharedDomainRouting,
+    node: &NodeRef,
+) -> RefusedPayloadBytes {
+    let routing = routing.load();
+    match routing.error_arms.node(node) {
+        Some(errors) if errors.node_reads_payload() => RefusedPayloadBytes::Keep,
+        Some(_) | None => RefusedPayloadBytes::Discard,
+    }
+}
+
+/// The transport facts of one refused payload, as its ingestor's arms read them: the metadata
+/// fields the ingestor's programs and arms read, and its headers. A metadata value the fields
+/// cannot hold leaves the arms without the payload's facts rather than failing its error.
+fn refused_payload_metadata(
+    projection: &Arc<IngestMetadataProjection>,
+    row: &IngestMetadataRow<'_>,
+) -> Option<IngestFilterMapMetadata> {
+    let mut builders = IngestMetadataBuilders::new(projection.clone(), 1);
+    if let Err(error) = builders.append(row, None) {
+        debug!(
+            error = %format_args!("{error:#}"),
+            "a refused payload's metadata does not fit its declared fields"
+        );
+        return None;
+    }
+    match builders.finish() {
+        Ok(metadata) => Some(metadata),
+        Err(error) => {
+            debug!(
+                error = %format_args!("{error:#}"),
+                "a refused payload's metadata does not fit its declared fields"
+            );
+            None
         }
     }
 }

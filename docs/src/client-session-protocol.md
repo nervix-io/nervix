@@ -1251,11 +1251,11 @@ A `Runtime` notice that reports an error of a graph node also carries that error
 [error classes](./errors-and-diagnostics.md#the-message-error-record), `Codec` through `Internal`
 and then `DestinationLimit`, which follows them so that every earlier value keeps its number)
 and the producing node as a `NodeRef` (its `ModelKind` and its name). It is present when a `LOG` of
-an error arm, a row that no arm handled, an arm that failed, a node's `ON GENERAL ERROR LOG` or a
-WASM processor's `ON GLOBAL ERROR LOG` reported a failure, a decode rejection or a `RATE LIMIT`
-rejection, on the serving node or on the peer whose runtime fanned the event out; it is absent on
-every other notice, including a runtime notice about a connector failure the node recovered from. A
-client that selects runtime errors by class or by node reads these fields and never parses the text.
+an error arm, a row that no arm handled, an arm that failed or a node's batch failure reported a
+failure, a decode rejection or a `RATE LIMIT` rejection, on the serving node or on the peer whose
+runtime fanned the event out; it is absent on every other notice, including a runtime notice about a
+connector failure the node recovered from. A client that selects runtime errors by class or by node
+reads these fields and never parses the text.
 
 A membership notice reports only a change of the live set. Model changes, subscriptions opening or
 closing and domain starts change what members publish through gossip, not which members are live,

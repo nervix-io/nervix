@@ -26,7 +26,7 @@ Feature: Releasing a planned move's hold after a participant becomes unreachable
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO inbound INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR dedup FROM inbound
         DEDUPLICATE ON input.id MAX TIME 10m
         PARAMETRIZED BY by_tenant

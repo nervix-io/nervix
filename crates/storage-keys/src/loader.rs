@@ -7,7 +7,7 @@
 //! - **Depends on.** Document decoding, secret resolution, key-set adoption and Tokio's filesystem.
 //! - **Must not know.** File-change notifications, timers, metrics, logs or the command line.
 //!
-//! A check that finds every watched file as the previous check left it does nothing. A loss (the
+//! A check that finds every watched file as the previous check saw it does nothing. A loss (the
 //! document, the metadata secret or a held generation's secret becoming missing or denied) is
 //! adopted only when the next check sees the same loss, so the instant of an atomic replacement,
 //! such as a Kubernetes secret's directory swap, does not drop keys.
@@ -82,6 +82,22 @@ async fn stamp(path: &Path) -> Stamp {
     }
 }
 
+/// What the check observed before reading the files, with secrets in watched-path order.
+#[derive(PartialEq, Eq)]
+struct Stamps {
+    document: Option<Stamp>,
+    secrets: Vec<Stamp>,
+}
+
+async fn secret_stamps(files: &BTreeSet<PathBuf>) -> Vec<Stamp> {
+    let mut stamps = Vec::with_capacity(files.len());
+    for path in files {
+        consume_budget().await;
+        stamps.push(stamp(path).await);
+    }
+    stamps
+}
+
 /// Why a replacement was not adopted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplacementFailure {
@@ -126,9 +142,12 @@ pub struct Loader {
     source: KeySource,
     limits: DocumentLimits,
     secret_files: BTreeSet<PathBuf>,
-    stamps: Option<Vec<Stamp>>,
+    stamps: Option<Stamps>,
     pending_source_loss: Option<Unavailability>,
     pending_losses: Option<BTreeSet<Loss>>,
+    /// Allows an owner test to replace a file just after the check publishes what it read.
+    #[cfg(all(test, not(feature = "shuttle")))]
+    pub(crate) after_publish: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Loader {
@@ -141,6 +160,8 @@ impl Loader {
             stamps: None,
             pending_source_loss: None,
             pending_losses: None,
+            #[cfg(all(test, not(feature = "shuttle")))]
+            after_publish: None,
         }
     }
 
@@ -172,13 +193,13 @@ impl Loader {
         files
     }
 
-    async fn stamps(&self) -> Vec<Stamp> {
-        let mut stamps = Vec::new();
-        for path in self.watched_files() {
-            consume_budget().await;
-            stamps.push(stamp(&path).await);
-        }
-        stamps
+    async fn stamps(&self) -> Stamps {
+        let document = match &self.source {
+            KeySource::File(path) => Some(stamp(path).await),
+            KeySource::Inline(_) | KeySource::None => None,
+        };
+        let secrets = secret_stamps(&self.secret_files).await;
+        Stamps { document, secrets }
     }
 
     /// Read the source if anything it watches changed, and publish what it provides.
@@ -186,15 +207,17 @@ impl Loader {
         if let KeySource::None = self.source {
             return CheckOutcome::Unchanged;
         }
-        let stamps = self.stamps().await;
+        let mut stamps = self.stamps().await;
         let pending = self.pending_source_loss.is_some() || self.pending_losses.is_some();
         if !pending && self.stamps.as_ref() == Some(&stamps) {
             return CheckOutcome::Unchanged;
         }
-        self.stamps = Some(stamps);
-        let outcome = self.read_and_publish(keys).await;
-        // A document naming other secret files changes what the next check compares.
-        let stamps = self.stamps().await;
+        let outcome = self.read_and_publish(keys, &mut stamps.secrets).await;
+        #[cfg(all(test, not(feature = "shuttle")))]
+        if let Some(after_publish) = self.after_publish.take() {
+            after_publish();
+        }
+        // A replacement during a read must still differ from the saved observation on the next check.
         self.stamps = Some(stamps);
         outcome
     }
@@ -224,7 +247,11 @@ impl Loader {
             .map_err(|report| DocumentReadOutcome::Invalid(report.current_context().clone()))
     }
 
-    async fn read_and_publish(&mut self, keys: &StorageKeys) -> CheckOutcome {
+    async fn read_and_publish(
+        &mut self,
+        keys: &StorageKeys,
+        observed_secrets: &mut Vec<Stamp>,
+    ) -> CheckOutcome {
         let lease = keys.lease();
         let current = match &*lease {
             ProviderState::Adopted { keys, .. } => Some(Arc::clone(keys)),
@@ -250,8 +277,12 @@ impl Loader {
                 return refuse(keys, current, ReplacementFailure::Document(error));
             }
         };
+        let files = document.secret_files().await;
+        if files != self.secret_files {
+            *observed_secrets = secret_stamps(&files).await;
+        }
+        let resolved = Resolved::resolve_with_files(document, files).await;
         self.pending_source_loss = None;
-        let resolved = Resolved::resolve(document).await;
         self.secret_files = resolved.files().clone();
         if let Some(current) = &current {
             let losses = current.losses(&resolved);

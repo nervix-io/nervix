@@ -32,7 +32,7 @@ sees as one message.
 - One source record is still one payload value, one event, one row, one document or one data point.
   Nervix never merges two records into one, never rewrites a destination schema so that an array
   fits into it, and never creates an external entity.
-- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, error arms, `ON GENERAL ERROR`,
+- `FLUSH`, `COLLECT`, `MODE`, `ATTACHED`/`DETACHED`, error arms, batch failures,
   materialized-state dependencies, branch semantics, sensitivity and leakage, header invocations
   and ordering groups keep their current meanings.
 - Payloads, prepared attempts and acknowledgement state stay in memory. Nothing about batching is
@@ -87,8 +87,7 @@ CREATE [IF NOT EXISTS] <CONNECTOR> <ENTITY> EMITTER <name>
   TO <emitter clause, including MODE, ENCODE USING and construction>
   [BATCH MAX MESSAGES <n> MAX SIZE <bytes>]
   FLUSH EACH <duration> MAX BATCH SIZE <bytes> | FLUSH IMMEDIATE
-  [<error arm> ...]
-  ON GENERAL ERROR <policy>;
+  [<error arm> ...];
 ```
 
 `BATCH MAX MESSAGES` and `MAX SIZE` are composed keyword phrases. `<n>` is a positive integer
@@ -569,7 +568,7 @@ times out after upload begins, `ON LOST IN FLIGHT` governs the unanswered insert
 | Iceberg `COMMIT EACH <duration> MAX SIZE <bytes>` | Unchanged. It decides when staged rows are published; batching decides how the published rows are divided into data files. One commit may append several data files. |
 | `ATTACHED` / `DETACHED` | Unchanged. A detached emitter still acknowledges upstream at relay fan-out and still performs its declared confirmations and retries. |
 | Error arms | Apply per member, as described under [failure semantics](#failure-semantics). `SEND TO` error records travel to a relay, not to the emitter, so they are never batched by this clause. |
-| `ON GENERAL ERROR` | Unchanged. |
+| Batch failures | Unchanged. A failure that names no row is always reported and refuses the work it held. |
 | Materialized state | Unchanged. Dependencies are node-wide and resolved per record before construction. |
 | Branches | Unchanged, and reinforced: a batch never spans branches, and branch identity still collapses only at a successful external boundary. |
 | Headers and ordering groups | Unchanged per record, and part of batch compatibility, so a batch never carries a header set or ordering group that is untrue for one of its members. |
@@ -675,8 +674,7 @@ CREATE IF NOT EXISTS KAFKA TOPIC EMITTER kafka_notifications
       RETRY POLICY BACKOFF 250ms MAX 30s
     ENCODE USING notification_codec
   INHERIT ALL
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 Three records in one flush produce three Kafka records:

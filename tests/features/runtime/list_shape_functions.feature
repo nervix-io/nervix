@@ -26,8 +26,7 @@ Feature: List shape functions
       CREATE HTTP ENDPOINT INGESTOR ingest FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING samples_codec
         TO samples INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR retain_sequence FROM samples
         WIDTH 1 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
         TO retained SET tenant = FIRST(input.tenant), sequence = FIRST(input.sequence);
@@ -99,8 +98,7 @@ Feature: List shape functions
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING source_codec
         TO sources INHERIT ALL UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION shapes FROM sources UNPARAMETRIZED
         TO results
           SET id = input.id,

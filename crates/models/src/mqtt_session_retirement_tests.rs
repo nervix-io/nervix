@@ -4,10 +4,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 
 use super::OwedSessionRetirements;
 use crate::{
-    CreateIngestor, DomainName, DomainSchedule, GeneralErrorPolicy, IngestQuiesceMode,
-    IngestorEntity, IngestorInstances, Model, ModelKind, ModelName, MqttIngestMode, MqttIngestor,
-    MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor, NodeRef, NodeUnitRef,
-    ProcessorOutputs, RecordGeneration, ScheduledNode, SchemaFingerprint, Unit,
+    CreateIngestor, DomainName, DomainSchedule, IngestQuiesceMode, IngestorEntity,
+    IngestorInstances, Model, ModelKind, ModelName, MqttIngestMode, MqttIngestor, MqttQos,
+    MqttSession, MqttTopicFilter, MqttTopicIngestor, NodeRef, NodeUnitRef, ProcessorOutputs,
+    RecordGeneration, ScheduledNode, SchemaFingerprint, Unit,
 };
 
 fn generation(number: u64) -> RecordGeneration {
@@ -49,7 +49,7 @@ fn schedule(input: MqttTopicIngestor) -> DomainSchedule {
             codec: "codec".try_into().assured("a valid codec name"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: crate::ErrorArms::NONE,
         filter_where: None,
     });
     let domain = DomainName::try_from("orders").assured("a valid domain");

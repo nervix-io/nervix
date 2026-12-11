@@ -28,8 +28,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
         TO delivery_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
       };
@@ -38,8 +37,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING delivery_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the Pulsar endpoint pauses after its producer is ready within "30s"
@@ -92,8 +90,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
         TO delivery_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE PULSAR CLIENT pulsar_sink CONFIG {
         'addr' = '{{pulsar_stallable_addr}}'
       };
@@ -102,8 +99,7 @@ Feature: Pulsar receipt bounds and finishing accepted records
           MODE ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 100ms MAX 1s
         ENCODE USING delivery_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When the Pulsar endpoint pauses after its producer is ready within "30s"

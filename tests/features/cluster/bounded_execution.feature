@@ -117,7 +117,7 @@ Feature: Bounded execution and transient memory
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
         FLUSH IMMEDIATE;
@@ -185,7 +185,7 @@ Feature: Bounded execution and transient memory
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
         TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
         TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
         FLUSH IMMEDIATE;
@@ -281,7 +281,7 @@ Feature: Bounded execution and transient memory
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING features_codec
         TO features INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE INFERENCER slow FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/slow_score.onnx' WORKING MEMORY RELEASED
         INPUTS {'features' <tensor_type>[2] = input.vector}
@@ -353,16 +353,14 @@ Feature: Bounded execution and transient memory
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main
         CONFIG {
           'bootstrap.servers' = '{{kafka_addr}}'
         };
       CREATE KAFKA TOPIC EMITTER transformed_notifications FROM notifications TO kafka_main TOPIC 'transformed_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s ENCODE USING notification_out
         INHERIT ALL
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       START;
       """
     And data-path execution is saturated on every node
@@ -403,7 +401,7 @@ Feature: Bounded execution and transient memory
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING retained_codec
         TO retained_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION retained_subscription TO retained_events;
       START;
       """
@@ -465,7 +463,7 @@ Feature: Bounded execution and transient memory
         FROM polled_http METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
         TO polled_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION polled_subscription TO polled_events;
       """
     When data-path execution is saturated on every node
@@ -556,7 +554,7 @@ Feature: Bounded execution and transient memory
       CREATE WEBSOCKETS ENDPOINT INGESTOR frame_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING frame_codec
-        TO frame_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO frame_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION frame_subscription TO frame_events;
       START;
       """
@@ -614,7 +612,7 @@ Feature: Bounded execution and transient memory
         FROM waiting_client TOPIC 'unfolding_keepalive_{{test_id}}' SESSION CLEAN QOS 0
         MODE NO ACK ON QUIESCE DROP DECODE USING waiting_codec
         TO waiting_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
     And data-path execution is saturated on every node
@@ -668,7 +666,7 @@ Feature: Bounded execution and transient memory
         OFFSET BY CONSUMER GROUP 'unfolding_group_{{test_id}}' START AT EARLIEST
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING waiting_codec
         TO waiting_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
     And data-path execution is saturated on every node
@@ -758,7 +756,7 @@ Feature: Bounded execution and transient memory
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING waiting_codec
         TO waiting_events INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION waiting_subscription TO waiting_events;
       """
     And data-path execution is saturated on every node
@@ -823,13 +821,12 @@ Feature: Bounded execution and transient memory
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then the current leader node is saved as placeholder "owner"

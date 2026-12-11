@@ -47,12 +47,11 @@
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
-use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BackoffHint, HeldBytes, HeldLine, HttpClientConfig, HttpClientConfigError, IngestorConnector,
-    IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer, IngestorPollMessage,
-    IngestorResult, PacedIngestorConnector, RetainedIngestHeaders, RetainedIngestMetadata,
-    RetainedIngestMetadataValue, physical_time::actual_utc_now,
+    BackoffHint, BodyChunk, BoundedBody, HeldLine, HttpClientConfig, HttpClientConfigError,
+    IngestorConnector, IngestorError, IngestorHost, IngestorPoll, IngestorPollAnswer,
+    IngestorPollMessage, IngestorResult, PacedIngestorConnector, ReadBody, RetainedIngestHeaders,
+    RetainedIngestMetadata, RetainedIngestMetadataValue, physical_time::actual_utc_now,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
@@ -345,14 +344,22 @@ impl PrometheusQueryIngestor {
         // An API asking to slow down states how long in its Retry-After, read as the answer
         // arrives; the host decides when the next poll runs.
         let backoff_hint = BackoffHint::slow_down(status, response.headers(), actual_utc_now());
-        let mut held_body = self.buffer_memory.as_ref().map(|line| line.hold(0));
-        match Self::bounded_body(response, self.query.max_body_size, held_body.as_mut()).await {
-            Ok(body) => Ok(PrometheusQueryResponse {
-                status,
-                body,
-                backoff_hint,
-                _held_body: held_body,
-            }),
+        match Self::bounded_body(
+            response,
+            self.query.max_body_size,
+            self.buffer_memory.as_ref(),
+        )
+        .await
+        {
+            Ok(body) => {
+                let ReadBody { bytes, held } = body.into_read();
+                Ok(PrometheusQueryResponse {
+                    status,
+                    body: bytes,
+                    backoff_hint,
+                    _held_body: held,
+                })
+            }
             Err(unread) if status.is_success() => Err(unread),
             Err(unread) => {
                 let refused = PrometheusQueryIngestorError::QueryStatus { status };
@@ -369,17 +376,18 @@ impl PrometheusQueryIngestor {
         }
     }
 
-    /// The body of `response`, read only while it stays within `limit`.
+    /// The body of `response`, read only while it stays within `limit`, its allocation counted on
+    /// `line`.
     ///
     /// A response that announces a longer body fails before any of it is read, and one that
     /// carries more than it announced, or announces nothing, fails at the first chunk that takes it
-    /// past the bound, so a poll never holds more than `limit` bytes of it. The client's
-    /// `timeout_ms` still bounds the whole read.
+    /// past the bound. The body's allocation never passes the bound either, so a poll never holds
+    /// more than `limit` bytes of it. The client's `timeout_ms` still bounds the whole read.
     async fn bounded_body(
         mut response: reqwest::Response,
         limit: PayloadSizeLimit,
-        mut held_body: Option<&mut HeldBytes>,
-    ) -> Result<Vec<u8>, Report<PrometheusQueryIngestorError>> {
+        line: Option<&HeldLine>,
+    ) -> Result<BoundedBody, Report<PrometheusQueryIngestorError>> {
         let limit_bytes = limit.bytes().get();
         if let Some(announced) = response.content_length()
             && announced > limit_bytes
@@ -388,7 +396,7 @@ impl PrometheusQueryIngestor {
                 PrometheusQueryIngestorError::ResponseTooLarge { limit },
             ));
         }
-        let mut body = Vec::new();
+        let mut body = BoundedBody::empty(limit_bytes, line);
         loop {
             nervix_primitives::task::consume_budget().await;
             let chunk = match response.chunk().await {
@@ -399,21 +407,13 @@ impl PrometheusQueryIngestor {
                         .change_context(PrometheusQueryIngestorError::ReadResponse));
                 }
             };
-            let read = u64::try_from(body.len())
-                .assured("a length held in memory fits u64 on every supported target");
-            let remaining = limit_bytes
-                .checked_sub(read)
-                .verified("every chunk taken so far kept the body within the limit");
-            let chunk_bytes = u64::try_from(chunk.len())
-                .assured("a length held in memory fits u64 on every supported target");
-            if chunk_bytes > remaining {
-                return Err(Report::new(
-                    PrometheusQueryIngestorError::ResponseTooLarge { limit },
-                ));
-            }
-            body.extend_from_slice(&chunk);
-            if let Some(held) = held_body.as_deref_mut() {
-                held.resize(u64::try_from(body.capacity()).assured("a body allocation fits u64"));
+            match body.take(&chunk) {
+                BodyChunk::Taken => {}
+                BodyChunk::PastBound => {
+                    return Err(Report::new(
+                        PrometheusQueryIngestorError::ResponseTooLarge { limit },
+                    ));
+                }
             }
         }
     }
@@ -455,6 +455,7 @@ impl PrometheusQueryIngestor {
 mod tests {
     use std::{num::NonZeroU64, time::Duration};
 
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::ConnectorKind;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -769,6 +770,36 @@ mod tests {
         result
     }
 
+    /// An ingestor of `up`, bounded by `max_body_size`, that queries `address`, opened on a host
+    /// whose ingest line counts what the ingestor holds, and that host.
+    async fn opened_with_held_memory(
+        address: std::net::SocketAddr,
+        max_body_size: PayloadSizeLimit,
+    ) -> (PrometheusQueryIngestor, nervix_connector::IngestorHost) {
+        let dns = DnsResolver::load(
+            nervix_dns::DnsConfiguration::system(),
+            nervix_dns::DnsSettings::default(),
+        )
+        .await
+        .assured("the test host has its resolver");
+        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default())
+            .with_dns(dns)
+            .host();
+        let plan = PrometheusQueryIngestorPlan::from_rendered_config(
+            vec![
+                entry("addr", &format!("http://{address}")),
+                entry("timeout_ms", "5000"),
+            ],
+            "up".to_string(),
+            max_body_size,
+        )
+        .assured("the local endpoint and number of milliseconds form a query plan");
+        let ingestor = PrometheusQueryIngestor::open(plan, &host, 0)
+            .await
+            .assured("the fixture provides the services the ingestor opens with");
+        (ingestor, host)
+    }
+
     #[nervix_primitives::test]
     async fn the_response_owns_its_body_charge_until_it_is_dropped() {
         let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
@@ -779,28 +810,9 @@ mod tests {
             .assured("the listener has its address");
         let body = r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#;
         let server = answer_once(listener, Framing::Announced.response("200 OK", &[], body));
-        let dns = DnsResolver::load(
-            nervix_dns::DnsConfiguration::system(),
-            nervix_dns::DnsSettings::default(),
-        )
-        .await
-        .assured("the test host has its resolver");
-        let host = nervix_connector_fake::FakeIngestorHost::on(Default::default())
-            .with_dns(dns)
-            .host();
+        let (ingestor, host) =
+            opened_with_held_memory(address, nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE).await;
         let executor = host.executor();
-        let plan = PrometheusQueryIngestorPlan::from_rendered_config(
-            vec![
-                entry("addr", &format!("http://{address}")),
-                entry("timeout_ms", "5000"),
-            ],
-            "up".to_string(),
-            nervix_models::PROMETHEUS_DEFAULT_MAX_BODY_SIZE,
-        )
-        .assured("the local endpoint and number of milliseconds form a query plan");
-        let ingestor = PrometheusQueryIngestor::open(plan, &host, 0)
-            .await
-            .assured("the fixture provides the services the ingestor opens with");
         let answer = ingestor
             .query_at(Timestamp::from_unix_nanos(0))
             .await
@@ -813,6 +825,51 @@ mod tests {
         assert_eq!(executor.held_memory().report().total_bytes, retained);
         drop(answer);
         assert_eq!(executor.held_memory().report().total_bytes, 0);
+    }
+
+    /// A response exactly as long as `MAX BODY SIZE`, arriving in chunks of seven bytes with no
+    /// announced length, is read whole, and neither its allocation nor what the ingest line counts
+    /// for it passes the bound. The bound is 65 bytes, just above a power of two: a vector that
+    /// doubled as these chunks arrived would hold 128 bytes, almost twice the bound.
+    #[nervix_primitives::test]
+    async fn a_response_holds_no_more_than_max_body_size_however_its_chunks_arrive() {
+        let max_body_size = PayloadSizeLimit::new(
+            NonZeroU64::new(65).assured("65 is not zero"),
+            nervix_models::ByteSizeUnit::B,
+        )
+        .assured("65 bytes is a byte count");
+        let body = format!(
+            "{:<65}",
+            r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
+        );
+        let listener = nervix_primitives::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .assured("the fixture can listen on a local ephemeral port");
+        let address = listener
+            .local_addr()
+            .assured("the listener has its address");
+        let server = answer_once(listener, Framing::Chunked.response("200 OK", &[], &body));
+        let (ingestor, host) = opened_with_held_memory(address, max_body_size).await;
+        let executor = host.executor();
+
+        let answer = ingestor
+            .query_at(Timestamp::from_unix_nanos(0))
+            .await
+            .assured("the response is exactly as long as its bound");
+        server.await.assured("the fixture answered the query");
+
+        assert_eq!(answer.body, body.as_bytes());
+        let held = executor.held_memory().report().total_bytes;
+        assert_eq!(
+            held,
+            u64::try_from(answer.body.capacity())
+                .assured("a response allocation fits u64 on supported targets"),
+            "the ingest line counts the body's allocation"
+        );
+        assert!(
+            held <= max_body_size.bytes().get(),
+            "the body's allocation of {held} bytes passes its 65-byte bound"
+        );
     }
 
     /// A body of exactly its bound is read whole, however it is framed, and one byte more fails

@@ -152,10 +152,9 @@ mod tests {
 
     use nervix_models::{
         ClusterNodeName, CreateIngestor, CreateRelay, DomainName, EndpointIngestMode,
-        GeneralErrorPolicy, HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity,
-        IngestorInput, MaterializedRelayState, Model, ModelKind, NodeRef, NodeSchedule,
-        ProcessorOutputs, RelayParametrization, ScheduledDomain, SchemaFingerprint,
-        TransportIngestorInput, Unit,
+        HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, IngestorInput,
+        MaterializedRelayState, Model, ModelKind, NodeRef, NodeSchedule, ProcessorOutputs,
+        RelayParametrization, ScheduledDomain, SchemaFingerprint, TransportIngestorInput, Unit,
     };
     use nonzero_ext::nonzero;
 
@@ -204,7 +203,7 @@ mod tests {
                     codec: named("payment_codec"),
                 }),
                 timestamp_source: None,
-                general_error_policy: GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 filter_where: None,
             }),
             SchemaFingerprint::from_digest([3; 32]),

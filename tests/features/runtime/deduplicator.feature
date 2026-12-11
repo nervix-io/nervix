@@ -34,8 +34,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -102,8 +101,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 1h MAX BATCH SIZE 32B
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 32B;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME <max_time>
@@ -185,8 +183,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON lower(trim(input.transaction_id)), abs(input.amount)
         MAX TIME 10m
@@ -261,8 +258,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -350,8 +346,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE HTTP ENDPOINT INGESTOR ingestor_txns
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING transaction_codec
@@ -359,8 +354,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_source_txns
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_txns FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -475,8 +469,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_dedup_default
         SET transaction_id = message.transaction_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_defaults FROM ss1
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m
@@ -541,8 +534,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR acknowledged_order_ingestor
         FROM acknowledged_orders MODE ACK MAX 8 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING order_codec
@@ -550,8 +542,7 @@ Feature: Relay deduplication
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE DEDUPLICATOR unique_by_order FROM incoming_orders
         DEDUPLICATE ON input.order_id / input.shard
         MAX TIME 10m

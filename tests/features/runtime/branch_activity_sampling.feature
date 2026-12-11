@@ -61,8 +61,7 @@ Feature: Branch activity sampling
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE HTTP ENDPOINT INGESTOR right_ingestor
         FROM right_endpoint MODE NO ACK
@@ -72,8 +71,7 @@ Feature: Branch activity sampling
         INHERIT ALL
         PARAMETRIZED BY by_correlated_users
         SET user_id = message.user_id
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
 
       CREATE CORRELATOR match_users
         LEFT FROM left_events

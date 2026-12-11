@@ -74,6 +74,25 @@ impl Route {
 
     /// The route on `runtime`, its arms' programs compiled with `vm_settings`.
     fn with_arms_on(arms: &str, runtime: Runtime, vm_settings: nervix_vm::VmSettings) -> Self {
+        Self::with_lists_on("", arms, runtime, vm_settings)
+    }
+
+    /// The route of a junction that writes `node_arms` of its own and `route_arms` on its route.
+    fn with_lists(node_arms: &str, route_arms: &str) -> Self {
+        Self::with_lists_on(
+            node_arms,
+            route_arms,
+            Runtime::default(),
+            nervix_vm::VmSettings::default(),
+        )
+    }
+
+    fn with_lists_on(
+        node_arms: &str,
+        arms: &str,
+        runtime: Runtime,
+        vm_settings: nervix_vm::VmSettings,
+    ) -> Self {
         let domain = domain("orders");
         let node = named::<ModelName>("calculate");
         let models = [
@@ -84,8 +103,8 @@ impl Route {
             parsed("CREATE RELAY failed SCHEMA failure UNPARAMETRIZED;"),
             parsed("CREATE RELAY audit SCHEMA failure UNPARAMETRIZED;"),
             parsed(&format!(
-                "CREATE JUNCTION calculate FROM orders UNPARAMETRIZED TO totals INHERIT ALL FLUSH \
-                 EACH 1h MAX BATCH SIZE 1B {arms};"
+                "CREATE JUNCTION calculate FROM orders UNPARAMETRIZED {node_arms} TO totals \
+                 INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1B {arms};"
             )),
         ];
         let mut nodes = ScheduledNodes::default();
@@ -432,7 +451,7 @@ async fn an_error_no_arm_handles_is_reported_and_refuses_its_row() {
         route.reported(),
         [route.logged(MessageErrorClass::EVALUATION)]
     );
-    // A failure that belongs to no route is offered to no arm, whatever the node's routes write.
+    // A failure no list of arms handles is offered to no arm, whatever the node's routes write.
     route
         .fail_at(None, MessageErrorClass::UNAVAILABLE, 1)
         .await
@@ -455,6 +474,28 @@ async fn an_error_no_arm_handles_is_reported_and_refuses_its_row() {
         [unwritten.logged(MessageErrorClass::UNAVAILABLE)]
     );
     unwritten.stop().await;
+}
+
+#[nervix_primitives::test]
+async fn the_node_and_its_route_handle_only_their_own_errors() {
+    let mut route = Route::with_lists(
+        "ON EVALUATION ERROR SEND TO failed SET reason = 'node', amount = input.amount",
+        "ON EVALUATION ERROR RETHROW",
+    );
+    // An error of the route its arm rethrows never reaches the node's own arms.
+    route
+        .fail(MessageErrorClass::EVALUATION, 1)
+        .await
+        .resolves_as_refused_with_its_error()
+        .await;
+    assert!(route.reported().is_empty());
+    // A failure before the routes reaches the node's own arms alone.
+    let handled = route
+        .fail_at(Some(ErrorArmsSite::Node), MessageErrorClass::EVALUATION, 2)
+        .await;
+    assert_eq!(route.sent("failed").await, "node");
+    handled.resolves_as_acknowledged().await;
+    route.stop().await;
 }
 
 #[nervix_primitives::test]

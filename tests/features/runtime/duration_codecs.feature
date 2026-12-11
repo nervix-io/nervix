@@ -47,7 +47,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT json_durations CONFIG {
         'endpoint' = '{{http_receiver.json_durations}}', 'timeout_ms' = 5000
       };
@@ -56,7 +56,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -138,7 +138,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION round_requests FROM requests UNPARAMETRIZED
         TO roundings
           SET id = input.id,
@@ -158,7 +158,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING rounding_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "rounded-durations-{{test_id}}.example.com" path "/requests"
@@ -206,7 +206,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR request_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING request_codec
-        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO requests INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION time_requests FROM requests UNPARAMETRIZED
         TO waitings
           SET id = input.id,
@@ -225,8 +225,7 @@ Feature: Codecs carry DURATION values
           SET id = input.id,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
@@ -282,7 +281,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR waiting_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
-        TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO waitings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT listed_durations CONFIG {
         'endpoint' = '{{http_receiver.listed_durations}}', 'timeout_ms' = 5000
       };
@@ -296,8 +295,7 @@ Feature: Codecs carry DURATION values
           SET id = input.id,
               error_code = error.class,
               operation = error.operation,
-              error_message = error.message
-        ON GENERAL ERROR LOG;
+              error_message = error.message;
       CREATE SUBSCRIPTION refusals_subscription TO refusals;
       START;
       """
@@ -360,7 +358,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR check_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING checked_codec
-        TO checks INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO checks INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION checks_subscription TO checks;
       START;
       """
@@ -468,7 +466,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT cbor_durations CONFIG {
         'endpoint' = '{{http_receiver.cbor_durations}}', 'timeout_ms' = 5000
       };
@@ -477,7 +475,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -541,7 +539,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR timing_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timing_codec
-        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO timings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT avro_durations CONFIG {
         'endpoint' = '{{http_receiver.avro_durations}}', 'timeout_ms' = 5000
       };
@@ -550,7 +548,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timing_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION timing_subscription TO timings;
       START;
       """
@@ -594,7 +592,7 @@ Feature: Codecs carry DURATION values
       CREATE HTTP ENDPOINT INGESTOR timed_source
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING timed_codec
-        TO timed_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO timed_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT jaq_durations CONFIG {
         'endpoint' = '{{http_receiver.jaq_durations}}', 'timeout_ms' = 5000
       };
@@ -603,7 +601,7 @@ Feature: Codecs carry DURATION values
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 1s
           ENCODE USING timed_codec
         INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION timed_subscription TO timed_events;
       START;
       """

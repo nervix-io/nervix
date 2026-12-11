@@ -25,7 +25,7 @@ def rows_held_by_a_reorderer(session: nx.Session, domain: str, unique: str) -> I
             FROM SCHEMA reading_{unique}
               MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
             ON QUIESCE SUSPEND
-            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;""",
+            TIMESTAMP NOW TO readings_{unique} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""",
         f"""CREATE REORDERER {reorderer} FROM readings_{unique} BY input.id MAX TIME 1h
             UNPARAMETRIZED TO ordered_{unique} INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;""",
     ):

@@ -586,7 +586,7 @@ enum ModelChangeAspect : ubyte {
   IngestorTimestamp,
   IngestorFilter,
   IngestorRoutes,
-  IngestorGeneralError,
+  IngestorErrorArms,
   ReingestorInputs,
   ReingestorRoutes,
   ReingestorMode,
@@ -605,7 +605,6 @@ enum ModelChangeAspect : ubyte {
   InferencerTensors,
   WasmBinding,
   WasmLimits,
-  WasmGlobalError,
   WasmRejectedState,
   SchemaDefinition,
   WireSchemaDefinition,
@@ -627,7 +626,7 @@ enum ModelChangeAspect : ubyte {
   ParametrizerPartitions,
   EmitterInstances,
   EntityLabels,
-  EmitterGeneralError
+  ReingestorErrorArms
 }
 
 table ConfigurationReason {
