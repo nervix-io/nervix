@@ -54,21 +54,30 @@ class ValidationEntrypointTests(unittest.TestCase):
         workflow = (REPOSITORY / ".github/workflows/check.yaml").read_text(encoding="utf-8")
         self.job = job_section(workflow, "checks")
 
-    def dry_run(self, *arguments: str) -> list[str]:
+    def dry_run(self, *arguments: str, environment: dict[str, str] | None = None) -> list[str]:
         """The command lines `just` evaluates for `arguments`, without running them."""
 
         completed = subprocess.run(
-            ["just", "--dry-run", *arguments], cwd=REPOSITORY, capture_output=True, text=True, timeout=120,
+            ["just", "--dry-run", *arguments], cwd=REPOSITORY, env=environment,
+            capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return completed.stderr.splitlines()
 
+    def managed_run(self, *arguments: str,
+                    environment: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
+        command = shlex.split(self.dry_run(*arguments, environment=environment)[-1])
+        self.assertEqual(Path(command[1]).name, "build_parallelism.py", command)
+        self.assertEqual(command[2], "run", command)
+        separator = command.index("--")
+        nested = command[separator + 1:]
+        self.assertEqual(Path(nested[0]).name, "just", command)
+        return command[3:separator], nested
+
     def nested_recipe(self, *arguments: str) -> str:
         """The recipe a `run-with-jobs` entry point hands to its nested `just`, its last argument."""
-
-        command = shlex.split(self.dry_run(*arguments)[-1])
-        self.assertEqual(Path(command[0]).name, "just", command)
-        return command[-1]
+        _, nested = self.managed_run(*arguments)
+        return nested[-1]
 
     def shard_recipes(self) -> dict[str, str]:
         """Each shard of the job's matrix, as its Validate step passes it, and the part it runs."""
@@ -107,6 +116,51 @@ class ValidationEntrypointTests(unittest.TestCase):
         return sum(1 for line in self.dry_run(recipe)
                    if line.startswith("gate=(") and line.endswith(")")
                    and shlex.split(line[len("gate=("):-1]) == GATE_COMMAND)
+
+    def test_validation_and_lint_entry_points_start_the_sizing_owner_without_a_fixed_cap(self) -> None:
+        environment = {key: value for key, value in os.environ.items() if key != "JUST_JOBS"}
+        targets = {"validate": "validate-targets", "validate-ci": "validate-ci-targets", "lint": "lint-targets",
+                   "cargo-clippy": "clippy-targets", "cargo-clippy-shuttle": "shuttle-clippy-targets",
+                   "cargo-clippy-loom": "loom-clippy-targets", "cargo-clippy-deloxide": "deloxide-clippy-targets",
+                   "lint-typed-ratchet": "typed-ratchet-clippy-targets"}
+        for entry, recipe in targets.items():
+            with self.subTest(entry=entry):
+                options, nested = self.managed_run(entry, environment=environment)
+                self.assertEqual(options[options.index("--recipe-jobs") + 1], "")
+                self.assertNotIn("--jobs", nested)
+                self.assertEqual(nested[-1], recipe)
+                if entry != "lint-typed-ratchet":
+                    self.assertIn("clippy-target", dependencies(self.recipes, recipe))
+
+    def test_explicit_just_job_overrides_reach_both_the_owner_and_just(self) -> None:
+        environment = {**os.environ, "JUST_JOBS": "5"}
+        for arguments, expected in (
+            (("validate-ci", "", "1/2"), "5"), (("--jobs", "3", "lint"), "3"),
+            (("--jobs", "3", "validate", "2"), "2"), (("validate-ci", "1", "2/2"), "1"),
+        ):
+            with self.subTest(arguments=arguments):
+                options, nested = self.managed_run(*arguments, environment=environment)
+                self.assertEqual(options[options.index("--recipe-jobs") + 1], expected)
+                self.assertEqual(nested[nested.index("--jobs") + 1], expected)
+
+    def test_clippy_configurations_ask_the_owner_before_each_cargo_process(self) -> None:
+        commands = self.dry_run("shuttle-clippy-targets", "typed-ratchet-clippy-targets")
+        clippy = [shlex.split(line) for line in commands if " clippy --package " in line]
+        self.assertGreater(len(clippy), 2)
+        for command in clippy:
+            with self.subTest(command=command):
+                owner = next(index for index, word in enumerate(command)
+                             if Path(word).name == "build_parallelism.py")
+                self.assertEqual(command[owner + 1], "cargo")
+                self.assertEqual(command[owner + 3], "--")
+                self.assertIn("/", command[owner + 2])
+
+    def test_other_ci_jobs_keep_their_explicit_cargo_values(self) -> None:
+        checks = (REPOSITORY / ".github/workflows/check.yaml").read_text(encoding="utf-8")
+        self.assertIn('      CARGO_BUILD_JOBS: "8"\n', job_section(checks, "loom"))
+        bolero = (REPOSITORY / ".github/workflows/bolero.yaml").read_text(encoding="utf-8")
+        prepare = step_section(job_section(bolero, "bolero-fuzz"), "Prepare this shard's declared server harnesses")
+        self.assertIn('          CARGO_BUILD_JOBS: "1"\n', prepare)
 
     def test_every_shard_validates_the_checked_out_revision(self) -> None:
         # The job runs for every pull request and push, and no shard's failure cancels the other.

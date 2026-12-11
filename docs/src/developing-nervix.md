@@ -451,24 +451,43 @@ fails on the first attempt. Each attempt is retained in the job's
 `go-tool-bootstrap-<job>` artifact. Run `just test-go-ci-tool` to exercise the classifier and
 workflow wiring without network access.
 
-CI installs the latest `just` release. `just validate`, `just validate-ci`, `just lint` and `just
-cargo-clippy` default to four concurrent recipe bodies across the `[parallel]` groups. Pass a job
-count, such as `just validate 2`, or use `just --jobs 2 validate` to select another limit.
-`JUST_JOBS` also supplies the default. Validation runs the product and compiler tooling Clippy
-recipes in one invocation, so they share the same limit. In `just validate-ci` the lints and the
-other validations run beside each other, each building in directories of its own, so none waits for
-another's directory lock, and the typed ratchet runs once they have finished. `just validate-ci
-<jobs> 1/2` and `just validate-ci <jobs> 2/2` each run one part of those checks, and together they
-are every check: the first checks formatting, the ordinary, Turmoil and Deloxide lints and the
-source, dependency and documentation validations, and the second lints the Shuttle and Loom modes and
-the compiler tooling and runs the typed ratchet once its own lints have finished. CI's `checks` job
-runs the two parts as the shards `checks (1 of 2)` and `checks (2 of 2)` on two Boat runners, and the
-second also runs the script tests with the ratchet tools it built. Each passes four jobs, because
-memory limits it rather than CPUs: each recipe's Cargo already uses
-every CPU, and in Check 41126961308, which compiled the server cold, one recipe per CPU overlapped
-enough Clippy compilations to pass the runner's 32 GB and one was killed. The typed ratchet's
-admission queue admits its server analyses as if nothing else ran: beside the lints, the kernel's
-out-of-memory killer ended the ratchet's Shuttle analysis of the server in Check 41066649586.
+`just validate`, `just validate-ci`, `just lint` and the Clippy entry points size their work as it
+starts. Choose a mode with `NERVIX_PARALLELISM`.
+
+- `measured` is the default. The run measures available CPU and memory before each step. It uses
+  the idle CPUs to size Cargo jobs and caps active steps at the number of whole idle CPUs. It waits
+  to start more work if available memory is at most 1 GiB or memory stalls used at least 10% of
+  the last ten seconds. A run with no active steps can always start one.
+- `full` starts steps immediately and gives each Cargo invocation all CPUs available to the build.
+- `cautious` runs one step at a time and gives Cargo one quarter of the available CPUs, rounded
+  down to at least one job. An unavailable reading uses cautious sizing for the affected setting.
+
+Pass `just validate 2` to set the recipe limit explicitly. `just --jobs 2 validate` and `JUST_JOBS=2`
+also set that limit when the recipe argument is empty. `CARGO_BUILD_JOBS=4` independently sets the
+number of jobs inside each Cargo invocation. An explicit Cargo `--jobs` value takes precedence at
+that invocation. Set a mode independently of either override, for example
+`NERVIX_PARALLELISM=cautious CARGO_BUILD_JOBS=2 just lint`.
+
+On Linux the build counts CPUs available to the process and applies the smallest active control
+group CPU quota, rounded up. It samples CPU time over about 25 ms and accounts for usage in groups
+with a quota. Available memory is the smaller of host `MemAvailable` and the headroom of every
+limited group up the hierarchy, including reclaimable inactive file pages. The decision line shows
+these readings, the limit, the Cargo job count, and whether the named step starts or waits. A
+waiting step remeasures and reports periodically.
+[Linux CPU counters](https://docs.kernel.org/filesystems/proc.html),
+[control group v2](https://docs.kernel.org/admin-guide/cgroup-v2.html),
+[pressure stall information](https://docs.kernel.org/accounting/psi.html).
+
+The sizing owner admits steps and sets Cargo's job count. kache schedules compiler cache misses
+across worktrees, weighing each compile by its memory use. The typed ratchet owns admission of its
+compiler analyses and starts those analyses after the validation lints finish.
+[kache scheduling](https://ninja.kunobi.com/docs/kache/how-it-works/limits),
+[typed ratchet admission](architecture-enforcement.md#host-memory-admission).
+
+`just validate-ci <jobs> 1/2` and `just validate-ci <jobs> 2/2` run the two parts of validation.
+The first checks formatting, ordinary, Turmoil and Deloxide lints, and source, dependency and
+documentation rules. The second checks the Shuttle and Loom modes and compiler tooling, then runs
+the typed ratchet. CI's `checks` job runs each shard with one recipe job and `CARGO_BUILD_JOBS=1`.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
@@ -481,9 +500,9 @@ the cluster's network stack, the connectors of HTTP and database services, and t
 brokers. Mutually exclusive execution modes never share a Cargo invocation or a lane. A lane runs
 its configurations one after another in its own directory beneath `CARGO_TARGET_DIR`, or the
 repository's `target` directory when that variable is unset, at `clippy/<lane>`, so each finds fresh
-what the configurations before it compiled alike, build scripts included. Lanes run in parallel, as
-many at once as the job limit allows, and no configuration waits for another lane's build directory
-lock or holds a job slot while it waits. The longest lane bounds a run, so a family too large for one
+what the configurations before it compiled alike, build scripts included. The sizing owner admits
+configurations from independent lanes in parallel. Each lane owns its own build directory, so its
+work can proceed as soon as it is admitted. The longest lane bounds a run, so a family too large for one
 lane splits into numbered sublanes of at most eight configurations, `clippy/<lane>-<n>`, closer
 packages together, trading the reuse between sublanes for parallelism. Nothing deletes these directories, locally or on CI:
 the lanes bound what a lint leaves on disk. `just cargo-clippy-package <package> [arguments ...]`

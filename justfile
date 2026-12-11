@@ -34,7 +34,9 @@ export NERVIX_CLIENT_C_TEST_ARTIFACTS := cargo_target_dir + "/client-conformance
 export NERVIX_CLIENT_CONFORMANCE_DIR := env("NERVIX_CLIENT_CONFORMANCE_DIR", cargo_target_dir + "/client-conformance")
 turmoil_failures := cargo_target_dir + "/turmoil-failures"
 coverage_tools_dir := cargo_target_dir + "/llvm-cov-tools"
-default_jobs := num_jobs() || "4"
+explicit_recipe_jobs := num_jobs() || ""
+build_parallelism := "python3 " + quote(justfile_directory() / "scripts/build_parallelism.py")
+validation_step := build_parallelism + " step"
 
 # Show the documented recipes, including the Bolero property and fuzz commands.
 help:
@@ -46,16 +48,18 @@ install-kani:
 
 # Validate proof registrations without running the solver.
 validate-kani:
-    python3 scripts/kani_runner.py validate
+    {{ validation_step }} validate-kani -- python3 scripts/kani_runner.py validate
 
 # Verify the selected proof and retain typed evidence and the raw log under target/.
 test-kani filter="":
     python3 scripts/kani_runner.py test {{ quote(filter) }}
 
-# Start one bounded invocation and retain the caller's repository variable overrides.
+# Keep the caller's repository overrides. Validation installs its step admission before Just
+# expands the graph. An explicit job count keeps Just's own cap for the entire invocation.
 [private]
-run-with-jobs recipe jobs:
-    {{ quote(just_executable()) }} --justfile {{ quote(justfile()) }} --jobs {{ quote(jobs) }} \
+run-with-jobs recipe jobs sizing="fixed":
+    {{ if sizing == "adaptive" { build_parallelism + " run --target-dir " + quote(cargo_target_dir) + " --recipe-jobs " + quote(recipe_job_override(jobs)) + " --" } else { "" } }} \
+        {{ quote(just_executable()) }} --justfile {{ quote(justfile()) }} {{ if recipe_job_override(jobs) == "" { "" } else { "--jobs " + quote(recipe_job_override(jobs)) } }} \
         rust_toolchain_version={{ quote(rust_toolchain_version) }} \
         rustflags={{ quote(rustflags) }} \
         build_mode={{ quote(build_mode) }} \
@@ -63,6 +67,8 @@ run-with-jobs recipe jobs:
         cargo_target_dir={{ quote(cargo_target_dir) }} \
         turmoil_failures={{ quote(turmoil_failures) }} \
         {{ quote(recipe) }}
+
+recipe_job_override(jobs) := if jobs == "" { explicit_recipe_jobs } else { jobs }
 
 # Install the qualified CLI version with only the libFuzzer engine.
 install-cargo-bolero:
@@ -2040,7 +2046,7 @@ test-deloxide-replay record launch:
 # Hold every source file that acquires a tracked blocking lock in a diagnostic build to its owner
 # record in tests/deloxide-inventory.toml, using the compiler catalog `just ratchet` writes.
 validate-deloxide-applicability: ratchet
-    python3 -m scripts.deloxide_lane --target-dir {{ quote(cargo_target_dir) }} applicability --catalog {{ quote(cargo_target_dir + "/typed-ratchet/gate.json") }}
+    {{ validation_step }} validate-deloxide-applicability -- python3 -m scripts.deloxide_lane --target-dir {{ quote(cargo_target_dir) }} applicability --catalog {{ quote(cargo_target_dir + "/typed-ratchet/gate.json") }}
 
 # Check workload registration without building or running a diagnostic lane.
 validate-deloxide-inventory:
@@ -3437,9 +3443,9 @@ coverage-release-evidence:
 # pinned AWS-LC commit. The check's own tests run first, so a rule that stopped refusing its
 # negative fixture fails here too.
 validate-fips-module:
-    python3 -m unittest --quiet scripts.tests.test_fips_module scripts.tests.test_fips_services
-    python3 -m scripts.fips_module check
-    python3 -m scripts.fips_services check
+    {{ validation_step }} fips-module-tests -- python3 -m unittest --quiet scripts.tests.test_fips_module scripts.tests.test_fips_services
+    {{ validation_step }} validate-fips-module -- python3 -m scripts.fips_module check
+    {{ validation_step }} validate-fips-services -- python3 -m scripts.fips_services check
 
 # Decide which FIPS image targets a release on a date may claim the validated AWS-LC module for,
 # with every reason one may not. Pass `--image FILE` for each image's evidence, `--target ID` to
@@ -4498,7 +4504,7 @@ rustfmt-file file:
 
 # Ripgrep honors the repository ignore rules, so generated target trees are not formatted.
 taplo-format:
-    git ls-files -z --cached --others --exclude-standard '*.toml' | xargs -0 -r taplo format
+    git ls-files -z --cached --others --exclude-standard '*.toml' | xargs -0 -r {{ validation_step }} taplo-format -- taplo format
 
 [parallel]
 fmt: cargo-fmt fmt-typed-ratchet taplo-format dockerfmt gherkin-fmt plexus-fmt autoinherit
@@ -4511,18 +4517,18 @@ rustfmt-check path:
     rustfmt +{{ nightly_toolchain }} --edition 2024 --check {{ quote(path) }}
 
 taplo-format-check:
-    git ls-files -z --cached --others --exclude-standard '*.toml' | xargs -0 -r taplo format --check
+    git ls-files -z --cached --others --exclude-standard '*.toml' | xargs -0 -r {{ validation_step }} taplo-format-check -- taplo format --check
 
 [parallel]
 fmt-check: cargo-fmt-check fmt-check-typed-ratchet taplo-format-check dockerfmt-check gherkin-fmt-check plexus-fmt-check autoinherit-check
 
 gherkin-fmt:
-    ghokin fmt replace tests/features
-    ghokin fmt replace crates/rate-limit/tests/features
+    {{ validation_step }} gherkin-fmt-scenarios -- ghokin fmt replace tests/features
+    {{ validation_step }} gherkin-fmt-rate-limit -- ghokin fmt replace crates/rate-limit/tests/features
 
 gherkin-fmt-check:
-    ghokin check tests/features
-    ghokin check crates/rate-limit/tests/features
+    {{ validation_step }} gherkin-check-scenarios -- ghokin check tests/features
+    {{ validation_step }} gherkin-check-rate-limit -- ghokin check crates/rate-limit/tests/features
 
 # Format every Plexus file in the repository.
 plexus-fmt:
@@ -4556,8 +4562,8 @@ autoinherit-check:
 # one execution mode, one target and toolchain, and packages that share most of their dependency
 # graph. It lints them one after another in a build directory of its own, so each finds fresh what
 # the configurations before it compiled alike, and none waits for another lane's Cargo lock or holds
-# a `--jobs` slot while it waits. Lanes run in parallel, as many at once as `--jobs` allows, so the
-# longest lane bounds a run. A family too large for one lane splits into numbered sublanes of at most
+# a `--jobs` slot while it waits. The sizing owner admits the configuration just before Cargo runs,
+# within any explicit `--jobs` limit. A family too large for one lane splits into sublanes of at most
 # eight configurations, closer packages together, trading the reuse between sublanes for parallelism.
 clippy_build_directory(lane) := cargo_target_dir / "clippy" / lane
 
@@ -4698,7 +4704,7 @@ clippy-lane-wasm32: (clippy-target "wasm32" "nervix-client-wire" ["--target", "w
 
 # Lint every Shuttle build: each library under the mode, the primitive boundary, and each
 # package `test-shuttle` explores in test mode. The full validation matrix runs the same targets.
-cargo-clippy-shuttle jobs=default_jobs: (run-with-jobs "shuttle-clippy-targets" jobs)
+cargo-clippy-shuttle jobs=explicit_recipe_jobs: (run-with-jobs "shuttle-clippy-targets" jobs "adaptive")
 
 [private, parallel]
 shuttle-clippy-targets: \
@@ -4747,7 +4753,7 @@ turmoil-clippy-targets: \
 
 # Lint the Loom models and harness, the primitive boundary, and each library as it ships and
 # in test mode. The same lanes run in the full validation matrix.
-cargo-clippy-loom jobs=default_jobs: (run-with-jobs "loom-clippy-targets" jobs)
+cargo-clippy-loom jobs=explicit_recipe_jobs: (run-with-jobs "loom-clippy-targets" jobs "adaptive")
 
 [private, parallel]
 loom-clippy-targets: clippy-lane-loom-1 clippy-lane-loom-2
@@ -4769,7 +4775,7 @@ clippy-lane-loom-2: \
 # Lint the diagnostic mode: the tracked locks and the detector, the deadlock diagnostics with their
 # probes, and the server as a diagnostic node, alone and with its tests and scenario binary. Each
 # selection forwards a feature of its own through every package, so each is a lane.
-cargo-clippy-deloxide jobs=default_jobs: (run-with-jobs "deloxide-clippy-targets" jobs)
+cargo-clippy-deloxide jobs=explicit_recipe_jobs: (run-with-jobs "deloxide-clippy-targets" jobs "adaptive")
 
 [private, parallel]
 deloxide-clippy-targets: (clippy-lane-deloxide "deloxide") (clippy-lane-deloxide "deloxide-order") (clippy-lane-deloxide "deloxide-stress")
@@ -4790,7 +4796,9 @@ clippy_rustflags(toolchain) := "-Dwarnings " + if toolchain == nightly_toolchain
 # directory. Keep kache configured.
 [private]
 clippy-target lane package args toolchain="":
-    CARGO_TARGET_DIR={{ quote(clippy_build_directory(lane)) }} RUSTFLAGS={{ quote(clippy_rustflags(toolchain)) }} cargo {{ if toolchain == "" { "" } else { quote("+" + toolchain) } }} clippy --package {{ quote(package) }} {{ quote(args) }} -q
+    CARGO_TARGET_DIR={{ quote(clippy_build_directory(lane)) }} RUSTFLAGS={{ quote(clippy_rustflags(toolchain)) }} \
+        {{ build_parallelism }} cargo {{ quote(lane + "/" + package) }} -- \
+        {{ if toolchain == "" { "" } else { quote("+" + toolchain) } }} clippy --package {{ quote(package) }} {{ quote(args) }} -q
 
 # Lint one package and all of its targets; extra arguments retain their boundaries. Focused checks
 # share one directory of their own, so a package checked again, or one beside it, reuses its build.
@@ -4799,14 +4807,14 @@ cargo-clippy-package package *args: (clippy-target "package" package ["--all-tar
 # Lint one library, including its test profile, without selecting product binaries in a model mode.
 cargo-clippy-package-lib package *args: (clippy-target "package" package ["--lib", args])
 
-# Lint every product Clippy target, with four concurrent processes by default.
-cargo-clippy jobs=default_jobs: (run-with-jobs "clippy-targets" jobs)
+# Lint every product Clippy target and size each configuration when it starts.
+cargo-clippy jobs=explicit_recipe_jobs: (run-with-jobs "clippy-targets" jobs "adaptive")
 
 [private, parallel]
 lint-inner: clippy-targets typed-ratchet-clippy-targets
 
 # Lint the product and compiler tooling in one bounded invocation.
-lint jobs=default_jobs: (run-with-jobs "lint-targets" jobs)
+lint jobs=explicit_recipe_jobs: (run-with-jobs "lint-targets" jobs "adaptive")
 
 [private]
 lint-targets: build-web-console lint-inner
@@ -4836,7 +4844,7 @@ test-ratchet-units: typed-ratchet-source-build install-cargo-crap
     just ratchet-tests audit
     just ratchet-tests applicability
     just test-typed-ratchet-reports
-    python3 -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_clock_boundaries
+    python3 -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_clock_boundaries
 
 # Exercise the audit command boundary without compiling product targets or the analysis driver.
 test-ratchet-audit *args:
@@ -5038,7 +5046,7 @@ fmt-check-typed-ratchet:
     cargo +{{ nightly_toolchain }} fmt --manifest-path tools/nervix-lint/fixture-macros/Cargo.toml --check
 
 # Tooling packages use the same bounded scheduler and command, with their pinned compiler.
-lint-typed-ratchet jobs=default_jobs: (run-with-jobs "typed-ratchet-clippy-targets" jobs)
+lint-typed-ratchet jobs=explicit_recipe_jobs: (run-with-jobs "typed-ratchet-clippy-targets" jobs "adaptive")
 
 [private]
 typed-ratchet-clippy-targets: typed-ratchet-clippy-packages
@@ -5052,12 +5060,12 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
     set -euo pipefail
     coverage=(uvx --from coverage==7.11.0 coverage)
     export COVERAGE_FILE="{{ cargo_target_dir }}/typed-ratchet/python.coverage"
-    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_check_typed_errors scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
+    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.build_parallelism,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_check_typed_errors scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
     "${coverage[@]}" lcov -o "{{ cargo_target_dir }}/typed-ratchet/python.lcov"
     "${coverage[@]}" report
 
-# Format and validate, with four concurrent recipe bodies by default.
-validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
+# Format and validate with fresh measurements before each lint or build step.
+validate jobs=explicit_recipe_jobs: (run-with-jobs "validate-targets" jobs "adaptive")
 
 [private]
 validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
@@ -5160,10 +5168,10 @@ validate-dns-dependencies:
 
 # Check formatting and validate with the same concurrency default as local validation. The checks run
 # beside each other, each Cargo build in a target directory of its own, so a check never waits for
-# another's directory lock; `jobs` bounds how many recipes run at once. The ratchet's tools build
-# beside them, and the ratchet runs after them, before `validate-deloxide-applicability` reads its
-# gate: its analyses admit themselves against the host's memory as if nothing else ran, and beside
-# the lints the kernel killed its server analysis for memory (Check 41066649586).
+# another's directory lock. This uses local build sizing unless given explicit job counts. The
+# ratchet's tools build beside the checks. The ratchet then runs before
+# `validate-deloxide-applicability` reads its gate. The ratchet owns memory admission for its
+# analyses. Overlapping its server analysis with the lints caused an OOM kill in Check 41066649586.
 #
 # `shard`, `1/2` or `2/2`, runs one of the two parts the checks job's matrix divides them into, on a
 # runner of its own; without it every check runs. The first part checks formatting, the ordinary,
@@ -5171,7 +5179,7 @@ validate-dns-dependencies:
 # lints the Shuttle and Loom modes and the compiler tooling, builds the ratchet's tools and runs the
 # ratchet once its own lints have finished. Together the two parts are every check `validate` runs,
 # which scripts/tests/test_validation_entrypoint.py holds the checks job's matrix to.
-validate-ci jobs=default_jobs shard="": (run-with-jobs validate_ci_recipe(shard) jobs)
+validate-ci jobs=explicit_recipe_jobs shard="": (run-with-jobs validate_ci_recipe(shard) jobs "adaptive")
 
 validate_ci_recipe(shard) := if shard == "" { "validate-ci-targets" } else if shard == "1/2" { "validate-ci-shard-1" } else if shard == "2/2" { "validate-ci-shard-2" } else { error("validate-ci takes shard 1/2 or 2/2, or none for every check, not " + shard) }
 
@@ -5217,8 +5225,8 @@ validate-ci-shard-2-lanes: shuttle-clippy-targets loom-clippy-targets typed-ratc
 # the source rules, and so is what a build wrote into a Cargo build directory. The check's own
 # tests run first, so a rule that stopped rejecting its bypass fails here too.
 validate-primitive-boundary:
-    python3 -m unittest --quiet scripts.tests.test_check_primitive_boundary
-    python3 -m scripts.check_primitive_boundary
+    {{ validation_step }} primitive-boundary-tests -- python3 -m unittest --quiet scripts.tests.test_check_primitive_boundary
+    {{ validation_step }} validate-primitive-boundary -- python3 -m scripts.check_primitive_boundary
 
 # Measure the primitive source validator and its fixtures, including exact thread owner declarations.
 coverage-primitive-boundary:
@@ -5241,7 +5249,7 @@ coverage-primitive-boundary:
 # runtime or network library and never the boundary's `native` capability. The check's own tests run
 # first.
 validate-execution-mode-dependencies:
-    python3 -m unittest --quiet scripts.tests.test_check_mode_dependencies
+    {{ validation_step }} execution-mode-dependency-tests -- python3 -m unittest --quiet scripts.tests.test_check_mode_dependencies
     python3 -m scripts.check_mode_dependencies
 
 # Keep one precise diagnostic when an execution mode is selected where it cannot run.
@@ -5342,12 +5350,12 @@ validate-execution-mode-conflicts:
     echo "every mode conflict, browser-target request, diagnostic mode without its capability and product binary without its form fails with its diagnostic"
 
 validate-clock-boundaries:
-    python3 -m scripts.check_clock_boundaries
+    {{ validation_step }} validate-clock-boundaries -- python3 -m scripts.check_clock_boundaries
 
 # Reject `Result<_, String>` in product code. A typed error is a rule, not a count, so there is no
 # baseline to raise: any occurrence fails and names the rule.
 validate-typed-errors:
-    python3 -m scripts.check_typed_errors
+    {{ validation_step }} validate-typed-errors -- python3 -m scripts.check_typed_errors
 
 # Install the product toolchain rust-toolchain.toml declares and the nightly with every component a
 # recipe uses: the analysis driver's compiler crates, the formatter, Clippy, Miri and the LLVM tools.
@@ -5397,7 +5405,7 @@ validate-connector-matrix-render:
     python3 scripts/connector_matrix.py --declarations {{ quote(cargo_target_dir + "/connector-matrix/declarations.json") }} --export --check
 
 test-connector-matrix:
-    python3 -m unittest scripts.tests.test_connector_matrix
+    {{ validation_step }} connector-matrix-tests -- python3 -m unittest scripts.tests.test_connector_matrix
 
 # Ordinary Python coverage for the renderer, its current compiled input and its drift checks.
 coverage-connector-matrix: connector-declarations
@@ -5430,7 +5438,7 @@ coverage-kache-ci:
 
 # Exercise the pinned Go formatter bootstrap and its CI wiring without network access.
 test-go-ci-tool:
-    python3 -m unittest scripts.tests.test_go_ci_tool
+    {{ validation_step }} go-tool-tests -- python3 -m unittest scripts.tests.test_go_ci_tool
 
 # Run one Python script owner or named test without the full documentation suite.
 test-script-unit test:
@@ -5454,7 +5462,7 @@ book version="0.1.0-dev": test-docs docs-screenshots
     python3 scripts/build_book.py --version {{ version }}
 
 validate-skill:
-    env GH_PROMPT_DISABLED=1 gh skill publish .agents/skills --dry-run
+    GH_PROMPT_DISABLED=1 {{ validation_step }} validate-skill -- gh skill publish .agents/skills --dry-run
 
 # Hold every host binding to its language-level suite: each public member referenced by a test, as
 # mypy types the suite, the inventory to the suite's tests, the typed stub to the binding's source,
@@ -5465,10 +5473,11 @@ build-client-suite-java-checker:
     set -euo pipefail
     bash scripts/download_junit.sh {{ quote(cargo_target_dir + "/client-conformance/java") }}
     mkdir -p {{ quote(cargo_target_dir + "/client-suites/java") }}
-    javac --release 21 -Xlint:all -Werror -d {{ quote(cargo_target_dir + "/client-suites/java") }} scripts/client_suites_java/SurfaceCheck.java
+    {{ validation_step }} build-client-suite-java-checker -- javac --release 21 -Xlint:all -Werror -d {{ quote(cargo_target_dir + "/client-suites/java") }} scripts/client_suites_java/SurfaceCheck.java
 
 validate-client-suites: build-client-suite-java-checker
-    NERVIX_CLIENT_SUITE_JAVA_CHECKER={{ quote(cargo_target_dir + "/client-suites/java") }} NERVIX_CLIENT_CONFORMANCE_DIR={{ quote(cargo_target_dir + "/client-conformance") }} uv run --locked python -m scripts.client_suites validate
+    NERVIX_CLIENT_SUITE_JAVA_CHECKER={{ quote(cargo_target_dir + "/client-suites/java") }} NERVIX_CLIENT_CONFORMANCE_DIR={{ quote(cargo_target_dir + "/client-conformance") }} \
+        {{ validation_step }} validate-client-suites -- uv run --locked python -m scripts.client_suites validate
 
 # Resolve the JVM reader's positive/negative controls beside the shared suite and report checks.
 test-client-suites: build-client-suite-java-checker
@@ -6259,7 +6268,7 @@ dockerfmt:
     set -euo pipefail
     for file in Dockerfile*; do
         tmp="$(mktemp)"
-        dockerfmt < "${file}" > "${tmp}"
+        {{ validation_step }} "dockerfmt ${file}" -- dockerfmt < "${file}" > "${tmp}"
         mv "${tmp}" "${file}"
     done
 
@@ -6269,7 +6278,7 @@ dockerfmt-check:
     failed=0
     for file in Dockerfile*; do
         tmp="$(mktemp)"
-        dockerfmt < "${file}" > "${tmp}"
+        {{ validation_step }} "dockerfmt-check ${file}" -- dockerfmt < "${file}" > "${tmp}"
         if ! cmp -s "${file}" "${tmp}"; then
             echo "dockerfmt check failed for ${file}"
             diff -u "${file}" "${tmp}" || true
