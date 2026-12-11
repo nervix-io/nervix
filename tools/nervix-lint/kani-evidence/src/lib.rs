@@ -51,7 +51,7 @@ pub struct Harness {
     pub outcome: Outcome,
     pub resolved_solver: String,
     pub n_failed: usize,
-    pub unsupported_constructs: Vec<serde_json::Value>,
+    pub unsupported_constructs: Vec<UnsupportedConstruct>,
     pub checks: Properties,
     pub covers: Covers,
     #[serde(flatten)]
@@ -59,11 +59,26 @@ pub struct Harness {
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
+pub struct UnsupportedConstruct {
+    pub status: String,
+    #[serde(flatten)]
+    pub remaining: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UnsupportedConstruct {
+    fn ruled_out(&self) -> bool {
+        // Kani checks whether an unsupported operation can run. SUCCESS means the guard
+        // held for every input, and UNREACHABLE means the verifier ruled out the guard's path.
+        matches!(self.status.as_str(), "SUCCESS" | "UNREACHABLE")
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 pub struct Properties {
     pub total: usize,
     pub success: usize,
     pub failure: Vec<serde_json::Value>,
-    pub unreachable: Vec<serde_json::Value>,
+    pub unreachable: Vec<String>,
     pub undetermined: Vec<serde_json::Value>,
     pub error: Vec<serde_json::Value>,
     pub unknown: Vec<serde_json::Value>,
@@ -132,19 +147,25 @@ fn check_harness(h: &Harness, expected: &Expected<'_>) -> Result<(), &'static st
         || h.resolved_solver != expected.solver
         || h.outcome.kind != "COMPLETED"
         || h.outcome.verdict.as_deref() != Some("SUCCESS")
+        || !h.outcome.remaining.is_empty()
         || h.n_failed != 0
-        || !h.unsupported_constructs.is_empty()
     {
         return Err("the registered harness did not succeed");
+    }
+    if h.unsupported_constructs
+        .iter()
+        .any(|guard| !guard.ruled_out())
+    {
+        return Err("the proof failed to rule out an unsupported operation");
     }
     Ok(())
 }
 
 fn check_assertions(c: &Properties) -> Result<(), &'static str> {
-    if c.total == 0
-        || c.success != c.total
+    let accounted_for = c.success.checked_add(c.unreachable.len());
+    if c.success == 0
+        || accounted_for != Some(c.total)
         || !c.failure.is_empty()
-        || !c.unreachable.is_empty()
         || !c.undetermined.is_empty()
         || !c.error.is_empty()
         || !c.unknown.is_empty()
@@ -173,6 +194,81 @@ fn check_witnesses(c: &Covers, witnesses: usize) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const EXPECTED: Expected<'_> = Expected {
+        commit: "pin",
+        cbmc: "6.11.0",
+        rustc: "rustc",
+        target: "x86_64-unknown-linux-gnu",
+        harness_name: "proof",
+        source: "proof.rs",
+        solver: "cadical",
+        witnesses: 1,
+    };
+
+    fn fixture() -> Evidence {
+        let Ok(record) = serde_json::from_str(include_str!("fixture.json")) else {
+            panic!("the evidence fixture must decode");
+        };
+        record
+    }
+
+    #[test]
+    fn a_completed_proof_can_rule_out_unsupported_and_unreachable_code() {
+        let mut record = fixture();
+        assert_eq!(check(&record, &EXPECTED), Ok(()));
+        record.harnesses[0].unsupported_constructs[0].status = "UNREACHABLE".into();
+        assert_eq!(check(&record, &EXPECTED), Ok(()));
+    }
+
+    #[test]
+    fn a_guard_must_prove_the_unsupported_operation_unreachable() {
+        let mut record = fixture();
+        for status in ["FAILURE", "UNDETERMINED", "ERROR", "UNKNOWN"] {
+            record.harnesses[0].unsupported_constructs[0].status = status.into();
+            assert!(check(&record, &EXPECTED).is_err(), "accepted {status}");
+        }
+    }
+
+    #[test]
+    fn a_complete_assertion_count_must_include_a_verified_assertion() {
+        let mut record = fixture();
+        record.harnesses[0].checks.total += 1;
+        assert!(check(&record, &EXPECTED).is_err());
+
+        let checks = &mut record.harnesses[0].checks;
+        checks.total = checks.unreachable.len();
+        checks.success = 0;
+        assert!(check(&record, &EXPECTED).is_err());
+    }
+
+    #[test]
+    fn an_unreachable_required_witness_fails_the_proof() {
+        let mut record = fixture();
+        let covers = &mut record.harnesses[0].covers;
+        covers.satisfied.clear();
+        covers.unreachable.push("witness".into());
+        assert!(check(&record, &EXPECTED).is_err());
+    }
+
+    #[test]
+    fn an_incomplete_run_fails_the_proof() {
+        let mut record = fixture();
+        record.run_state = "PARTIAL".into();
+        assert!(check(&record, &EXPECTED).is_err());
+    }
+
+    #[test]
+    fn a_failed_or_unverified_assertion_fails_the_proof() {
+        let mut record = fixture();
+        record.harnesses[0].checks.failure.push("assertion".into());
+        assert!(check(&record, &EXPECTED).is_err());
+
+        let checks = &mut record.harnesses[0].checks;
+        checks.failure.clear();
+        checks.undetermined.push("assertion".into());
+        assert!(check(&record, &EXPECTED).is_err());
+    }
 
     #[test]
     fn bolero_lossless_evidence_representation() {
