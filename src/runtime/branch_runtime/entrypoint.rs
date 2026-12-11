@@ -16,7 +16,7 @@ use super::*;
 
 /// Leave every later row in the route's existing input while only the current record and its
 /// acknowledgement wait for a branch. A batch has one branch key, but can have several rows.
-fn split_first_record_for_place(
+pub(super) fn split_first_record_for_place(
     batch: &RelayRecordBatch,
 ) -> Result<
     (RelayRecordBatch, Option<RelayRecordBatch>),
@@ -67,7 +67,10 @@ impl IngestorRouteTask {
         }
     }
 
-    pub(super) async fn prepare_input(&self, input: EntrypointInput) -> Vec<RelayRecordBatch> {
+    pub(in crate::runtime) async fn prepare_input(
+        &self,
+        input: EntrypointInput,
+    ) -> Vec<RelayRecordBatch> {
         let branches = match prepare_parametrized_entrypoint_input(
             self.runtime_handle.executor(),
             &self.remote_ack_timing,

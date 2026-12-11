@@ -14,7 +14,7 @@ use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{IngestorName, ModelKind, ModelName, NodeRef, ParseAsType, RelayName};
 use nervix_primitives::{sync::Arc, time::timeout};
 
-use super::*;
+use super::{entrypoint::split_first_record_for_place, *};
 use crate::{
     runtime_ack::{AckOutcome, AckRootTracker, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
