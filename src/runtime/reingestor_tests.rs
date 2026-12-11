@@ -1914,7 +1914,7 @@ async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_
         // The predicate's program runs inline. A row whose user id is zero divides by zero, so the
         // predicate fails it with an error, which goes to the reingestor's own arms.
         filter_where: Some("input.user_id / input.user_id > (0 AS U32)"),
-        // The arm's condition runs on a data worker.
+        // The arm's condition runs behind the data-path semaphore.
         node_arms: Some(FixtureArms {
             plexus: "ON EVALUATION ERROR WHERE input.user_id = (0 AS U32) LOG",
             vm: offloaded_vm_settings(),
@@ -1922,7 +1922,7 @@ async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_
         ..BufferingReingestorSetup::default()
     });
     let mut events = reingestor.runtime.subscribe_events();
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Data).await;
+    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuSemaphore::DataPath).await;
     let completion = reingestor.deliver_rows(&[0, 1, 0, 2]).await;
     // The filler's queued job and the arm's condition.
     wait_until_data_jobs_wait(&executor, 2).await;
@@ -1932,14 +1932,14 @@ async fn a_drop_ends_a_node_arm_waiting_for_a_data_worker_and_releases_the_kept_
         dropped.released,
         released_messages(4),
         "the task answers the drop with the two failed messages and the two the predicate kept, \
-         each once, while the class stays full"
+         each once, while the semaphore stays full"
     );
     assert_heard_done(completion).await;
     assert_no_runtime_events(&mut events).await;
     dropped.assert_nothing_handed_on();
     filled.release().await;
     assert_eq!(
-        executor.snapshot().data_cpu.waiting,
+        executor.snapshot().data_path.waiting,
         0,
         "the dropped arm gave up its place in line"
     );
