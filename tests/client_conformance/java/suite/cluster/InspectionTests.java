@@ -57,7 +57,9 @@ public final class InspectionTests {
                 assertNotNull(licenseInspection);
                 assertNull(licenseInspection.domain()); assertNull(licenseInspection.entityName());
                 assertEquals("LICENSE", licenseInspection.entityKind());
-                assertNull(licenseInspection.rejection()); assertEquals(3, licenseInspection.counts().rows());
+                assertNull(licenseInspection.rejection());
+                var licenseCounts = licenseInspection.counts();
+                assertEquals(new Nervix.InspectionCounts(0, 3, licenseCounts.bytes()), licenseCounts);
                 var facts = new HashMap<String, Nervix.FieldType>();
                 try (var licenseUnit = licenseInspection.units().getFirst()) {
                     for (var licenseSection : licenseUnit.sections()) {
@@ -91,7 +93,9 @@ public final class InspectionTests {
             assertEquals(unit.owner(), unit.originNode()); assertNotEquals(0, unit.originIncarnation());
             assertNotNull(unit.replicas()); assertEquals(32, unit.originFingerprint().length);
             assertNotEquals(0, unit.originGeneration()); assertNotEquals(0, unit.originRevision());
-            assertEquals(Nervix.InspectionStage.LIVE, unit.originStage()); assertEquals(1, unit.counts().rows());
+            assertEquals(Nervix.InspectionStage.LIVE, unit.originStage());
+            assertEquals(new Nervix.InspectionCounts(
+                0, 1, counts.bytes(), counts.privateStateBytes(), counts.sharedStateInputBytes()), unit.counts());
             Nervix.InspectionSection section = unit.sections().getFirst();
             unit.close();
             assertFalse(section.name().isEmpty()); assertEquals(0, section.omittedRows());
