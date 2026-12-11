@@ -6896,6 +6896,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-backup",
  "nervix-client-core",
+ "nervix-crypto",
  "nervix-dns",
  "nervix-models",
  "nervix-plexus",
@@ -10833,7 +10834,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -10850,8 +10851,9 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#ca8e624da7249c1058d8f3cdcde3aa68c4039e35"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#a19e96de968d71283e2f8411cae36ed153d172ac"
 dependencies = [
+ "aws-lc-fips-sys",
  "aws-lc-sys",
  "cmake",
  "curl-sys",
@@ -10859,6 +10861,7 @@ dependencies = [
  "libz-sys",
  "num_enum",
  "pkg-config",
+ "rustls-ffi",
 ]
 
 [[package]]

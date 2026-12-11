@@ -3,22 +3,27 @@
 Every fixture below is a manifest, image or host record the release check reads. The positive
 manifest describes a future the repository has not reached: a certificate that lists the pinned
 source, Amazon Linux 2023 images built with the FIPS module and a fresh recheck. Each negative
-fixture changes one fact of it and must lose the claim for the reason it names.
+fixture changes one fact of it and must lose the claim for the reason it names. The inspection,
+build record and image evidence tests read executables, build outputs and images through stand-ins
+for nm, readelf and docker.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tempfile
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 from datetime import date
 from pathlib import Path
 
 from scripts import fips_module
-from scripts.fips_module import FipsError
+from scripts.fips_module import FipsError, LinkedModule
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = "b67630c7c8d83d418f036233679525f432f5a9fd"
@@ -239,6 +244,17 @@ FROM ${BASE} AS runtime
 FROM runtime AS cpu
 FROM runtime AS cuda
 """
+
+BOUNDARY = """\
+/// The version AWS-LC's FIPS module reports in a FIPS build.
+pub const FIPS_MODULE_VERSION: &str = "AWS-LC FIPS 4.2.0";
+"""
+
+
+def write_boundary(root: Path, text: str = BOUNDARY) -> None:
+    source = root / fips_module.BOUNDARY_SOURCE
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text(text, encoding="utf-8")
 
 
 def replaced(text: str, old: str, new: str) -> str:
@@ -668,6 +684,7 @@ class RepositoryCheckTests(unittest.TestCase):
         self.root = Path(self.directory.name)
         (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
         (self.root / "Dockerfile").write_text(DOCKERFILE, encoding="utf-8")
+        write_boundary(self.root)
         self.cargo_home = self.root / "cargo-home"
 
     def tearDown(self) -> None:
@@ -726,6 +743,17 @@ class RepositoryCheckTests(unittest.TestCase):
         self.assertTrue(any("Cargo.lock cannot be read" in problem for problem in problems), problems)
         self.assertTrue(any("cannot be read" in problem and "aws-lc-fips-sys-0.14.4" in problem for problem in problems), problems)
 
+    def test_the_boundary_verifies_the_version_the_manifest_pins(self) -> None:
+        write_boundary(self.root, BOUNDARY.replace("4.2.0", "4.3.0"))
+        problems, _ = self.problems()
+        self.assertTrue(any("'AWS-LC FIPS 4.3.0'" in problem and "'AWS-LC FIPS 4.2.0'" in problem for problem in problems), problems)
+        write_boundary(self.root, BOUNDARY + BOUNDARY)
+        problems, _ = self.problems()
+        self.assertTrue(any("declares FIPS_MODULE_VERSION 2 times" in problem for problem in problems), problems)
+        (self.root / fips_module.BOUNDARY_SOURCE).unlink()
+        problems, _ = self.problems()
+        self.assertTrue(any("provider.rs cannot be read" in problem for problem in problems), problems)
+
     def test_each_target_names_an_existing_dockerfile_stage(self) -> None:
         problems, _ = self.problems(MANIFEST.replace('stage = "cuda"', 'stage = "gpu"'))
         self.assertTrue(any("gpu" in problem for problem in problems), problems)
@@ -734,12 +762,493 @@ class RepositoryCheckTests(unittest.TestCase):
         self.assertTrue(any("Dockerfile" in problem for problem in problems), problems)
 
 
+FIPS_MODULE = LinkedModule("aws-lc-fips-sys", "0.14.4")
+ORDINARY_MODULE = LinkedModule("aws-lc-sys", "0.47.0")
+
+
+def nm_lines(*entries: tuple[str, str]) -> str:
+    """`nm -P` lines for the named symbols and their types."""
+
+    return "".join(f"{name} {kind} 0000000000001000 0000000000000010\n" for name, kind in entries)
+
+
+# A FIPS server's symbols: the FIPS module's prefixed functions, librdkafka's, the module's
+# unprefixed integrity entry point and libc references.
+FIPS_SYMBOLS = nm_lines(
+    ("aws_lc_fips_0_14_4_awslc_version_string", "T"),
+    ("aws_lc_fips_0_14_4_SHA256_Init", "T"),
+    ("aws_lc_fips_0_14_4_SSL_CTX_new", "T"),
+    ("BORINGSSL_integrity_test", "T"),
+    ("rd_kafka_new", "T"),
+    ("main", "T"),
+    ("memcpy", "U"),
+)
+FORMATTER_SYMBOLS = nm_lines(("main", "T"), ("memcpy", "U"))
+DYNAMIC = """
+Dynamic section at offset 0x2a8d40 contains 3 entries:
+  Tag        Type                         Name/Value
+ 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]
+ 0x0000000000000001 (NEEDED)             Shared library: [libm.so.6]
+ 0x000000000000000c (INIT)               0x5000
+"""
+
+
+class ExecutableInspectionTests(unittest.TestCase):
+    def inspect(self, symbols: str = FIPS_SYMBOLS, dynamic: str = DYNAMIC, expected: LinkedModule = FIPS_MODULE,
+                require: bool = True) -> fips_module.ExecutableInspection:
+        return fips_module.inspect_executable("/usr/local/bin/nervix-server", symbols, dynamic, expected, require)
+
+    def test_a_fips_executable_links_the_fips_module_alone(self) -> None:
+        inspection = self.inspect()
+        self.assertEqual(inspection.problems, ())
+        self.assertEqual(inspection.modules, (FIPS_MODULE,))
+        self.assertEqual(inspection.version_symbol, "T")
+        self.assertEqual(inspection.needed, ("libc.so.6", "libm.so.6"))
+
+    def test_a_second_module_beside_the_fips_one_is_refused(self) -> None:
+        # Before the Kafka fork's `fips`: librdkafka linked the ordinary module beside aws-lc-rs's FIPS one.
+        mixed = FIPS_SYMBOLS + nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T"))
+        inspection = self.inspect(mixed)
+        self.assertEqual(inspection.modules, (FIPS_MODULE, ORDINARY_MODULE))
+        self.assertEqual(
+            inspection.problems,
+            (
+                "/usr/local/bin/nervix-server links 2 AWS-LC modules, aws-lc-fips-sys 0.14.4, aws-lc-sys 0.47.0; its "
+                "build links one, aws-lc-fips-sys 0.14.4",
+            ),
+        )
+
+    def test_the_wrong_module_or_version_is_refused(self) -> None:
+        ordinary = FIPS_SYMBOLS.replace("aws_lc_fips_0_14_4_", "aws_lc_0_47_0_")
+        problems = self.inspect(ordinary).problems
+        self.assertIn("links aws-lc-sys 0.47.0, but its build links aws-lc-fips-sys 0.14.4", problems[0])
+        older = FIPS_SYMBOLS.replace("aws_lc_fips_0_14_4_", "aws_lc_fips_0_13_17_")
+        self.assertIn("links aws-lc-fips-sys 0.13.17", self.inspect(older).problems[0])
+        # The ordinary build's own executables pass against the ordinary module, whose version function
+        # they need not link.
+        self.assertEqual(self.inspect(ordinary, expected=ORDINARY_MODULE).problems, ())
+        without_version = "".join(line for line in ordinary.splitlines(keepends=True) if "awslc_version_string" not in line)
+        self.assertEqual(self.inspect(without_version, expected=ORDINARY_MODULE).problems, ())
+
+    def test_the_version_symbol_must_be_linked_into_the_executable(self) -> None:
+        undefined = FIPS_SYMBOLS.replace("awslc_version_string T", "awslc_version_string U")
+        self.assertIn("awslc_version_string is U, not a statically linked text symbol (T)", self.inspect(undefined).problems[0])
+        absent = "".join(line for line in FIPS_SYMBOLS.splitlines(keepends=True) if "awslc_version_string" not in line)
+        self.assertIn("awslc_version_string is absent", self.inspect(absent).problems[0])
+
+    def test_undefined_references_link_no_module(self) -> None:
+        referenced = FIPS_SYMBOLS + nm_lines(("aws_lc_0_47_0_SSL_new", "U"), ("aws_lc_0_47_0_EVP_MD_CTX_new", "w"))
+        self.assertEqual(self.inspect(referenced).problems, ())
+
+    def test_another_openssl_library_linked_or_loaded_is_refused(self) -> None:
+        foreign = FIPS_SYMBOLS + nm_lines(("EVP_EncryptInit_ex", "T"), ("RAND_bytes", "T"))
+        self.assertIn("defines EVP_EncryptInit_ex, RAND_bytes outside AWS-LC's prefix", self.inspect(foreign).problems[0])
+        # AWS-LC's own libssl keeps the OpenSSL names, and AWS-LC's internal helpers are local symbols.
+        own = FIPS_SYMBOLS + nm_lines(("SSL_CTX_new", "T"), ("SSL_new", "T"), ("SHA256_Init", "t"))
+        self.assertEqual(self.inspect(own).problems, ())
+        loaded = DYNAMIC.replace("[libm.so.6]", "[libcrypto.so.3]")
+        self.assertIn("loads libcrypto.so.3, a cryptography library beside its module", self.inspect(dynamic=loaded).problems[0])
+
+    def test_an_executable_without_cryptography_passes_unless_the_module_is_required(self) -> None:
+        self.assertEqual(self.inspect(FORMATTER_SYMBOLS, require=False).problems, ())
+        self.assertEqual(self.inspect(FORMATTER_SYMBOLS, require=False).modules, ())
+        self.assertIn("links no AWS-LC module, but its build links aws-lc-fips-sys 0.14.4 into it",
+                      self.inspect(FORMATTER_SYMBOLS).problems[0])
+
+    def test_each_build_names_its_one_module(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
+            self.assertEqual(fips_module.build_module("fips", manifest(), root), FIPS_MODULE)
+            self.assertEqual(fips_module.build_module("ordinary", manifest(), root), ORDINARY_MODULE)
+            self.assertEqual(ORDINARY_MODULE.prefix, "aws_lc_0_47_0_")
+            self.assertEqual(FIPS_MODULE.prefix, "aws_lc_fips_0_14_4_")
+            two = CARGO_LOCK + CARGO_LOCK[CARGO_LOCK.index('[[package]]\nname = "aws-lc-sys"'):].replace("0.47.0", "0.48.0")
+            (root / "Cargo.lock").write_text(two, encoding="utf-8")
+            with self.assertRaisesRegex(FipsError, "selects 2 versions of aws-lc-sys"):
+                fips_module.build_module("ordinary", manifest(), root)
+
+
+class BuildRecordTests(unittest.TestCase):
+    """The FIPS build records the crate and the settings its build script read, for the image evidence."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
+        self.target = self.root / "target"
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
+
+    def build_output(self, relative: str, names: tuple[str, ...]) -> None:
+        output = self.target / relative
+        output.parent.mkdir(parents=True)
+        reported = "".join(f"cargo:rerun-if-env-changed={name}\n" for name in names)
+        output.write_text(f"cargo:rustc-link-lib=static=aws_lc_fips_0_14_4_crypto\n{reported}", encoding="utf-8")
+
+    def test_the_record_holds_the_crate_and_each_reported_setting_the_build_set(self) -> None:
+        # One payload's build in Cargo's build directory layout, the CLI's in the layout before it.
+        self.build_output("x86_64-unknown-linux-gnu/release/build/aws-lc-fips-sys/0a1b/run/stdout",
+                          ("AWS_LC_FIPS_SYS_USE_SYSTEM", "AWS_LC_FIPS_SYS_NO_ASM"))
+        self.build_output("release/build/aws-lc-fips-sys-0a1b/output", ("AWS_LC_FIPS_SYS_NO_ASM_x86_64_unknown_linux_gnu",))
+        environment = {
+            "AWS_LC_FIPS_SYS_USE_SYSTEM": "0",
+            "AWS_LC_FIPS_SYS_NO_ASM_x86_64_unknown_linux_gnu": "1",
+            "AWS_LC_FIPS_SYS_UNREAD": "1",
+        }
+        record = tomllib.loads(fips_module.build_record(manifest(), self.root, self.target, environment))
+        self.assertEqual(
+            record,
+            {
+                "module": {
+                    "crate_version": "0.14.4",
+                    "crate_checksum": CHECKSUM,
+                    "build_settings": {
+                        "AWS_LC_FIPS_SYS_NO_ASM_x86_64_unknown_linux_gnu": "1",
+                        "AWS_LC_FIPS_SYS_USE_SYSTEM": "0",
+                    },
+                }
+            },
+        )
+        # The release check reads that table and refuses the setting that changes the module.
+        reasons = fips_module._setting_problems(manifest().module, record["module"]["build_settings"])
+        self.assertTrue(any("NO_ASM_x86_64_unknown_linux_gnu" in reason for reason in reasons), reasons)
+
+    def test_no_build_of_the_crate_or_a_disagreeing_lock_refuses_the_record(self) -> None:
+        with self.assertRaisesRegex(FipsError, "holds no build of aws-lc-fips-sys"):
+            fips_module.build_record(manifest(), self.root, self.target, {})
+        self.build_output("release/build/aws-lc-fips-sys/0a1b/run/stdout", ("AWS_LC_FIPS_SYS_USE_SYSTEM",))
+        (self.root / "Cargo.lock").write_text(CARGO_LOCK.replace(CHECKSUM, "d" * 64), encoding="utf-8")
+        with self.assertRaisesRegex(FipsError, "checksum"):
+            fips_module.build_record(manifest(), self.root, self.target, {})
+
+    def test_the_command_writes_the_record_with_the_settings_its_environment_set(self) -> None:
+        (self.root / "tests").mkdir()
+        (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
+        self.build_output("release/build/aws-lc-fips-sys/0a1b/run/stdout", ("AWS_LC_FIPS_SYS_USE_SYSTEM",))
+        output = self.root / "build.toml"
+        arguments = ["--root", str(self.root), "build-record", "--target-dir", str(self.target), "--output", str(output)]
+        with mock.patch.dict(os.environ, {"AWS_LC_FIPS_SYS_USE_SYSTEM": "0"}):
+            self.assertEqual(fips_module.main(arguments), 0)
+        record = tomllib.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(record["module"]["build_settings"], {"AWS_LC_FIPS_SYS_USE_SYSTEM": "0"})
+
+
+PAYLOAD = "/usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server"
+APPROVED = {"mode": "fips", "version": "AWS-LC FIPS 4.2.0", "approved_mode": True}
+OS_RELEASE = 'NAME="Amazon Linux"\nVERSION="2023"\nID="amzn"\nVERSION_ID="2023"\n'
+BUILD_RECORD = f"""
+[module]
+crate_version = "0.14.4"
+crate_checksum = "{CHECKSUM}"
+
+[module.build_settings]
+AWS_LC_FIPS_SYS_USE_SYSTEM = "0"
+"""
+
+
+def facts(executables: tuple[fips_module.ExecutableFacts, ...] | None = None, record: str = BUILD_RECORD,
+          packages: dict[str, str] | None = None, libraries: tuple[str, ...] = ()) -> fips_module.ImageFacts:
+    """A built FIPS image as Docker and its files describe it: its payload and CLI link the module."""
+
+    def executable(path: str, symbols: str, report: dict[str, object] | None,
+                   required: bool = True) -> fips_module.ExecutableFacts:
+        inspection = fips_module.inspect_executable(path, symbols, DYNAMIC, FIPS_MODULE, required)
+        return fips_module.ExecutableFacts(inspection, report, True)
+
+    default = (
+        executable("/usr/local/bin/nervix-server", FORMATTER_SYMBOLS, None, required=False),
+        executable(PAYLOAD, FIPS_SYMBOLS, APPROVED),
+        executable("/usr/local/bin/nervix-cli", FIPS_SYMBOLS, APPROVED),
+        executable("/usr/local/bin/nervix-plexus-format", FORMATTER_SYMBOLS, None, required=False),
+    )
+    metadata = {
+        "Id": DIGEST,
+        "Os": "linux",
+        "Architecture": "amd64",
+        "Created": "2027-02-28T12:00:00.123Z",
+        "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
+    }
+    return fips_module.ImageFacts("nervix:fips", metadata, OS_RELEASE, record,
+                                  executables if executables is not None else default, packages or {}, libraries)
+
+
+class ImageEvidenceTests(unittest.TestCase):
+    def test_a_fips_image_records_complete_evidence(self) -> None:
+        text = fips_module.image_evidence(manifest(), "cpu-linux-amd64", facts())
+        record = tomllib.loads(text)
+        self.assertEqual(record["digest"], DIGEST)
+        self.assertEqual(record["platform"], "linux/amd64")
+        self.assertEqual(record["revision"], REVISION)
+        self.assertEqual(record["built_on"], date(2027, 2, 28))
+        self.assertEqual(record["module"]["build_settings"], {"AWS_LC_FIPS_SYS_USE_SYSTEM": "0"})
+        self.assertEqual(
+            record["executable"],
+            [
+                {"path": PAYLOAD, "version_symbol": "T", "approved_mode": True, "reported_version": "AWS-LC FIPS 4.2.0"},
+                {"path": "/usr/local/bin/nervix-cli", "version_symbol": "T", "approved_mode": True,
+                 "reported_version": "AWS-LC FIPS 4.2.0"},
+            ],
+        )
+        # The release check finds the image identified completely; only the certificate's reasons remain.
+        verdict = fips_module.judge_release(manifest(), "cpu-linux-amd64", AS_OF, record)
+        self.assertNotIn("image-evidence", kinds(verdict.reasons))
+
+    def test_the_cuda_image_records_its_runtime_libraries(self) -> None:
+        packages = {"cuda-cudart-13-2": "13.2.86", "libcudnn9-cuda-13": "9.25.1.1", "bash": "5.2.15"}
+        libraries = ("libonnxruntime.so", "libonnxruntime.so.1.30.0", "libonnxruntime_providers_cuda.so")
+        text = fips_module.image_evidence(manifest(), "cuda-linux-amd64", facts(packages=packages, libraries=libraries))
+        self.assertEqual(tomllib.loads(text)["accelerator"],
+                         {"kind": "cuda", "cuda": "13.2.86", "cudnn": "9.25.1.1", "onnxruntime": "1.30.0"})
+        with self.assertRaisesRegex(FipsError, "0 versions of libcudnn9-cuda-"):
+            fips_module.image_evidence(manifest(), "cuda-linux-amd64",
+                                       facts(packages={"cuda-cudart-13-2": "13.2.86"}, libraries=libraries))
+
+    def test_an_image_that_links_more_or_less_than_its_module_records_nothing(self) -> None:
+        mixed = FIPS_SYMBOLS + nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T"))
+        inspection = fips_module.inspect_executable(PAYLOAD, mixed, DYNAMIC, FIPS_MODULE, True)
+        with self.assertRaisesRegex(FipsError, "do not link the FIPS module alone: .*links 2 AWS-LC modules"):
+            fips_module.image_evidence(manifest(), "cpu-linux-amd64",
+                                       facts((fips_module.ExecutableFacts(inspection, APPROVED, True),)))
+        cli = fips_module.inspect_executable("/usr/local/bin/nervix-cli", FORMATTER_SYMBOLS, DYNAMIC, FIPS_MODULE, False)
+        with self.assertRaisesRegex(FipsError, "nervix-cli link no AWS-LC module"):
+            fips_module.image_evidence(manifest(), "cpu-linux-amd64",
+                                       facts((fips_module.ExecutableFacts(cli, None, True),)))
+
+    def test_a_module_that_fails_its_own_check_makes_the_evidence_incomplete(self) -> None:
+        refused = {"mode": "fips", "version": "AWS-LC FIPS 4.2.0", "approved_mode": False}
+        inspection = fips_module.inspect_executable(PAYLOAD, FIPS_SYMBOLS, DYNAMIC, FIPS_MODULE, True)
+        with self.assertRaisesRegex(FipsError, "did not start in approved mode"):
+            fips_module.image_evidence(manifest(), "cpu-linux-amd64",
+                                       facts((fips_module.ExecutableFacts(inspection, refused, False),)))
+
+    def test_only_a_fips_target_and_a_complete_build_record_make_evidence(self) -> None:
+        ordinary = MANIFEST.replace("fips_build = true", "fips_build = false")
+        with self.assertRaisesRegex(FipsError, "no FIPS build"):
+            fips_module.image_evidence(manifest(ordinary), "cpu-linux-amd64", facts())
+        with self.assertRaisesRegex(FipsError, "holds no \\[module\\] table"):
+            fips_module.image_evidence(manifest(), "cpu-linux-amd64", facts(record='[module]\ncrate_version = "0.14.4"\n'))
+        self.assertIsNone(fips_module._last_json("not json\n"))
+        self.assertEqual(fips_module._last_json('debug\n{"approved_mode": true}\n'), {"approved_mode": True})
+
+
+APPROVED_REPORT = '{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}'
+REFUSED_REPORT = '{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":false}'
+
+
+class ImageCommandTests(unittest.TestCase):
+    """The image commands read a built image through docker, nm and readelf: stand-ins here serve
+    a fixture image whose server bundle holds two payloads."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
+        (self.root / "tests").mkdir()
+        (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
+        self.image = self.root / "image"
+        files = {
+            "usr/local/bin/nervix-server": b"loader",
+            "usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server": b"module payload",
+            "usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server": b"module payload",
+            "usr/local/bin/nervix-cli": b"module cli",
+            "usr/local/bin/nervix-plexus-format": b"formatter",
+        }
+        for path, content in files.items():
+            self.file(path, fips_module.ELF_MAGIC + content)
+        # Amazon Linux's /etc/os-release is a symbolic link to the file it names.
+        self.file("usr/lib/os-release", OS_RELEASE.encode())
+        (self.image / "etc").mkdir()
+        (self.image / "etc/os-release").symlink_to("../usr/lib/os-release")
+        self.file("usr/share/nervix/fips/build.toml", BUILD_RECORD.encode())
+        self.nm = self.script("nm", f"""if grep -q mixed "$2"; then cat <<'EOF'
+{FIPS_SYMBOLS}{nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T"))}EOF
+elif grep -q module "$2"; then cat <<'EOF'
+{FIPS_SYMBOLS}EOF
+else cat <<'EOF'
+{FORMATTER_SYMBOLS}EOF
+fi
+""")
+        self.readelf = self.script("readelf", f"cat <<'EOF'\n{DYNAMIC}EOF\n")
+        self.docker = self.docker_serving(APPROVED_REPORT, 0)
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
+
+    def file(self, path: str, content: bytes) -> None:
+        target = self.image / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    def script(self, name: str, body: str) -> str:
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def docker_serving(self, report: str, status: int) -> str:
+        """A stand-in for docker: the fixture image's metadata and files, and each executable's
+        `crypto-module` report with the given exit status."""
+
+        metadata = json.dumps([{
+            "Id": DIGEST,
+            "Os": "linux",
+            "Architecture": "amd64",
+            "Created": "2027-02-28T12:00:00.123Z",
+            "Config": {"Labels": {"org.opencontainers.image.revision": REVISION}},
+        }])
+        return self.script("docker", f"""case "$1" in
+image) cat <<'EOF'
+{metadata}
+EOF
+;;
+create) echo container-1 ;;
+cp)
+    # docker cp keeps a symbolic link unless --follow-link asks for the file it names.
+    if [ "$2" = --follow-link ]; then cp -RL "{self.image}${{3#container-1:}}" "$4"
+    else cp -RP "{self.image}${{2#container-1:}}" "$3"; fi
+    ;;
+rm) ;;
+run)
+    shift
+    while [ "$1" != "--entrypoint" ]; do shift; done
+    case "$2" in
+    rpm) printf 'cuda-cudart-13-2 13.2.86\nlibcudnn9-cuda-13 9.25.1.1\nbash 5.2.15\n' ;;
+    ls) printf 'libonnxruntime.so\nlibonnxruntime.so.1.30.0\nlibonnxruntime_providers_cuda.so\n' ;;
+    *) printf '%s\n' '{report}'; exit {status} ;;
+    esac
+    ;;
+esac
+""")
+
+    def run_main(self, *arguments: str) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        tools = ["--docker", self.docker, "--nm", self.nm, "--readelf", self.readelf]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = fips_module.main(["--root", str(self.root), *arguments, *tools])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_the_evidence_of_a_cpu_image_names_every_payload_and_the_cli(self) -> None:
+        output = self.root / "image.toml"
+        status, _, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64",
+                                       "--output", str(output))
+        self.assertEqual(status, 0, err)
+        record = tomllib.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual((record["digest"], record["revision"], record["platform"]), (DIGEST, REVISION, "linux/amd64"))
+        self.assertEqual((record["os_id"], record["os_version_id"]), ("amzn", "2023"))
+        self.assertEqual(
+            [executable["path"] for executable in record["executable"]],
+            [
+                "/usr/local/bin/nervix-cli",
+                "/usr/local/bin/nervix-server.bundle/x86_2d64/nervix-server",
+                "/usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server",
+            ],
+        )
+        self.assertTrue(all(executable["approved_mode"] for executable in record["executable"]))
+        self.assertNotIn("accelerator", record)
+
+    def test_the_evidence_of_the_cuda_image_reads_its_runtime_libraries(self) -> None:
+        status, out, err = self.run_main("evidence", "--image", "nervix:cuda-fips", "--target", "cuda-linux-amd64")
+        self.assertEqual(status, 0, err)
+        self.assertEqual(tomllib.loads(out)["accelerator"],
+                         {"kind": "cuda", "cuda": "13.2.86", "cudnn": "9.25.1.1", "onnxruntime": "1.30.0"})
+
+    def test_an_executable_that_refuses_its_module_leaves_no_evidence(self) -> None:
+        self.docker = self.docker_serving(REFUSED_REPORT, 1)
+        status, out, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64")
+        self.assertEqual(status, 2)
+        self.assertEqual(out, "")
+        self.assertIn("did not start in approved mode", err)
+
+    def test_an_image_is_inspected_executable_by_executable(self) -> None:
+        status, out, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips", "--json")
+        self.assertEqual(status, 0, err)
+        records = {record["path"]: record for record in json.loads(out)}
+        self.assertEqual(records["/usr/local/bin/nervix-server"]["modules"], [])
+        self.assertEqual(records["/usr/local/bin/nervix-plexus-format"]["modules"], [])
+        self.assertEqual(records["/usr/local/bin/nervix-cli"]["modules"], ["aws-lc-fips-sys 0.14.4"])
+        self.assertEqual(len(records), 5)
+
+    def test_a_mixed_payload_in_an_image_fails_its_inspection(self) -> None:
+        self.file("usr/local/bin/nervix-server.bundle/x86_2d64_2dv3/nervix-server",
+                  fips_module.ELF_MAGIC + b"mixed payload")
+        status, _, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips")
+        self.assertEqual(status, 1)
+        self.assertIn("x86_2d64_2dv3/nervix-server links 2 AWS-LC modules", err)
+        status, _, err = self.run_main("evidence", "--image", "nervix:fips", "--target", "cpu-linux-amd64")
+        self.assertEqual(status, 2)
+        self.assertIn("do not link the FIPS module alone", err)
+
+    def test_an_image_inspection_names_no_paths(self) -> None:
+        status, _, err = self.run_main("inspect", "--build", "fips", "--image", "nervix:fips", "/usr/local/bin")
+        self.assertEqual(status, 2)
+        self.assertIn("name no paths", err)
+        status, _, err = self.run_main("inspect", "--build", "fips")
+        self.assertEqual(status, 2)
+        self.assertIn("name the executables to inspect", err)
+
+
+class InspectCommandTests(unittest.TestCase):
+    """The command runs the named nm and readelf on each ELF file the paths name."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
+        (self.root / "tests").mkdir()
+        (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
+        self.bundle = self.root / "nervix-server.bundle"
+        self.bundle.mkdir()
+        for payload in ("x86-64", "x86-64-v3"):
+            (self.bundle / payload).write_bytes(fips_module.ELF_MAGIC + b"payload")
+        (self.bundle / "manifest.json").write_text("{}", encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
+
+    def tool(self, name: str, output: str) -> str:
+        """A stand-in for nm or readelf that prints the given output for every file."""
+
+        path = self.root / name
+        path.write_text(f"#!/bin/sh\ncat <<'EOF'\n{output}EOF\n", encoding="utf-8")
+        path.chmod(0o755)
+        return str(path)
+
+    def run_inspect(self, symbols: str, *paths: Path) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        arguments = ["--root", str(self.root), "inspect", "--build", "fips", "--require-module",
+                     "--nm", self.tool("nm", symbols), "--readelf", self.tool("readelf", DYNAMIC)]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            status = fips_module.main([*arguments, *(str(path) for path in paths)])
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_every_payload_of_a_bundle_is_inspected(self) -> None:
+        status, out, err = self.run_inspect(FIPS_SYMBOLS, self.bundle)
+        self.assertEqual(status, 0, err)
+        self.assertIn("x86-64: aws-lc-fips-sys 0.14.4, awslc_version_string T", out)
+        self.assertIn("x86-64-v3: aws-lc-fips-sys 0.14.4, awslc_version_string T", out)
+        self.assertNotIn("manifest.json", out)
+
+    def test_a_mixed_payload_fails_the_command(self) -> None:
+        status, _, err = self.run_inspect(FIPS_SYMBOLS + nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T")), self.bundle)
+        self.assertEqual(status, 1)
+        self.assertIn("fips module inspection problem:", err)
+        self.assertIn("links 2 AWS-LC modules", err)
+
+    def test_a_path_that_is_no_elf_file_is_an_error(self) -> None:
+        status, _, err = self.run_inspect(FIPS_SYMBOLS, self.bundle / "manifest.json")
+        self.assertEqual(status, 2)
+        self.assertIn("is not an ELF file", err)
+
+
 class CommandTests(unittest.TestCase):
     def setUp(self) -> None:
         self.directory = tempfile.TemporaryDirectory()
         self.root = Path(self.directory.name)
         (self.root / "Cargo.lock").write_text(CARGO_LOCK, encoding="utf-8")
         (self.root / "Dockerfile").write_text(DOCKERFILE, encoding="utf-8")
+        write_boundary(self.root)
         (self.root / "tests").mkdir()
         (self.root / fips_module.MANIFEST).write_text(MANIFEST, encoding="utf-8")
         (self.root / "image.toml").write_text(IMAGE, encoding="utf-8")

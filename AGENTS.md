@@ -1327,9 +1327,13 @@ register, the inventory, the check and the count these rules refer to, and their
 - No change adds a dependency that brings a cryptography implementation other than AWS-LC into the
   `nervix-server` product graph; a connector need that cannot be met is recorded on its connector
   epic.
-- A second `aws-lc-*-sys` crate in the product, or a second version of one, is a defect that
-  `just ratchet` refuses. An `aws-lc-rs` upgrade that moves to another `aws-lc-sys` moves Nervix's
-  `rust-rdkafka` fork to it in the same change.
+- The product links one AWS-LC module: `aws-lc-sys`, or `aws-lc-fips-sys` alone in the FIPS build,
+  the `fips` feature of `nervix-server` and `nervix-cli`. Each crate that links AWS-LC selects the
+  FIPS module under its own `fips` feature, as `aws-lc-rs` does, and the FIPS build enables it. A
+  second module or version, or a crate in the FIPS build that depends on `aws-lc-sys` without being
+  such a selector, is a defect that `just ratchet` refuses. An `aws-lc-rs` upgrade that moves to
+  another `aws-lc-sys` or `aws-lc-fips-sys` moves Nervix's `rust-rdkafka` fork to it in the same
+  change.
 - The `non_aws_lc_crypto` count, of each dependency edge of the `nervix-server` normal and build
   graph onto a crate implementing other cryptography, only decreases until the FIPS migration and
   the connector epics drain it; `just ratchet --show non_aws_lc_crypto` lists every edge.

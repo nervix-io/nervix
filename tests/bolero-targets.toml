@@ -281,17 +281,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "tools/nervix-lint/ratchet/src/gate/__fuzz__/gate__graph__tests__bolero_generated_depth_trees_recover_every_edge_and_refuse_skipped_depths/corpus"
-domain_version = 1
+corpus = "tools/nervix-lint/ratchet/src/gate/__fuzz__/gate__graph__tests__bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths/corpus"
+domain_version = 2
 features = []
 id = "typed-gate-product-graph"
-invariant = "Bounded depth-prefixed release trees recover every package edge once and refuse malformed skipped depths."
+invariant = "Bounded depth-prefixed release trees recover every package edge once and the features each package keeps in every tree it appears in, and refuse malformed skipped depths."
 manifest = "tools/nervix-lint/Cargo.toml"
 max_input_bytes = 32
 package = "nervix-ratchet"
 random_iterations = 256
 source = "tools/nervix-lint/ratchet/src/gate/graph.rs"
-test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_refuse_skipped_depths"
+test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths"
 test_target = "lib"
 
 
