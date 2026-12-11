@@ -9,16 +9,48 @@ use std::{collections::BTreeMap, num::NonZeroUsize};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_crypto::ecdsa::EcdsaP256KeyPair;
+use nervix_crypto::ml_dsa::MlDsa65KeyPair;
 use serde::{Serialize, de::DeserializeOwned};
 use url::Url;
 use uuid::Uuid;
 
 use crate::{conditions::*, document::*, documents::*, requests::*, trust::*};
 
+/// The decoded parts of a valid test document, for composing exact corruptions.
+#[cfg(test)]
+pub(crate) struct CompactFixture {
+    pub protected: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub signature: Vec<u8>,
+}
+
+#[cfg(test)]
+impl CompactFixture {
+    pub fn parse(compact: &str) -> Self {
+        let parts = nervix_crypto::jws::CompactJws::parse(compact.as_bytes())
+            .assured("the fixture has compact JWS framing");
+        Self {
+            protected: parts.decode_protected().assured("fixture header bytes"),
+            payload: parts.decode_payload().assured("fixture payload bytes"),
+            signature: parts.decode_signature().assured("fixture signature bytes"),
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        [
+            URL_SAFE_NO_PAD.encode(&self.protected),
+            URL_SAFE_NO_PAD.encode(&self.payload),
+            URL_SAFE_NO_PAD.encode(&self.signature),
+        ]
+        .join(".")
+    }
+}
+
 pub fn limits() -> DocumentLimits {
     DocumentLimits {
-        bytes: NonZeroUsize::new(65_536).assured("nonzero fixture bound"),
+        bytes: NonZeroUsize::new(LICENSING_ENVELOPE_BYTES).assured("nonzero fixture bound"),
         signatures: NonZeroUsize::new(8).assured("nonzero fixture bound"),
         trust_documents: NonZeroUsize::new(64).assured("nonzero fixture bound"),
     }
@@ -50,9 +82,9 @@ pub fn id(value: u128) -> Uuid {
 pub const FIXTURE_QUOTA: &str = "fixture.quota";
 
 pub fn signer() -> DocumentSigner {
-    let private = EcdsaP256KeyPair::generate_pkcs8().assured("AWS-LC generates a fixture key");
+    let private = MlDsa65KeyPair::generate_pkcs8().assured("AWS-LC generates a fixture key");
     DocumentSigner::from_pkcs8(private.as_ref())
-        .assured("the generated key has the P-256 PKCS#8 profile")
+        .assured("the generated key has the ML-DSA-65 PKCS#8 profile")
 }
 
 pub fn fixture_transition(trigger: TransitionTrigger) -> Transition {

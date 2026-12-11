@@ -1879,7 +1879,7 @@ correlator holds keeps its share active.
 | Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
 | Reingestor | Pass-through | Once its route has handed a descendant of the row's share to the entry point of the row's new branch | A descendant of the incoming row's share, in its new branch |
 | Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
-| WASM processor | Pass-through, as its guest declares | An input the guest decides itself, as `acked`, `nacked` or a message error, is answered at the node, and an input it carries into output rows once those rows are in their relays. The success of either waits, besides, for the checkpoint of the callback that decided it | The merged shares of the inputs the guest carried into the row, so a guest may hand shares on through an aggregation of its own. A row that carries no input carries no share |
+| WASM processor | Pass-through, as its guest declares | An input the guest decides itself, as `acked`, `nacked` or a message error, is answered at the node, and an input it carries into output rows once those rows are in their relays. The success of either waits, besides, for the checkpoint of the callback that decided it. An input the guest still holds when its branch ends is answered as not processed, with the reason, as the branch ends | The merged shares of the inputs the guest carried into the row, so a guest may hand shares on through an aggregation of its own. A row that carries no input is a new row: it starts its own root on the domain's root tracker, as a window's result does |
 | Window processor | Terminal | At admission into the window's state | A new root |
 | Generator | Origin | It reads materialized state and has no input rows | A new root for every row. The generator answers its share once the relay admits that row |
 | Emitter | Terminal | At its emitter completion point, which its publishing `MODE` selects; see [ACK Semantics And Effective Delivery](emitters.md#ack-semantics-and-effective-delivery) | It writes no rows into the graph |
@@ -1900,8 +1900,6 @@ a defect recorded on the task that repairs it:
   ([shares on a partial dispatch failure](https://app.clickup.com/t/86bd9e81n));
 - an emitter whose buffer ends or whose failed batch cannot be split, which answers rows it already
   delivered ([an emitter's resolved rows](https://app.clickup.com/t/86bd9e82v));
-- a WASM row that carries no input, which starts no root of its own, and the inputs a guest still
-  holds when its branch ends ([WASM rows and held inputs](https://app.clickup.com/t/86bd9edhu));
 - the rows a reorderer holds and the records a correlator holds when a branch is evicted, stopped,
   altered or moved, and the output waiting in a route's buffer when a branch is evicted, which go
   with the branch ([Graceful Lifecycle 05](https://app.clickup.com/t/86bd1jrzn),
@@ -1924,7 +1922,8 @@ its park: a message whose dependency is still absent returns to its queue with t
 the re-evaluation publishes no progress and makes no share active. A window holds no share to park:
 it completes each row's acknowledgement as it admits the row, and each window result starts a new
 root on the domain's root tracker, as a generator's row does, which nothing waits on and which a
-drain counts only while it is in motion.
+drain counts only while it is in motion. A WASM guest's output row that carries no input starts its
+root the same way, from the tracker its branch resolved once when it was created.
 Remote ACK progress publishes a monotonic sequence with the root's parked handoff state. An
 upstream remote share follows that state, and its root publishes the resulting transition farther
 upstream. A delayed progress event cannot reactivate a newer parked state. Terminal ACK resolution
@@ -1943,7 +1942,10 @@ shares, and trackers are volatile hot-path state and are never persisted.
 A WASM branch holds back the success of the inputs a guest callback decided with one more attached
 share per input. The branch task owns those shares for the length of the callback's checkpoint and
 resolves them itself: it releases them when the checkpoint completes and negatively acknowledges
-them when it fails. Holding them needs no lock and no shared registry.
+them when it fails. Holding them needs no lock and no shared registry. The inputs the guest has not
+decided yet stay with the branch, which owns their shares alone; only its instance can decide them,
+so dropping them with the branch answers each one negatively, once, with the reason, whichever way
+the branch ended.
 
 A share a node forwarded to another node with a relay delivery is one row of its delivery's
 correlation at a fixed routing position, kept under that position's short guard with its admission

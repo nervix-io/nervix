@@ -72,9 +72,10 @@ before carrying an option from one direction to the other.
 For NATS consumption, choose `NATS SUBJECT INGESTOR` for a Core NATS queue subscription, which
 reads in `MODE NO ACK` with a required `QUEUE GROUP` and `INSTANCES` and never sees what is
 published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream stream and durable
-pull consumer an operator provisioned, which acknowledges each delivery. Read
+pull consumer an operator provisioned, which acknowledges each delivery. Give the STREAM
+ingestor's client a positive `max_pull_bytes` in its `INGESTOR` block. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
-keys, the consumer checks, redelivery and what a stream keeps.
+keys, the consumer checks, the pull byte limit, redelivery and what a stream keeps.
 For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
 `ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
 `ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal
@@ -171,8 +172,8 @@ TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact na
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
-For backend validation claims, follow that chapter's P-256 signing and backend-status guidance;
-selecting an approved algorithm does not establish a validated deployment.
+For backend validation claims, follow the chapter's backend-status guidance. For licensing
+document signatures, read [ML-DSA-65 Signing And Licensing Keys](../../../docs/src/cryptography.md#ml-dsa-65-signing-and-licensing-keys).
 For cluster continuity and public identity inspection, read
 [Node Settings → Permanent Cluster Identity](../../../docs/src/node-settings.md#permanent-cluster-identity).
 For node tags and detected properties, read [Selecting Nodes](../../../docs/src/placement.md#selecting-nodes)

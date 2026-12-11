@@ -3545,12 +3545,48 @@ async fn given_otlp_receiver_answers_with(
     }
 }
 
-#[given(
-    expr = "OTLP gRPC receiver {string} answers its next log export with an oversized response"
-)]
-fn given_otlp_receiver_oversized_log_response(world: &mut ScenarioWorld, name: String) {
-    assert!(matches!(otlp_transport(world, &name), OtlpTransport::Grpc));
-    grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
+/// The next Export request takes a success whose answer is larger than the 4 MiB an OTEL emitter
+/// reads, `uncompressed` or `gzip-compressed`. Over gRPC it is a log Export response just over the
+/// bound, which the client refuses by its size before it decodes it, whatever the export's signal;
+/// the emitter's gRPC client asks for no compressed answer, so the receiver sends none. Over HTTP
+/// it is a body generated one byte past the bound, which `gzip-compressed` sends as a gzip stream
+/// a few kilobytes long, so that only its decompression takes it past the bound.
+#[given(expr = "OTLP receiver {string} answers its next export with an oversized {word} response")]
+fn given_otlp_receiver_oversized_response(
+    world: &mut ScenarioWorld,
+    name: String,
+    encoding: String,
+) {
+    let gzip = match encoding.as_str() {
+        "uncompressed" => false,
+        "gzip-compressed" => true,
+        other => {
+            panic!("an oversized OTLP answer is uncompressed or gzip-compressed, not {other:?}")
+        }
+    };
+    match otlp_transport(world, &name) {
+        OtlpTransport::Grpc => {
+            assert!(
+                !gzip,
+                "the OTEL emitter's gRPC client asks its receiver for no compressed answer"
+            );
+            grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
+        }
+        OtlpTransport::HttpProtobuf => {
+            let past_the_bound = usize::try_from(nervix_models::OTEL_EXPORT_RESPONSE_BYTES)
+                .assured("the 4 MiB Export response bound fits usize")
+                .checked_add(1)
+                .assured("one byte past 4 MiB fits usize");
+            let body = match gzip {
+                true => "gzip body bytes",
+                false => "body bytes",
+            };
+            let response = format!("respond 200; {body} {past_the_bound}")
+                .parse()
+                .assured("an oversized answer is a documented HTTP receiver script form");
+            http_receiver(world, &name).script([response]);
+        }
+    }
 }
 
 #[then(expr = "OTLP receiver {string} eventually receives at least {int} export request(s)")]
