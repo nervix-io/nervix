@@ -3655,6 +3655,43 @@ impl Cluster {
         provision_nats_pull_consumer(&self.dependencies, stream, consumer).await
     }
 
+    /// Provisions the durable pull consumer `consumer` on JetStream `stream` as an operator who
+    /// sizes it for a large window does: it lets up to `acknowledgement` deliveries await
+    /// acknowledgement at once.
+    pub(crate) async fn provision_nats_pull_consumer_awaiting(
+        &self,
+        stream: &str,
+        consumer: &str,
+        acknowledgement: NatsAcknowledgementAllowance,
+    ) -> io::Result<()> {
+        provision_nats_pull_consumer_awaiting(&self.dependencies, stream, consumer, acknowledgement)
+            .await
+    }
+
+    /// Publishes `payload` to `subject` `count` times through JetStream, and returns once the
+    /// stream that captures the subject stored every message.
+    pub(crate) async fn publish_nats_jetstream_repeatedly(
+        &self,
+        subject: &str,
+        payload: &str,
+        count: u64,
+    ) -> io::Result<()> {
+        publish_nats_jetstream_repeatedly(&self.dependencies, subject, payload, count).await
+    }
+
+    /// Waits up to `duration` for JetStream consumer `consumer` of `stream` to have delivered as
+    /// `expected` states.
+    pub(crate) async fn wait_for_nats_consumer_deliveries(
+        &self,
+        stream: &str,
+        consumer: &str,
+        expected: NatsConsumerDeliveries,
+        duration: Duration,
+    ) -> io::Result<()> {
+        wait_for_nats_consumer_deliveries(&self.dependencies, stream, consumer, expected, duration)
+            .await
+    }
+
     /// Publishes `payload` to `subject` once, through JetStream, and returns once the stream that
     /// captures the subject stored it.
     pub(crate) async fn publish_nats_jetstream(
@@ -9084,10 +9121,66 @@ pub(crate) struct NatsConsumerPosition {
     pub(crate) acknowledged_through: u64,
 }
 
+/// How many deliveries a JetStream consumer lets await acknowledgement at once, and how long each
+/// may await it before the consumer delivers it again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NatsAcknowledgementAllowance {
+    pub(crate) pending: i64,
+    pub(crate) wait: Duration,
+}
+
+/// How a JetStream consumer delivered its stream: where it stands, the consumer sequence of its
+/// last delivery, which every delivery advances, a redelivery included, the stream sequence of that
+/// delivery, and how many of the deliveries it awaits an acknowledgement for are redeliveries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NatsConsumerDeliveries {
+    pub(crate) position: NatsConsumerPosition,
+    pub(crate) last_consumer_sequence: u64,
+    pub(crate) last_stream_sequence: u64,
+    pub(crate) redelivered: usize,
+}
+
 async fn provision_nats_pull_consumer(
     dependencies: &DependencyEndpoints,
     stream: &str,
     consumer: &str,
+) -> io::Result<()> {
+    create_nats_pull_consumer(
+        dependencies,
+        stream,
+        async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(consumer.to_string()),
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn provision_nats_pull_consumer_awaiting(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+    acknowledgement: NatsAcknowledgementAllowance,
+) -> io::Result<()> {
+    create_nats_pull_consumer(
+        dependencies,
+        stream,
+        async_nats::jetstream::consumer::pull::Config {
+            durable_name: Some(consumer.to_string()),
+            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+            max_ack_pending: acknowledgement.pending,
+            ack_wait: acknowledgement.wait,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+async fn create_nats_pull_consumer(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    config: async_nats::jetstream::consumer::pull::Config,
 ) -> io::Result<()> {
     let client = nats_client(dependencies).await?;
     let stream_handle = async_nats::jetstream::new(client)
@@ -9095,14 +9188,99 @@ async fn provision_nats_pull_consumer(
         .await
         .map_err(io::Error::other)?;
     stream_handle
-        .create_consumer(async_nats::jetstream::consumer::pull::Config {
-            durable_name: Some(consumer.to_string()),
-            ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
-            ..Default::default()
-        })
+        .create_consumer(config)
         .await
         .map_err(io::Error::other)?;
     Ok(())
+}
+
+/// How many messages a repeated publication sends before it waits for the stream to store them,
+/// so the publisher never holds more unanswered publications than that.
+const JETSTREAM_PUBLICATION_ROUND: u64 = 1_000;
+
+async fn publish_nats_jetstream_repeatedly(
+    dependencies: &DependencyEndpoints,
+    subject: &str,
+    payload: &str,
+    count: u64,
+) -> io::Result<()> {
+    let client = nats_client(dependencies).await?;
+    // The context holds the step's only client, whose connection carries the stream's answers, so
+    // it lives until the last answer arrives.
+    let context = async_nats::jetstream::new(client);
+    let mut remaining = count;
+    while remaining > 0 {
+        nervix_primitives::task::consume_budget().await;
+        let round = remaining.min(JETSTREAM_PUBLICATION_ROUND);
+        let mut answers = Vec::new();
+        for _ in 0..round {
+            nervix_primitives::task::consume_budget().await;
+            let answer = context
+                .publish(subject.to_string(), payload.as_bytes().to_vec().into())
+                .await
+                .map_err(io::Error::other)?;
+            answers.push(answer);
+        }
+        for answer in answers {
+            nervix_primitives::task::consume_budget().await;
+            answer.await.map_err(io::Error::other)?;
+        }
+        remaining = remaining
+            .checked_sub(round)
+            .assured("a round never publishes more than remains");
+    }
+    Ok(())
+}
+
+async fn nats_consumer_deliveries(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+) -> io::Result<NatsConsumerDeliveries> {
+    let client = nats_client(dependencies).await?;
+    let info = async_nats::jetstream::new(client)
+        .get_stream_no_info(stream)
+        .await
+        .map_err(io::Error::other)?
+        .consumer_info(consumer)
+        .await
+        .map_err(io::Error::other)?;
+    Ok(NatsConsumerDeliveries {
+        position: NatsConsumerPosition {
+            pending: info.num_pending,
+            awaiting_acknowledgement: info.num_ack_pending,
+            acknowledged_through: info.ack_floor.stream_sequence,
+        },
+        last_consumer_sequence: info.delivered.consumer_sequence,
+        last_stream_sequence: info.delivered.stream_sequence,
+        redelivered: info.num_redelivered,
+    })
+}
+
+async fn wait_for_nats_consumer_deliveries(
+    dependencies: &DependencyEndpoints,
+    stream: &str,
+    consumer: &str,
+    expected: NatsConsumerDeliveries,
+    duration: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + duration;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let last_observation = match nats_consumer_deliveries(dependencies, stream, consumer).await
+        {
+            Ok(deliveries) if deliveries == expected => return Ok(()),
+            Ok(deliveries) => format!("{deliveries:?}"),
+            Err(error) => format!("error {error}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "timed out waiting for NATS JetStream consumer '{consumer}' of stream '{stream}' \
+                 to have delivered as {expected:?}; last observation: {last_observation}"
+            )));
+        }
+        sleep(POLL_INTERVAL).await;
+    }
 }
 
 async fn publish_nats_jetstream(
