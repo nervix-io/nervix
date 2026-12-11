@@ -83,6 +83,49 @@ Feature: RabbitMQ ingestion
       | 1            |
       | 3            |
 
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued. While the graph takes
+  # nothing, the driver holds at most no_ack_buffer_messages deliveries, 8 by default, and reads
+  # nothing more from the connection, so TCP holds the broker back and what it has not sent stays
+  # in its queue. The connection's one-second heartbeat goes on through the wait, so the
+  # connection outlives it and every message still arrives once.
+  @rabbitmq_no_ack_window
+  Scenario Outline: A RabbitMQ NO ACK ingestor whose graph takes nothing leaves the rest of its queue in the broker and loses none of it
+    Given RabbitMQ is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "no_ack_window_{{test_id}}" exists
+    When 10000 RabbitMQ messages numbered by "seq" and padded to 8192 bytes are published to queue "no_ack_window_{{test_id}}"
+    And data-path execution is saturated on every node
+    And these Plexus statements are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}?heartbeat=1' } <ingestor_settings>;
+      CREATE RABBITMQ QUEUE INGESTOR windowed
+        FROM rabbit_main QUEUE 'no_ack_window_{{test_id}}' MODE NO ACK
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then RabbitMQ queue "no_ack_window_{{test_id}}" eventually has one automatic consumer with prefetch 0
+    And RabbitMQ queue "no_ack_window_{{test_id}}" keeps at least 5000 messages for "5s"
+    When data-path execution is released on every node
+    Then within "120s" the relay subscription receives 10000 payloads numbered by "seq" once
+    And RabbitMQ queue "no_ack_window_{{test_id}}" holds 0 messages
+
+    Examples:
+      | cluster_size | ingestor_settings                         |
+      | 1            |                                           |
+      | 3            |                                           |
+      | 1            | INGESTOR { 'no_ack_buffer_messages' = 1 } |
+      | 3            | INGESTOR { 'no_ack_buffer_messages' = 1 } |
+
   Scenario Outline: RabbitMQ ingestor delivers JSON payloads to a subscribed relay
     Given RabbitMQ is running
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"

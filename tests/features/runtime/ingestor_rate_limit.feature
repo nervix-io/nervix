@@ -410,6 +410,63 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
+  # RabbitMQ sends a NO ACK consumer every message the moment it is queued, but the driver stops
+  # reading the connection once it holds the client's no_ack_buffer_messages, so a held payload
+  # holds the broker back and NO ACK takes a RATE LIMIT like the acknowledged modes.
+  Scenario Outline: A RabbitMQ NO ACK ingestor admits its payloads no faster than its allowance and loses none
+    Given RabbitMQ is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_no_ack_{{test_id}}" exists
+    When RabbitMQ messages are published to queue "rate_no_ack_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2},{"seq":3}]
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR no_ack_limited
+        FROM rabbit_main QUEUE 'rate_no_ack_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 PER 5s BURST 1
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION observations TO events;
+      """
+    And the rate limit start is recorded
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    # The first payload spends the burst, and each next one waits five seconds for it to refill.
+    Then within "90s" the relay subscription receives one payload for each fragment set and records their arrivals
+      """
+      "seq":1
+      "seq":2
+      "seq":3
+      """
+    And arrival 2 came no sooner than "5s" after the recorded rate limit start
+    And arrival 3 came no sooner than "10s" after the recorded rate limit start
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR no_ack_limited;
+      """
+    Then the last command output contains
+      """
+      rate limit: 1 PER 5s BURST 1
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: An SQS ingestor whose allowance is spent leaves the rest of its queue unreceived
     Given SQS is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"

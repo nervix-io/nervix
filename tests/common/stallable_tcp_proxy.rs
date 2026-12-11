@@ -8,13 +8,14 @@
 //!   connections it forwards to its dependency or holds unanswered, the gate that pauses both
 //!   directions of every forwarded one, the stall that pauses chosen connections for good while it
 //!   forwards every other one, resetting them, cutting the connection that carries a
-//!   client's byte past an armed count, and rewriting the broker address a Pulsar topic lookup
-//!   answers with, and when a ready producer-creation reply or a broker's close of a producer
-//!   reached its client.
+//!   client's byte past an armed count, rewriting the broker address a Pulsar topic lookup
+//!   answers with and, when a scenario sets one, the maximum message size a Pulsar broker's
+//!   handshake announces, and when a ready producer-creation reply or a broker's close of a
+//!   producer reached its client.
 //! - **Depends on.** Tokio's TCP sockets and codecs, the primitives boundary's watch channel and
 //!   cancellation, the harness port pool, and the Pulsar frame codec.
 //! - **Must not know.** DNS, Nervix, or the protocol a forwarded connection carries beyond Pulsar's
-//!   lookup and producer-creation answers and a broker's close of a producer.
+//!   handshake, lookup and producer-creation answers and a broker's close of a producer.
 //!
 //! # Why the port comes from the pool
 //!
@@ -64,6 +65,9 @@ pub(crate) struct StallableTcpProxy {
     /// How many more bytes clients may write before the proxy cuts the connection that carries
     /// the next one, counted across every connection it forwards.
     cut: watch::Sender<CutState>,
+    /// The maximum message size each Pulsar handshake the proxy forwards from now on announces in
+    /// place of the broker's, when a scenario set one.
+    announced_max_message_size: watch::Sender<Option<i32>>,
     cancellation: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -196,6 +200,8 @@ struct ForwardingContext<'a> {
     protocol: ForwardingProtocol,
     local_addr: SocketAddr,
     connection: &'a ConnectionEnd,
+    /// The maximum message size a Pulsar handshake announces in place of the broker's, if any.
+    announced_max_message_size: watch::Receiver<Option<i32>>,
 }
 
 impl Drop for ConnectionEnd {
@@ -302,6 +308,7 @@ impl StallableTcpProxy {
         let (resets, resets_rx) = watch::channel(());
         let (stall, stall_rx) = watch::channel(Stall::default());
         let (cut, _) = watch::channel(CutState::Unarmed);
+        let (announced_max_message_size, announced_rx) = watch::channel(None);
         let cancellation = CancellationToken::new();
         let task_cancellation = cancellation.clone();
         let task_accepted = accepted.clone();
@@ -348,6 +355,7 @@ impl StallableTcpProxy {
                         refused_within,
                     } => {
                         let cut = task_cut.clone();
+                        let announced_max_message_size = announced_rx.clone();
                         nervix_primitives::task::spawn(async move {
                             let mut upstream = match connect_dependency(&host, port, refused_within)
                                 .await
@@ -375,6 +383,7 @@ impl StallableTcpProxy {
                                     protocol,
                                     local_addr,
                                     connection: &ended,
+                                    announced_max_message_size,
                                 },
                             )
                             .await;
@@ -420,9 +429,18 @@ impl StallableTcpProxy {
             resets,
             stall,
             cut,
+            announced_max_message_size,
             cancellation,
             task,
         })
+    }
+
+    /// Every Pulsar handshake the proxy forwards from now on announces `bytes` as the broker's
+    /// maximum message size, as a broker whose limit was lowered does, or the broker's own
+    /// announcement again where `bytes` is absent. A connection already open keeps what it was
+    /// told.
+    pub(crate) fn announce_pulsar_max_message_size(&self, bytes: Option<i32>) {
+        self.announced_max_message_size.send_replace(bytes);
     }
 
     /// The loopback address clients connect to.
@@ -765,8 +783,7 @@ async fn forward_through_stall_gate(
                 downstream_write,
                 gate,
                 cancellation,
-                context.local_addr,
-                context.connection,
+                &context,
             )
             .await
             .map(|()| CopyEnd::Ended),
@@ -884,14 +901,14 @@ where
 }
 
 /// Preserve Pulsar frames while advertising this forwarder in topic lookup responses. An opaque
-/// bootstrap proxy would let the client's discovered connection bypass the scenario's fault.
+/// bootstrap proxy would let the client's discovered connection bypass the scenario's fault. A
+/// handshake announces the maximum message size the scenario set, where it set one.
 async fn forward_pulsar_responses<Reader, Writer>(
     reader: Reader,
     writer: Writer,
     mut gate: StallGate,
     cancellation: CancellationToken,
-    local_addr: SocketAddr,
-    connection: &ConnectionEnd,
+    context: &ForwardingContext<'_>,
 ) -> io::Result<()>
 where
     Reader: AsyncRead + Unpin,
@@ -916,7 +933,12 @@ where
         };
         let mut message = message.map_err(io::Error::other)?;
         if let Some(lookup) = &mut message.command.lookup_topic_response {
-            lookup.broker_service_url = Some(format!("pulsar://{local_addr}"));
+            lookup.broker_service_url = Some(format!("pulsar://{}", context.local_addr));
+        }
+        if let Some(connected) = &mut message.command.connected
+            && let Some(bytes) = *context.announced_max_message_size.borrow()
+        {
+            connected.max_message_size = Some(bytes);
         }
         let producer_ready = message
             .command
@@ -927,10 +949,10 @@ where
         wait_for_proxy_resume(&mut gate, &cancellation).await?;
         writer.send(message).await.map_err(io::Error::other)?;
         if producer_ready {
-            connection.record_pulsar_producer_ready();
+            context.connection.record_pulsar_producer_ready();
         }
         if producer_closed {
-            connection.record_pulsar_producer_closed();
+            context.connection.record_pulsar_producer_closed();
         }
     }
 }

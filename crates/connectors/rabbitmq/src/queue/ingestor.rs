@@ -50,15 +50,17 @@ use lapin::{
     options::{BasicAckOptions, BasicConsumeOptions, BasicNackOptions, BasicQosOptions},
     types::{AMQPValue, FieldTable, ShortString},
 };
+use meticulous::OptionExt as _;
 use nervix_connector::{
     BrokerIngestorConnector, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataRow,
     IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector,
     IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult,
-    IngestorResume, MissingExternalEntity,
+    IngestorResume, MissingExternalEntity, optional_client_config_value,
 };
 use nervix_dns::DnsResolver;
 use nervix_models::{
-    ClientConfigEntry, ConnectorOutcome, IngestorMetadataType, RabbitMqQueueName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType,
+    RABBITMQ_NO_ACK_BUFFER_MESSAGES, RabbitMqQueueName, Timestamp,
 };
 use reader::RabbitMqBatchReader;
 use thiserror::Error;
@@ -107,6 +109,13 @@ pub enum RabbitMqQueueIngestorError {
         connector = crate::CONNECTOR
     )]
     BatchDeadline,
+    /// The client's `no_ack_buffer_messages` is no count of deliveries this node can hold.
+    #[error(
+        "invalid {connector} client config key '{key}' value '{value}'",
+        connector = crate::CONNECTOR,
+        key = RABBITMQ_NO_ACK_BUFFER_MESSAGES
+    )]
+    NoAckBuffer { value: String },
 }
 
 type RabbitMqQueueIngestorResult<T> = Result<T, Report<RabbitMqQueueIngestorError>>;
@@ -136,32 +145,40 @@ impl RabbitMqQueueIngestorError {
 /// The consumer's transport policy, resolved before the connector is composed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RabbitMqConsumerMode {
-    /// RabbitMQ considers a delivery complete as soon as it sends it.
-    NoAck,
+    /// RabbitMQ considers a delivery complete as soon as it sends it, and sends every message the
+    /// moment it is queued: Lapin stops reading the connection once it holds `buffer` deliveries
+    /// the ingestor has not taken, so that TCP holds the broker back, and reads again once half of
+    /// them are taken.
+    NoAck { buffer: NonZeroUsize },
     /// Each delivery is settled on its own channel; prefetch bounds outstanding deliveries.
     Ack { prefetch: NonZeroU16 },
 }
 
-/// The deliveries a consumer without a prefetch window buffers before its connection stops being
-/// read: one, what its next read takes.
-#[cfg_attr(
-    nervix_lint,
-    nervix::constant(
-        fixed,
-        reason = "the host gives a NO ACK read no batch timeout, so the batch reader returns the \
-                  first delivery it receives and each read takes exactly one"
-    )
-)]
-const NO_ACK_BUFFERED_DELIVERIES: NonZeroUsize = NonZeroUsize::MIN;
-
 impl RabbitMqConsumerMode {
+    /// The `NO ACK` mode the client's `no_ack_buffer_messages` sizes, its declared default where
+    /// the client leaves it out.
+    pub fn no_ack(config: &[ClientConfigEntry]) -> RabbitMqQueueIngestorResult<Self> {
+        let effective = ConnectorKind::RabbitMq
+            .client()
+            .assured("the RabbitMQ connector declares its configured client")
+            .config
+            .effective_entries(config);
+        let value = optional_client_config_value(&effective, RABBITMQ_NO_ACK_BUFFER_MESSAGES)
+            .assured("the effective configuration supplies every defaulted key");
+        let buffer = value.parse::<NonZeroUsize>().change_context_lazy(|| {
+            RabbitMqQueueIngestorError::NoAckBuffer {
+                value: value.to_string(),
+            }
+        })?;
+        Ok(Self::NoAck { buffer })
+    }
+
     /// How many deliveries the consumer's connection lets it buffer before Lapin stops reading the
-    /// connection, so that TCP holds the broker back: one under `NO ACK`, which the broker sends
-    /// every message the moment it is queued, and none of its own in an acknowledged mode, whose
+    /// connection: the `NO ACK` window, and none of its own in an acknowledged mode, whose
     /// prefetch window the broker already keeps.
-    pub fn consumer_buffer(self) -> Option<NonZeroUsize> {
+    fn consumer_buffer(self) -> Option<NonZeroUsize> {
         match self {
-            Self::NoAck => Some(NO_ACK_BUFFERED_DELIVERIES),
+            Self::NoAck { buffer } => Some(buffer),
             Self::Ack { .. } => None,
         }
     }
@@ -226,7 +243,7 @@ impl RabbitMqQueueIngestorPlan {
             .await
             .map_err(|failure| failure.beneath(RabbitMqQueueIngestorError::Channel))?;
         let no_ack = match self.mode {
-            RabbitMqConsumerMode::NoAck => true,
+            RabbitMqConsumerMode::NoAck { .. } => true,
             RabbitMqConsumerMode::Ack { prefetch } => {
                 opening
                     .within_budget(
@@ -578,7 +595,7 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        if let RabbitMqConsumerMode::NoAck = self.plan.mode {
+        if let RabbitMqConsumerMode::NoAck { .. } = self.plan.mode {
             return Ok(());
         }
         for position in positions {
@@ -611,7 +628,7 @@ impl BrokerIngestorConnector for RabbitMqQueueIngestor {
     /// A rejected delivery is negatively acknowledged with requeue, so the broker delivers it
     /// again rather than holding it against the prefetch window forever.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        if let RabbitMqConsumerMode::NoAck = self.plan.mode {
+        if let RabbitMqConsumerMode::NoAck { .. } = self.plan.mode {
             return Ok(());
         }
         for position in positions {
@@ -654,7 +671,7 @@ mod tests {
         BasicProperties, ChannelState, ErrorKind,
         protocol::{AMQPError, basic},
     };
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
     use nervix_connector::{
         EntityVerificationError, RetainedIngestMetadata, RetainedIngestMetadataValue as Value,
     };
@@ -971,7 +988,11 @@ mod tests {
                 vec![taken],
                 vec![requeued],
             ),
-            (RabbitMqConsumerMode::NoAck, Vec::new(), Vec::new()),
+            (
+                RabbitMqConsumerMode::no_ack(&[]).expect("the declared default is a window"),
+                Vec::new(),
+                Vec::new(),
+            ),
         ] {
             let script = Script {
                 deliveries: &[b"first", b"second"],
@@ -1187,13 +1208,51 @@ mod tests {
         assert!(ingestor.needs_resume());
     }
 
+    #[test]
+    fn a_no_ack_consumer_buffers_what_its_client_sets_and_eight_where_it_sets_nothing() {
+        let window = |config: &[ClientConfigEntry]| {
+            RabbitMqConsumerMode::no_ack(config)
+                .expect("a positive count is a window")
+                .consumer_buffer()
+        };
+        assert_eq!(window(&[]), NonZeroUsize::new(8));
+        let configured = [ClientConfigEntry {
+            key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+            value: "3".to_string(),
+        }];
+        assert_eq!(window(&configured), NonZeroUsize::new(3));
+        let prefetch = NonZeroU16::new(4).expect("four is positive");
+        assert_eq!(
+            RabbitMqConsumerMode::Ack { prefetch }.consumer_buffer(),
+            None,
+            "the broker's prefetch window bounds an acknowledging consumer"
+        );
+    }
+
+    #[test]
+    fn a_no_ack_window_that_counts_no_delivery_is_refused_naming_its_value() {
+        let configured = [ClientConfigEntry {
+            key: RABBITMQ_NO_ACK_BUFFER_MESSAGES.to_string(),
+            value: "0".to_string(),
+        }];
+        let error = RabbitMqConsumerMode::no_ack(&configured)
+            .expect_err("a window of no delivery holds nothing back");
+        assert!(
+            matches!(
+                error.current_context(),
+                RabbitMqQueueIngestorError::NoAckBuffer { value } if value == "0"
+            ),
+            "{error:?}"
+        );
+    }
+
     #[nervix_primitives::test]
     async fn automatic_consumption_never_uses_a_deliveries_transport_acknowledgement() {
         let plan = RabbitMqQueueIngestorPlan::new(
             Vec::new(),
             RabbitMqQueueName::parse("orders").expect("a fixed queue name is valid"),
             "orders".into(),
-            RabbitMqConsumerMode::NoAck,
+            RabbitMqConsumerMode::no_ack(&[]).expect("the declared default is a window"),
         );
         // Opening, acknowledging and rejecting take nothing from the node.
         let host = nervix_connector_fake::FakeIngestorHost::default().host();

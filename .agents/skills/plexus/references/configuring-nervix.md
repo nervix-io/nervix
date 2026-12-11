@@ -331,7 +331,8 @@ current connection, retry and deadline limits.
 - For Pulsar receipt deadlines and the final wait after `NO ACK` acceptance, read
   [Emitters → Pulsar](../../../../docs/src/emitters.md#pulsar) and
   [Finishing an emitter](../../../../docs/src/connector-contract.md#finishing-an-emitter).
-- For RabbitMQ consumer modes, per-instance prefetch, settlement, metadata and sorted headers, read
+- For RabbitMQ consumer modes, per-instance prefetch, the `NO ACK` window the client's `INGESTOR`
+  block sets with `no_ack_buffer_messages`, settlement, metadata and sorted headers, read
   [Ingestors → RabbitMQ](../../../../docs/src/ingestors.md#rabbitmq). For queue/default-exchange
   shorthand, named-exchange routing, `MANDATORY`, persistence, timestamp and typed properties, read
   [Emitters → RabbitMQ](../../../../docs/src/emitters.md#rabbitmq). Keep consumer acknowledgements,

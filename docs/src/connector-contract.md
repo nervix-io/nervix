@@ -2354,7 +2354,7 @@ does meanwhile:
 | Syslog | The kernel drops UDP datagrams beyond the socket's receive buffer; TCP and TLS connections fill the listener's 64-frame queue and then push back on their senders. |
 | Kafka | A consumer group's member pauses fetching and services its group through the hold hook, so it stays in its group; a domain-offset reader keeps its explicit assignment. |
 | Pulsar | The connection task answers the broker's pings, and the broker stops sending once the receiver queue's flow permits are spent. |
-| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin's delivery queue keeps growing, without a bound. |
+| RabbitMQ | Heartbeats run on the client's own task. An acknowledged mode's prefetch bounds what the broker sends; under `NO ACK` Lapin stops reading the connection once its delivery queue holds the client's `no_ack_buffer_messages`, 8 by default, so TCP holds the broker back, and its heartbeats go on without counting the unread connection as a silent broker. |
 | MQTT | The connection's driver task keeps the event loop, and with it the keep-alive, running while it reads up to `--mqtt-read-ahead-headroom` publishes, 64 by default, ahead under `NO ACK`. Once those fill, the driver stops reading, and the broker closes the connection once one and a half keep-alive intervals pass without a packet from the client. |
 | Redis Pub/Sub | The dedicated reader keeps reading and sending idle probes until `subscription_buffer_messages` messages wait, then applies TCP backpressure; Redis closes the subscriber at its `client-output-buffer-limit`. |
 | WebSocket client | The hold hook keeps reading, answering the server's pings and writing the client's own, and parks one data frame in a declared read-ahead that the next read hands over first. Once a frame is parked nothing further is read: unread frames stay with the transport, and a server that pings with a deadline can close the connection. The idle window restarts when reading resumes, so the held time is not counted as the peer's silence. |
@@ -3037,8 +3037,11 @@ or its visibility timeout ended, so the rejection needs nothing more for it; an 
 fails on its side fails the rejection.
 
 RabbitMQ registers `NO ACK` as an automatically acknowledging AMQP consumer, with no `basic.qos`
-request and no later ACK or NACK traffic. Its existing Lapin delivery queue is unbounded without
-broker prefetch, and grows while a payload waits for a data-path permit. Closing the
+request and no later ACK or NACK traffic. With no broker prefetch to bound it, the connector bounds
+its Lapin delivery queue through the driver's `with_max_buffered_deliveries`, set from the client's
+`no_ack_buffer_messages`: once the queue holds that many deliveries, Lapin parses and reads nothing
+more from the connection, so TCP holds the broker back, until the ingestor took half of them. The
+acknowledged modes leave the queue to their prefetch. Closing the
 connection drops any auto-acknowledged deliveries it still held, and
 there is no transport position to recover. The gathered batch itself is bounded by the host's
 request: one delivery under `NO ACK` or `ACK SEQUENTIAL`, and at most the parallel maximum otherwise.

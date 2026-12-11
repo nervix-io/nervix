@@ -4528,10 +4528,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/ingestors/__fuzz__/runtime__ingestors__rabbitmq__properties__bolero_rabbitmq_ingestor_plan/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "rabbitmq-ingestor-plan"
-invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
+invariant = "A RabbitMQ queue ingestor keeps every part of the host acknowledgement policy and delivers the exact AMQP prefetch, and under NO ACK the exact window its client's INGESTOR block sets. NO ACK, sequential, and parallel delivery retain their behavior through planning and composition."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-server"

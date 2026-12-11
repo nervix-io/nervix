@@ -46,13 +46,29 @@ use crate::{
 
 configured_client!(RabbitMq: unpooled, config CLIENT_CONFIG, CreateClientRabbitMq => RabbitMqConfigEntry);
 
+/// The client key that sets how many deliveries Lapin holds for a `MODE NO ACK` ingestor before it
+/// stops reading the connection.
+pub const RABBITMQ_NO_ACK_BUFFER_MESSAGES: &str = "no_ack_buffer_messages";
+
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
+    use crate::{
+        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
+        ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
+    };
     ClientConfigSchema::new(
         &[
             K::required("addr", V::DriverAddress),
             K::CONNECT_TIMEOUT,
+            // The most deliveries Lapin holds for a `MODE NO ACK` ingestor before it stops reading
+            // the connection, 8 where omitted: it reads again once half of them are taken. The
+            // acknowledged modes keep the broker's prefetch window instead.
+            K::defaulted(RABBITMQ_NO_ACK_BUFFER_MESSAGES, V::PositiveInteger, "8").in_block(
+                ClientConfigBlock::Ingestor,
+                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
+                    IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue),
+                )]),
+            ),
             K::TIMEOUT,
             K::TLS_CA.only_for_scheme("addr", "amqps"),
             K::TLS_CERT.only_for_scheme("addr", "amqps"),
@@ -164,10 +180,12 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredBuffer {
             holds: "deliveries the broker sent that the host has not taken, in Lapin's consumer \
                     queue; broker prefetch bounds it in acknowledged modes, and under NO ACK \
-                    Lapin stops reading the connection while the queue holds one",
+                    Lapin stops reading the connection once the queue is full and reads again \
+                    once half of it is taken",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(
-                    "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise",
+                    "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; \
+                     ACK PARALLEL MAX otherwise",
                 ),
                 overflow: BufferOverflow::Backpressure,
             },
@@ -204,7 +222,7 @@ const RABBITMQ_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     driver_limits: &[
         "Consumer prefetch is 1 under ACK SEQUENTIAL and ACK PARALLEL MAX under ACK PARALLEL, at \
          most 65,535; the broker holds back deliveries beyond that window.",
-        "NO ACK has no prefetch window: while the delivery Lapin holds waits for the host, Lapin \
+        "NO ACK has no prefetch window: while the deliveries Lapin holds wait for the host, Lapin \
          reads nothing more from the connection, so TCP holds the broker back and what the broker \
          has not sent stays in the queue. Heartbeats continue, and the unread connection does not \
          count as a silent broker. What TCP and the broker's flow control hold in flight is lost \

@@ -32,8 +32,8 @@ use futures_util::{SinkExt, future::join_all};
 use lapin::{
     BasicProperties, Connection, ConnectionProperties,
     options::{
-        BasicAckOptions, BasicConsumeOptions, BasicPublishOptions, ExchangeDeclareOptions,
-        QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
+        BasicAckOptions, BasicConsumeOptions, BasicPublishOptions, ConfirmSelectOptions,
+        ExchangeDeclareOptions, QueueBindOptions, QueueDeclareOptions, QueueDeleteOptions,
     },
     types::FieldTable,
 };
@@ -3189,6 +3189,16 @@ impl Cluster {
 
     pub(crate) async fn publish_rabbitmq(&self, queue: &str, payload: &str) -> io::Result<()> {
         publish_rabbitmq(&self.dependencies, queue, payload).await
+    }
+
+    /// Publishes `payloads` to `queue` in order over one connection, and returns once the broker
+    /// confirmed every one of them.
+    pub(crate) async fn publish_rabbitmq_confirmed(
+        &self,
+        queue: &str,
+        payloads: impl IntoIterator<Item = Vec<u8>>,
+    ) -> io::Result<()> {
+        publish_rabbitmq_confirmed(&self.dependencies, queue, payloads).await
     }
 
     pub(crate) async fn publish_redis(&self, channel: &str, payload: &str) -> io::Result<()> {
@@ -6899,6 +6909,50 @@ async fn publish_rabbitmq(
         .await
         .map_err(io::Error::other)?;
     sleep(POLL_INTERVAL).await;
+    Ok(())
+}
+
+async fn publish_rabbitmq_confirmed(
+    dependencies: &DependencyEndpoints,
+    queue: &str,
+    payloads: impl IntoIterator<Item = Vec<u8>>,
+) -> io::Result<()> {
+    let connection = Connection::connect(
+        dependencies.get(RABBITMQ_ADDR)?,
+        ConnectionProperties::default(),
+    )
+    .await
+    .map_err(io::Error::other)?;
+    let channel = connection
+        .create_channel()
+        .await
+        .map_err(io::Error::other)?;
+    declare_rabbitmq_queue(&channel, queue).await?;
+    channel
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .map_err(io::Error::other)?;
+    for payload in payloads {
+        nervix_primitives::task::consume_budget().await;
+        channel
+            .basic_publish(
+                "".into(),
+                queue.into(),
+                BasicPublishOptions::default(),
+                &payload,
+                BasicProperties::default(),
+            )
+            .await
+            .map_err(io::Error::other)?;
+    }
+    channel
+        .wait_for_confirms()
+        .await
+        .map_err(io::Error::other)?;
+    connection
+        .close(0, "published".into())
+        .await
+        .map_err(io::Error::other)?;
     Ok(())
 }
 

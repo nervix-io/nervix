@@ -427,14 +427,23 @@ impl PulsarIngestMode {
 /// What the connector of a PULSAR TOPIC ingestor holds and how long it waits.
 const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     // The pulsar driver at the pinned revision: its codec holds a frame whole once it read the
-    // frame's length, the flow-permit window (`batch_size`) lets the broker send that many
-    // messages into unbounded channels ahead of the receiver queue, and the receiver queue
-    // (`receiver_queue_size`) holds what the host has not read.
+    // frame's length, and refuses a length above the broker's announced maxMessageSize and the
+    // 10 KiB of room the Java client also gives a frame's command and metadata; the flow-permit
+    // window (`batch_size`) lets the broker send that many messages into unbounded channels ahead
+    // of the receiver queue, and the receiver queue (`receiver_queue_size`) holds what the host
+    // has not read.
     buffers: &[
         DeclaredBuffer {
-            holds: "the frame the broker is sending, held whole once its length is read; only the \
-                    broker's maxMessageSize bounds it",
-            bound: BufferBound::Unbounded,
+            holds: "the frame the broker is sending, held whole once its length is read; a longer \
+                    frame ends the consumer before it is read, as a misconfiguration, since a new \
+                    consumer receives the same message again",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Driver(
+                    "the broker's announced maxMessageSize and 10 KiB, 5 MiB and 10 KiB until the \
+                     broker answers",
+                ),
+                overflow: BufferOverflow::FailRead,
+            },
         },
         DeclaredBuffer {
             holds: "messages the broker sends each partition consumer under its flow-permit \
@@ -486,7 +495,11 @@ const PULSAR_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Unbounded,
         },
     ],
-    driver_limits: &["Inbound frames have no size limit."],
+    driver_limits: &[
+        "A message larger than the broker's announced maxMessageSize, such as one stored before \
+         the broker's limit was lowered, stops the ingestor until the limit is raised again or \
+         the message is removed from the subscription.",
+    ],
 };
 
 /// How many messages a PULSAR TOPIC emitter's client queues for its connection, which also bounds

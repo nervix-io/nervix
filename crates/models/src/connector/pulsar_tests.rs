@@ -222,6 +222,23 @@ fn no_client_deadline_key_bounds_a_pulsar_wait() {
     assert!(emit.bounds.deadline_keys().is_empty());
 }
 
+#[test]
+fn a_pulsar_ingestor_reads_a_frame_only_within_the_size_its_broker_announced() {
+    let ingest = IngestorEntityKind::Pulsar(PulsarIngestorEntity::Topic).capabilities();
+    let frame = ingest.bounds.buffers[0];
+    assert!(frame.holds.starts_with("the frame the broker is sending"));
+    assert_eq!(
+        frame.bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Driver(
+                "the broker's announced maxMessageSize and 10 KiB, 5 MiB and 10 KiB until the \
+                 broker answers",
+            ),
+            overflow: BufferOverflow::FailRead,
+        }
+    );
+}
+
 fn retry_policy() -> RetryPolicy {
     RetryPolicy {
         backoff: "1s".to_string(),

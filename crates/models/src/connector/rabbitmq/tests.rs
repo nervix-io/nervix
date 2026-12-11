@@ -218,7 +218,8 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
         declaration.bounds.buffers[2].bound,
         BufferBound::Bounded {
             capacity: BufferCapacity::Setting(
-                "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise"
+                "no_ack_buffer_messages under NO ACK, 8 by default; 1 under ACK SEQUENTIAL; ACK \
+                 PARALLEL MAX otherwise"
             ),
             overflow: BufferOverflow::Backpressure,
         }

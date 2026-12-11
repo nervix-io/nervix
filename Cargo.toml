@@ -981,9 +981,10 @@ zeromq = { git = "https://github.com/nervix-io/zmq.rs.git", rev = "ba134a1df4441
 # lapin 4.13.0 queues every delivery a consumer receives without a bound, and a consumer with
 # automatic acknowledgements has no prefetch window to bound it, so a RabbitMQ ingestor in MODE NO
 # ACK held whatever its broker sent. RabbitMQ lets no client pause a channel. Pin the 4.13.0 fork
-# whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection while a
-# consumer holds that many deliveries, so TCP holds the broker back, until a release does the same.
-lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "2f6394f54f6d2630ada51c33be76f2a123ea6c9f" }
+# whose ConnectionProperties::with_max_buffered_deliveries stops reading the connection once a
+# consumer holds that many deliveries, so TCP holds the broker back, and reads on once half of them
+# are taken, until a release does the same.
+lapin = { git = "https://github.com/nervix-io/lapin.git", rev = "8d872a9fefc38e177a11571c7508f8e9f90f7362" }
 # rkyv 0.8.18 leaks partial allocations when semantic deserialization refuses
 # an element. Pin its 0.8.18 ownership fix until https://github.com/rkyv/rkyv/pull/710 ships.
 rkyv = { git = "https://github.com/glebpom/rkyv.git", rev = "868fa9c3c268560ad3459ddb95e271c7167bc097" }

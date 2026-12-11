@@ -5809,7 +5809,7 @@ dependencies = [
 [[package]]
 name = "lapin"
 version = "4.13.0"
-source = "git+https://github.com/nervix-io/lapin.git?rev=2f6394f54f6d2630ada51c33be76f2a123ea6c9f#2f6394f54f6d2630ada51c33be76f2a123ea6c9f"
+source = "git+https://github.com/nervix-io/lapin.git?rev=8d872a9fefc38e177a11571c7508f8e9f90f7362#8d872a9fefc38e177a11571c7508f8e9f90f7362"
 dependencies = [
  "amq-protocol",
  "async-rs",
