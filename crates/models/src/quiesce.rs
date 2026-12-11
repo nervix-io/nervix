@@ -242,7 +242,6 @@ declare_model_change_aspects! {
     EmitterBatchPolicy => EntityPause, None, false;
     EmitterConstruction => EntityPause, None, false;
     EmitterErrorArms => EntityPause, None, false;
-    EmitterGeneralError => EntityPause, None, false;
     EmitterMaterializedState => EntityPause, None, false;
     EmitterInstances => EntityPause, None, false;
     IngestorSource => EntityPause, None, false;
@@ -250,12 +249,13 @@ declare_model_change_aspects! {
     IngestorTimestamp => EntityPause, None, false;
     IngestorFilter => EntityPause, None, false;
     IngestorRoutes => EntityPause, None, false;
-    IngestorGeneralError => EntityPause, None, false;
+    IngestorErrorArms => EntityPause, None, false;
     ReingestorInputs => EntityPause, None, false;
     ReingestorRoutes => EntityPause, None, false;
     ReingestorMode => EntityPause, None, false;
     ReingestorFilter => EntityPause, None, false;
     ReingestorMaterializedState => EntityPause, None, false;
+    ReingestorErrorArms => EntityPause, None, false;
     GeneratorMaterializedState => EntityPause, None, false;
     GeneratorCadence => EntityPause, None, false;
     GeneratorParametrization => EntityPause, None, false;
@@ -269,7 +269,6 @@ declare_model_change_aspects! {
     InferencerTensors => EntityPause, Some(StatePurge::InferencerWarmState), false;
     WasmBinding => EntityPause, Some(StatePurge::WasmGuestState), false;
     WasmLimits => EntityPause, None, false;
-    WasmGlobalError => EntityPause, None, false;
     WasmRejectedState => EntityPause, None, false;
     SchemaDefinition => DomainPause, None, false;
     WireSchemaDefinition => DomainPause, None, false;
@@ -519,6 +518,7 @@ fn reingestor_change_aspects(
         mode: base_mode,
         materialized_state: base_materialized_state,
         filter_where: base_filter,
+        error_arms: base_error_arms,
     } = base;
     let CreateReingestor {
         labels: _,
@@ -528,6 +528,7 @@ fn reingestor_change_aspects(
         mode: candidate_mode,
         materialized_state: candidate_materialized_state,
         filter_where: candidate_filter,
+        error_arms: candidate_error_arms,
     } = candidate;
 
     if base_name != candidate_name {
@@ -549,6 +550,9 @@ fn reingestor_change_aspects(
     }
     if base_materialized_state != candidate_materialized_state {
         changes.push(ModelChangeAspect::ReingestorMaterializedState);
+    }
+    if base_error_arms != candidate_error_arms {
+        changes.push(ModelChangeAspect::ReingestorErrorArms);
     }
     changes
 }
@@ -604,8 +608,8 @@ fn ingestor_change_aspects(
         output_routes: base_output_routes,
         input: base_input,
         timestamp_source: base_timestamp,
-        general_error_policy: base_general_error,
         filter_where: base_filter,
+        error_arms: base_error_arms,
     } = base;
     let CreateIngestor {
         labels: _,
@@ -613,8 +617,8 @@ fn ingestor_change_aspects(
         output_routes: candidate_output_routes,
         input: candidate_input,
         timestamp_source: candidate_timestamp,
-        general_error_policy: candidate_general_error,
         filter_where: candidate_filter,
+        error_arms: candidate_error_arms,
     } = candidate;
 
     if base_name != candidate_name {
@@ -646,8 +650,8 @@ fn ingestor_change_aspects(
     if base_output_routes != candidate_output_routes {
         changes.push(ModelChangeAspect::IngestorRoutes);
     }
-    if base_general_error != candidate_general_error {
-        changes.push(ModelChangeAspect::IngestorGeneralError);
+    if base_error_arms != candidate_error_arms {
+        changes.push(ModelChangeAspect::IngestorErrorArms);
     }
     changes
 }
@@ -709,6 +713,7 @@ fn junction_change_aspects(
         mode: base_mode,
         filter_where: base_filter,
         materialized_state: base_materialized_state,
+        error_arms: base_error_arms,
     } = base;
     let CreateJunction {
         labels: _,
@@ -719,6 +724,7 @@ fn junction_change_aspects(
         mode: candidate_mode,
         filter_where: candidate_filter,
         materialized_state: candidate_materialized_state,
+        error_arms: candidate_error_arms,
     } = candidate;
 
     if base_name != candidate_name {
@@ -735,6 +741,7 @@ fn junction_change_aspects(
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
+            error_arms: base_error_arms,
         },
         ProcessorConfigView {
             from: candidate_from,
@@ -743,6 +750,7 @@ fn junction_change_aspects(
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
+            error_arms: candidate_error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -771,6 +779,7 @@ fn deduplicator_change_aspects(
         mode: base_mode,
         filter_where: base_filter,
         materialized_state: base_materialized_state,
+        error_arms: base_error_arms,
     } = base;
     let CreateDeduplicator {
         labels: _,
@@ -783,6 +792,7 @@ fn deduplicator_change_aspects(
         mode: candidate_mode,
         filter_where: candidate_filter,
         materialized_state: candidate_materialized_state,
+        error_arms: candidate_error_arms,
     } = candidate;
 
     if base_name != candidate_name {
@@ -799,6 +809,7 @@ fn deduplicator_change_aspects(
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
+            error_arms: base_error_arms,
         },
         ProcessorConfigView {
             from: candidate_from,
@@ -807,6 +818,7 @@ fn deduplicator_change_aspects(
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
+            error_arms: candidate_error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -842,6 +854,7 @@ fn reorderer_change_aspects(
         mode: base_mode,
         filter_where: base_filter,
         materialized_state: base_materialized_state,
+        error_arms: base_error_arms,
     } = base;
     let CreateReorderer {
         labels: _,
@@ -854,6 +867,7 @@ fn reorderer_change_aspects(
         mode: candidate_mode,
         filter_where: candidate_filter,
         materialized_state: candidate_materialized_state,
+        error_arms: candidate_error_arms,
     } = candidate;
 
     if base_name != candidate_name {
@@ -870,6 +884,7 @@ fn reorderer_change_aspects(
             mode: base_mode,
             filter: base_filter,
             materialized_state: base_materialized_state,
+            error_arms: base_error_arms,
         },
         ProcessorConfigView {
             from: candidate_from,
@@ -878,6 +893,7 @@ fn reorderer_change_aspects(
             mode: candidate_mode,
             filter: candidate_filter,
             materialized_state: candidate_materialized_state,
+            error_arms: candidate_error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -980,6 +996,7 @@ fn window_processor_change_aspects(
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
+            error_arms: &base.error_arms,
         },
         ProcessorConfigView {
             from: &candidate.from,
@@ -988,6 +1005,7 @@ fn window_processor_change_aspects(
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
+            error_arms: &candidate.error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -1025,6 +1043,7 @@ fn inferencer_change_aspects(
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
+            error_arms: &base.error_arms,
         },
         ProcessorConfigView {
             from: &candidate.from,
@@ -1033,6 +1052,7 @@ fn inferencer_change_aspects(
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
+            error_arms: &candidate.error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -1079,6 +1099,7 @@ fn wasm_processor_change_aspects(
             mode: &base.mode,
             filter: &base.filter_where,
             materialized_state: &base.materialized_state,
+            error_arms: &base.error_arms,
         },
         ProcessorConfigView {
             from: &candidate.from,
@@ -1087,6 +1108,7 @@ fn wasm_processor_change_aspects(
             mode: &candidate.mode,
             filter: &candidate.filter_where,
             materialized_state: &candidate.materialized_state,
+            error_arms: &candidate.error_arms,
         },
         &mut changes,
         &mut has_dynamic_change,
@@ -1099,9 +1121,6 @@ fn wasm_processor_change_aspects(
     }
     if base.limits != candidate.limits {
         changes.push(ModelChangeAspect::WasmLimits);
-    }
-    if base.global_error_policy != candidate.global_error_policy {
-        changes.push(ModelChangeAspect::WasmGlobalError);
     }
     if base.rejected_state_policy != candidate.rejected_state_policy {
         changes.push(ModelChangeAspect::WasmRejectedState);
@@ -1191,6 +1210,7 @@ struct ProcessorConfigView<'a> {
     mode: &'a crate::AckMode,
     filter: &'a Option<crate::Expression>,
     materialized_state: &'a [crate::MaterializedStateDependency],
+    error_arms: &'a crate::ErrorArms,
 }
 
 fn compare_processor_common(
@@ -1205,6 +1225,16 @@ fn compare_processor_common(
     }
     compare_processor_inputs(base.from, candidate.from, changes, has_dynamic_change);
     compare_processor_outputs(base.outputs, candidate.outputs, changes, has_dynamic_change);
+    if base.error_arms != candidate.error_arms {
+        // A changed set of relays the node's arms send to changes the graph's edges, as one of a
+        // route's arms does; any other change rebinds the node's arms where they run.
+        if base.error_arms.send_relays() != candidate.error_arms.send_relays() {
+            changes.push(ModelChangeAspect::ProcessorErrorRouteTargets);
+        } else {
+            changes.push(ModelChangeAspect::ProcessorErrorArms);
+            *has_dynamic_change = true;
+        }
+    }
     if base.parametrization != candidate.parametrization {
         changes.push(ModelChangeAspect::ProcessorParametrization);
     }
@@ -1353,7 +1383,6 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         batch: base_batch,
         flush_policy: base_flush_policy,
         error_arms: base_error_arms,
-        general_error_policy: base_general_error_policy,
         mode: base_mode,
         construction: base_construction,
         materialized_state: base_materialized_state,
@@ -1369,7 +1398,6 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
         batch: candidate_batch,
         flush_policy: candidate_flush_policy,
         error_arms: candidate_error_arms,
-        general_error_policy: candidate_general_error_policy,
         mode: candidate_mode,
         construction: candidate_construction,
         materialized_state: candidate_materialized_state,
@@ -1411,9 +1439,6 @@ fn emitter_change_aspects(base: &CreateEmitter, candidate: &CreateEmitter) -> Mo
     }
     if base_error_arms != candidate_error_arms {
         changes.push(ModelChangeAspect::EmitterErrorArms);
-    }
-    if base_general_error_policy != candidate_general_error_policy {
-        changes.push(ModelChangeAspect::EmitterGeneralError);
     }
     if base_materialized_state != candidate_materialized_state {
         changes.push(ModelChangeAspect::EmitterMaterializedState);
@@ -1459,13 +1484,12 @@ mod tests {
         AckMode, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateIngestor,
         CreateJunction, CreateReingestor, CreateRelay, CreateReorderer, EmitterBody, EmitterEntity,
         EndpointIngestMode, ErrorArm, ErrorArmAction, ErrorArmBody, ErrorArmPosition, ErrorArms,
-        ErrorArmsAlteration, ErrorClassSelector, FlushPolicy, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestTimestampSource, IngestorEntity,
-        InputCollectPolicy, Literal, MaterializedRelayState, MaterializedStateDependency,
-        MaterializedStatePolicy, MessageErrorClassGroup, Model, ModelChangeAspect, ModelKind,
-        NatsEmitter, NatsSubjectEmitter, NodeParametrization, ProcessorInputWhere, ProcessorInputs,
-        ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayParametrization, RetryPolicy,
-        ZeroMqEmitter, ZeroMqPushEmitter,
+        ErrorArmsAlteration, ErrorClassSelector, FlushPolicy, HttpEndpointIngestor, HttpIngestor,
+        IngestTimestampSource, IngestorEntity, InputCollectPolicy, Literal, MaterializedRelayState,
+        MaterializedStateDependency, MaterializedStatePolicy, MessageErrorClassGroup, Model,
+        ModelChangeAspect, ModelKind, NatsEmitter, NatsSubjectEmitter, NodeParametrization,
+        ProcessorInputWhere, ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel,
+        RelayParametrization, RetryPolicy, ZeroMqEmitter, ZeroMqPushEmitter,
     };
 
     fn named<N>(raw: &str) -> N
@@ -1503,6 +1527,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }
     }
 
@@ -1524,6 +1549,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }
     }
 
@@ -1545,6 +1571,7 @@ mod tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }
     }
 
@@ -1579,7 +1606,6 @@ mod tests {
                 max_batch_size: "1MiB".to_string(),
             },
             error_arms: ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: crate::RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -1601,6 +1627,7 @@ mod tests {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: crate::ErrorArms::NONE,
         }
     }
 
@@ -1646,7 +1673,7 @@ mod tests {
                 codec: named("event_codec"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             filter_where: None,
         }
     }
@@ -2197,10 +2224,15 @@ mod tests {
             (
                 {
                     let mut candidate = base.clone();
-                    candidate.general_error_policy = GeneralErrorPolicy::Ignore;
+                    candidate.error_arms = crate::ErrorArms::new(vec![crate::ErrorArm {
+                        class: crate::ErrorClassSelector::Any,
+                        where_clause: None,
+                        body: crate::ErrorArmBody::new(vec![crate::ErrorArmAction::Drop], false)
+                            .expect("one action makes an arm body"),
+                    }]);
                     candidate
                 },
-                ModelChangeAspect::IngestorGeneralError,
+                ModelChangeAspect::IngestorErrorArms,
             ),
         ];
 
@@ -2352,10 +2384,10 @@ mod catch_all_kind_tests {
         AckMode, ActivationAction, CodecWireFormat, CorrelationTimeoutAction,
         CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CreateCodec, CreateCorrelator,
         CreateInferencer, CreateParametrizer, CreateVhost, CreateWasmProcessor,
-        CreateWindowProcessor, DynamicModelUpdate, FlushPolicy, GeneralErrorPolicy,
-        InferencerWorkingMemory, Literal, Model, ModelChangeAspect, ModelKind, ModelName,
-        NodeParametrization, NodeRef, ProcessorInputs, ProcessorOutput, ProcessorOutputs,
-        QuiesceLevel, VhostTlsResource, WasmProcessorLimits, WindowBound,
+        CreateWindowProcessor, DynamicModelUpdate, FlushPolicy, InferencerWorkingMemory, Literal,
+        Model, ModelChangeAspect, ModelKind, ModelName, NodeParametrization, NodeRef,
+        ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel, VhostTlsResource,
+        WasmProcessorLimits, WindowBound,
     };
 
     fn named<N>(raw: &str) -> N
@@ -2409,6 +2441,7 @@ mod catch_all_kind_tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         }
     }
 
@@ -2476,6 +2509,7 @@ mod catch_all_kind_tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         let mut widened = base.clone();
         widened.width = WindowBound {
@@ -2506,7 +2540,7 @@ mod catch_all_kind_tests {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -2538,7 +2572,7 @@ mod catch_all_kind_tests {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: GeneralErrorPolicy::Log,
+            error_arms: crate::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: AckMode::Attached,
             filter_where: None,
@@ -2581,6 +2615,7 @@ mod catch_all_kind_tests {
             mode: AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: crate::ErrorArms::NONE,
         };
         let mut rebound = base.clone();
         rebound.file = "models/score_v2.onnx".to_string();

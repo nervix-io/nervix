@@ -86,8 +86,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
         TO incoming_logs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE DEDUPLICATOR enrich_titles
         FROM incoming_logs
@@ -360,8 +359,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
         TO incoming_logs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE JUNCTION fan_out_lookups
         FROM incoming_logs
@@ -496,8 +494,7 @@ Feature: LOOKUP_HASH_MAP filter-map function
         TO incoming_logs
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE JUNCTION enrich_titles
         FROM incoming_logs

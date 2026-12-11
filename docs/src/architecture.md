@@ -227,8 +227,9 @@ deduplicators, reorderers, window processors, correlators, inferencers, WASM pro
 reingestors and emitters. It follows the complete input list and optional `COLLECT FOR`; on a
 correlator it follows the `RIGHT FROM` list and its collection policy. Omission means `ATTACHED`.
 Canonical rendering writes the clause explicitly there. The supported `SET ATTACHED | SET
-DETACHED` operations change the same property; this does not introduce an `ALTER` statement for
-window processors, correlators, inferencers or WASM processors.
+DETACHED` operations change the same property where a kind offers them; the `ALTER` of a window
+processor, correlator, inferencer or WASM processor changes only its error arms and does not offer
+them.
 
 An emitter's publishing `MODE` is one body clause: the mode with its own settings, then its retry
 policy, the optional `GIVE UP AFTER` and, where its entity takes one, the `ON LOST IN FLIGHT RESEND

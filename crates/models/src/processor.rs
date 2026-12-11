@@ -26,9 +26,9 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, GeneralErrorPolicy, InferencerName,
-    JunctionName, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
-    ResourceName, WasmProcessorName, WindowProcessorName,
+    AckMode, CorrelatorName, DeduplicatorName, ErrorArms, InferencerName, JunctionName,
+    NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName, ResourceName,
+    WasmProcessorName, WindowProcessorName,
 };
 
 #[derive(
@@ -221,6 +221,9 @@ pub struct CreateReingestor {
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
+    /// What the reingestor does with the errors that happen before a record reaches a route, tried
+    /// in the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -270,6 +273,7 @@ impl CreateReingestor {
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
+            error_arms: &mut self.error_arms,
             rejection: PhantomData,
         }
     }
@@ -330,6 +334,9 @@ pub struct CreateInferencer<Version = u64> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 impl CreateInferencer {
@@ -461,13 +468,15 @@ pub struct CreateWasmProcessor<Version = u64> {
     pub resource_version: Version,
     pub file: String,
     pub limits: WasmProcessorLimits,
-    pub global_error_policy: GeneralErrorPolicy,
     pub rejected_state_policy: WasmRejectedStatePolicy,
     #[serde(default)]
     pub mode: AckMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -691,6 +700,9 @@ pub struct CreateJunction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -740,6 +752,7 @@ impl CreateJunction {
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
+            error_arms: &mut self.error_arms,
             rejection: PhantomData,
         }
     }
@@ -761,6 +774,9 @@ pub struct CreateDeduplicator {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -831,6 +847,7 @@ impl CreateDeduplicator {
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
+            error_arms: &mut self.error_arms,
             rejection: PhantomData,
         }
     }
@@ -855,6 +872,9 @@ pub struct CreateCorrelator {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -910,6 +930,9 @@ pub struct CreateReorderer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 #[derive(
@@ -978,6 +1001,7 @@ impl CreateReorderer {
             mode: &mut self.mode,
             filter_where: &mut self.filter_where,
             materialized_state: &mut self.materialized_state,
+            error_arms: &mut self.error_arms,
             rejection: PhantomData,
         }
     }
@@ -1040,6 +1064,11 @@ pub enum AlterProcessorOperation {
         relay: RelayName,
         alteration: crate::ErrorArmsAlteration,
     },
+    /// `ADD ON …`, `DROP ON ERROR …`, `REPLACE ON ERROR …`, `SET ON …` or `DROP ON ERROR`: one
+    /// change to the processor's own error arms where they stand.
+    AlterErrorArms {
+        alteration: crate::ErrorArmsAlteration,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -1064,6 +1093,8 @@ pub enum AlterProcessorError {
     CannotDropLastRoute,
     #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
     RouteErrorArms { relay: RelayName },
+    #[error("the processor's own error arms cannot take this alteration")]
+    ErrorArms,
     #[error("this processor configures parametrization per route")]
     ParametrizationUnsupported,
 }
@@ -1080,6 +1111,7 @@ struct ProcessorAlterTarget<'a, E> {
     mode: &'a mut AckMode,
     filter_where: &'a mut Option<crate::Expression>,
     materialized_state: &'a mut Vec<crate::MaterializedStateDependency>,
+    error_arms: &'a mut ErrorArms,
     rejection: PhantomData<E>,
 }
 
@@ -1098,88 +1130,147 @@ where
             AlterProcessorOperation::AddFrom {
                 relay,
                 where_clause,
-            } => {
-                self.ensure_input_absent(relay)?;
-                self.from.from.push(relay.clone());
-                if let Some(where_clause) = where_clause {
-                    self.from.r#where.push(ProcessorInputWhere {
-                        relay: relay.clone(),
-                        where_clause: where_clause.clone(),
-                    });
-                }
-            }
-            AlterProcessorOperation::DropFrom { relay } => self.drop_input(relay)?,
+            } => self.add_input(relay, where_clause.as_ref()),
+            AlterProcessorOperation::DropFrom { relay } => self.drop_input(relay),
             AlterProcessorOperation::AlterFromSetWhere {
                 relay,
                 where_clause,
-            } => self.set_input_where(relay, where_clause)?,
-            AlterProcessorOperation::AlterFromDropWhere { relay } => {
-                self.drop_input_where(relay)?;
-            }
+            } => self.set_input_where(relay, where_clause),
+            AlterProcessorOperation::AlterFromDropWhere { relay } => self.drop_input_where(relay),
             AlterProcessorOperation::SetCollect { policy } => {
                 self.from.collect_policy = Some(policy.clone());
+                Ok(())
             }
             AlterProcessorOperation::DropCollect => {
                 self.from.collect_policy = None;
+                Ok(())
             }
             AlterProcessorOperation::SetFilterWhere { where_clause } => {
                 *self.filter_where = Some(where_clause.clone());
+                Ok(())
             }
             AlterProcessorOperation::DropFilterWhere => {
                 *self.filter_where = None;
+                Ok(())
             }
             AlterProcessorOperation::SetMode { mode } => {
                 *self.mode = *mode;
+                Ok(())
             }
             AlterProcessorOperation::SetParametrization { parametrization } => {
-                let Some(parametrized_by) = self.parametrized_by.as_deref_mut() else {
-                    return Err(Self::reject(
-                        AlterProcessorError::ParametrizationUnsupported,
-                    ));
-                };
-                *parametrized_by = parametrization.clone();
+                self.set_parametrization(parametrization)
             }
             AlterProcessorOperation::AddMaterializedState { dependency } => {
-                if self
-                    .materialized_state
-                    .iter()
-                    .any(|existing| existing.relay == dependency.relay)
-                {
-                    return Err(Self::reject(
-                        AlterProcessorError::MaterializedStateAlreadyConfigured {
-                            relay: dependency.relay.clone(),
-                        },
-                    ));
-                }
-                self.materialized_state.push(dependency.clone());
+                self.add_materialized_state(dependency)
             }
             AlterProcessorOperation::DropMaterializedState { relay } => {
-                let index = self.materialized_state_index(relay)?;
-                self.materialized_state.remove(index);
+                self.drop_materialized_state(relay)
             }
             AlterProcessorOperation::AlterMaterializedState { relay, policy } => {
-                let index = self.materialized_state_index(relay)?;
-                self.materialized_state[index].policy = policy.clone();
+                self.alter_materialized_state(relay, policy)
             }
             AlterProcessorOperation::AddRoute { route } => {
                 self.output_routes.routes.push(route.clone());
+                Ok(())
             }
-            AlterProcessorOperation::DropRoute { relay } => {
-                let index = self.unique_route_index(relay)?;
-                if self.output_routes.routes.len() == 1 {
-                    return Err(Self::reject(AlterProcessorError::CannotDropLastRoute));
-                }
-                self.output_routes.routes.remove(index);
-            }
-            AlterProcessorOperation::ReplaceRoute { route } => {
-                let index = self.unique_route_index(&route.relay)?;
-                self.output_routes.routes[index] = route.clone();
-            }
+            AlterProcessorOperation::DropRoute { relay } => self.drop_route(relay),
+            AlterProcessorOperation::ReplaceRoute { route } => self.replace_route(route),
             AlterProcessorOperation::AlterRouteErrorArms { relay, alteration } => {
-                self.alter_route_error_arms(relay, alteration)?;
+                self.alter_route_error_arms(relay, alteration)
+            }
+            AlterProcessorOperation::AlterErrorArms { alteration } => {
+                self.alter_error_arms(alteration)
             }
         }
+    }
+
+    fn add_input(
+        &mut self,
+        relay: &RelayName,
+        where_clause: Option<&crate::Expression>,
+    ) -> error_stack::Result<(), E> {
+        self.ensure_input_absent(relay)?;
+        self.from.from.push(relay.clone());
+        if let Some(where_clause) = where_clause {
+            self.from.r#where.push(ProcessorInputWhere {
+                relay: relay.clone(),
+                where_clause: where_clause.clone(),
+            });
+        }
         Ok(())
+    }
+
+    fn set_parametrization(
+        &mut self,
+        parametrization: &NodeParametrization,
+    ) -> error_stack::Result<(), E> {
+        let Some(parametrized_by) = self.parametrized_by.as_deref_mut() else {
+            return Err(Self::reject(
+                AlterProcessorError::ParametrizationUnsupported,
+            ));
+        };
+        *parametrized_by = parametrization.clone();
+        Ok(())
+    }
+
+    fn add_materialized_state(
+        &mut self,
+        dependency: &crate::MaterializedStateDependency,
+    ) -> error_stack::Result<(), E> {
+        let configured = self
+            .materialized_state
+            .iter()
+            .any(|existing| existing.relay == dependency.relay);
+        if configured {
+            return Err(Self::reject(
+                AlterProcessorError::MaterializedStateAlreadyConfigured {
+                    relay: dependency.relay.clone(),
+                },
+            ));
+        }
+        self.materialized_state.push(dependency.clone());
+        Ok(())
+    }
+
+    fn drop_materialized_state(&mut self, relay: &RelayName) -> error_stack::Result<(), E> {
+        let index = self.materialized_state_index(relay)?;
+        self.materialized_state.remove(index);
+        Ok(())
+    }
+
+    fn alter_materialized_state(
+        &mut self,
+        relay: &RelayName,
+        policy: &crate::MaterializedStatePolicy,
+    ) -> error_stack::Result<(), E> {
+        let index = self.materialized_state_index(relay)?;
+        self.materialized_state[index].policy = policy.clone();
+        Ok(())
+    }
+
+    fn replace_route(&mut self, route: &ProcessorOutput) -> error_stack::Result<(), E> {
+        let index = self.unique_route_index(&route.relay)?;
+        self.output_routes.routes[index] = route.clone();
+        Ok(())
+    }
+
+    fn drop_route(&mut self, relay: &RelayName) -> error_stack::Result<(), E> {
+        let index = self.unique_route_index(relay)?;
+        if self.output_routes.routes.len() == 1 {
+            return Err(Self::reject(AlterProcessorError::CannotDropLastRoute));
+        }
+        self.output_routes.routes.remove(index);
+        Ok(())
+    }
+
+    /// Changes the processor's own error arms, which handle what fails before its routes.
+    fn alter_error_arms(
+        &mut self,
+        alteration: &crate::ErrorArmsAlteration,
+    ) -> error_stack::Result<(), E> {
+        self.error_arms
+            .apply_alteration(alteration)
+            .change_context_lazy(|| E::from(AlterProcessorError::ErrorArms))
     }
 
     fn drop_input(&mut self, relay: &RelayName) -> error_stack::Result<(), E> {
@@ -1302,6 +1393,204 @@ where
     }
 }
 
+/// One change an `ALTER` makes to the error arms of a processor whose other parts no `ALTER`
+/// changes: a window processor, a correlator, an inferencer or a WASM processor.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum AlterErrorArmsOperation {
+    /// `ADD ON …`, `DROP ON ERROR …`, `REPLACE ON ERROR …`, `SET ON …` or `DROP ON ERROR`: one
+    /// change to the processor's own error arms where they stand.
+    AlterErrorArms {
+        alteration: crate::ErrorArmsAlteration,
+    },
+    /// `ALTER ROUTE TO <relay> <alteration>`: changes the error arms of the one route to `relay`
+    /// where they stand.
+    AlterRouteErrorArms {
+        relay: RelayName,
+        alteration: crate::ErrorArmsAlteration,
+    },
+}
+
+/// Why a processor whose only alterable parts are its error arms does not take an alteration.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum AlterErrorArmsError {
+    #[error(
+        "ALTER targets {} `{requested}`, but the stored {} is `{stored}`",
+        .kind.as_str(),
+        .kind.as_str()
+    )]
+    NameMismatch {
+        kind: crate::ModelKind,
+        stored: crate::ModelName,
+        requested: crate::ModelName,
+    },
+    #[error("route target `{relay}` is not configured")]
+    RouteTargetNotFound { relay: RelayName },
+    #[error("route target `{relay}` is ambiguous because it is configured more than once")]
+    RouteTargetAmbiguous { relay: RelayName },
+    #[error("ALTER ROUTE TO `{relay}` cannot change that route's error arms")]
+    RouteErrorArms { relay: RelayName },
+    #[error("the processor's own error arms cannot take this alteration")]
+    ErrorArms,
+}
+
+/// The two lists of arms such a processor writes, borrowed from the processor being altered.
+struct ErrorArmsAlterTarget<'a> {
+    output_routes: &'a mut ProcessorOutputs,
+    error_arms: &'a mut ErrorArms,
+}
+
+impl ErrorArmsAlterTarget<'_> {
+    fn apply_all(
+        mut self,
+        operations: &[AlterErrorArmsOperation],
+    ) -> error_stack::Result<(), AlterErrorArmsError> {
+        for operation in operations {
+            self.apply(operation)?;
+        }
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        operation: &AlterErrorArmsOperation,
+    ) -> error_stack::Result<(), AlterErrorArmsError> {
+        match operation {
+            AlterErrorArmsOperation::AlterErrorArms { alteration } => self
+                .error_arms
+                .apply_alteration(alteration)
+                .change_context(AlterErrorArmsError::ErrorArms),
+            AlterErrorArmsOperation::AlterRouteErrorArms { relay, alteration } => {
+                let index = self.unique_route_index(relay)?;
+                self.output_routes.routes[index]
+                    .error_arms
+                    .apply_alteration(alteration)
+                    .change_context_lazy(|| AlterErrorArmsError::RouteErrorArms {
+                        relay: relay.clone(),
+                    })
+            }
+        }
+    }
+
+    fn unique_route_index(
+        &self,
+        relay: &RelayName,
+    ) -> error_stack::Result<usize, AlterErrorArmsError> {
+        let mut found = None;
+        for (index, route) in self.output_routes.routes.iter().enumerate() {
+            if route.relay != *relay {
+                continue;
+            }
+            if found.is_some() {
+                return Err(Report::new(AlterErrorArmsError::RouteTargetAmbiguous {
+                    relay: relay.clone(),
+                }));
+            }
+            found = Some(index);
+        }
+        match found {
+            Some(index) => Ok(index),
+            None => Err(Report::new(AlterErrorArmsError::RouteTargetNotFound {
+                relay: relay.clone(),
+            })),
+        }
+    }
+}
+
+/// Checks that an alteration names the stored processor, of `kind`, before any of it applies.
+fn ensure_altered_name(
+    kind: crate::ModelKind,
+    stored: crate::ModelName,
+    requested: crate::ModelName,
+) -> error_stack::Result<(), AlterErrorArmsError> {
+    if stored == requested {
+        return Ok(());
+    }
+    Err(Report::new(AlterErrorArmsError::NameMismatch {
+        kind,
+        stored,
+        requested,
+    }))
+}
+
+macro_rules! error_arms_alteration {
+    ($(#[$doc:meta])* $alter:ident { $field:ident: $name:ty }, $create:ident $(<$version:ident>)?, $kind:expr) => {
+        $(#[$doc])*
+        #[derive(
+            Debug,
+            Clone,
+            PartialEq,
+            Eq,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvSerialize,
+            RkyvDeserialize,
+        )]
+        pub struct $alter {
+            pub $field: $name,
+            pub operations: Vec<AlterErrorArmsOperation>,
+        }
+
+        impl$(<$version: Clone>)? $create$(<$version>)? {
+            /// Applies every operation of `alter` to a copy, and keeps the copy only when every
+            /// operation applies.
+            pub fn apply_alter(
+                &mut self,
+                alter: &$alter,
+            ) -> error_stack::Result<(), AlterErrorArmsError> {
+                ensure_altered_name(
+                    $kind,
+                    crate::ModelName::from(&self.name),
+                    crate::ModelName::from(&alter.$field),
+                )?;
+                let mut candidate = self.clone();
+                ErrorArmsAlterTarget {
+                    output_routes: &mut candidate.output_routes,
+                    error_arms: &mut candidate.error_arms,
+                }
+                .apply_all(&alter.operations)?;
+                *self = candidate;
+                Ok(())
+            }
+        }
+    };
+}
+
+error_arms_alteration!(
+    /// `ALTER WINDOW PROCESSOR <name> <operation>, …`.
+    AlterWindowProcessor {
+        window_processor: WindowProcessorName
+    },
+    CreateWindowProcessor,
+    crate::ModelKind::WindowProcessor
+);
+error_arms_alteration!(
+    /// `ALTER CORRELATOR <name> <operation>, …`.
+    AlterCorrelator {
+        correlator: CorrelatorName
+    },
+    CreateCorrelator,
+    crate::ModelKind::Correlator
+);
+error_arms_alteration!(
+    /// `ALTER INFERENCER <name> <operation>, …`.
+    AlterInferencer {
+        inferencer: InferencerName
+    },
+    CreateInferencer<Version>,
+    crate::ModelKind::Inferencer
+);
+error_arms_alteration!(
+    /// `ALTER WASM PROCESSOR <name> <operation>, …`.
+    AlterWasmProcessor {
+        wasm_processor: WasmProcessorName
+    },
+    CreateWasmProcessor<Version>,
+    crate::ModelKind::WasmProcessor
+);
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -1319,6 +1608,9 @@ pub struct CreateWindowProcessor {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter_where: Option<crate::Expression>,
     pub materialized_state: Vec<crate::MaterializedStateDependency>,
+    /// What the node does with the errors that happen before a record reaches a route, tried in
+    /// the order it writes them.
+    pub error_arms: ErrorArms,
 }
 
 /// The state allowance of one concrete window branch. Sketch windows require a byte limit.

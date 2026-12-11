@@ -512,8 +512,7 @@ Feature: Committed cluster parameters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO input_relay INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     And client "policy" is connected to the leader node
@@ -550,7 +549,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -572,7 +571,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1', 'x-second' = '2' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     # An emitter within the lower cap is held to it when ALTER changes its HEADERS.
     When these Plexus statements are executed on the leader node
@@ -581,7 +580,7 @@ Feature: Committed cluster parameters
         TO api METHOD 'POST' PATH '/events' HEADERS { 'x-first' = '1' }
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And these Plexus statements fail with "<refusal>"
       """
@@ -611,7 +610,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -633,7 +632,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -676,7 +675,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When these Plexus statements fail with "<refusal>"
       """
@@ -698,7 +697,7 @@ Feature: Committed cluster parameters
         HEADERS { 'x-first' = '1', 'x-second' = '2' }
         MODE NO ACK ON QUIESCE DROP
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -726,7 +725,7 @@ Feature: Committed cluster parameters
         METHOD 'GET' HEADERS { 'x-first' = '1', 'x-second' = '2' }
         EVERY 1s MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING event_codec TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     Then the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}}" from node "{{leader}}" into "parameter-capture.nvxb" reporting JSON

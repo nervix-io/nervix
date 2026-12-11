@@ -35,8 +35,7 @@ Feature: Deduplicator metrics
         INHERIT ALL
         PARAMETRIZED BY by_dedup_metrics_source
         SET tenant = message.tenant
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 2s MAX BATCH SIZE 1MiB;
         CREATE DEDUPLICATOR dedup_metrics_node FROM raw_txns
         DEDUPLICATE ON input.transaction_id
         MAX TIME 10m

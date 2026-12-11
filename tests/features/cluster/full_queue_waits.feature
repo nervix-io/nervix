@@ -28,12 +28,11 @@ Feature: Work no caller waits on waits for the capacity it needs
         FROM SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND TIMESTAMP NOW
         TO records INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
-          FLUSH EACH 250ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 250ms MAX BATCH SIZE 1MiB;
       CREATE CLIENT CONSUMER EMITTER output FROM records
         TO SCHEMA incoming MODE ACK SEQUENTIAL ACK TIMEOUT 1m
           RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       RELOCATE INGESTOR input ONTO NODE node-1 IGNORE PREFERENCES;
       RELOCATE RELAY records ONTO NODE node-2 IGNORE PREFERENCES;
@@ -73,7 +72,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR reading_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY readings ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -133,7 +132,7 @@ Feature: Work no caller waits on waits for the capacity it needs
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
         TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
@@ -208,7 +207,7 @@ Feature: Work no caller waits on waits for the capacity it needs
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
         TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
@@ -279,7 +278,7 @@ Feature: Work no caller waits on waits for the capacity it needs
         FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO readings INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR sliding_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
         TO reading_summaries SET samples = COUNT(input.value), total = SUM(input.value);
@@ -343,7 +342,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
         TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       SHOW CLUSTER STATUS;
       """
@@ -408,7 +407,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
         TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY profiles ONTO NODE node-1 IGNORE PREFERENCES;
       """
@@ -475,11 +474,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
         TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION enrich FROM events PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE profiles REQUIRED SKIP
         TO enriched_events INHERIT ALL SET tier = relay_state.profiles.tier
@@ -548,11 +547,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR readings_input FROM reading_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec TIMESTAMP NOW
         TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR probes_input FROM probe_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TO probes INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION read_latest FROM probes PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE readings REQUIRED WAIT
         TO observed INHERIT ALL EXCEPT value SET value = relay_state.readings.value
@@ -637,7 +636,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR pair_window FROM metrics
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
@@ -720,11 +719,11 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR profile_ingestor FROM profile_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING profile_codec TIMESTAMP NOW
         TO profiles INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION enrich FROM events PARAMETRIZED BY by_tenant
         USING MATERIALIZED STATE profiles REQUIRED SKIP
         TO enriched_events INHERIT ALL SET tier = relay_state.profiles.tier
@@ -774,8 +773,8 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR IGNORE;
+        ON ANY ERROR DROP
+        TO accepted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO delivered;
       START;
       """
@@ -836,7 +835,7 @@ Feature: Work no caller waits on waits for the capacity it needs
       CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
         TO raw_metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION filtered_metrics_subscription TO filtered_metrics;
       START;
       """
@@ -852,8 +851,7 @@ Feature: Work no caller waits on waits for the capacity it needs
         MAX TABLE ELEMENTS 4096
         PARAMETRIZED BY by_tenant
         TO filtered_metrics
-        SET value = value, tenant = tenant
-        ON GLOBAL ERROR LOG;
+        SET value = value, tenant = tenant;
       """
     Then within "30s" a control job waits for a place on node "{{leader}}"
     And the background Plexus execution is still running after "1s"

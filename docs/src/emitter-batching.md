@@ -161,8 +161,7 @@ CREATE KAFKA TOPIC EMITTER batched_notifications
     ENCODE USING notification_batch
   INHERIT ALL
   BATCH MAX MESSAGES 500 MAX SIZE 1MiB
-  FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-  ON GENERAL ERROR LOG;
+  FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 ```
 
 This configuration can have up to 100 payloads awaiting broker confirmation. Each payload contains

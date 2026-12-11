@@ -141,12 +141,12 @@ Feature: Plexus file formatting
         headers { 'content-type' = 'application/json', 'authorization' = client secret 'secret.api_token' }
         mode ack retry policy backoff 250ms max 30s
         encode using event_body_codec inherit event_id, payload
-        flush each 100ms max batch size 1MiB on general error log;
+        flush each 100ms max batch size 1MiB;
       create HTTP REQUEST EMITTER delete_event from outgoing where input.request_method = 'DELETE'
         DETACHED
         to api method 'DELETE' path '/v1/events'
         mode ack retry policy backoff 250ms max 30s without body
-        flush immediate on general error log;
+        flush immediate;
       """
     When nervix-plexus-format formats the Plexus file "http_emitters.plexus"
     Then the formatter exits with code 0
@@ -159,16 +159,14 @@ Feature: Plexus file formatting
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_body_codec
         INHERIT event_id, payload
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE HTTP REQUEST EMITTER delete_event
         FROM outgoing WHERE input.request_method = 'DELETE'
         DETACHED
         TO api METHOD 'DELETE' PATH '/v1/events'
           MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s
           WITHOUT BODY
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     When nervix-plexus-format checks the Plexus file "http_emitters.plexus"
     Then the formatter exits with code 0
@@ -319,8 +317,7 @@ Feature: Plexus file formatting
       create mqtt topic ingestor sensor_readings
         from mqtt_main topic 'Sensors' session clean qos 0 mode no ack on quiesce drop
         decode using reading_codec
-        to readings unparametrized flush immediate
-        on general error log;
+        to readings unparametrized flush immediate;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -398,7 +395,7 @@ Feature: Plexus file formatting
   Scenario: SQS queue names retain their case and quoting
     Given a Plexus file "pipeline.plexus" containing
       """
-      create SQS QUEUE EMITTER order_events from orders to sqs_main queue 'Orders.fifo' FIFO GROUP 'orders' send single mode ack retry policy backoff 1s max 5s encode using order_codec flush immediate on general error log;
+      create SQS QUEUE EMITTER order_events from orders to sqs_main queue 'Orders.fifo' FIFO GROUP 'orders' send single mode ack retry policy backoff 1s max 5s encode using order_codec flush immediate;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0
@@ -414,7 +411,7 @@ Feature: Plexus file formatting
         to clickhouse_client table 'my_table'
         mode ack retry policy backoff 250ms max 30s on lost in flight resend
         values { 'tags' = [input.first_tag, input.second_tag] } batch max messages 500 max size 8MiB
-        flush immediate on general error log;
+        flush immediate;
       """
     When nervix-plexus-format formats the Plexus file "pipeline.plexus"
     Then the formatter exits with code 0

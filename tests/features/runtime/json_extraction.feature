@@ -45,8 +45,7 @@ Feature: Typed JSON extraction
         TO raw_events
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION extract_events
         FROM raw_events
         UNPARAMETRIZED
@@ -140,8 +139,7 @@ Feature: Typed JSON extraction
         TO raw_documents
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION read_documents
         FROM raw_documents
         UNPARAMETRIZED
@@ -240,8 +238,7 @@ Feature: Typed JSON extraction
         TO routed_documents
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE JUNCTION route_documents
         FROM routed_documents
         UNPARAMETRIZED

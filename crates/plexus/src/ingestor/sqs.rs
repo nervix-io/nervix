@@ -133,7 +133,7 @@ mod tests {
         format!(
             "CREATE SQS QUEUE INGESTOR intake FROM sqs_main QUEUE '{queue}' INSTANCES 2 MODE \
              {mode} ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT ALL \
-             UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             UNPARAMETRIZED FLUSH IMMEDIATE;"
         )
     }
 

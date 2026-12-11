@@ -69,7 +69,6 @@ fn batch_context<'a>(
         output_metrics,
         interactions: &context.interactions,
         error_arms_read_rows: false,
-        general_error_policy: &context.general_error_policy,
         source_filters,
         filter_map: None,
         ordering_group: None,
@@ -861,7 +860,7 @@ async fn connector_status_failure_survives_task_success() {
 }
 
 #[nervix_primitives::test]
-async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
+async fn emitter_host_delegates_runtime_services_and_reports_batch_failures() {
     let context = emitter_context();
     let host = context.emitter_host();
     let mut events = context.runtime.events().subscribe();
@@ -911,16 +910,16 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
 
     let (logged_acks, logged_completion) = AckSet::root();
     let logged_acks = EmitterRecordAcknowledgements::new(logged_acks);
-    host.handle_general_error(
+    host.handle_batch_failure(
         &logged_acks,
         MessageErrorClass::REFUSED,
         "publish failed".to_string(),
     );
-    let logged_report = "emitter 'output' general error in domain 'emitter_tests': publish failed";
+    let logged_report = "emitter 'output' batch failure in domain 'emitter_tests': publish failed";
     let RuntimeEvent::Error(message) = events
         .recv()
         .await
-        .expect("the logged general error must publish an event");
+        .expect("the batch failure must publish an event");
     assert_eq!(
         message,
         RuntimeErrorEvent {
@@ -935,16 +934,6 @@ async fn emitter_host_delegates_runtime_services_and_general_error_policy() {
         logged_completion.wait().await,
         AckOutcome::NoAck(logged_report.to_string())
     );
-
-    let mut ignored_context = emitter_context();
-    ignored_context.general_error_policy = GeneralErrorPolicy::Ignore;
-    let (ignored_acks, ignored_completion) = AckSet::root();
-    ignored_context.emitter_host().handle_general_error(
-        &EmitterRecordAcknowledgements::new(ignored_acks),
-        MessageErrorClass::REFUSED,
-        "ignored failure".to_string(),
-    );
-    assert_eq!(ignored_completion.wait().await, AckOutcome::Ack);
 }
 
 #[nervix_primitives::test]
@@ -1461,7 +1450,7 @@ fn an_emitter_keeps_what_its_error_arms_read_of_a_row_only_when_they_read_rows()
 }
 
 #[nervix_primitives::test]
-async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_policy() {
+async fn a_failed_batch_missing_its_kept_source_rows_is_reported_and_refused() {
     let context = emitter_context();
     let routing = DomainRouting::new(DomainRoutingSnapshot::default());
     let mut routing = DomainRoutingCache::new(routing.shared());
@@ -1501,11 +1490,11 @@ async fn a_failed_batch_missing_its_kept_source_rows_follows_the_general_error_p
         .await;
 
     let AckOutcome::NoAck(reason) = completion.wait().await else {
-        panic!("the row's acknowledgement follows the general error policy");
+        panic!("the row is refused with the batch failure");
     };
     assert!(
         reason.contains("has no source row"),
-        "the general error names the missing source row: {reason}"
+        "the batch failure names the missing source row: {reason}"
     );
     assert!(!context.interactions.describe_lines().iter().any(|line| {
         line.starts_with("nervix_emitter_records_failed_total{") && line.ends_with("total=1")

@@ -11372,9 +11372,9 @@ mod tests {
     /// instance.
     fn mqtt_domain(raw: &str, topic: &str) -> ScheduledDomain {
         use nervix_models::{
-            CreateIngestor, GeneralErrorPolicy, IngestQuiesceMode, IngestorEntity,
-            IngestorInstances, Model, MqttIngestMode, MqttIngestor, MqttQos, MqttSession,
-            MqttTopicFilter, MqttTopicIngestor, NodeSchedule, ProcessorOutputs, SchemaFingerprint,
+            CreateIngestor, IngestQuiesceMode, IngestorEntity, IngestorInstances, Model,
+            MqttIngestMode, MqttIngestor, MqttQos, MqttSession, MqttTopicFilter, MqttTopicIngestor,
+            NodeSchedule, ProcessorOutputs, SchemaFingerprint,
         };
         let input = MqttTopicIngestor {
             client: "broker".try_into().assured("a valid client name"),
@@ -11395,7 +11395,7 @@ mod tests {
                 codec: "codec".try_into().assured("a valid codec name"),
             }),
             timestamp_source: None,
-            general_error_policy: GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             filter_where: None,
         });
         let mut node = NodeSchedule::new(ingestor, SchemaFingerprint::from_digest([1; 32]));

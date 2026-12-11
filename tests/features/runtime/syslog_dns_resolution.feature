@@ -32,15 +32,13 @@ Feature: Syslog name resolution
         TO syslog_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward
         FROM syslog_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s
         ENCODE USING syslog_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When Syslog UDP message is published to "{{syslog_ingest_addr}}"
@@ -87,16 +85,14 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """
@@ -150,16 +146,14 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """
@@ -221,16 +215,14 @@ Feature: Syslog name resolution
       CREATE SYSLOG LISTENER INGESTOR syslog_input_ingestor
         FROM syslog_input MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO input_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG LISTENER INGESTOR syslog_output_ingestor
         FROM syslog_output MODE NO ACK ON QUIESCE SUSPEND
         DECODE USING syslog_codec TO delivered_events
-        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM input_events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
-        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION delivered_subscription TO delivered_events;
       START;
       """

@@ -52,6 +52,7 @@ impl Arbitrary<'_> {
             _ => Some(IngestTimestampSource::AtMetadata(self.name())),
         };
         CreateIngestor {
+            error_arms: self.error_arms(),
             labels: Default::default(),
             name: self.name(),
             output_routes: self.processor_outputs(
@@ -61,7 +62,6 @@ impl Arbitrary<'_> {
             ),
             input,
             timestamp_source,
-            general_error_policy: self.general_error_policy(),
             filter_where: self.optional_expression(),
         }
     }

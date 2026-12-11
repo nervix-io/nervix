@@ -20,7 +20,7 @@ Feature: Window statistics
       CREATE HTTP ENDPOINT INGESTOR overflow_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING overflow_codec
         TO overflow_readings INHERIT ALL PARAMETRIZED BY overflow_branch SET tenant = message.tenant
-        FLUSH EACH 1s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1s MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR overflow_window FROM overflow_readings WIDTH 17 MESSAGES STEP 17 MESSAGES
         PARAMETRIZED BY overflow_branch TO overflow_summaries
         SET tenant = FIRST(input.tenant), mean = AVG(input.value), variance = VAR_POP(input.value),
@@ -98,7 +98,7 @@ Feature: Window statistics
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING run_codec
         TO run_readings INHERIT ALL PARAMETRIZED BY run_branch
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR run_window FROM run_readings WIDTH 4 MESSAGES STEP 4 MESSAGES
         PARAMETRIZED BY run_branch TO run_summaries
         SET tenant = FIRST(input.tenant), total = SUM(input.amount),
@@ -190,8 +190,7 @@ Feature: Window statistics
         INHERIT ALL
         PARAMETRIZED BY by_reading_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR sliding_statistics FROM readings
         WIDTH 3 MESSAGES
         STEP 1 MESSAGES
@@ -315,8 +314,7 @@ Feature: Window statistics
         INHERIT ALL
         PARAMETRIZED BY by_sparse_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR sparse_window FROM sparse_readings
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES
@@ -438,8 +436,7 @@ Feature: Window statistics
         INHERIT ALL
         PARAMETRIZED BY by_measurement_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR outlier_window FROM measurements
         WIDTH 2 MESSAGES
         STEP 1 MESSAGES
@@ -580,8 +577,7 @@ Feature: Window statistics
         INHERIT ALL
         PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE WINDOW PROCESSOR restart_statistics FROM readings
         WIDTH 3 MESSAGES
         STEP 3 MESSAGES

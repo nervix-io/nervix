@@ -27,6 +27,7 @@ fn every_declared_ingestor_completes_its_filter_functions_and_metadata() {
         let mut ingestor = arbitrary.create_ingestor_from(kind);
         ingestor.filter_where = None;
         ingestor.timestamp_source = None;
+        ingestor.error_arms = nervix_models::ErrorArms::NONE;
         let statement = Statement::Create(nervix_models::CreateStatement::new(
             Box::new(nervix_models::Model::Ingestor(ingestor)),
             false,
