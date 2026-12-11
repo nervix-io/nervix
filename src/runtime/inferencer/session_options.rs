@@ -36,14 +36,14 @@ impl OnnxSessionOptions {
     /// A session never starts threads of its own. Each model run holds exactly one of the node's
     /// data-path permits, so parallelism across branches comes from the data-path semaphore's
     /// bounded admission, which sizes the node's model CPU use. A binding inspection loads and
-    /// optimizes its model on the one bulk worker it was admitted to; ONNX Runtime's default would
-    /// start a pool the size of the machine's physical cores for every inspection.
+    /// optimizes its model under the one control permit it was admitted to; ONNX Runtime's default
+    /// would start a pool the size of the machine's physical cores for every inspection.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "each model run holds one data-path permit and each inspection one bulk \
-                      worker; parallelism comes from the executor's bounded admission, not ONNX \
+            reason = "each model run holds one data-path permit and each inspection one control \
+                      permit; parallelism comes from the executor's bounded admission, not ONNX \
                       Runtime's pools"
         )
     )]

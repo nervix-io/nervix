@@ -18,7 +18,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{future, pin::pin};
+use std::{future, num::NonZeroUsize, pin::pin};
 
 use nervix_connector::{IngestorReadCancellation, IngestorResult};
 
@@ -119,6 +119,11 @@ impl<M> BrokerRead<M> {
             }
             Ok(IngestorBatch::Oversized { payloads }) => {
                 host.record_oversized_payloads(payloads);
+                ReadOutcome::TakeIn(Vec::new())
+            }
+            Ok(IngestorBatch::OversizedRejection(error)) => {
+                host.record_oversized_payloads(NonZeroUsize::MIN);
+                host.report_oversized_rejection(&error);
                 ReadOutcome::TakeIn(Vec::new())
             }
             Ok(IngestorBatch::ResumeRequired) => ReadOutcome::ResumeRequired,

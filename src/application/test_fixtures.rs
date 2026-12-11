@@ -963,6 +963,11 @@ async fn build_test_service_configured(
                         nervix_arbitrary::Domain::Vocabulary,
                     )
                     .node_membership_capabilities(),
+                    cpu_permits: nervix_models::CpuPermitCapabilities {
+                        data_path: std::num::NonZeroU64::MIN,
+                        password: std::num::NonZeroU64::MIN,
+                        control: std::num::NonZeroU64::MIN,
+                    },
                     listeners: crate::application::listener_settings::ListenerSettings::default()
                         .bounds(),
                     cpu_count: Some(std::num::NonZeroU64::MIN),

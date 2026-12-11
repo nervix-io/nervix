@@ -32,8 +32,6 @@ use async_tar::{Builder as AsyncTarBuilder, EntryType, Header, HeaderMode};
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-#[cfg(test)]
-use nervix_execution::CpuClass;
 use nervix_execution::{Cancellation, ChargedBytes, Executor, MemoryClass};
 use nervix_models::{
     ClusterNodeName, ResourceEntryContent, ResourceId, ResourceManifestEntry, ResourceName,
@@ -862,7 +860,8 @@ impl ResourceStore {
         Ok(())
     }
 
-    /// Walk, read and hash one version's installed contents on the node's bulk workers.
+    /// Walk, read and hash one version's installed contents as a plain blocking call, as operator
+    /// files are read.
     ///
     /// This is the only entry point for that work. It is charged before it allocates, and it stops
     /// between files when the caller stops waiting rather than reading a whole tree it will
@@ -881,7 +880,7 @@ impl ResourceStore {
             .await
             .change_context(ResourceStoreError::BulkAdmission)?;
         self.executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
+            .run_blocking(reservation, move |_charge, cancellation| {
                 collect_manifest_entries(&content_root, cancellation)
             })
             .await

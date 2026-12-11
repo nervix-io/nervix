@@ -423,6 +423,7 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         vec![
             "addr",
             "credentials_file",
+            NATS_MAX_PULL_BYTES_KEY,
             "nkey_seed",
             "timeout_ms",
             "tls_ca_file",
@@ -445,6 +446,26 @@ fn client_declaration_keeps_the_address_at_the_driver_boundary() {
         .assured("the NATS client declares its server address");
     assert_eq!(address.presence, ClientConfigPresence::Required);
     assert_eq!(address.value, ClientConfigValue::DriverAddress);
+    let pull_bytes = config
+        .key(NATS_MAX_PULL_BYTES_KEY)
+        .assured("a NATS STREAM ingestor requires a pull byte limit");
+    assert_eq!(pull_bytes.block, crate::ClientConfigBlock::Ingestor);
+    assert_eq!(pull_bytes.presence, ClientConfigPresence::Required);
+    assert_eq!(pull_bytes.value, ClientConfigValue::PositiveInteger);
+    assert!(
+        pull_bytes
+            .readers
+            .reads(crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Nats(NatsIngestorEntity::Stream),
+            ))
+    );
+    assert!(
+        !pull_bytes
+            .readers
+            .reads(crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Nats(NatsIngestorEntity::Subject),
+            ))
+    );
     for (name, value) in [
         (
             "credentials_file",
@@ -862,11 +883,13 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         vec![
             BufferBound::Unbounded,
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                capacity: BufferCapacity::Setting(NATS_MAX_PULL_BYTES_KEY),
                 overflow: BufferOverflow::Backpressure,
             },
             BufferBound::Bounded {
-                capacity: BufferCapacity::Setting("ACK PARALLEL MAX, 1 under ACK SEQUENTIAL"),
+                capacity: BufferCapacity::Setting(
+                    "ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL"
+                ),
                 overflow: BufferOverflow::Backpressure,
             },
         ]
@@ -874,7 +897,7 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
     assert!(
         ingest.bounds.buffers[2]
             .holds
-            .contains("every delivery one pull request may bring"),
+            .contains("one request's deliveries and two completion statuses"),
         "the inbox holds a whole pull"
     );
     let waits: Vec<WaitBound> = ingest.bounds.waits.iter().map(|wait| wait.bound).collect();
@@ -897,9 +920,9 @@ fn stream_ingestion_declares_the_pull_window_and_release_waits() {
         ]
     );
     assert_eq!(ingest.bounds.deadline_keys(), vec![DeadlineKey::Timeout]);
-    assert_eq!(ingest.bounds.driver_limits.len(), 3);
+    assert_eq!(ingest.bounds.driver_limits.len(), 4);
     assert!(
-        ingest.bounds.driver_limits[1].contains("A driver subscription holds at most"),
+        ingest.bounds.driver_limits[2].contains("a pull request asks for at most"),
         "the declaration states the most one pull request asks for"
     );
 }

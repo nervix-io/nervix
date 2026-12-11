@@ -1210,10 +1210,7 @@ async fn describe_released_checkpoints(
     let Some(source) = source else {
         return Ok(Vec::new());
     };
-    let descriptor = runtime
-        .describe_checkpoint_source(&placement, &source)
-        .await
-        .map_err(|error| RemoteOperationFailure::failed(subject(), format!("{error:#}")))?;
+    let descriptor = runtime.describe_checkpoint_source(&source).await;
     Ok(vec![ReleasedCheckpoint {
         placement: placement.to_remote(),
         snapshot: descriptor,

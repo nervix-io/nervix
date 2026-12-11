@@ -985,7 +985,7 @@ tags = [
   "@rabbitmq_metadata",
   "@restore_client_inspection",
   "@runtime_installation_retry",
-  "@execution_class_drain",
+  "@saturated_execution",
   "@kafka_start_generation",
   "@kafka_start_generation_restore",
   "@kafka_allowance_rebalance",
@@ -2504,13 +2504,13 @@ scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Control-plane ONNX inspection that waits for a place in the saturated bulk queue and creates the inferencer once the bulk workers are released, on diagnostic nodes. Dependency-owned ONNX threads and async queue waits remain untracked."
+coverage = "Control-plane ONNX inspection that waits for a control permit while every one is held and creates the inferencer once they are released, on diagnostic nodes. Dependency-owned ONNX threads and async queue waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "scenario.inferencer-inspection-admission"
-invariant = "A full bulk queue holds model inspection back, so the command does not complete while the queue is saturated; once the queue is released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
+invariant = "A held control semaphore holds model inspection back, so the command does not complete while every control permit is held; once they are released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
 invocation = "scenarios"
-scenario = "Inferencer model inspection waits for a full bulk queue and completes once it frees"
+scenario = "Inferencer model inspection waits for a control permit and completes once one frees"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -3054,13 +3054,13 @@ scenario = "Batched inferencer isolates interleaved branches"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "Under scheduling stress: control-plane ONNX inspection that waits for a place in the saturated bulk queue and creates the inferencer once the bulk workers are released. Dependency-owned ONNX threads and async queue waits remain untracked."
+coverage = "Under scheduling stress: control-plane ONNX inspection that waits for a control permit while every one is held and creates the inferencer once they are released. Dependency-owned ONNX threads and async queue waits remain untracked."
 examples = 2
 feature = "tests/features/runtime/inferencer.feature"
 id = "stress.inferencer-inspection-admission"
-invariant = "A full bulk queue holds model inspection back, so the command does not complete while the queue is saturated; once the queue is released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
+invariant = "A held control semaphore holds model inspection back, so the command does not complete while every control permit is held; once they are released, the same command validates and creates the inferencer on one and three nodes and leaves no bulk memory reserved."
 invocation = "stress-scenarios"
-scenario = "Inferencer model inspection waits for a full bulk queue and completes once it frees"
+scenario = "Inferencer model inspection waits for a control permit and completes once one frees"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -4354,7 +4354,7 @@ scenario = "A restarted node retries refused installations of its committed runt
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
+coverage = "An accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "scenario.restore-client-inspection"
@@ -4364,7 +4364,7 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it on the bulk CPU class; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and bulk-class admission and draining take the class-local tracked FIFO fence of crates/execution/src/workers.rs; async memory admission, the command-pause barrier and test parking are untracked."
+coverage = "Under scheduling stress: an accepted restore reads its archive as an ordinary blocking call and parses and plans it behind the control semaphore; its model application holds client inspection at the inspection's blocking dispatch, and after the release every step is applied and the configured client is preserved. The blocking dispatches take the tracked queued-work lock of crates/execution/src/blocking.rs, and control-semaphore jobs take the tracked hand-off lock of crates/execution/src/cpu_semaphore.rs; async memory admission, the command-pause barrier and test parking are untracked."
 examples = 2
 feature = "tests/features/cluster/restore_client_inspection.feature"
 id = "stress.restore-client-inspection"
@@ -4374,23 +4374,23 @@ scenario = "An accepted restore waits for client inspection capacity on <cluster
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Class-local executor FIFO admission and drain fences while every node's bulk workers are held and a prepared production client completes six sequential management mutations on one and three nodes. Cleanup releases the tracked holds before diagnostics and node stop. Callbacks execute outside the fence; async admission and network waits remain untracked."
+coverage = "Semaphore FIFO admission while every node's data-path and control permits are held and a prepared production client completes six sequential management mutations on one and three nodes. Cleanup releases the tracked holds before diagnostics and node stop. Callbacks execute outside the fence; async admission and network waits remain untracked."
 examples = 2
 feature = "tests/features/cluster/bounded_execution.feature"
-id = "scenario.execution-class-drain"
-invariant = "Occupied bulk workers on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
+id = "scenario.saturated-execution"
+invariant = "Held data-path and control permits on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
 invocation = "scenarios"
-scenario = "Occupied bulk execution leaves management work responsive"
+scenario = "Saturated data-path and control execution leave management work responsive"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: class-local executor FIFO admission and drain fences during all-node bulk saturation, prepared-client sequential management mutations and cleanup's tracked hold release."
+coverage = "Under scheduling stress: semaphore FIFO admission during all-node data-path and control saturation, prepared-client sequential management mutations and cleanup's tracked hold release."
 examples = 2
 feature = "tests/features/cluster/bounded_execution.feature"
-id = "stress.execution-class-drain"
-invariant = "Occupied bulk workers on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
+id = "stress.saturated-execution"
+invariant = "Held data-path and control permits on every node do not prevent management command batches or a stable leader; cleanup releases retained holds before stopping the nodes."
 invocation = "stress-scenarios"
-scenario = "Occupied bulk execution leaves management work responsive"
+scenario = "Saturated data-path and control execution leave management work responsive"
 selections = ["deloxide-stress"]
 
 
@@ -4467,7 +4467,7 @@ workloads = [
 ]
 
 [[owner]]
-gap = "CPU-worker interruption between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios, nor is a carrying job withdrawn as a worker frees to take it, whose race the Shuttle check shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back covers. Native workloads reach normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
+gap = "Interruption of the consensus lane's worker between simulated callbacks belongs to the mutually exclusive Turmoil mode. Native blocking-task teardown before its first callback is not deterministically reached by these public scenarios. Native workloads reach the lane's normal FIFO admission, cancellation and draining; the ordinary interrupted-worker regression covers selected and waiting destructor cleanup without claiming tracked-lock interleavings."
 path = "crates/execution/src/workers.rs"
 workloads = [
   "scenario.password-credentials",
@@ -4476,8 +4476,8 @@ workloads = [
   "stress.snapshot-receive-admission",
   "scenario.restore-client-inspection",
   "stress.restore-client-inspection",
-  "scenario.execution-class-drain",
-  "stress.execution-class-drain",
+  "scenario.saturated-execution",
+  "stress.saturated-execution",
   "scenario.materialized-bulk-generations",
   "stress.materialized-bulk-generations",
   "scenario.mongodb-client-identity",
@@ -5091,9 +5091,9 @@ workloads = [
 [[owner]]
 path = "src/fault_injection/execution.rs"
 workloads = [
-  "scenario.execution-class-drain",
+  "scenario.saturated-execution",
   "scenario.inferencer-inspection-admission",
-  "stress.execution-class-drain",
+  "stress.saturated-execution",
   "stress.inferencer-inspection-admission",
 ]
 

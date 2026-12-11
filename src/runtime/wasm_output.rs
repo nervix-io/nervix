@@ -14,6 +14,8 @@ pub(super) struct WasmOutputContext<'a> {
     pub(super) key: &'a Option<BranchKey>,
     pub(super) module: &'a WasmBranchModule,
     pub(super) callback: WasmCallbackOutput,
+    /// Where the rows the guest builds without carrying any input start their roots.
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
@@ -760,6 +762,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
         key,
         module,
         callback,
+        result_roots,
         execution_now,
     } = context;
     let validated_outputs = match (WasmOutputValidator {
@@ -818,6 +821,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
             WasmOutputAttributionContext {
                 ack_map,
                 token_use_counts: &mut token_use_counts,
+                result_roots,
                 execution_now,
             },
         )
@@ -1403,6 +1407,8 @@ pub(super) async fn apply_wasm_sidecar_terminal_decisions(
 pub(super) struct WasmOutputAttributionContext<'a> {
     pub(super) ack_map: &'a mut WasmAckMap,
     pub(super) token_use_counts: &'a mut HashMap<u64, usize>,
+    /// Where a row that carries no input starts its root.
+    pub(super) result_roots: &'a NewRowRoots,
     pub(super) execution_now: Timestamp,
 }
 
@@ -1417,6 +1423,7 @@ pub(super) fn relay_batch_from_wasm_output(
     let WasmOutputAttributionContext {
         ack_map,
         token_use_counts,
+        result_roots,
         execution_now,
     } = context;
     let mut metadata = Vec::with_capacity(rows.len());
@@ -1431,6 +1438,13 @@ pub(super) fn relay_batch_from_wasm_output(
                 RuntimeRecordMetadata::from_ingested_at_watermarks(execution_now, execution_now)
             }
         });
+        if row.tokens.is_empty() {
+            // A row the guest built without carrying any input starts a root of its own, as a
+            // window's result does: nothing upstream waits for it, and a drain counts it while it
+            // is in motion.
+            acks.push(result_roots.start());
+            continue;
+        }
         let mut row_ack_sets = Vec::with_capacity(row.tokens.len());
         for token in row.tokens {
             let remaining_uses = token_use_counts.get_mut(&token.0).verified(
@@ -1492,7 +1506,83 @@ mod tests {
     };
 
     use super::*;
-    use crate::runtime_ack::{AckOutcome, AckSet};
+    use crate::runtime_ack::{AckOutcome, AckRootTracker, AckSet};
+
+    /// Roots counted on a tracker no domain shares, for a check that drives its rows alone.
+    fn detached_result_roots() -> NewRowRoots {
+        NewRowRoots::new(Arc::new(AckRootTracker::default()))
+    }
+
+    /// A row the guest builds without carrying any input, such as a summary it emits on a timeout
+    /// after confirming its inputs itself, starts a root of its own on the domain's tracker. A
+    /// drain counts the row until every consumer the relay handed it to answers, and nothing
+    /// upstream waits for it: the input the guest did not carry into it stays the guest's.
+    #[nervix_primitives::test]
+    async fn a_wasm_row_without_input_is_counted_on_the_domain_tracker_until_its_consumer_answers()
+    {
+        let input_schema = test_schema(&[("value", ParseAsType::I32)]);
+        let output_schema = test_schema(&[("total", ParseAsType::I32)]);
+        let (_, mut ack_map) = wasm_input_for_values(&input_schema, &[2]).await;
+        let field = output_schema.arrow_schema().field(0).clone();
+        let ipc = wasm_guest_column(field, StdArc::new(Int32Array::from(vec![35])));
+        let mut outputs = validate_wasm_test_outputs(
+            &input_schema,
+            &output_schema,
+            &ack_map,
+            vec![wasm_test_generated_output(
+                ipc,
+                vec![WasmOutputColumnRef::generated(0)],
+                vec![WasmOutputRow {
+                    tokens: Vec::new(),
+                    source_token: None,
+                }],
+            )],
+        )
+        .expect("a summary row that carries no input must validate");
+        let mut token_use_counts = wasm_output_token_use_counts(&outputs);
+        let tracker = Arc::new(AckRootTracker::default());
+        let output = outputs.remove(0);
+        let summary = relay_batch_from_wasm_output(
+            &None,
+            output.schema,
+            output.batch,
+            output.acks.rows,
+            HashSet::default(),
+            WasmOutputAttributionContext {
+                ack_map: &mut ack_map,
+                token_use_counts: &mut token_use_counts,
+                result_roots: &NewRowRoots::new(Arc::clone(&tracker)),
+                execution_now: Timestamp::from_unix_nanos(100),
+            },
+        )
+        .expect("the summary batch must build");
+        assert_eq!(
+            tracker.outstanding(),
+            1,
+            "the summary row's root counts while the row is in motion"
+        );
+
+        // The relay hands its consumer a share of the row, and the branch answers its own share
+        // once the relay took the row, as its dispatch does.
+        let consumer = summary.batch.acks[0].attached();
+        summary.batch.acks[0].ack_success();
+        assert_eq!(
+            tracker.outstanding(),
+            1,
+            "the row stays counted until its consumer answers"
+        );
+        consumer.ack_success();
+        assert_eq!(
+            tracker.outstanding(),
+            0,
+            "the row's root resolves once its consumer answered"
+        );
+        assert_eq!(
+            ack_map.len(),
+            1,
+            "the input the guest did not carry into the row stays the guest's"
+        );
+    }
 
     #[nervix_primitives::test]
     async fn wasm_zero_row_output_builds_exact_empty_destination_columns() {
@@ -1564,7 +1654,7 @@ mod tests {
         let mut events = runtime.subscribe_events();
         let result = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             dispatch_wasm_output_route(
                 WasmRouteDispatchContext {
                     branch: &mut branch,
@@ -1595,11 +1685,11 @@ mod tests {
     async fn accepted_work_wasm_input_encoding_keeps_the_batch_until_data_room_frees() {
         let executor = single_worker_executor();
         let (acks, completed) = AckSet::root();
-        let batch = accepted_large_value_batch(acks);
+        let batch = crate::runtime::test_fixtures::accepted_wide_value_batch(acks);
         let mut next_token = 1;
         let (envelope, mut ack_map) = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             crate::runtime::wasm_processor::wasm_envelope_from_relay_batch(
                 &executor,
                 &SharedRemoteAckTiming::default(),
@@ -1608,7 +1698,7 @@ mod tests {
             ),
         )
         .await
-        .assured("the full data class cannot fail an accepted guest input");
+        .assured("held data-path permits cannot fail an accepted guest input");
         let WasmEnvelope::Input {
             arrow_ipc_batch, ..
         } = envelope
@@ -2000,6 +2090,7 @@ mod tests {
             WasmOutputAttributionContext {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
+                result_roots: &detached_result_roots(),
                 execution_now: Timestamp::from_unix_nanos(100),
             },
         )
@@ -2022,6 +2113,7 @@ mod tests {
             WasmOutputAttributionContext {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
+                result_roots: &detached_result_roots(),
                 execution_now: Timestamp::from_unix_nanos(100),
             },
         )
@@ -2072,6 +2164,7 @@ mod tests {
             WasmOutputAttributionContext {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
+                result_roots: &detached_result_roots(),
                 execution_now,
             },
         )
@@ -2121,6 +2214,7 @@ mod tests {
             WasmOutputAttributionContext {
                 ack_map: &mut ack_map,
                 token_use_counts: &mut token_use_counts,
+                result_roots: &detached_result_roots(),
                 execution_now,
             },
         )

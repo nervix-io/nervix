@@ -525,8 +525,8 @@ as misframed, and one that declares a field type Nervix does not carry, a dictio
 compression, or a record batch at odds with its own schema, as undecodable, when planning reads it,
 a dry run included. Nothing is allocated from a length the section only declares.
 
-A full memory class or worker queue never fails a restore: it holds the conversion back until it
-has room. Each deduplicator, window or materialized relay conversion takes its memory as shares of
+A full memory class or held CPU permits never fail a restore: they hold the conversion back until
+it has room and a permit. Each deduplicator, window or materialized relay conversion takes its memory as shares of
 the classes it uses, which it waits for while it holds nothing of them, so it never waits behind its
 own charges. A conversion that needs more than its share gives everything back and converts again
 from its first group within a share at least twice as large. A staging quota that cannot hold
@@ -987,7 +987,7 @@ that compare restored and re-exported state.
 | Stored window structure conversion | `restore_metadata` admits a conservative eight times the native length plus 256 KiB for typed removals, descriptor projection and header scratch, independently of the mapping and bounded column buffers. A checkpoint that cannot fit these reservations is refused with its entity named. |
 | One archived deduplicator keyspace or window | Not bounded by the bulk budget. A keyspace's keys are charged to `restore_metadata` while it converts, each with its entry, parts, values and encoding, beside the archive's metadata; a window conversion holds one archived section at a time |
 | Window checkpoint identity record | 1 MiB of row identities; a larger archived group splits into groups that fit |
-| Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or worker queue holds a conversion back without limit and never ends it |
+| Restore conversion staging wait | 30 seconds after the staging quota first refuses a deduplicator or window conversion for room. The conversion is tried again every 50 ms. A full memory class or held CPU permits hold a conversion back without limit and never end it |
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |

@@ -3655,6 +3655,26 @@ impl Cluster {
         provision_nats_pull_consumer(&self.dependencies, stream, consumer).await
     }
 
+    /// Provisions a durable pull consumer whose server limits the bytes a pull may request.
+    pub(crate) async fn provision_nats_pull_consumer_capped(
+        &self,
+        stream: &str,
+        consumer: &str,
+        max_bytes: i64,
+    ) -> io::Result<()> {
+        create_nats_pull_consumer(
+            &self.dependencies,
+            stream,
+            async_nats::jetstream::consumer::pull::Config {
+                durable_name: Some(consumer.to_string()),
+                ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+                max_bytes,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
     /// Provisions the durable pull consumer `consumer` on JetStream `stream` as an operator who
     /// sizes it for a large window does: it lets up to `acknowledgement` deliveries await
     /// acknowledgement at once.

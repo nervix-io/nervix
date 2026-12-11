@@ -47,7 +47,7 @@ const SETTINGS_HEADINGS: [&str; 22] = [
 ];
 
 /// Every setting the settings groups declare, by the name its definition gives it.
-const SETTING_NAMES: [&str; 254] = [
+const SETTING_NAMES: [&str; 252] = [
     "runtime-delivery-capacity",
     "runtime-ingest-group-max-rows",
     "runtime-ingest-group-idle-flush",
@@ -167,11 +167,9 @@ const SETTING_NAMES: [&str; 254] = [
     "cpu-count",
     "memory-limit",
     "node-detection-timeout",
-    "execution-control-cpu-workers",
-    "execution-data-cpu-workers",
-    "execution-bulk-cpu-workers",
     "execution-data-path-permits",
     "execution-password-permits",
+    "execution-control-permits",
     "execution-connector-blocking-permits",
     "execution-management-memory-bytes",
     "execution-commands-memory-bytes",

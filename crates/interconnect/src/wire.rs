@@ -19,8 +19,8 @@ use std::num::NonZeroUsize;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use nervix_execution::{
-    Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuClass, Executor, MemoryClass,
-    Reservation,
+    Attempt, BudgetedBuffer, Cancellation, ChargedBytes, CpuForm, CpuSemaphore, Executor,
+    MemoryClass, Reservation,
 };
 use nervix_models::{
     ClusterNodeName, NodePrerequisites, PrerequisiteMismatch, WireContractFingerprint,
@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xae, 0xb9, 0x26, 0x85, 0x5a, 0x58, 0xf4, 0xd4, 0xdd, 0x99, 0x16, 0x7d, 0x0f, 0x74, 0x61, 0x5b,
-    0x21, 0x34, 0xe9, 0x98, 0x2e, 0xce, 0x47, 0x4c, 0x8a, 0x0e, 0xe7, 0x2b, 0x67, 0x52, 0xd4, 0xd8,
+    0x11, 0xcb, 0x5e, 0xd8, 0x6d, 0xfe, 0x41, 0x05, 0xb2, 0xeb, 0x87, 0x26, 0x43, 0x62, 0xbf, 0x7c,
+    0x41, 0x7b, 0x10, 0xac, 0xaa, 0x0b, 0x3c, 0xb4, 0x14, 0xba, 0x8b, 0x49, 0xfa, 0xec, 0xa0, 0xad,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -295,13 +295,23 @@ where
     }
 }
 
-/// Encode `value` on `cpu`, starting from one small charge of `class` and growing it as the output
+/// How the codec runs one encoding attempt or decoding: inline while the message is small, and on a
+/// blocking thread behind the data-path semaphore once it is larger than a cooperative unit. A
+/// message's time follows its bytes, and most messages are small: acknowledgements, answers,
+/// heartbeats and control requests never leave the async worker that handles them.
+const WIRE_FORM: CpuForm = CpuForm::BySize(WIRE_SEMAPHORE);
+
+/// The semaphore the interconnect's own messages wait behind once they are larger than an inline
+/// job: what the cluster's nodes exchange is data-path work. A caller whose message serves other
+/// work names that work's semaphore through the `_within` codecs of [`crate::RkyvMessage`].
+const WIRE_SEMAPHORE: CpuSemaphore = CpuSemaphore::DataPath;
+
+/// Encode `value` in [`WIRE_FORM`], starting from one small charge of `class` and growing it as the output
 /// needs. An output its class has no room for now waits for room while holding nothing, and only an
 /// output larger than its limit or its whole class fails.
 async fn encode_rkyv_buffer<T>(
     executor: &Executor,
     class: MemoryClass,
-    cpu: CpuClass,
     limit: u64,
     value: T,
 ) -> Result<BudgetedBuffer, Report<TransportError>>
@@ -310,8 +320,8 @@ where
 {
     let encoding = RkyvEncoding { value };
     executor
-        .run_cpu_growing(
-            cpu,
+        .run_growing(
+            WIRE_FORM,
             class,
             INITIAL_MESSAGE_CHARGE.min(limit),
             encoding,
@@ -321,13 +331,14 @@ where
         .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?
 }
 
-/// Serialize one typed value into `reservation`, memory its caller already holds, on `cpu`. The
-/// writer grows past `reservation` only while the class can back it at once: an output that
+/// Serialize one typed value into `reservation`, memory its caller already holds, inline while
+/// `reservation` is no larger than an inline job and behind `semaphore` above it. The writer grows
+/// past `reservation` only while the class can back it at once: an output that
 /// outgrows both fails with its class's [`nervix_execution::AdmissionError::BudgetExhausted`]
 /// rather than waiting for room while its caller holds memory.
 async fn encode_rkyv_buffer_within<T>(
     executor: &Executor,
-    cpu: CpuClass,
+    semaphore: CpuSemaphore,
     limit: u64,
     value: T,
     reservation: Reservation,
@@ -338,9 +349,11 @@ where
     let class = reservation.class();
     let encoding = RkyvEncoding { value };
     let attempt = executor
-        .run_cpu(cpu, reservation, move |charge, cancellation| {
-            encoding.encode(charge, limit, cancellation)
-        })
+        .run(
+            CpuForm::BySize(semaphore),
+            reservation,
+            move |charge, cancellation| encoding.encode(charge, limit, cancellation),
+        )
         .await
         .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?;
     match attempt {
@@ -366,30 +379,21 @@ pub(crate) async fn encode_stream_request(
 ) -> Result<ChargedBytes, Report<TransportError>> {
     let class = envelope.request.class;
     let limit = class.control_body_limit(executor);
-    let buffer = encode_rkyv_buffer(
-        executor,
-        class.memory_class(),
-        class.cpu_class(),
-        limit,
-        envelope,
-    )
-    .await?;
+    let buffer = encode_rkyv_buffer(executor, class.memory_class(), limit, envelope).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
-/// Serialize one typed value directly into a budgeted writer on the owning CPU class. The job waits
-/// for a place on the class like every job.
+/// Serialize one typed value directly into a budgeted writer, in [`WIRE_FORM`].
 pub(crate) async fn encode_rkyv<T>(
     executor: &Executor,
     class: MemoryClass,
-    cpu: CpuClass,
     limit: u64,
     value: T,
 ) -> Result<ChargedBytes, Report<TransportError>>
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let buffer = encode_rkyv_buffer(executor, class, cpu, limit, value).await?;
+    let buffer = encode_rkyv_buffer(executor, class, limit, value).await?;
     Ok(ChargedBytes::from_buffer(buffer))
 }
 
@@ -431,7 +435,6 @@ pub(crate) async fn until_ended<T>(
 pub(crate) async fn encode_answer<T>(
     executor: &Executor,
     class: MemoryClass,
-    cpu: CpuClass,
     limit: u64,
     value: T,
     ended: impl Future<Output = Result<(), Report<TransportError>>>,
@@ -439,7 +442,7 @@ pub(crate) async fn encode_answer<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let encoding = encode_rkyv(executor, class, cpu, limit, value);
+    let encoding = encode_rkyv(executor, class, limit, value);
     match until_ended(ended, encoding).await? {
         Some(encoded) => Ok(AnswerEncoding::Encoded(encoded)),
         None => Ok(AnswerEncoding::Ended),
@@ -450,23 +453,23 @@ where
 pub(crate) async fn encode_rkyv_payload<T>(
     executor: &Executor,
     class: MemoryClass,
-    cpu: CpuClass,
     limit: u64,
     value: T,
 ) -> Result<EncodedPayload, Report<TransportError>>
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let buffer = encode_rkyv_buffer(executor, class, cpu, limit, value).await?;
+    let buffer = encode_rkyv_buffer(executor, class, limit, value).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
 }
 
 /// Serialize a typed value as [`encode_rkyv_payload`] does, into `reservation`, memory its caller
-/// already holds for it, instead of first waiting for room in the class.
+/// already holds for it, instead of first waiting for room in the class, and behind `semaphore`
+/// when `reservation` is larger than an inline job.
 pub(crate) async fn encode_rkyv_payload_within<T>(
     executor: &Executor,
-    cpu: CpuClass,
+    semaphore: CpuSemaphore,
     limit: u64,
     value: T,
     reservation: Reservation,
@@ -474,7 +477,7 @@ pub(crate) async fn encode_rkyv_payload_within<T>(
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let buffer = encode_rkyv_buffer_within(executor, cpu, limit, value, reservation).await?;
+    let buffer = encode_rkyv_buffer_within(executor, semaphore, limit, value, reservation).await?;
     let (bytes, reservation) = buffer.into_parts();
     Ok(EncodedPayload { bytes, reservation })
 }
@@ -485,7 +488,6 @@ where
 /// retained.
 pub(crate) async fn decode_rkyv_within<T>(
     executor: &Executor,
-    cpu: CpuClass,
     bytes: ChargedBytes,
     decoding: Reservation,
 ) -> Result<Decoded<T>, Report<TransportError>>
@@ -494,14 +496,32 @@ where
     T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>
         + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<RkyvError>>,
 {
-    decode_rkyv_charged(executor, cpu, bytes, decoding).await
+    decode_rkyv_charged(executor, WIRE_SEMAPHORE, bytes, decoding).await
+}
+
+/// Validate and deserialize a payload as [`decode_rkyv_within`] does, behind `semaphore` when
+/// `decoding` is larger than an inline job, for a caller whose payload serves work of that
+/// semaphore.
+pub(crate) async fn decode_rkyv_within_behind<T>(
+    executor: &Executor,
+    semaphore: CpuSemaphore,
+    bytes: ChargedBytes,
+    decoding: Reservation,
+) -> Result<Decoded<T>, Report<TransportError>>
+where
+    T: Archive + Send + 'static,
+    T::Archived: for<'a> rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, RkyvError>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<RkyvError>>,
+{
+    decode_rkyv_charged(executor, semaphore, bytes, decoding).await
 }
 
 /// Validate and deserialize one bounded rkyv payload under `decoded_charge`, which covers the
-/// decoded value for as long as it is retained.
+/// decoded value for as long as it is retained, inline while `decoded_charge` is no larger than an
+/// inline job and behind `semaphore` above it.
 async fn decode_rkyv_charged<T>(
     executor: &Executor,
-    cpu: CpuClass,
+    semaphore: CpuSemaphore,
     bytes: impl ChargedRkyvInput,
     decoded_charge: Reservation,
 ) -> Result<Decoded<T>, Report<TransportError>>
@@ -512,19 +532,23 @@ where
 {
     let max_depth = validation_depth(executor)?;
     executor
-        .run_cpu(cpu, decoded_charge, move |charge, cancellation| {
-            cancellation.check().map_err(|error| {
-                TransportError::with_cause(Report::new(error), TransportError::Decode)
-            })?;
-            let bytes = bytes.as_bytes();
-            let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
-            aligned.extend_from_slice(bytes);
-            let value = decode_aligned::<T>(&aligned, max_depth)?;
-            Ok(Decoded {
-                value,
-                _reservation: charge,
-            })
-        })
+        .run(
+            CpuForm::BySize(semaphore),
+            decoded_charge,
+            move |charge, cancellation| {
+                cancellation.check().map_err(|error| {
+                    TransportError::with_cause(Report::new(error), TransportError::Decode)
+                })?;
+                let bytes = bytes.as_bytes();
+                let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
+                aligned.extend_from_slice(bytes);
+                let value = decode_aligned::<T>(&aligned, max_depth)?;
+                Ok(Decoded {
+                    value,
+                    _reservation: charge,
+                })
+            },
+        )
         .await
         .map_err(|error| TransportError::with_cause(error, TransportError::Decode))?
 }
@@ -539,7 +563,6 @@ where
 pub(crate) async fn decode_rkyv_payload<T>(
     executor: &Executor,
     class: MemoryClass,
-    cpu: CpuClass,
     bytes: Vec<u8>,
 ) -> Result<Decoded<T>, Report<TransportError>>
 where
@@ -561,7 +584,7 @@ where
         .split(length)
         .map_err(|error| TransportError::with_cause(error, TransportError::Decode))?;
     let bytes = EncodedPayload { bytes, reservation };
-    decode_rkyv_charged(executor, cpu, bytes, decoded_charge).await
+    decode_rkyv_charged(executor, WIRE_SEMAPHORE, bytes, decoded_charge).await
 }
 
 /// Validate and deserialize a nested typed payload within `room`, which its caller took together with
@@ -570,7 +593,6 @@ where
 /// payload needs is given back at once.
 pub(crate) async fn decode_rkyv_payload_within<T>(
     executor: &Executor,
-    cpu: CpuClass,
     bytes: Vec<u8>,
     room: Reservation,
 ) -> Result<Decoded<T>, Report<TransportError>>
@@ -600,7 +622,7 @@ where
         .split(length)
         .map_err(|error| TransportError::with_cause(error, TransportError::Decode))?;
     let bytes = EncodedPayload { bytes, reservation };
-    decode_rkyv_charged(executor, cpu, bytes, decoded_charge).await
+    decode_rkyv_charged(executor, WIRE_SEMAPHORE, bytes, decoded_charge).await
 }
 
 fn validation_depth(executor: &Executor) -> Result<NonZeroUsize, Report<TransportError>> {
@@ -650,7 +672,7 @@ mod simulation_checks {
     };
 
     use meticulous::OptionExt as _;
-    use nervix_execution::{CpuClass, Executor, MemoryClass};
+    use nervix_execution::{Executor, MemoryClass};
 
     use super::{RelayGrantDisposition, RelayGrantResponse, decode_rkyv_within, encode_rkyv};
     use crate::simulation_runner::{
@@ -658,7 +680,7 @@ mod simulation_checks {
     };
 
     #[test]
-    fn seeded_wire_round_trips_use_the_execution_owner() {
+    fn seeded_wire_round_trips_of_a_small_answer_run_inline_and_return_their_charges() {
         for seed in 1..=12 {
             let topology = if seed % 2 == 0 {
                 Topology::Ipv6
@@ -685,15 +707,10 @@ mod simulation_checks {
                             receiver_epoch: 41,
                             disposition: RelayGrantDisposition::BodyReceived,
                         };
-                        let bytes = encode_rkyv(
-                            &executor,
-                            MemoryClass::Management,
-                            CpuClass::Control,
-                            4096,
-                            response.clone(),
-                        )
-                        .await
-                        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                        let bytes =
+                            encode_rkyv(&executor, MemoryClass::Management, 4096, response.clone())
+                                .await
+                                .map_err(|error| io::Error::other(format!("{error:?}")))?;
                         // A receiver reads an answer together with the room its decoding takes.
                         let decoding = executor
                             .try_reserve(
@@ -702,20 +719,16 @@ mod simulation_checks {
                                     .map_err(|error| io::Error::other(format!("{error:?}")))?,
                             )
                             .map_err(|error| io::Error::other(format!("{error:?}")))?;
-                        let decoded = decode_rkyv_within::<RelayGrantResponse>(
-                            &executor,
-                            CpuClass::Control,
-                            bytes,
-                            decoding,
-                        )
-                        .await
-                        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+                        let decoded =
+                            decode_rkyv_within::<RelayGrantResponse>(&executor, bytes, decoding)
+                                .await
+                                .map_err(|error| io::Error::other(format!("{error:?}")))?;
                         assert_eq!(decoded.into_value(), response);
 
+                        // An answer this small is encoded and decoded in its caller's poll.
                         let snapshot = executor.snapshot();
-                        assert_eq!(snapshot.control_cpu.admitted, 2);
-                        assert_eq!(snapshot.control_cpu.completed, 2);
-                        assert_eq!(snapshot.control_cpu.running, 0);
+                        assert_eq!(snapshot.data_path.admitted, 0);
+                        assert_eq!(snapshot.data_path.running, 0);
                         assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                         Ok::<(), io::Error>(())
                     })

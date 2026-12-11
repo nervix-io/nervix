@@ -233,6 +233,16 @@ enum OtelProtocol {
     HttpProtobuf,
 }
 
+impl OtelProtocol {
+    /// The transport as the emitter's messages name it: `OTEL gRPC export …`, `OTEL HTTP export …`.
+    fn transport(self) -> &'static str {
+        match self {
+            Self::Grpc => "gRPC",
+            Self::HttpProtobuf => "HTTP",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OtelCompression {
     None,
@@ -403,8 +413,11 @@ enum OtelTransportOutcome {
     Accepted(Option<OtelPartialSuccess>),
     /// The receiver answered the request with a status other than success.
     Answered(OtlpAnswer),
-    /// The receiver may have accepted the export, but its gRPC reply exceeded our receive bound.
-    OversizedGrpcResponse,
+    /// The receiver may have accepted the export, but its answer over `protocol` exceeded the
+    /// Export response bound, including after decompression.
+    OversizedResponse {
+        protocol: OtelProtocol,
+    },
     /// Nothing says whether the receiver took the request: it timed out, the connection was lost,
     /// or the answer could not be read.
     Failed(Report<EmitterWriteError>),
@@ -1008,13 +1021,15 @@ impl OtlpEncoder {
                     outcome.fail(error);
                     return outcome;
                 }
-                OtelTransportOutcome::OversizedGrpcResponse => {
+                OtelTransportOutcome::OversizedResponse { protocol } => {
+                    let transport = protocol.transport();
                     outcome.unavailable(UnavailableRowRequest::new(
                         id,
                         occurred_at,
-                        "OTEL gRPC export response exceeded Nervix's 4 MiB receive limit; the \
-                         collector may have accepted the export"
-                            .to_string(),
+                        format!(
+                            "OTEL {transport} export response exceeded Nervix's 4 MiB receive \
+                             limit; the collector may have accepted the export"
+                        ),
                     ));
                     return outcome;
                 }

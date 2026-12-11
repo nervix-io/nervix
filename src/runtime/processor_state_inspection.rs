@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use arrow_array::{TimestampNanosecondArray, UInt32Array};
 use arrow_schema::FieldRef;
 use error_stack::ResultExt as _;
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 
 use super::*;
@@ -1361,29 +1361,33 @@ impl Runtime {
             bodies,
         } = memory;
         executor
-            .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ProcessorStatePageError::Admission)?;
-                let mut memory = HeldRowsMemory {
-                    memory: charge,
-                    reply,
-                    bodies,
-                };
-                let admitted = memory.admit_copies(&mut copies, cancellation)?;
-                let gathered = match kind {
-                    ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
-                    ModelKind::Correlator => correlator_sections(copies, &admitted)?,
-                    _ => return Err(Report::new(ProcessorStatePageError::Columns)),
-                };
-                memory::assert_buffers(&gathered.sections, admitted.columns);
-                assert_eq!(gathered.runs.capacity(), admitted.runs);
-                Ok(HeldSections {
-                    gathered,
-                    memory,
-                    admitted,
-                })
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                charge,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ProcessorStatePageError::Admission)?;
+                    let mut memory = HeldRowsMemory {
+                        memory: charge,
+                        reply,
+                        bodies,
+                    };
+                    let admitted = memory.admit_copies(&mut copies, cancellation)?;
+                    let gathered = match kind {
+                        ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
+                        ModelKind::Correlator => correlator_sections(copies, &admitted)?,
+                        _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+                    };
+                    memory::assert_buffers(&gathered.sections, admitted.columns);
+                    assert_eq!(gathered.runs.capacity(), admitted.runs);
+                    Ok(HeldSections {
+                        gathered,
+                        memory,
+                        admitted,
+                    })
+                },
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }

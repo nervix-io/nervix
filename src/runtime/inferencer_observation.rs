@@ -13,7 +13,7 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::MemoryClass;
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
     ClusterNodeName, DomainNodeUnitRef, InferencerReplicaProgress, InferencerStateSummary,
@@ -106,19 +106,12 @@ impl Runtime {
             .reserve(MemoryClass::Bulk, working)
             .await
             .change_context(RuntimeObservationError::InferencerExecution)?;
-        let runtime = self.clone();
-        self.inner
-            .executor
-            .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                runtime.inner.state_replication_routing.describe_inferencer(
-                    &target,
-                    expected,
-                    bytes_per_branch,
-                    replicas,
-                    cancellation,
-                )
-            })
-            .await
-            .change_context(RuntimeObservationError::InferencerExecution)?
+        let summary = self
+            .inner
+            .state_replication_routing
+            .describe_inferencer(&target, expected, bytes_per_branch, replicas)
+            .await;
+        drop(charge);
+        summary
     }
 }

@@ -2002,15 +2002,15 @@ The harness keeps these boundaries explicit.
   result later. The other peer must report connected, and the new relay's scheduled owner must be
   observed before the silent response is released. This is a harness measurement of isolation,
   not a different product deadline.
-  Every timed probe also reads each node's control-class executor counters (jobs completed, time
-  queued for the class's worker and time worked) and its reactor scheduler delay from the node's
-  metrics endpoint as it dispatches, and again after its last reply or its expired deadline. It
-  logs what each node did over the window and adds it to an expired deadline's failure, so a slow
-  batch shows how long each node's control work queued for its control-class worker, apart from
-  any wait on the silent peer. The readings run beside the probe and delay neither its dispatch
+  Every timed probe also reads each node's control-semaphore counters (jobs completed, time waited
+  for a permit and time worked) and its reactor scheduler delay from the node's metrics endpoint as
+  it dispatches, and again after its last reply or its expired deadline. It logs what each node did
+  over the window and adds it to an expired deadline's failure, so a slow batch shows how long each
+  node's heavy control work waited for a control permit and how late its reactor polled ready work,
+  apart from any wait on the silent peer. The readings run beside the probe and delay neither its dispatch
   nor its deadline. Relay creation in the probe's running domain pauses the domain, so the batch
   crosses three prepare and ready barriers on every live node. Under parallel load its latency
-  grows with every node's wait for CPU, its control-class queue included, whether or not a peer is
+  grows with every node's wait for CPU, its reactor delay included, whether or not a peer is
   silent.
   Its completion regression also holds every application-revision reply from the two followers
   after sampling the reply. The followers keep reporting their progress to the leader, so the same
@@ -2041,7 +2041,7 @@ The harness keeps these boundaries explicit.
   reduced median completion from 459 to 297 milliseconds with revision queries available, and
   from 4,458 to 795 milliseconds with their replies held; both sampled tail latencies improved.
   These measurements preserve the prepared client, statement sequence and fault conditions.
-  The nine- and twenty-second bounds continue to allow parallel control-queue and runtime load.
+  The nine- and twenty-second bounds continue to allow parallel CPU and runtime load.
 
   The large-resource control probe connects a named production client to the restarted node once
   it has started, then waits until that node's
@@ -2056,30 +2056,28 @@ The harness keeps these boundaries explicit.
   same load the corrected probe passed every copy in three runs, completing 23 to 157
   milliseconds after dispatch, and sampling in one of them showed each restarted node's archive
   fetch in flight before and after its probe.
-- **Bulk execution isolation.** The one- and three-node scenario connects a named production
-  client before holding every node's bulk workers. This keeps the complete command path under the
+- **Saturated execution isolation.** The one- and three-node scenario connects a named production
+  client before holding every data-path and every control permit on every node. This keeps the complete command path under the
   fault even after a follower redirects the client to the leader. Six sequential domain creations
   share one ten-second budget; a domain listing has its own ten-second budget. The shared timed
   client observer drives and timestamps every reply independently of the Cucumber runner, before
   diagnostic logging, and the scenario checks the sixth creation's acknowledgement explicitly.
   Initial connection and authentication precede the fault. The hold remains through the readiness
-  and stable-leader observations. Scenario cleanup releases every recorded bulk hold before
-  diagnostics and node stop, including when occupation or an assertion fails; explicit release
-  removes that node from the retained set. These are harness bounds for class-isolation evidence,
-  not additional product deadlines.
-- **Worker class and CPU semaphore saturation.** `<place> execution is saturated on every node`,
-  and its form for one node, hold every worker of one CPU class (`control`, `data`, `bulk`) or
-  every permit of one CPU semaphore (`data-path`, `password`), so the next job of that place waits
-  for a worker or a permit.
-  Filling one node's place has a 60-second harness bound: it waits only for the jobs already
-  running there to leave their workers or give back their permits.
+  and stable-leader observations. Scenario cleanup releases every recorded hold before diagnostics
+  and node stop, including when saturation or an assertion fails; explicit release removes that
+  node from the retained set. These are harness bounds for evidence that management, consensus and
+  interconnect work need neither semaphore, not additional product deadlines.
+- **CPU semaphore saturation.** `<place> execution is saturated on every node`, and its form for
+  one node, hold every permit of one CPU semaphore (`data-path`, `password`, `control`), so the
+  next job behind that semaphore waits for a permit.
+  Filling one node's semaphore has a 60-second harness bound: it waits only for the jobs already
+  running there to give back their permits.
   `a <place> job waits for a place on node …` (or `on some node`) reads the public waiting gauge,
-  `nervix_execution_jobs_waiting` for a class and `nervix_execution_permit_jobs_waiting` for a
-  semaphore. A node's own maintenance can already wait in a full CPU class, so
-  `another <place> job waits for a place on node …` waits for one more job than the node's last
-  waiting step saw. A release names its class or semaphore and keeps the node's other holds.
-  Scenario cleanup releases every class and semaphore still held on every node before diagnostics
-  and node stop, including after a failed step, so held workers and permits never outlast the
+  `nervix_execution_permit_jobs_waiting` for the semaphore. A node's own maintenance can already
+  wait behind a full semaphore, so `another <place> job waits for a place on node …` waits for one
+  more job than the node's last waiting step saw. A release names its semaphore and keeps the
+  node's other holds. Scenario cleanup releases every semaphore still held on every node before
+  diagnostics and node stop, including after a failed step, so held permits never outlast the
   scenario into a node's shutdown.
 - **Cleanup.** Scenario cleanup runs after the scenario's assertions, so it spends the harness
   cleanup budget rather than waiting for a product shutdown deadline. A scenario whose subject is

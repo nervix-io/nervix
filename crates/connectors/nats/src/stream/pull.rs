@@ -21,20 +21,28 @@
     nervix::layer(engine, reason = "owns one instance's pull of its durable consumer")
 )]
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{
+    num::{NonZeroU64, NonZeroUsize},
+    time::Duration,
+};
 
 use async_nats::{
-    Client as NatsClient, Message as NatsMessage, StatusCode, Subject, Subscriber,
+    BoundedDelivery, Client as NatsClient, Message as NatsMessage, OversizedDelivery, StatusCode,
+    Subject, Subscriber,
     jetstream::{
         AckKind,
         consumer::{Config as ConsumerConfig, PullConsumer, pull::BatchConfig},
+        message::Info,
     },
 };
 use error_stack::{Report, ResultExt as _};
 use futures_util::StreamExt as _;
+use meticulous::OptionExt as _;
 use nervix_connector::{
-    ConfiguredDeadline, IngestorBatch, IngestorBatchRequest, IngestorReadCancellation,
+    ConfiguredDeadline, IngestorBatch, IngestorBatchRequest, IngestorError,
+    IngestorReadCancellation,
 };
+use nervix_models::ConnectorKind;
 use nervix_primitives::{
     sync::mpsc,
     time::{Instant, timeout, timeout_at},
@@ -62,6 +70,31 @@ const DRIVER_SUBSCRIPTION_CAPACITY_MAX: NonZeroUsize = match NonZeroUsize::new(u
     None => panic!("usize::MAX >> 3 is positive on every target"),
 };
 
+/// JetStream can send one completion status after the final delivery. The prior request's
+/// status can still be at the front of the inbox when the next request brings its deliveries.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "one completion status from each of two consecutive pulls"
+    )
+)]
+const COMPLETION_SLOTS: usize = 2;
+
+/// The deliveries that fit in the driver's largest inbox after reserving its completion slots.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the driver's subscription capacity minus the two JetStream completion slots"
+    )
+)]
+const MAX_PULL_DELIVERIES: NonZeroUsize =
+    match NonZeroUsize::new(DRIVER_SUBSCRIPTION_CAPACITY_MAX.get() - COMPLETION_SLOTS) {
+        Some(deliveries) => deliveries,
+        None => panic!("the driver has room beyond the two completion statuses"),
+    };
+
 /// The inbox one instance's pull requests deliver to: how many messages the driver's subscription
 /// to it holds before the instance reads them.
 ///
@@ -71,7 +104,7 @@ const DRIVER_SUBSCRIPTION_CAPACITY_MAX: NonZeroUsize = match NonZeroUsize::new(u
 /// came, so it fits too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NatsPullInbox {
-    capacity: NonZeroUsize,
+    deliveries: NonZeroUsize,
 }
 
 impl NatsPullInbox {
@@ -79,13 +112,15 @@ impl NatsPullInbox {
     /// as far as a subscription of the driver can hold.
     pub(super) fn for_window(window: NonZeroUsize) -> Self {
         Self {
-            capacity: window.min(DRIVER_SUBSCRIPTION_CAPACITY_MAX),
+            deliveries: window.min(MAX_PULL_DELIVERIES),
         }
     }
 
     /// The messages the driver's subscription to the inbox holds.
     pub(super) fn capacity(self) -> NonZeroUsize {
-        self.capacity
+        self.deliveries
+            .checked_add(COMPLETION_SLOTS)
+            .assured("the delivery limit leaves room for the two completion statuses")
     }
 }
 
@@ -101,12 +136,13 @@ pub(super) struct NatsPullLimits {
     /// The longest a pull request may wait for deliveries, where the consumer sets a
     /// `MaxRequestExpires`. A pull request waits without expiry otherwise.
     expires: Option<Duration>,
+    bytes: NonZeroUsize,
 }
 
 impl NatsPullLimits {
     /// The limits of a pull into `inbox` from a consumer configured as `config`. JetStream reads a
     /// nonpositive `MaxRequestBatch` and a zero `MaxRequestExpires` as no limit.
-    pub(super) fn of(inbox: NatsPullInbox, config: &ConsumerConfig) -> Self {
+    pub(super) fn of(inbox: NatsPullInbox, config: &ConsumerConfig, bytes: NonZeroUsize) -> Self {
         let batch = match usize::try_from(config.max_batch) {
             Ok(batch) => NonZeroUsize::new(batch),
             // A negative limit is JetStream's spelling of no limit, and one beyond the address
@@ -122,12 +158,13 @@ impl NatsPullLimits {
             inbox,
             batch,
             expires,
+            bytes,
         }
     }
 
     /// The deliveries one pull request asks for when the host can take `wanted` of them.
     pub(super) fn batch_of(self, wanted: NonZeroUsize) -> NonZeroUsize {
-        let held = wanted.min(self.inbox.capacity());
+        let held = wanted.min(self.inbox.deliveries);
         match self.batch {
             Some(limit) => held.min(limit),
             None => held,
@@ -145,6 +182,10 @@ enum PullStatus {
     Ended,
     /// An idle heartbeat, which says only that the pull request is still waiting.
     Heartbeat,
+    /// The next delivery exceeds the amount of the request's byte budget that remains.
+    OutOfBytes,
+    /// The requested delivery count arrived and the server reports the unused byte budget.
+    Completed,
     /// The server refused the pull request with this status, or ended it in a way a new pull
     /// request on the same connection does not repair, such as a deleted consumer or a leadership
     /// change.
@@ -165,6 +206,13 @@ impl PullStatus {
         if status == StatusCode::TIMEOUT || status == StatusCode::NOT_FOUND {
             return Self::Ended;
         }
+        if status == StatusCode::REQUEST_TERMINATED {
+            match message.description.as_deref() {
+                Some("Message Size Exceeds MaxBytes") => return Self::OutOfBytes,
+                Some("Batch Completed") => return Self::Completed,
+                _ => {}
+            }
+        }
         Self::Refused(status)
     }
 }
@@ -175,6 +223,24 @@ enum PullReceipt {
     Delivery(NatsMessage),
     /// The pull request ended without the deliveries it asked for, so the next one asks again.
     Ended,
+    Oversized(OversizedDelivery),
+}
+
+#[derive(Clone, Copy)]
+enum PullState {
+    Idle,
+    Batch {
+        messages: NonZeroUsize,
+        bytes: NonZeroUsize,
+    },
+    CheckNext,
+    Checking,
+}
+
+impl PullState {
+    fn is_waiting(self) -> bool {
+        matches!(self, Self::Batch { .. } | Self::Checking)
+    }
 }
 
 /// One instance's pull of its durable consumer: the connection it pulls on, the consumer, the
@@ -188,7 +254,7 @@ pub(super) struct NatsStreamPull {
     client: NatsClient,
     consumer: PullConsumer,
     inbox: Subject,
-    deliveries: Subscriber,
+    deliveries: Subscriber<BoundedDelivery>,
     /// Receives a signal when the client loses its connection to the server, and ends once the
     /// client's connection task has ended.
     connection_lost: mpsc::Receiver<()>,
@@ -197,8 +263,7 @@ pub(super) struct NatsStreamPull {
     /// refused acknowledgement gets no answer.
     refusals: NatsRefusalWatch,
     limits: NatsPullLimits,
-    /// The deliveries the outstanding pull request may still bring, zero when none is outstanding.
-    outstanding: usize,
+    state: PullState,
     /// A failure found while gathering a batch that already held deliveries, returned by the next
     /// read once those deliveries have reached the host.
     failure: Option<Report<NatsStreamIngestorError>>,
@@ -208,7 +273,7 @@ impl NatsStreamPull {
     pub(super) fn new(
         client: NatsClient,
         consumer: PullConsumer,
-        deliveries: Subscriber,
+        deliveries: Subscriber<BoundedDelivery>,
         inbox: Subject,
         connection_lost: mpsc::Receiver<()>,
         refusals: NatsRefusalWatch,
@@ -222,7 +287,7 @@ impl NatsStreamPull {
             connection_lost,
             refusals,
             limits,
-            outstanding: 0,
+            state: PullState::Idle,
             failure: None,
         }
     }
@@ -257,6 +322,7 @@ impl NatsStreamPull {
                     break;
                 }
                 PullReceipt::Ended => {}
+                PullReceipt::Oversized(delivery) => return self.skip(delivery).await,
             }
         }
         if cancellation.is_cancelled() {
@@ -271,7 +337,7 @@ impl NatsStreamPull {
         };
         // A batch gathers only what the pull request that brought its first delivery still brings,
         // so the instance never asks for more than one request ahead of the host.
-        while gathered.len() < wanted.get() && self.outstanding > 0 {
+        while gathered.len() < wanted.get() && self.state.is_waiting() {
             nervix_primitives::task::consume_budget().await;
             if cancellation.is_cancelled() {
                 return Ok(IngestorBatch::Interrupted { gathered });
@@ -288,6 +354,10 @@ impl NatsStreamPull {
             let message = match receipt {
                 Ok(PullReceipt::Delivery(message)) => message,
                 Ok(PullReceipt::Ended) => break,
+                Ok(PullReceipt::Oversized(_)) => {
+                    self.failure = Some(Report::new(NatsStreamIngestorError::UnrequestedDelivery));
+                    break;
+                }
                 Err(failure) => {
                     self.failure = Some(failure);
                     break;
@@ -306,19 +376,34 @@ impl NatsStreamPull {
 
     /// Sends a pull request for `wanted` deliveries unless one is still outstanding.
     async fn request_deliveries(&mut self, wanted: NonZeroUsize) -> NatsStreamIngestorResult<()> {
-        if self.outstanding > 0 {
-            return Ok(());
-        }
-        let request = BatchConfig {
-            batch: wanted.get(),
-            expires: self.limits.expires,
-            ..BatchConfig::default()
+        let (request, next) = match self.state {
+            PullState::Idle => (
+                BatchConfig {
+                    batch: wanted.get(),
+                    expires: self.limits.expires,
+                    max_bytes: self.limits.bytes.get(),
+                    ..BatchConfig::default()
+                },
+                PullState::Batch {
+                    messages: wanted,
+                    bytes: self.limits.bytes,
+                },
+            ),
+            PullState::CheckNext => (
+                BatchConfig {
+                    batch: 1,
+                    no_wait: true,
+                    ..BatchConfig::default()
+                },
+                PullState::Checking,
+            ),
+            PullState::Batch { .. } | PullState::Checking => return Ok(()),
         };
         self.consumer
             .request_batch(request, self.inbox.clone())
             .await
             .map_err(|source| Report::new(source).change_context(NatsStreamIngestorError::Pull))?;
-        self.outstanding = wanted.get();
+        self.state = next;
         Ok(())
     }
 
@@ -334,41 +419,116 @@ impl NatsStreamPull {
                 biased;
                 message = self.deliveries.next() => message,
                 refusal = self.refusals.next() => {
-                    self.outstanding = 0;
+                    self.state = PullState::Idle;
                     return Err(Self::refused(refusal));
                 }
                 _ = self.connection_lost.recv() => None,
             };
             // The client ends a subscription's stream only when its connection task ended, which
             // a lost connection the client did not restore does.
-            let Some(message) = received else {
+            let Some(received) = received else {
                 return Err(Report::new(NatsStreamIngestorError::ConnectionLost));
+            };
+            let message = match received {
+                BoundedDelivery::Message(message) => message,
+                BoundedDelivery::Oversized(delivery) => {
+                    self.take_delivery(delivery.length)?;
+                    return Ok(PullReceipt::Oversized(delivery));
+                }
             };
             match PullStatus::of(&message) {
                 PullStatus::Delivery => {
-                    let Some(remaining) = self.outstanding.checked_sub(1) else {
-                        return Err(Report::new(NatsStreamIngestorError::UnrequestedDelivery));
-                    };
-                    self.outstanding = remaining;
+                    self.take_delivery(message.length)?;
                     return Ok(PullReceipt::Delivery(message));
                 }
                 PullStatus::Ended => {
-                    self.outstanding = 0;
+                    self.state = PullState::Idle;
                     return Ok(PullReceipt::Ended);
                 }
-                PullStatus::Heartbeat => {}
+                PullStatus::OutOfBytes if matches!(self.state, PullState::Batch { .. }) => {
+                    self.state = PullState::CheckNext;
+                    return Ok(PullReceipt::Ended);
+                }
+                PullStatus::Heartbeat | PullStatus::Completed => {}
+                PullStatus::OutOfBytes => {
+                    return Err(
+                        self.refused_pull(StatusCode::REQUEST_TERMINATED, message.description)
+                    );
+                }
                 PullStatus::Refused(status) => {
-                    self.outstanding = 0;
-                    let refusal = NatsPullRefusal {
-                        status: status.as_u16(),
-                        description: message.description,
-                    };
-                    return Err(Report::new(NatsStreamIngestorError::PullRefused {
-                        refusal,
-                    }));
+                    return Err(self.refused_pull(status, message.description));
                 }
             }
         }
+    }
+
+    fn refused_pull(
+        &mut self,
+        status: StatusCode,
+        description: Option<String>,
+    ) -> Report<NatsStreamIngestorError> {
+        self.state = PullState::Idle;
+        Report::new(NatsStreamIngestorError::PullRefused {
+            refusal: NatsPullRefusal {
+                status: status.as_u16(),
+                description,
+            },
+        })
+    }
+
+    /// A pull finishes at either limit. JetStream sends no completion status on an exact byte fit.
+    fn take_delivery(&mut self, received: usize) -> NatsStreamIngestorResult<()> {
+        match self.state {
+            PullState::Batch { messages, bytes } => {
+                let Some(remaining) = bytes.get().checked_sub(received) else {
+                    return Err(Report::new(NatsStreamIngestorError::PullBudgetExceeded {
+                        received,
+                        remaining: bytes.get(),
+                    }));
+                };
+                let messages = messages
+                    .get()
+                    .checked_sub(1)
+                    .assured("a pull awaiting a delivery has at least one remaining");
+                self.state = match (NonZeroUsize::new(messages), NonZeroUsize::new(remaining)) {
+                    (Some(messages), Some(bytes)) => PullState::Batch { messages, bytes },
+                    _ => PullState::Idle,
+                };
+            }
+            PullState::Checking => self.state = PullState::Idle,
+            PullState::Idle | PullState::CheckNext => {
+                return Err(Report::new(NatsStreamIngestorError::UnrequestedDelivery));
+            }
+        }
+        Ok(())
+    }
+
+    /// The driver already started discarding this body. The host sees one permanent rejection
+    /// once JetStream confirms that this delivery will no longer be redelivered.
+    async fn skip(
+        &mut self,
+        delivery: OversizedDelivery,
+    ) -> NatsStreamIngestorResult<IngestorBatch<NatsStreamIngestorMessage>> {
+        let info = Info::from_reply(delivery.reply.as_str())
+            .map_err(|source| Report::new(NatsStreamIngestorError::OversizedAddress { source }))?;
+        let Some(sequence) = NonZeroU64::new(info.stream_sequence) else {
+            return Err(Report::new(NatsStreamIngestorError::OversizedSequence));
+        };
+        self.settle(
+            delivery.reply,
+            AckKind::Term,
+            NatsStreamIngestorError::TerminateOversizedDelivery,
+        )
+        .await?;
+        let rejection = Report::new(NatsStreamIngestorError::OversizedDelivery {
+            sequence,
+            bytes: delivery.length,
+            limit: delivery.limit,
+        })
+        .change_context(IngestorError::Oversized {
+            connector: ConnectorKind::Nats.keyword(),
+        });
+        Ok(IngestorBatch::OversizedRejection(rejection))
     }
 
     /// Acknowledges the delivery at `position` and returns once the server answered.
@@ -381,15 +541,12 @@ impl NatsStreamPull {
         &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
-        let answered = nervix_primitives::select! {
-            biased;
-            answered = self.client.request(position.acknowledgement_subject(), AckKind::Ack.into()) => answered,
-            refusal = self.refusals.next() => return Err(Self::refused(refusal)),
-        };
-        answered.map_err(|source| {
-            Report::new(source).change_context(NatsStreamIngestorError::Acknowledge)
-        })?;
-        Ok(())
+        self.settle(
+            position.acknowledgement_subject(),
+            AckKind::Ack,
+            NatsStreamIngestorError::Acknowledge,
+        )
+        .await
     }
 
     /// The failure of a step the server refused in `refusal`.
@@ -403,17 +560,26 @@ impl NatsStreamPull {
         &mut self,
         position: &NatsStreamIngestorPosition,
     ) -> NatsStreamIngestorResult<()> {
+        self.settle(
+            position.acknowledgement_subject(),
+            AckKind::Nak(None),
+            NatsStreamIngestorError::NegativelyAcknowledge,
+        )
+        .await
+    }
+
+    async fn settle(
+        &mut self,
+        reply: Subject,
+        acknowledgement: AckKind,
+        failure: NatsStreamIngestorError,
+    ) -> NatsStreamIngestorResult<()> {
         let answered = nervix_primitives::select! {
             biased;
-            answered = self.client.request(
-                position.acknowledgement_subject(),
-                AckKind::Nak(None).into(),
-            ) => answered,
+            answered = self.client.request(reply, acknowledgement.into()) => answered,
             refusal = self.refusals.next() => return Err(Self::refused(refusal)),
         };
-        answered.map_err(|source| {
-            Report::new(source).change_context(NatsStreamIngestorError::NegativelyAcknowledge)
-        })?;
+        answered.change_context(failure)?;
         Ok(())
     }
 
@@ -427,7 +593,7 @@ impl NatsStreamPull {
         mut self,
         deadline: Option<ConfiguredDeadline>,
     ) -> NatsStreamIngestorResult<()> {
-        if self.outstanding == 0 {
+        if !self.state.is_waiting() {
             return Ok(());
         }
 
@@ -456,18 +622,24 @@ impl NatsStreamPull {
     /// resulting writes to the socket. A received `-NAK` makes a delivery eligible immediately.
     async fn return_received(
         client: &NatsClient,
-        deliveries: &mut Subscriber,
+        deliveries: &mut Subscriber<BoundedDelivery>,
     ) -> NatsStreamIngestorResult<()> {
         deliveries
             .drain()
             .await
             .change_context(NatsStreamIngestorError::DrainInbox)?;
-        while let Some(message) = deliveries.next().await {
+        while let Some(delivery) = deliveries.next().await {
             nervix_primitives::task::consume_budget().await;
-            if PullStatus::of(&message) != PullStatus::Delivery {
-                continue;
-            }
-            let Some(reply) = message.reply else {
+            let reply = match delivery {
+                BoundedDelivery::Message(message)
+                    if PullStatus::of(&message) == PullStatus::Delivery =>
+                {
+                    message.reply
+                }
+                BoundedDelivery::Message(_) => None,
+                BoundedDelivery::Oversized(delivery) => Some(delivery.reply),
+            };
+            let Some(reply) = reply else {
                 continue;
             };
             client
@@ -491,7 +663,7 @@ impl NatsStreamPull {
 mod tests {
     use async_nats::Subject;
     use bytes::Bytes;
-    use meticulous::{OptionExt as _, ResultExt as _};
+    use meticulous::ResultExt as _;
 
     use super::*;
 
@@ -500,6 +672,7 @@ mod tests {
         Some(window) => window,
         None => panic!("a window of 64 is positive"),
     };
+    const BYTES: NonZeroUsize = WINDOW;
 
     fn limits(max_batch: i64, max_expires: Duration) -> NatsPullLimits {
         NatsPullLimits::of(
@@ -509,6 +682,7 @@ mod tests {
                 max_expires,
                 ..ConsumerConfig::default()
             },
+            BYTES,
         )
     }
 
@@ -531,11 +705,16 @@ mod tests {
 
     #[test]
     fn an_inbox_holds_the_whole_window_as_far_as_a_driver_subscription_can() {
-        assert_eq!(NatsPullInbox::for_window(WINDOW).capacity(), WINDOW);
         assert_eq!(
-            NatsPullInbox::for_window(NonZeroUsize::MIN).capacity(),
-            NonZeroUsize::MIN,
-            "a sequential instance's inbox holds the one delivery its pull asks for"
+            NatsPullInbox::for_window(WINDOW).capacity().get(),
+            WINDOW.get() + COMPLETION_SLOTS,
+        );
+        assert_eq!(
+            NatsPullInbox::for_window(NonZeroUsize::MIN)
+                .capacity()
+                .get(),
+            1 + COMPLETION_SLOTS,
+            "a sequential instance's inbox holds one delivery and the completion statuses"
         );
         assert_eq!(
             NatsPullInbox::for_window(NonZeroUsize::MAX).capacity(),
@@ -548,9 +727,9 @@ mod tests {
         let inbox = NatsPullInbox::for_window(
             NonZeroUsize::new(8).assured("a fixed window of 8 is positive"),
         );
-        let unlimited = NatsPullLimits::of(inbox, &ConsumerConfig::default());
+        let unlimited = NatsPullLimits::of(inbox, &ConsumerConfig::default(), BYTES);
         let below = NonZeroUsize::new(3).assured("a fixed window of 3 is positive");
-        assert_eq!(unlimited.batch_of(WINDOW), inbox.capacity());
+        assert_eq!(unlimited.batch_of(WINDOW), inbox.deliveries);
         assert_eq!(unlimited.batch_of(below), below);
         let generous = NatsPullLimits::of(
             inbox,
@@ -558,10 +737,11 @@ mod tests {
                 max_batch: 32,
                 ..ConsumerConfig::default()
             },
+            BYTES,
         );
         assert_eq!(
             generous.batch_of(WINDOW),
-            inbox.capacity(),
+            inbox.deliveries,
             "a consumer that allows more than the inbox holds still gets a pull the inbox holds"
         );
     }

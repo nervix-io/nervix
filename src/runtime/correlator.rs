@@ -1671,7 +1671,7 @@ mod tests {
         let executor = single_worker_executor();
         let (matched_left, _matched_right) = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             correlate_incoming_message(
                 ProgramRun {
                     executor: &executor,
@@ -1729,7 +1729,7 @@ mod tests {
 
         let matching = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             evaluate_correlator_where_matches(
                 ProgramRun {
                     executor: &executor,
@@ -1918,7 +1918,7 @@ mod tests {
             ComparisonWork::OnWorkers => {
                 accepted_work_after_cpu_room(
                     &executor,
-                    nervix_execution::CpuClass::Data,
+                    nervix_execution::CpuSemaphore::DataPath,
                     correlation,
                 )
                 .await
@@ -2727,7 +2727,7 @@ mod tests {
         let executor = single_worker_executor();
         let outcomes = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             evaluate_correlator_output_batch(
                 ProgramRun {
                     executor: &executor,

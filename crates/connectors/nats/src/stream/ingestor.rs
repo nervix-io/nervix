@@ -58,12 +58,12 @@ use nervix_connector::{
     IngestMessageMetadata, IngestMetadataFailure, IngestMetadataRow, IngestMetadataValues,
     IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
     IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
-    IngestorSettlement, MissingExternalEntity,
+    IngestorSettlement, MissingExternalEntity, client_config_value,
 };
 use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType, NatsConsumerName,
-    NatsStreamName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType,
+    NATS_MAX_PULL_BYTES_KEY, NatsConsumerName, NatsStreamName, Timestamp,
 };
 use nervix_primitives::sync::mpsc;
 use thiserror::Error;
@@ -101,6 +101,18 @@ impl fmt::Display for NatsPullRefusal {
 /// Why a NATS STREAM ingestor could not bind its consumer, pull from it, or settle a delivery.
 #[derive(Debug, Error)]
 pub enum NatsStreamIngestorError {
+    #[error("max_pull_bytes must be a positive byte count that fits JetStream's signed integer")]
+    PullByteLimit,
+    #[error(
+        "NATS consumer '{consumer}' of stream '{stream}' allows {consumer_limit} bytes per pull, \
+         below max_pull_bytes {pull_limit}"
+    )]
+    ConsumerByteLimit {
+        stream: NatsStreamName,
+        consumer: NatsConsumerName,
+        consumer_limit: NonZeroUsize,
+        pull_limit: NonZeroUsize,
+    },
     /// The client could not connect; the NATS client failure, or the server's refusal of its
     /// login, beneath it says why.
     #[error("failed to connect the {connector} client of a stream ingestor", connector = ConnectorKind::Nats)]
@@ -160,6 +172,10 @@ pub enum NatsStreamIngestorError {
     PullRefused { refusal: NatsPullRefusal },
     #[error("a {connector} JetStream delivery arrived with no pull request outstanding", connector = ConnectorKind::Nats)]
     UnrequestedDelivery,
+    #[error(
+        "NATS JetStream delivered {received} bytes with only {remaining} bytes left in its pull"
+    )]
+    PullBudgetExceeded { received: usize, remaining: usize },
     #[error("a {connector} JetStream delivery carries no acknowledgement subject", connector = ConnectorKind::Nats)]
     UnacknowledgeableDelivery,
     /// The client lost its connection to the server, which ends the pull that connection carried.
@@ -173,6 +189,24 @@ pub enum NatsStreamIngestorError {
     Acknowledge,
     #[error("failed to negatively acknowledge a {connector} JetStream delivery", connector = ConnectorKind::Nats)]
     NegativelyAcknowledge,
+    #[error("failed to stop redelivery of an oversized NATS JetStream message")]
+    TerminateOversizedDelivery,
+    #[error("invalid acknowledgement address for an oversized NATS JetStream message")]
+    OversizedAddress {
+        #[source]
+        source: async_nats::Error,
+    },
+    #[error("an oversized NATS JetStream message has a zero stream sequence")]
+    OversizedSequence,
+    #[error(
+        "NATS JetStream message at stream sequence {sequence} used {bytes} bytes and exceeded the \
+         {limit}-byte pull limit"
+    )]
+    OversizedDelivery {
+        sequence: NonZeroU64,
+        bytes: usize,
+        limit: NonZeroUsize,
+    },
     #[error("failed to release a {connector} JetStream pull", connector = ConnectorKind::Nats)]
     Release,
     #[error("failed to drain the inbox of a {connector} JetStream pull", connector = ConnectorKind::Nats)]
@@ -222,7 +256,11 @@ impl NatsStreamIngestorPlan {
     /// The consumer is looked up, never created: a missing stream or consumer is reported by name
     /// until an operator provisions it. The lookup is the instance's verification of what it
     /// reads, so it performs no separate one.
-    async fn pull(&self, executor: &Executor) -> NatsStreamIngestorResult<NatsStreamPull> {
+    async fn pull(
+        &self,
+        executor: &Executor,
+        pull_bytes: NonZeroUsize,
+    ) -> NatsStreamIngestorResult<NatsStreamPull> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
         let (refusals, mut refused) =
             NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes());
@@ -246,20 +284,23 @@ impl NatsStreamIngestorPlan {
                     .change_context(self.verify_failure())
             })?;
         let info = self.look_up(&stream, &mut refused).await?;
-        self.check(&info.config)?;
-        let limits = NatsPullLimits::of(inbox, &info.config);
+        self.check(&info.config, pull_bytes)?;
+        let limits = NatsPullLimits::of(inbox, &info.config, pull_bytes);
         let config = pull::Config::try_from_consumer_config(info.config.clone()).verified(
             "the check above refused a consumer with a delivery subject, the one configuration a \
              pull consumer cannot hold",
         );
         let consumer = PullConsumer::new(config, info, context);
         let inbox = Subject::from(client.new_inbox());
-        let deliveries = client.subscribe(inbox.clone()).await.map_err(|source| {
-            Report::new(source).change_context(NatsStreamIngestorError::Subscribe {
-                stream: self.stream.clone(),
-                consumer: self.consumer.clone(),
-            })
-        })?;
+        let deliveries = client
+            .subscribe_with_jetstream_delivery_limit(inbox.clone(), pull_bytes)
+            .await
+            .map_err(|source| {
+                Report::new(source).change_context(NatsStreamIngestorError::Subscribe {
+                    stream: self.stream.clone(),
+                    consumer: self.consumer.clone(),
+                })
+            })?;
         Ok(NatsStreamPull::new(
             client,
             consumer,
@@ -349,7 +390,11 @@ impl NatsStreamIngestorPlan {
 
     /// Refuses a consumer the ingestor cannot read as it declares: one that pushes its deliveries,
     /// or one that does not wait for each message's own acknowledgement.
-    fn check(&self, config: &ConsumerConfig) -> NatsStreamIngestorResult<()> {
+    fn check(
+        &self,
+        config: &ConsumerConfig,
+        pull_limit: NonZeroUsize,
+    ) -> NatsStreamIngestorResult<()> {
         if config.deliver_subject.is_some() {
             return Err(Report::new(NatsStreamIngestorError::PushConsumer {
                 stream: self.stream.clone(),
@@ -364,6 +409,17 @@ impl NatsStreamIngestorPlan {
                     policy: config.ack_policy,
                 },
             ));
+        }
+        if let Ok(cap) = usize::try_from(config.max_bytes)
+            && let Some(consumer_limit) = NonZeroUsize::new(cap)
+            && consumer_limit < pull_limit
+        {
+            return Err(Report::new(NatsStreamIngestorError::ConsumerByteLimit {
+                stream: self.stream.clone(),
+                consumer: self.consumer.clone(),
+                consumer_limit,
+                pull_limit,
+            }));
         }
         Ok(())
     }
@@ -554,6 +610,7 @@ pub struct NatsStreamIngestor {
     /// the credential work of every client the instance connects runs on.
     executor: Executor,
     release_timeout: Option<ConfiguredDeadline>,
+    pull_bytes: NonZeroUsize,
     pull: Option<NatsStreamPull>,
 }
 
@@ -594,7 +651,9 @@ impl NatsStreamIngestor {
         }
         match failure.current_context() {
             NatsStreamIngestorError::PushConsumer { .. }
-            | NatsStreamIngestorError::AcknowledgementPolicy { .. } => true,
+            | NatsStreamIngestorError::AcknowledgementPolicy { .. }
+            | NatsStreamIngestorError::PullByteLimit
+            | NatsStreamIngestorError::ConsumerByteLimit { .. } => true,
             NatsStreamIngestorError::Connect
             | NatsStreamIngestorError::VerifyConsumer { .. }
             | NatsStreamIngestorError::Subscribe { .. }
@@ -602,11 +661,16 @@ impl NatsStreamIngestor {
             | NatsStreamIngestorError::Refused
             | NatsStreamIngestorError::PullRefused { .. }
             | NatsStreamIngestorError::UnrequestedDelivery
+            | NatsStreamIngestorError::PullBudgetExceeded { .. }
             | NatsStreamIngestorError::UnacknowledgeableDelivery
             | NatsStreamIngestorError::ConnectionLost
             | NatsStreamIngestorError::Disconnected
             | NatsStreamIngestorError::Acknowledge
             | NatsStreamIngestorError::NegativelyAcknowledge
+            | NatsStreamIngestorError::TerminateOversizedDelivery
+            | NatsStreamIngestorError::OversizedAddress { .. }
+            | NatsStreamIngestorError::OversizedSequence
+            | NatsStreamIngestorError::OversizedDelivery { .. }
             | NatsStreamIngestorError::Release
             | NatsStreamIngestorError::DrainInbox
             | NatsStreamIngestorError::FlushRelease
@@ -640,15 +704,26 @@ impl IngestorConnector for NatsStreamIngestor {
         _instance_index: u64,
     ) -> impl Future<Output = IngestorResult<Self>> + Send {
         async move {
-            let release_timeout = ConfiguredDeadline::timeout(&plan.config).change_context(
-                IngestorError::Misconfigured {
-                    connector: ConnectorKind::Nats.keyword(),
-                },
-            )?;
+            let misconfigured = IngestorError::Misconfigured {
+                connector: ConnectorKind::Nats.keyword(),
+            };
+            let release_timeout =
+                ConfiguredDeadline::timeout(&plan.config).change_context(misconfigured)?;
+            let pull_bytes =
+                client_config_value(&plan.config, NATS_MAX_PULL_BYTES_KEY, ConnectorKind::Nats)
+                    .change_context(misconfigured)?;
+            let pull_bytes = pull_bytes
+                .parse::<NonZeroUsize>()
+                .change_context(NatsStreamIngestorError::PullByteLimit)
+                .change_context(misconfigured)?;
+            i64::try_from(pull_bytes.get())
+                .change_context(NatsStreamIngestorError::PullByteLimit)
+                .change_context(misconfigured)?;
             Ok(Self {
                 plan,
                 executor: host.executor(),
                 release_timeout,
+                pull_bytes,
                 pull: None,
             })
         }
@@ -671,7 +746,7 @@ impl IngestorConnector for NatsStreamIngestor {
     /// consumer as `misconfigured:`. Retries grow from the initial reconnect delay to its maximum.
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if self.pull.is_none() {
-            let pulled = self.plan.pull(&self.executor).await;
+            let pulled = self.plan.pull(&self.executor, self.pull_bytes).await;
             match pulled {
                 Ok(pull) => self.pull = Some(pull),
                 Err(failure) => {
@@ -795,17 +870,32 @@ mod tests {
         Some(window) => window,
         None => panic!("a window of three is positive"),
     };
+    const PULL_BYTES: usize = 32 * 1024 * 1024;
 
     fn plan(addr: &str) -> NatsStreamIngestorPlan {
         plan_with_window(addr, WINDOW)
     }
 
     fn plan_with_window(addr: &str, window: NonZeroUsize) -> NatsStreamIngestorPlan {
+        plan_with_limit(addr, window, PULL_BYTES)
+    }
+
+    fn plan_with_limit(
+        addr: &str,
+        window: NonZeroUsize,
+        max_pull_bytes: usize,
+    ) -> NatsStreamIngestorPlan {
         NatsStreamIngestorPlan::new(
-            vec![ClientConfigEntry {
-                key: "addr".to_string(),
-                value: addr.to_string(),
-            }],
+            vec![
+                ClientConfigEntry {
+                    key: "addr".to_string(),
+                    value: addr.to_string(),
+                },
+                ClientConfigEntry {
+                    key: NATS_MAX_PULL_BYTES_KEY.to_string(),
+                    value: max_pull_bytes.to_string(),
+                },
+            ],
             NatsStreamName::try_from("orders").assured("a fixed stream name is valid"),
             NatsConsumerName::try_from("nervix").assured("a fixed consumer name is valid"),
             window,
@@ -885,15 +975,19 @@ mod tests {
     /// Reads the next pull request and checks that it asks consumer `nervix` for `batch` deliveries
     /// without expiry.
     async fn expect_pull(connection: &mut ScriptedConnection, batch: u64) {
-        let pull = connection.expect_publish().await;
-        assert_eq!(pull.subject, PULL_SUBJECT);
-        let request: serde_json::Value =
-            serde_json::from_slice(&pull.message).assured("a pull request is a JSON object");
+        let request = pull_request(connection).await;
         assert_eq!(request["batch"], json!(batch), "{request}");
+        assert_eq!(request["max_bytes"], json!(PULL_BYTES), "{request}");
         assert!(
             request.get("expires").is_none(),
             "a pull request waits without expiry: {request}"
         );
+    }
+
+    async fn pull_request(connection: &mut ScriptedConnection) -> serde_json::Value {
+        let pull = connection.expect_publish().await;
+        assert_eq!(pull.subject, PULL_SUBJECT);
+        serde_json::from_slice(&pull.message).assured("a pull request is a JSON object")
     }
 
     /// Answers the next settlement the instance sends, which must be `kind` on `subject`.
@@ -931,6 +1025,119 @@ mod tests {
             panic!("an uncancelled read ends with the deliveries it took");
         };
         messages
+    }
+
+    #[nervix_primitives::test]
+    async fn a_delivery_that_exactly_fills_the_byte_budget_ends_the_pull() {
+        const LIMIT: usize = 256;
+        const FIRST_REPLY: &str = "$JS.ACK.orders.nervix.1.1.1.0.0";
+        const NEXT_REPLY: &str = "$JS.ACK.orders.nervix.1.2.2.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan_with_limit(&server.addr(), WINDOW, LIMIT);
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            let request = connection.expect_publish().await;
+            assert_eq!(request.subject, PULL_SUBJECT);
+            let first: serde_json::Value =
+                serde_json::from_slice(&request.message).assured("the pull request is JSON");
+            assert_eq!(first["batch"], json!(WINDOW.get()));
+            assert_eq!(first["max_bytes"], json!(LIMIT));
+            let subject = request
+                .reply
+                .as_deref()
+                .assured("the fixture uses the pull inbox as the delivered subject");
+            let payload_bytes = LIMIT
+                .checked_sub(subject.len())
+                .and_then(|bytes| bytes.checked_sub(FIRST_REPLY.len()))
+                .assured("the limit leaves space beyond the inbox and acknowledgement subjects");
+            connection
+                .deliver_for_reply(&inbox, FIRST_REPLY, &vec![b'x'; payload_bytes])
+                .await;
+            let next = pull_request(&mut connection).await;
+            assert_eq!(next["batch"], json!(1));
+            assert_eq!(next["max_bytes"], json!(LIMIT));
+            connection
+                .deliver_for_reply(&inbox, NEXT_REPLY, b"next")
+                .await;
+            connection
+        });
+
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let full = read(
+            &mut ingestor,
+            &host,
+            IngestorBatchRequest {
+                max_messages: WINDOW,
+                batch_timeout: Some(Duration::from_secs(60)),
+            },
+        )
+        .await;
+        assert_eq!(full.len(), 1);
+        let next = read(&mut ingestor, &host, SEQUENTIAL).await;
+        assert_eq!(next[0].payload(), b"next");
+        drop(script.await.assured("the server read both pulls"));
+    }
+
+    #[nervix_primitives::test]
+    async fn an_oversized_pull_terminates_only_the_oversized_delivery() {
+        const LIMIT: usize = 128;
+        const OVERSIZED_REPLY: &str = "$JS.ACK.orders.nervix.1.7.3.0.0";
+        const NEXT_REPLY: &str = "$JS.ACK.orders.nervix.1.8.4.0.0";
+        let server = ScriptedServer::start().await;
+        let plan = plan_with_limit(&server.addr(), WINDOW, LIMIT);
+        let script = nervix_primitives::task::spawn(async move {
+            let (mut connection, inbox) = bind(&server).await;
+            for (reply, payload) in [
+                (OVERSIZED_REPLY, &[b'x'; LIMIT][..]),
+                (NEXT_REPLY, &b"next"[..]),
+            ] {
+                nervix_primitives::task::consume_budget().await;
+                let regular = pull_request(&mut connection).await;
+                assert_eq!(regular["max_bytes"], json!(LIMIT));
+                connection
+                    .deliver_status(&inbox, 409, "Message Size Exceeds MaxBytes")
+                    .await;
+                let check = pull_request(&mut connection).await;
+                assert_eq!(check["batch"], json!(1));
+                assert_eq!(check["no_wait"], json!(true));
+                assert_eq!(check["max_bytes"], json!(0));
+                connection.deliver_for_reply(&inbox, reply, payload).await;
+                let acknowledgement = if reply == OVERSIZED_REPLY {
+                    &b"+TERM"[..]
+                } else {
+                    &b"+ACK"[..]
+                };
+                answer_settlement(&mut connection, reply, acknowledgement).await;
+            }
+            connection
+        });
+
+        let host = host();
+        let mut ingestor = opened(plan, &host).await;
+        let skipped = timeout(
+            OBSERVATION_BOUND,
+            ingestor.next_batch(&host, SEQUENTIAL, &IngestorReadCancellation::new()),
+        )
+        .await
+        .assured("the server confirms the terminal acknowledgement")
+        .assured("an oversized delivery is a permanent rejection and the pull stays usable");
+        let IngestorBatch::OversizedRejection(report) = skipped else {
+            panic!("the read reports the permanently oversized delivery");
+        };
+        assert!(matches!(
+            report.downcast_ref::<NatsStreamIngestorError>(),
+            Some(NatsStreamIngestorError::OversizedDelivery { sequence, limit, .. })
+                if sequence.get() == 7 && limit.get() == LIMIT
+        ));
+
+        let next = read(&mut ingestor, &host, SEQUENTIAL).await;
+        assert_eq!(next[0].payload(), b"next");
+        ingestor
+            .acknowledge(&[next[0].position().clone()])
+            .await
+            .assured("the delivery that fits receives an ordinary acknowledgement");
+        drop(script.await.assured("the server saw TERM followed by ACK"));
     }
 
     fn payloads(messages: &[NatsStreamIngestorMessage]) -> Vec<Vec<u8>> {
@@ -1655,13 +1862,24 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn suspending_returns_a_delivery_the_client_received_to_the_consumer() {
-        suspend_with_a_delivery_waiting(None).await;
-        suspend_with_a_delivery_waiting(Some("30000")).await;
+        suspend_with_a_delivery_waiting(None, false).await;
+        suspend_with_a_delivery_waiting(Some("30000"), false).await;
     }
 
-    async fn suspend_with_a_delivery_waiting(timeout_ms: Option<&str>) {
+    #[nervix_primitives::test]
+    async fn suspending_returns_an_oversized_delivery_the_ingestor_has_not_consumed() {
+        suspend_with_a_delivery_waiting(None, true).await;
+    }
+
+    async fn suspend_with_a_delivery_waiting(timeout_ms: Option<&str>, checking_size: bool) {
+        const SMALL_LIMIT: usize = 128;
         let server = ScriptedServer::start().await;
-        let mut plan = plan(&server.addr());
+        let limit = if checking_size {
+            SMALL_LIMIT
+        } else {
+            PULL_BYTES
+        };
+        let mut plan = plan_with_limit(&server.addr(), WINDOW, limit);
         if let Some(timeout_ms) = timeout_ms {
             plan.config.push(ClientConfigEntry {
                 key: "timeout_ms".to_string(),
@@ -1673,7 +1891,21 @@ mod tests {
         let (held, delivery_held) = oneshot::channel::<()>();
         let script = nervix_primitives::task::spawn(async move {
             let (mut connection, inbox) = bind(&server).await;
-            expect_pull(&mut connection, 1).await;
+            let request = pull_request(&mut connection).await;
+            assert_eq!(request["batch"], json!(1));
+            assert_eq!(request["max_bytes"], json!(limit));
+            let oversized = [b'x'; SMALL_LIMIT];
+            let payload = if checking_size {
+                connection
+                    .deliver_status(&inbox, 409, "Message Size Exceeds MaxBytes")
+                    .await;
+                let check = pull_request(&mut connection).await;
+                assert_eq!(check["batch"], json!(1));
+                assert_eq!(check["max_bytes"], json!(0));
+                &oversized[..]
+            } else {
+                &b"received"[..]
+            };
             pulled
                 .send(())
                 .assured("the test waits for the pull before it cancels its read");
@@ -1681,7 +1913,7 @@ mod tests {
                 .await
                 .assured("the test ends its read before the delivery arrives");
             connection
-                .deliver_for_reply(&inbox, "$JS.ACK.orders.nervix.1.1.1.0.0", b"received")
+                .deliver_for_reply(&inbox, "$JS.ACK.orders.nervix.1.1.1.0.0", payload)
                 .await;
             connection.ping_client().await;
             held.send(())
@@ -1914,6 +2146,10 @@ mod tests {
                 ClientConfigEntry {
                     key: "credentials_file".to_string(),
                     value: path.to_string(),
+                },
+                ClientConfigEntry {
+                    key: NATS_MAX_PULL_BYTES_KEY.to_string(),
+                    value: PULL_BYTES.to_string(),
                 },
             ],
             NatsStreamName::try_from("orders").assured("a fixed stream name is valid"),

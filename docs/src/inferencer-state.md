@@ -59,9 +59,9 @@ carried tensors. The branch task owns both and is the only task that changes the
 keeps working memory from one model run to the next only under `WORKING MEMORY RETAINED`; see
 [Working memory](./processors.md#working-memory). Carried state never lives there: it enters a
 run as model input and leaves as model output. A session is
-loaded on the branch's first admitted batch from the one resource version the inferencer pins, on
-the node's bulk workers; a full bulk class makes the branch wait, because it already holds the batch
-that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
+loaded on the branch's first admitted batch from the one resource version the inferencer pins,
+behind the node's data-path semaphore; held permits make the branch wait, because it already holds
+the batch that needs the session. Every branch shares the inferencer's prepared definition: its ports, its
 execution mode and the initial generation of its `STATE`. A model run moves the session into an
 admitted job behind the node's data-path semaphore, and the job hands it back with the run's
 outcome, so no lock guards it; a job withdrawn while it waits for a permit hands it back too. See [Execution](./processors.md#execution) and [Executor Admission And
@@ -146,7 +146,7 @@ state](./data-plane-concurrency.md#periodically-snapshotted-branch-state).
 
 A branch that is created reads the newest snapshot of its placement before it admits any work: the
 newest on the node's own storage, which is also where a planned handoff or a forced recovery left
-the copy it transferred. The snapshot is decoded on a charged bulk worker; its revision must be the revision it was
+the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path semaphore; its revision must be the revision it was
 stored under, and its tensors must have exactly the declared shapes. The branch then compares the
 snapshot's incarnation with its own:
 
@@ -202,7 +202,7 @@ an instruction to recreate the stored state; there is no second frame version an
 
 Decoding checks the frame length against its bound before alignment, the archived lengths before
 allocating any owned tensor, and the decoded tensors before installation. Encoding and decoding run
-on the node's bulk CPU workers under a memory charge of twice the snapshot footprint, the two
+behind the node's data-path semaphore under a bulk memory charge of twice the snapshot footprint, the two
 representations held at once, and check cancellation between tensors.
 
 ### The Bound

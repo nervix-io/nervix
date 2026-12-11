@@ -7,8 +7,9 @@ graph edges; expressions use language-defined scopes instead of relay-qualified 
 
 ## Shared input and parametrization contracts
 
-An internal worker class at capacity backpressures accepted input. The branch keeps its records,
-acknowledgements and processor state while waiting for a place, and takes no more input meanwhile.
+A CPU semaphore whose permits are all held, or a full memory class, backpressures accepted input.
+The branch keeps its records, acknowledgements and processor state while waiting for a permit or for
+room, and takes no more input meanwhile.
 The wait produces no error-policy outcome or retry, including for `NO ACK` sources and detached
 consumers. The same rule covers branch input preparation, expression programs, inference session
 setup and model runs, and WASM input and output processing. Active waits renew the held
@@ -663,15 +664,14 @@ as its high watermark.
 
 ## Inferencer
 
-Commands that bind an ONNX model inspect its tensor metadata on the node's bulk workers. Each
-inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and uses its
-admitted worker to read an explicitly configured absolute native-library image sequentially before
-ONNX initialization and optimization. Its
-thirty-second bound covers memory admission, the worker queue, image preparation, model loading,
-metadata extraction and session release. Image preparation is advisory; native library discovery
-and loading errors remain owned by ONNX Runtime. A full bulk
-queue refuses the inspection with its execution cause; releasing that capacity permits the same
-valid inferencer to be created. Tensor names, element types and dimensions are checked before the
+Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore.
+Each inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and, once
+granted a control permit, reads an explicitly configured absolute native-library image sequentially
+before ONNX initialization and optimization. Its
+thirty-second bound covers memory admission, the wait for a control permit, image preparation, model
+loading, metadata extraction and session release. Image preparation is advisory; native library
+discovery and loading errors remain owned by ONNX Runtime. While every control permit is held, the
+inspection waits for one; once a permit frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked before the
 model is committed.
 
 Inferencers keep the explicit tensor mapping surface. `INPUTS` expressions may read `input`; route

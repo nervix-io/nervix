@@ -14,7 +14,7 @@ use std::{process::Stdio, time::Duration};
 
 use cucumber::{then, when};
 use meticulous::ResultExt as _;
-use nervix_execution::CpuClass;
+use nervix_execution::CpuSemaphore;
 use nervix_primitives::time::{sleep, timeout};
 
 use crate::{
@@ -27,23 +27,23 @@ use crate::{
 /// generous.
 const CLI_RUN_TIMEOUT: Duration = Duration::from_secs(60);
 
-#[then(expr = "the data execution count on node {string} is saved")]
+#[then(expr = "the data-path execution count on node {string} is saved")]
 async fn save_data_executions(world: &mut ScenarioWorld, node: String) {
     let value = world
         .cluster()
         .read_observability_metric(
             &node,
-            "nervix_execution_jobs_completed_total",
-            &[format!("class=\"{}\"", CpuClass::Data.as_str())],
+            "nervix_execution_permit_jobs_completed_total",
+            &[format!("semaphore=\"{}\"", CpuSemaphore::DataPath.as_str())],
         )
         .await
-        .assured("the running node exposes data-worker completions");
+        .assured("the running node exposes data-path completions");
     world
         .placeholders
         .insert(format!("data-executions-{node}"), value.to_string());
 }
 
-#[then(expr = "the data execution count on node {string} eventually increases")]
+#[then(expr = "the data-path execution count on node {string} eventually increases")]
 async fn data_executions_increase(world: &mut ScenarioWorld, node: String) {
     let before: f64 = world.placeholders[&format!("data-executions-{node}")]
         .parse()
@@ -55,11 +55,11 @@ async fn data_executions_increase(world: &mut ScenarioWorld, node: String) {
                 .cluster()
                 .read_observability_metric(
                     &node,
-                    "nervix_execution_jobs_completed_total",
-                    &[format!("class=\"{}\"", CpuClass::Data.as_str())],
+                    "nervix_execution_permit_jobs_completed_total",
+                    &[format!("semaphore=\"{}\"", CpuSemaphore::DataPath.as_str())],
                 )
                 .await
-                .assured("the running node exposes data-worker completions");
+                .assured("the running node exposes data-path completions");
             if value > before {
                 break;
             }
@@ -67,7 +67,7 @@ async fn data_executions_increase(world: &mut ScenarioWorld, node: String) {
         }
     })
     .await
-    .assured("the transformed small batch completes on the data workers");
+    .assured("the transformed small batch completes behind the data-path semaphore");
 }
 
 #[when(expr = "the CLI REPL starts on node {string} with explicit connection capabilities")]

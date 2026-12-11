@@ -28,8 +28,6 @@ pub(crate) enum RuntimeObservationError {
     InferencerExecution,
     #[error("inferencer state summary counts exceed their representation")]
     InferencerCounts,
-    #[error("inferencer state observation was cancelled")]
-    InferencerCancelled,
     #[error("{reason}")]
     DomainInstantiation { domain: DomainName, reason: String },
     #[error("domain '{}' is not instantiated", .domain.as_str())]
@@ -1746,25 +1744,28 @@ mod tests {
                 RuntimeValue::String("99926".to_string()),
             )]])
             .expect("lookup test batch should build");
-        let lookup_runtime = Arc::new(LookupRuntime {
-            plan: LookupResourcePlan {
-                name: lookup.clone(),
-                key_field: named("postal_code"),
-                resource: ResourceId::new(domain.clone(), named("postal_codes"), 7),
-                path: "postal_codes.jsonl".to_string(),
-                codec: named("postal_code_codec"),
-            },
+        let plan = LookupResourcePlan {
+            name: lookup.clone(),
+            key_field: named("postal_code"),
+            resource: ResourceId::new(domain.clone(), named("postal_codes"), 7),
+            path: "postal_codes.jsonl".to_string(),
+            codec: named("postal_code_codec"),
+        };
+        let metrics = RuntimeMetrics::default().resolve_global_node_message_metrics(
+            &domain,
+            ModelKind::Lookup,
+            &ModelName::from(&lookup),
+            None,
+            "received",
+        );
+        let lookup_runtime = Arc::new(LookupRuntime::new(
+            runtime.executor(),
+            plan,
             schema,
-            batch: Arc::new(batch),
-            entries: Arc::new(HashMap::from_iter([("99926".to_string(), 1)])),
-            metrics: RuntimeMetrics::default().resolve_global_node_message_metrics(
-                &domain,
-                ModelKind::Lookup,
-                &ModelName::from(&lookup),
-                None,
-                "received",
-            ),
-        });
+            batch,
+            HashMap::from_iter([("99926".to_string(), 1)]),
+            metrics,
+        ));
         let mut routing = DomainRoutingSnapshot::default();
         routing.lookups.insert(lookup.clone(), lookup_runtime);
         install_test_domain_execution(&runtime, &domain, Vec::new(), routing);

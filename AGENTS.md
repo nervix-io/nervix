@@ -399,16 +399,22 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   UTC and physical deadlines keep the owners in `scripts/check_clock_boundaries.py`. Logical
   deadlines use the domain clock's coordinate. Only elapsed-time tests enable `test-util`'s
   paused clock.
-- **Execution.** Offload through `nervix-execution` with a memory charge and `Cancellation`
-  checks between bounded units. Operator files and non-consensus database calls use the blocking
-  runtime directly. Connector calls use one node-wide FIFO semaphore. Consensus uses one ordered
-  lane with runtime capacity protected alongside CPU work. Unbounded operator code (UDF, JAQ,
-  ONNX and WASM state render) uses the data-path semaphore with one permit per CPU. Password
-  hashing uses one password permit. Wait without a thread and run admitted CPU work on a
-  protected blocking thread. Pin or disable embedded parallelism when the executor owns it
-  (ONNX Runtime threads, WASM parallel compilation).
-- **Backpressure.** A worker class is a FIFO semaphore with no queue or waiter cap. Worker,
-  semaphore and memory admission apply backpressure to all work, including requests. While
+- **Execution.** Run CPU work through `nervix-execution` with a memory charge, in one of its
+  forms. Small bounded work runs inline on the async worker. Work that can yield runs on the
+  async worker in cooperative units (`COOPERATIVE_UNIT_BYTES`, `COOPERATIVE_UNIT_ITEMS`) with a
+  yield between them. Data-plane and interconnect work that cannot yield runs behind the data-path
+  semaphore, one permit per CPU, unbounded operator code (UDF, JAQ, ONNX and WASM state render)
+  included; a job sized by its input runs inline up to `INLINE_JOB_BYTES` and behind the semaphore
+  above it. Heavy control-plane work that cannot yield, such as compiling for a statement,
+  inspection captures and restore conversions, runs behind the control semaphore. Password
+  hashing uses one password permit. Operator files, non-consensus database calls and probes that
+  may never return use the blocking runtime directly. Connector calls use one node-wide FIFO
+  semaphore. Consensus uses one ordered lane with runtime capacity protected alongside the
+  semaphores. Wait without a thread, run admitted CPU work on a protected blocking thread and check
+  `Cancellation` between bounded units. Pin or disable embedded parallelism when the executor owns
+  it (ONNX Runtime threads, WASM parallel compilation).
+- **Backpressure.** A CPU semaphore is FIFO with no queue or waiter cap. Semaphore and memory
+  admission apply backpressure to all work, including requests. While
   waiting, the owner holds back input, honors its own limit (statement deadline, request
   lifetime, shutdown, new quiesce) and keeps or re-decides the work. Admission fails only for
   work exceeding the entire class or closed executor admission, treated as the owner's own stop.
@@ -423,7 +429,7 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   such as caching or rows after the first on an inspection page. A miss skips the extra (leaving a
   continuation for a short page) and never reruns an operation within an allowance. Release all
   holdings before admitting a larger or newly known size, such as from a descriptor naming
-  bodies. Synchronous work that outgrows its charge reruns via `Executor::run_cpu_growing`.
+  bodies. Synchronous work that outgrows its charge reruns via `Executor::run_growing`.
   Take state-read and restore metadata classes before bulk and before opening the bulk stream.
   Charge what survives later waits to the first class taken. Derive sizes from actual work
   (such as lengths supplied before bytes) and the spending owner's charge rule. Keep derived
@@ -436,7 +442,7 @@ real primitives in [Execution Primitives](docs/src/execution-primitives.md).
   or `thread::{spawn, Builder, scope, spawn_detached}` or `unmodeled::thread::Builder` use, list the
   exact items, file, owner, reason to bypass the executor and work bounds in
   `crates/primitives/blocking-permissions.toml`. Include thread count and lifetime. See the
-  replacement of memory and worker classes and `spawn_blocking` ownership in
+  replacement of memory classes and `spawn_blocking` ownership in
   [Node memory and CPU](#node-memory-and-cpu).
 - **Unmodeled permissions.** Take real primitives outside every model from
   `nervix_primitives::unmodeled`. In `crates/primitives/unmodeled-permissions.toml` record the
@@ -920,7 +926,7 @@ precedent.
   Callers never choose blocking, yielding, batching, throttling or similar safety behavior unless it
   is an explicit typed part of the operation's contract.
 - Planned operations cost backpressure, never data. A stop, a shutdown, an ownership move or an
-  alteration waits for the work in motion, a payload an ingestor holds while it waits for a worker or
+  alteration waits for the work in motion, a payload an ingestor holds while it waits for a permit or
   for room on the bounded executor included, rather than cutting it, and a full queue or memory
   class holds back what feeds it rather than dropping or refusing what it was handed.
 - Backpressure is the one control of data-plane resources, and the data plane has no magic limits.
@@ -1053,7 +1059,6 @@ apply throughout the transition.
 | The `bulk`, `bulk_window` and `restore_metadata` pools | [Node Memory 07](https://app.clickup.com/t/86bd821tg) |
 | The `management`, `commands` and `credentials` pools and the memory-class machinery | [Node Memory 08](https://app.clickup.com/t/86bd821tw) |
 | The allocator watermarks and the memory-pressure pause | [Node Memory 12](https://app.clickup.com/t/86bd821vf) |
-| The `data`, `control` and `bulk` CPU classes | [Node Memory 15](https://app.clickup.com/t/86bd821zm) |
 | Relay grants, capacity refusals, held deliveries and `REMOTE_RELAY_TOTAL_TIMEOUT` | [Node Memory 16](https://app.clickup.com/t/86bd8220c) |
 
 ### Branch-local runtime state
@@ -1152,7 +1157,7 @@ apply throughout the transition.
   what the receiver kept or let a host, connector or fixed rule override the declared policy.
 - Keep all accepted records through planned and routine operations (alteration, move, drain,
   rebalance, handoff, pause, quiesce, repartition, reconciliation retry, orderly restart) and
-  healthy-cluster conditions (closed gate, full queue or buffer, busy worker pool, owner or
+  healthy-cluster conditions (closed gate, full queue or buffer, held CPU permits, owner or
   channel replacement, slow consumer or peer). Wait, hold or apply backpressure. Never negatively
   acknowledge, drop, fail, return for resending or divert accepted work to an error route to make
   progress. Hold only as much and as long as the change needs.
@@ -1171,7 +1176,7 @@ may end unanswered only through liveness, its operation ceiling, the waiting cal
 or owner shutdown or cancellation.
 
 - A busy, slow or backpressured live peer, including closed flow-control windows and waits for
-  a queue, memory or worker, costs time only. Surface a counterpart that never answers as a defect.
+  a queue, memory or a permit, costs time only. Surface a counterpart that never answers as a defect.
   No exchange, stream, request, delivery, task or step timer declares it dead or converts that
   defect into failure and retry. The transport has no per-stream progress timeout or per-request
   deadline class.

@@ -71,7 +71,7 @@ Each public listener enforces its own connection ceiling, independently of place
 | `--listener-accept-retry-delay` | 100 ms | Public and interconnect accepts after a node-local failure |
 | `--listener-http-keepalive` | true | HTTP/1 connection reuse |
 | `--http-body-bytes` | 32 MiB | Complete HTTP endpoint payload, including chunked input |
-| `--http-body-copy-bytes` | 64 KiB | Body bytes a data worker moves between cancellation checks |
+| `--http-body-copy-bytes` | 64 KiB | Body bytes one cooperative unit of a body move copies before it yields, at most 64 KiB |
 | `--http-body-timeout` | 30 s | Complete HTTP input, including moving its body to a larger buffer |
 | `--http-refusal-drain-timeout` | 5 s | Transport drain after a completed HTTP input refusal |
 | `--websocket-message-bytes` | 64 MiB | Ingest endpoint WebSocket message |
@@ -171,10 +171,10 @@ copy. From the second data frame on, the endpoint copies each frame into one bod
 arrives and releases the frame at once, so the connection keeps reusing its read buffer instead of
 holding one per read: the charge follows the body's size, however the network splits it. The body
 buffer is sized to a declared `Content-Length`; without one it doubles as frames arrive, up to
-`--http-body-bytes`. A copy of at most one read buffer runs on the connection itself. Moving a body
-that already holds more runs through the data CPU class, with a cancellation check every
-`--http-body-copy-bytes`, and its reservation follows the worker until it exits. The final body
-keeps the charge for its own allocation until dispatch ends.
+`--http-body-bytes`. Every move runs on the connection's own task: a body of at most one read
+buffer moves at once, and a larger one moves in cooperative units of `--http-body-copy-bytes`, at
+most 64 KiB each, yielding between them. Both allocations stay charged while the bytes move, and the
+final body keeps the charge for its own allocation until dispatch ends.
 
 The endpoint's public input outcomes are:
 
@@ -184,13 +184,10 @@ The endpoint's public input outcomes are:
 | 408 | `http_body_timeout` | The complete body did not arrive by its deadline |
 | 431 | HTTP header capacity | Hyper refuses an oversized request head and closes the connection |
 | 503 | `http_input_memory_capacity` | The intake pool cannot back retained input before the body's deadline passes while the request waits for room, the input could never fit in the whole pool beside what its request already holds, or the node stops |
-| 503 | `http_input_worker_capacity` | Moving a body larger than one read buffer waits for a data worker until the body's deadline passes, expires on it or finishes cancelled, or the node stops |
 | 400 | `http_body_invalid` | Malformed or interrupted HTTP body framing, including oversized chunked trailers |
 
 The HTTP input completion budget distinguishes phases: expiry while receiving bytes returns 408;
-expiry while the server waits for input memory, or waits for or performs a body move on a data
-worker, returns 503. The move
-retains its reservation until the worker actually exits after cancellation.
+expiry while the server waits for input memory returns 503.
 
 Input refusals admit no payload to the graph. Hyper completes the response and closes its write
 side before a bounded transport drain discards residual bytes, so an ongoing upload cannot reset
@@ -213,8 +210,8 @@ while its owner reaps another completed connection.
 `--memory-limit` (`NERVIX_MEMORY_LIMIT`) overrides the cgroup/physical-memory detector.
 Both overrides must be positive. A failed host query remains `unknown`; memory preflight, the
 derived execution settings and the committed claim use the same resolved measurement. The startup
-log includes these resolved values and the receive bounds. Worker pools, budgets, client credit and
-watermarks derive from them through their own setting owners, as
+log includes these resolved values and the receive bounds. Semaphore permits, budgets, client
+credit and watermarks derive from them through their own setting owners, as
 [Execution Capabilities](#execution-capabilities) states; [Sizing A Node](sizing.md) presents every
 derivation for operators.
 
@@ -608,11 +605,13 @@ the memory limit are the node's capabilities, which the record already holds; th
 not copy them.
 
 The node detects its properties once, in the [startup preflight](#the-startup-preflight), after
-every check that can refuse it, on its bulk workers: the CPU model, the GPUs and the ONNX Runtime
-each in their own probe, side by side. `--node-detection-timeout` (`NERVIX_NODE_DETECTION_TIMEOUT`,
+every check that can refuse it: the CPU model, the GPUs and the ONNX Runtime each in their own
+probe, side by side, each a plain blocking call that holds no CPU permit, because a probe uses
+little CPU and may never return. `--node-detection-timeout` (`NERVIX_NODE_DETECTION_TIMEOUT`,
 a node capability, `30s` by default) bounds how long the preflight waits for them. A probe that has
 not answered by then is recorded as `undetected (detection did not finish within the node detection
-timeout)`, and a probe that never returns keeps its bulk worker until the process exits. Detection
+timeout)`, and a probe that never returns keeps only its own blocking thread until the process
+exits. Detection
 never refuses the start. The ONNX Runtime probe loads the library every inferencer of the process
 uses. In an ordinary build it takes the path `ORT_DYLIB_PATH` supplies, or asks the dynamic loader
 for the platform's default library name. A library that fails to load leaves the `onnx` properties
@@ -1141,7 +1140,8 @@ default, declared so that an upgrade cannot change it. Whether a session keeps a
 memory patterns is not a node setting: each inferencer states it in Plexus with `WORKING MEMORY`
 (see [Working memory](processors.md#working-memory)), and a binding inspection, which never runs
 the model, keeps neither. State admission spins
-only with parallel Data workers; its bounded spin is followed by the selected thread yield.
+only when the data-path semaphore has more than one permit; its bounded spin is followed by the
+selected thread yield.
 
 Framing, packed identity bits, sequential single-slot handoffs, accounting granules and persisted
 segment sizes remain fixed contracts, with their owning code and format chapters declaring why.
@@ -1164,7 +1164,7 @@ It refuses to start at the first check that fails, exiting with status `1` and
    hierarchy, or its physical memory when no group limit is smaller. It derives the execution
    settings, client byte credit, omitted receive limits and memory-pressure watermarks from these
    capacities, and checks the listener body limits against the intake pool, the runtime threads
-   against the CPU claim and the executor's workers, and the consensus append window against the
+   against the CPU claim, and the consensus append window against the
    largest replication batch. Every memory pool counts once, including independent active state
    reads and retained state-read cache. Their total plus producer and consumer node credit and the
    configured node and consensus database caches must fit known memory. The databases' memtables
@@ -1239,28 +1239,28 @@ Execution options are node capabilities resolved at startup. Every flag has its 
 environment twin, formed by uppercasing its name and replacing hyphens with underscores.
 Omitted values derive; an explicit value, including one equal to a usual default, stays explicit.
 
-The three CPU classes keep independent admission. Control defaults to one worker. Data and bulk
-divide the remaining CPU count as evenly as possible, in that order, after honoring explicit
-requests. Each retains at least one place on small nodes, so the CPU admission total is at most the
-larger of CPU count and three. These are admission capacities; they do not promise an idle physical
-core.
+No CPU work has priority over other CPU work. Work that can yield runs cooperatively on
+the async workers, and small bounded work runs inline there
+([Where CPU Work Runs](execution-primitives.md#where-cpu-work-runs)). Three CPU semaphores admit the
+CPU work that cannot yield, each with independent permits:
 
-For each class, `--execution-<class>-workers` overrides its workers. Class names are
-`control-cpu`, `data-cpu` and `bulk-cpu`. A job that finds every worker busy waits for one in the
-order it asked, and no setting bounds how many jobs wait. Counts must be positive and representable
-by the admission primitive; explicit CPU over-allocation is refused.
+| Setting | Default | What its permits admit |
+| --- | --- | --- |
+| `--execution-data-path-permits` | One permit for each resolved CPU, or one when the CPU count is unknown | Data-plane and interconnect work that consumes CPU and cannot yield, including operator code the node cannot bound: UDF calls, JAQ transformations, inferencer model runs and the render of a WASM guest's state |
+| `--execution-password-permits` | 1 | Password hashing and verification |
+| `--execution-control-permits` | 1 | Heavy control-plane work that consumes CPU and cannot yield, such as compiling a UDF, a WASM module, a protobuf descriptor or an ONNX model for a statement |
 
-Two CPU semaphores admit the CPU work that cannot yield outside the classes.
-`--execution-data-path-permits` sets the data-path semaphore's permits, which admit operator code
-the node cannot bound: UDF calls, JAQ transformations, inferencer model runs and the render of a
-WASM guest's state. It derives one permit for each resolved CPU, or one when the CPU count is
-unknown. `--execution-password-permits` sets the password semaphore's permits, which admit password
-hashing and verification; it defaults to one. A job behind a semaphore waits for a permit holding
-no thread, in the order it asked, and no setting bounds how many jobs wait; once granted a permit it
-runs on a protected blocking thread. The permits come on top of the classes' places, so they are not
-part of the CPU over-allocation check. An explicit count is kept exactly and refused only when the
-semaphore cannot represent it. A stuck UDF holds only the data-path permit it took, never a data or
-control place or a password permit.
+The node announces the three permit counts in its capability record, and `DESCRIBE CLUSTER` shows
+them on the node's capability line as `execution-data-path-permits=`, `execution-password-permits=`
+and `execution-control-permits=`. A job behind a semaphore waits for a permit holding no thread, in
+the order it asked, and no setting bounds how many jobs wait; a job its caller withdraws while it
+waits gives its place back.
+Once granted a permit it runs on a protected blocking thread. Permits are admission capacities;
+they do not promise an idle physical core. An explicit count is kept exactly and refused only when
+the semaphore cannot represent it. A stuck UDF holds only the data-path permit it took, never a
+control or password permit, and consensus traffic and every interconnect exchange other than a
+state inspection's page, which answers a statement, never take a control permit, so they never
+queue behind a compile.
 
 Each pool has `--execution-<pool>-memory-bytes`. With known memory, defaults are:
 
@@ -1317,30 +1317,33 @@ Stack size must be positive, addressable and no larger than known memory. Both t
 thread count and that count times the stack size must be addressable.
 
 `--execution-connector-blocking-permits` limits concurrent synchronous connector calls across
-the node. Nervix takes the largest of 256, CPU admission and every semaphore permit plus three
-places, and the explicit connector limit if supplied. Twice that value is the blocking-thread ceiling. The connector
-limit defaults to half that ceiling. An explicit connector limit stays exact and increases the
-ceiling when necessary. A limit must be positive and fit the semaphore. On an 8-CPU node the
-defaults are 512 threads and 256 permits. Setting 400 permits gives a ceiling of 800.
+the node. The protected threads are the data-path, password and control permits plus one for the
+ordered consensus lane. Nervix takes the largest of 256, the protected threads plus two ordinary I/O
+places, and the explicit connector limit if supplied. Twice that value is the blocking-thread
+ceiling. The connector limit defaults to half that ceiling. An explicit connector limit stays exact
+and increases the ceiling when necessary. A limit must be positive and fit the semaphore. On an
+8-CPU node the defaults are 512 threads and 256 permits; on a 300-CPU node they are 610 threads and
+305 permits. Setting 400 permits gives a ceiling of 800.
 
-The ceiling includes protected space for all admitted CPU jobs, every semaphore permit and one
-ordered consensus job.
+The ceiling includes protected space for every semaphore permit and one ordered consensus job.
 The remaining threads are shared by connector calls and plain file and database calls. Even
 when every connector permit is taken, connector calls leave at least two shared positions for
 ordinary I/O. A node started inside another application sizes its own blocking pools from those
 same settings. The caller's runtime supplies its async workers. Each task that submits plain I/O
-awaits that job before submitting the next. Startup logs and `DESCRIBE CLUSTER` show the resolved
-ceiling, the connector permit count and both semaphores' permit counts.
+awaits that job before submitting the next. Startup logs show the resolved ceiling, the connector
+permit count and the data-path and password permit counts. `DESCRIBE CLUSTER` shows the ceiling,
+the connector permit count and all three semaphores' permit counts, as in
+`blocking execution: threads=512 connector_permits=256 data_path_permits=8 password_permits=1 control_permits=1`.
 
 With known memory, omitted high and low watermarks default to 7/8 and 3/4 of memory. An explicit
 pair keeps its exact values, including deliberately early pause thresholds. A pair must be supplied
 together, low below high, and high must fit known memory. Watermarks govern observed process use;
 they do not reserve another copy of the admission ceilings.
 
-`DESCRIBE CLUSTER` appends the answering node's local workers, queues, memory capacities, client
-credit and operation limits. Its per-node capability records continue to report committed CPU,
-memory and peer receive bounds. Executor snapshots and observability metrics expose the actual
-worker, queue and memory capacities; see [Metrics And Observability](metrics-and-observability.md#interconnection-metrics).
+`DESCRIBE CLUSTER` appends the answering node's blocking threads and semaphore permits, memory
+capacities, client credit and operation limits. Its per-node capability records report committed
+CPU, memory, semaphore permits and peer receive bounds. Executor snapshots and observability metrics expose the actual
+permits, waiting jobs and memory capacities; see [Metrics And Observability](metrics-and-observability.md#interconnection-metrics).
 
 ## Prerequisites At Join
 
@@ -1598,7 +1601,7 @@ be recreated for this alpha build. Nodes speak the same current shape; their loc
 values may differ during a rolling restart.
 
 WASM parallel compilation is explicitly disabled: independent module compilations already run
-on bounded Bulk workers, so nested compilation fan-out cannot escape that admission boundary.
+behind the control semaphore, so nested compilation fan-out cannot escape that admission boundary.
 Wasmtime runs every guest call on a stack of its own. That call stack is derived, never a flag: it
 holds `--wasm-stack-bytes` for the guest's frames and a fixed 1.5 MiB beside them for the host
 functions the guest calls, the headroom every guest call has had. The defaults keep the 2 MiB call

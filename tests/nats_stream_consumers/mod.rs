@@ -36,6 +36,25 @@ async fn durable_pull_consumer_exists(world: &mut ScenarioWorld, consumer: Strin
         .assured("the scenario provisions its NATS JetStream consumer on its own stream");
 }
 
+#[given(
+    expr = "NATS JetStream durable pull consumer {string} exists on stream {string} with a \
+            request limit of {int} bytes"
+)]
+async fn durable_pull_consumer_capped(
+    world: &mut ScenarioWorld,
+    consumer: String,
+    stream: String,
+    max_bytes: i64,
+) {
+    let consumer = expand_placeholders(world, &consumer);
+    let stream = expand_placeholders(world, &stream);
+    world
+        .cluster()
+        .provision_nats_pull_consumer_capped(&stream, &consumer, max_bytes)
+        .await
+        .assured("the scenario provisions its NATS JetStream consumer with a request byte limit");
+}
+
 /// The consumer exists before the scenario's ingestor reads it, as an operator who sizes it for a
 /// large window provisions it: up to `pending` deliveries await acknowledgement at once, and each
 /// awaits it for up to `wait` before the consumer delivers it again.

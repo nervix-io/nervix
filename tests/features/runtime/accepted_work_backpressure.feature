@@ -1,7 +1,7 @@
-Feature: Accepted work waits for internal worker room
+Feature: Accepted work waits for internal CPU room
 
   @accepted_worker_room
-  Scenario Outline: A NO ACK input survives a full data class or a fully held data-path semaphore
+  Scenario Outline: A NO ACK input survives a fully held data-path semaphore
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -52,8 +52,8 @@ Feature: Accepted work waits for internal worker room
     @accepted_data_room
     Examples:
       | cluster_size | cpu_place | expression      |
-      | 1            | data      | input.value + 1 |
-      | 3            | data      | input.value + 1 |
+      | 1            | data-path | input.value + 1 |
+      | 3            | data-path | input.value + 1 |
 
     @accepted_data_path_room
     Examples:
@@ -65,10 +65,10 @@ Feature: Accepted work waits for internal worker room
   # node would lose it. Node-1 is cordoned, so the relay runs on another node and every row posted
   # to node-1 crosses to it; one node alone has no such delivery, so this case runs on three. The
   # row is held at its delivery's grant request, the step that prepares the exchange with the other
-  # node on the data class, so the full class finds it there rather than in the batch encoding
-  # before it. The subscription reads the relay on its own node.
+  # node. That exchange is small, so it runs at once on the async workers while every data-path
+  # permit is held. The subscription reads the relay on its own node.
   @accepted_remote_delivery
-  Scenario: A NO ACK row on its way to another node keeps its place while every node's data class stays full
+  Scenario: A NO ACK row on its way to another node keeps its place while every node's data-path permits stay held
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed through the client on node "node-1"
@@ -102,7 +102,7 @@ Feature: Accepted work waits for internal worker room
       {"id":"kept","value":41}
       """
     Then a relay payload for domain "{{domain}}" is waiting before its grant request
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And relay payload grant requests for domain "{{domain}}" are released
     And accepted-work CPU places stay full on every node for "10s" and are then released
     And http payload is posted to node "node-1" with host "remote-{{test_id}}.example.com" path "/events"
@@ -272,7 +272,7 @@ Feature: Accepted work waits for internal worker room
   # measured load while retaining the full multi-slice input and the original receive bound.
   @slots_8
   @accepted_stateful_pipeline
-  Scenario Outline: Stateful processors keep interleaved branches through a full data class
+  Scenario Outline: Stateful processors keep interleaved branches through a fully held data-path semaphore
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
@@ -326,7 +326,7 @@ Feature: Accepted work waits for internal worker room
     Given processor "<kind>" "<processor>" pauses around its accepted input's first poll
     When accepted-work rows 3 through 1027 are posted to node "node-1" host "stateful-{{test_id}}.example.com" path "/events"
     Then processor "<kind>" "<processor>" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "<kind>" "<processor>" first polls its paused input
     And accepted-work CPU places are released on every node
     And processor "<kind>" "<processor>" resumes its paused input
@@ -336,7 +336,7 @@ Feature: Accepted work waits for internal worker room
        {"tenant":"alpha","id":"a1028","value":1028},{"tenant":"beta","id":"b1028","value":10280}]
       """
     # The 2,052 rows cross four stateful processors as single-row batches, with every program on
-    # the data class. Under a shard's parallel load a three-node attempt legitimately needs
+    # the data path. Under a shard's parallel load a three-node attempt legitimately needs
     # minutes, and the rows still arrive exactly once, so this wait is generous.
     Then within "600s" accepted-work window rows 3 through 1028 arrive exactly once
     And the relay subscription does not receive a payload within "100ms"
@@ -468,7 +468,7 @@ Feature: Accepted work waits for internal worker room
       | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
 
   @accepted_wasm_checkpoint
-  Scenario Outline: A WASM guest keeps interleaved branch checkpoints through full data room
+  Scenario Outline: A WASM guest keeps interleaved branch checkpoints through full data-path room
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
@@ -503,7 +503,7 @@ Feature: Accepted work waits for internal worker room
       {"tenant":"alpha","sequence":3}
       """
     Then processor "wasm" "counting_guest" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "wasm" "counting_guest" first polls its paused input
     And accepted-work CPU places are released on every node
     And processor "wasm" "counting_guest" resumes its paused input

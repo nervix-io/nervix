@@ -87,13 +87,14 @@ Feature: NATS client authentication and permissions
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT unauthenticated CONFIG { 'addr' = '{{nats_<method>_addr}}' };
+      CREATE NATS CLIENT unauthenticated_stream CONFIG { 'addr' = '{{nats_<method>_addr}}' } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS SUBJECT INGESTOR refused
         FROM unauthenticated SUBJECT 'auth_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS STREAM INGESTOR refused_stream
-        FROM unauthenticated STREAM 'auth_{{test_id}}' CONSUMER 'refused'
+        FROM unauthenticated_stream STREAM 'auth_{{test_id}}' CONSUMER 'refused'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
@@ -223,7 +224,7 @@ Feature: NATS client authentication and permissions
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT restricted CONFIG {
         'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_lookups_seed}}'
-      };
+      } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR unlooked_in
         FROM restricted STREAM 'unlooked_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s

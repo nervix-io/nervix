@@ -1671,7 +1671,7 @@ mod tests {
         let executor = single_worker_executor();
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             execute_generator_program_on_context(
                 &executor,
                 &program,

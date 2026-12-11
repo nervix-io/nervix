@@ -50,16 +50,12 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     if let Some(Command::Completions { shell }) = args.subcommand.clone() {
         let cpus = crate::capacity::CpuCount::detect();
         let overrides = nervix_execution::ExecutionOverrides::default();
-        let workers = nervix_execution::WorkerSettings::resolve(&overrides, cpus)
-            .change_context(AppError::InvalidExecutionSettings)?
-            .counts();
         let permits = nervix_execution::PermitSettings::resolve(&overrides, cpus)
             .change_context(AppError::InvalidExecutionSettings)?
             .counts();
         let settings = RuntimeThreadSettings::resolve(
             RuntimeThreadOverrides::default(),
             cpus,
-            workers,
             permits,
             None,
             None,
@@ -83,9 +79,6 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
         .capacity
         .effective_cpu_count(crate::capacity::CpuCount::detect());
     application.cpu_detection = crate::capacity::CpuDetection::Resolved(cpus);
-    let workers = nervix_execution::WorkerSettings::resolve(&application.settings.execution, cpus)
-        .change_context(AppError::InvalidExecutionSettings)?
-        .counts();
     let permits = nervix_execution::PermitSettings::resolve(&application.settings.execution, cpus)
         .change_context(AppError::InvalidExecutionSettings)?
         .counts();
@@ -97,7 +90,6 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
     let runtime_settings = RuntimeThreadSettings::resolve(
         application.settings.runtime_threads,
         cpus,
-        workers,
         permits,
         application.settings.execution.connector_blocking_permits,
         memory,
@@ -122,6 +114,7 @@ pub fn run_server_process() -> Result<(), Report<AppError>> {
             connector_blocking_permits = blocking.connector_permits().value().get(),
             data_path_permits = permits.data_path.get(),
             password_permits = permits.password.get(),
+            control_permits = permits.control.get(),
             thread_stack_size = runtime_settings.thread_stack_size().as_u64(),
             "the native runtime capacity was resolved"
         );

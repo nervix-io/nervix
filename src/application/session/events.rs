@@ -7,7 +7,8 @@
 //!   summary and live snapshot of the domain the session selected. It also ends a console session
 //!   whose node does not lead.
 //! - **Depends on.** Consensus observation, the registry, resource catalog and runtime statistics
-//!   a snapshot reads, the bulk workers a snapshot is serialized on, and the client wire contract.
+//!   a snapshot reads, the control semaphore a large snapshot is serialized behind, and the client
+//!   wire contract.
 //! - **Must not know.** How a transport carries frames, or anything about requests.
 //!
 //! Every session receives leadership first, then the domain list, then both again whenever they
@@ -31,7 +32,7 @@ use nervix_client_wire::{
     NoticeLevel, ServerFrame, ServerNotice, SessionEndReason, SessionLimits,
 };
 use nervix_dataflow_graph::DataflowGraph;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_models::{DomainName, DomainStatus, RelayName, RequestedResourceVersion};
 use nervix_primitives::{
     sync::{Arc, broadcast::error::RecvError},
@@ -312,9 +313,10 @@ impl SessionServiceImpl {
         }
     }
 
-    /// The encoded snapshot of one domain: its live graph with runtime statistics, and the
-    /// entities it declares. The graph is serialized and encoded on the bulk workers. `None` when
-    /// the domain has gone, or the snapshot cannot be prepared or does not fit a frame.
+    /// The encoded snapshot of one domain: its live graph with runtime statistics, and the entities
+    /// it declares. The graph is serialized and encoded inline while it is small and behind the
+    /// control semaphore above that. `None` when the domain has gone, or the snapshot cannot be
+    /// prepared or does not fit a frame.
     async fn domain_snapshot(
         &self,
         domain: &DomainName,
@@ -334,8 +336,8 @@ impl SessionServiceImpl {
         };
         let snapshot_domain = domain.clone();
         let encoded = executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::BySize(CpuSemaphore::Control),
                 reservation,
                 move |_charge, _cancellation| {
                     encode_snapshot(&snapshot_domain, &graph, &entities, &limits)
