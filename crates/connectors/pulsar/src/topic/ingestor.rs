@@ -308,9 +308,19 @@ impl PulsarTopicIngestorError {
         Report::new(error).change_context(Self::Receive)
     }
 
-    /// Whether the failure ended the consumer, so that the next read resumes with a new one.
-    fn ends_consumer(&self) -> bool {
-        matches!(self, Self::FrameTooLarge { .. })
+    /// The frame whose refusal ended the consumer, when the failure is one: the next read resumes
+    /// with a new consumer.
+    fn refused_frame(&self) -> Option<RefusedFrame> {
+        match self {
+            Self::FrameTooLarge {
+                size,
+                max_frame_size,
+            } => Some(RefusedFrame {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            }),
+            _ => None,
+        }
     }
 
     /// What a failed acknowledgement means: the refusal the broker answered with, an answer the
@@ -1062,10 +1072,58 @@ pub struct PulsarTopicIngestor {
     subscription: PulsarIngestorSubscription,
     instance_index: u64,
     connection: PulsarIngestorConnection,
-    /// The subscription consumer. Suspending it leaves the client and its selected topics ready
-    /// for the next join.
-    consumer: Option<PulsarConsumer<Vec<u8>, TokioExecutor>>,
+    /// The subscription consumer, or why the ingestor holds none. Suspending it leaves the client
+    /// and its selected topics ready for the next join.
+    consumer: PulsarConsumerSlot,
     pending_read_error: Option<Report<PulsarTopicIngestorError>>,
+}
+
+/// The subscription consumer of an ingestor, or why it holds none.
+enum PulsarConsumerSlot {
+    /// None: the ingestor has not joined yet, or suspension or a failure took its consumer away.
+    Empty,
+    /// The consumer the ingestor reads and settles through, boxed because a join is rare and the
+    /// consumer is much larger than the slot's other states.
+    Joined(Box<PulsarConsumer<Vec<u8>, TokioExecutor>>),
+    /// A frame the broker sent above its announced maximum stopped the consumer, and with it the
+    /// connection that delivered every message the ingestor has not acknowledged, which the broker
+    /// therefore delivers again to the next consumer.
+    Refused(RefusedFrame),
+}
+
+/// A frame the client refused from its length, larger than the broker's announced maximum message
+/// size and the room it allows a frame's command and metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RefusedFrame {
+    size: usize,
+    max_frame_size: usize,
+}
+
+impl RefusedFrame {
+    /// The refused frame a consumer's failed request names, when it names one: a request that
+    /// found its connection stopped by a refused frame fails with that refusal.
+    fn of_request(error: &PulsarConsumerError) -> Option<Self> {
+        match error {
+            PulsarConsumerError::Connection(PulsarConnectionError::FrameTooLarge {
+                size,
+                max_frame_size,
+            }) => Some(Self {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The failure an operation of the consumer this frame stopped reports, as its read did.
+    fn failure(self) -> Report<PulsarTopicIngestorError> {
+        PulsarTopicIngestorError::receive_failure(PulsarError::Connection(
+            PulsarConnectionError::FrameTooLarge {
+                size: self.size,
+                max_frame_size: self.max_frame_size,
+            },
+        ))
+    }
 }
 
 /// A prepared client, a unit with no assigned topics, or a connected client that retains its
@@ -1160,7 +1218,7 @@ impl PulsarTopicIngestor {
                 client,
                 assignment: plan.assignment,
             },
-            consumer: None,
+            consumer: PulsarConsumerSlot::Empty,
             pending_read_error: None,
         })
     }
@@ -1174,7 +1232,9 @@ impl PulsarTopicIngestor {
     /// them again to whoever reads it next. A close that fails keeps the client's error beneath
     /// it, and the ingestor holds no consumer either way, so the next resume joins again.
     async fn close_consumer(&mut self) -> PulsarTopicIngestorResult<()> {
-        let Some(mut consumer) = self.consumer.take() else {
+        let PulsarConsumerSlot::Joined(mut consumer) =
+            std::mem::replace(&mut self.consumer, PulsarConsumerSlot::Empty)
+        else {
             return Ok(());
         };
         // Each turn takes one message the queue already holds; the first that finds it empty ends
@@ -1186,6 +1246,48 @@ impl PulsarTopicIngestor {
             .close()
             .await
             .change_context(PulsarTopicIngestorError::Close)
+    }
+
+    /// The refused frame behind a failed request of the joined consumer, when one stopped it, which
+    /// leaves the ingestor without the consumer. The request names the refusal when its connection
+    /// stopped first; a consumer whose engine stopped first answers it as closed.
+    async fn refused_frame_behind(&mut self, error: &PulsarConsumerError) -> Option<RefusedFrame> {
+        let refused = match RefusedFrame::of_request(error) {
+            Some(refused) => refused,
+            None if matches!(error, PulsarConsumerError::Closed) => {
+                return self.refused_frame_of_stopped_consumer().await;
+            }
+            None => return None,
+        };
+        self.consumer = PulsarConsumerSlot::Refused(refused);
+        Some(refused)
+    }
+
+    /// The frame whose refusal stopped the joined consumer, when one did. A consumer whose engine
+    /// stopped keeps its last error behind the messages the host has not taken. Those were never
+    /// taken in or acknowledged, so the subscription delivers them again, and taking them off here
+    /// loses none. Only call it once an operation found the consumer stopped.
+    async fn refused_frame_of_stopped_consumer(&mut self) -> Option<RefusedFrame> {
+        let PulsarConsumerSlot::Joined(consumer) = &mut self.consumer else {
+            return None;
+        };
+        let mut refused = None;
+        // A stopped consumer's queue only ends: the first turn that finds it empty ends the drain.
+        while let Some(Some(item)) = consumer.next().now_or_never() {
+            nervix_primitives::task::consume_budget().await;
+            if let Err(error) = item
+                && let Some(frame) = PulsarTopicIngestorError::receive_failure(error)
+                    .current_context()
+                    .refused_frame()
+            {
+                refused = Some(frame);
+                break;
+            }
+        }
+        if let Some(frame) = refused {
+            self.consumer = PulsarConsumerSlot::Refused(frame);
+        }
+        refused
     }
 }
 
@@ -1255,7 +1357,9 @@ impl IngestorConnector for PulsarTopicIngestor {
         match &self.connection {
             PulsarIngestorConnection::Prepared { .. } => true,
             PulsarIngestorConnection::Idle => false,
-            PulsarIngestorConnection::Connected { .. } => self.consumer.is_none(),
+            PulsarIngestorConnection::Connected { .. } => {
+                !matches!(self.consumer, PulsarConsumerSlot::Joined(_))
+            }
         }
     }
 
@@ -1283,14 +1387,14 @@ impl IngestorConnector for PulsarTopicIngestor {
             client,
             assigned_topics,
         } = &self.connection
-            && self.consumer.is_none()
+            && !matches!(self.consumer, PulsarConsumerSlot::Joined(_))
         {
             let subscribed = self
                 .subscription
                 .consumer(client, assigned_topics.as_deref(), self.instance_index)
                 .await
                 .map_err(resume_failure)?;
-            self.consumer = Some(subscribed);
+            self.consumer = PulsarConsumerSlot::Joined(Box::new(subscribed));
         }
         Ok(IngestorResume::Ready)
     }
@@ -1338,12 +1442,12 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             });
         }
         if let Some(error) = self.pending_read_error.take() {
-            if error.current_context().ends_consumer() {
-                self.consumer = None;
+            if let Some(refused) = error.current_context().refused_frame() {
+                self.consumer = PulsarConsumerSlot::Refused(refused);
             }
             return Err(read_failure(error));
         }
-        let Some(consumer) = self.consumer.as_mut() else {
+        let PulsarConsumerSlot::Joined(consumer) = &mut self.consumer else {
             return Ok(IngestorBatch::ResumeRequired);
         };
         let Some(first) = cancellation.unless_cancelled(consumer.next()).await else {
@@ -1355,13 +1459,13 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             Some(Ok(message)) => message,
             Some(Err(error)) => {
                 let failure = PulsarTopicIngestorError::receive_failure(error);
-                if failure.current_context().ends_consumer() {
-                    self.consumer = None;
+                if let Some(refused) = failure.current_context().refused_frame() {
+                    self.consumer = PulsarConsumerSlot::Refused(refused);
                 }
                 return Err(read_failure(failure));
             }
             None => {
-                self.consumer = None;
+                self.consumer = PulsarConsumerSlot::Empty;
                 return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
                     .change_context(IngestorError::Read { connector }));
             }
@@ -1412,13 +1516,10 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
 
     /// The positions of each topic are acknowledged in one command. Under an `ACK` mode
     /// acknowledging returns once the broker answered every one of them, within the client's
-    /// operation timeout; under `MODE NO ACK`, once the client queued them.
+    /// operation timeout; under `MODE NO ACK`, once the client queued them. A consumer that a
+    /// refused frame stopped cannot acknowledge, and the refusal is what the failure reports.
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         let connector = PULSAR.keyword();
-        let Some(consumer) = self.consumer.as_mut() else {
-            return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
-                .change_context(IngestorError::Acknowledge { connector }));
-        };
         let mut by_topic: BTreeMap<&str, Vec<MessageIdData>> = BTreeMap::new();
         for position in positions {
             by_topic
@@ -1428,11 +1529,30 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         }
         for (topic, message_ids) in by_topic {
             nervix_primitives::task::consume_budget().await;
-            consumer
-                .ack_with_ids(topic, message_ids)
-                .await
-                .map_err(PulsarTopicIngestorError::unsettled_acknowledgement)
-                .change_context(IngestorError::Acknowledge { connector })?;
+            let consumer = match &mut self.consumer {
+                PulsarConsumerSlot::Joined(consumer) => consumer,
+                PulsarConsumerSlot::Refused(refused) => {
+                    return Err(classified_failure(
+                        refused.failure(),
+                        IngestorError::Acknowledge { connector },
+                    ));
+                }
+                PulsarConsumerSlot::Empty => {
+                    return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
+                        .change_context(IngestorError::Acknowledge { connector }));
+                }
+            };
+            let Err(error) = consumer.ack_with_ids(topic, message_ids).await else {
+                continue;
+            };
+            if let Some(refused) = self.refused_frame_behind(&error).await {
+                return Err(classified_failure(
+                    refused.failure(),
+                    IngestorError::Acknowledge { connector },
+                ));
+            }
+            return Err(PulsarTopicIngestorError::unsettled_acknowledgement(error)
+                .change_context(IngestorError::Acknowledge { connector }));
         }
         Ok(())
     }
@@ -1440,20 +1560,32 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
     /// A rejected message is negatively acknowledged, which asks the broker to redeliver it. A
     /// `FAILOVER` or `EXCLUSIVE` subscription takes no message of its own back: the broker rewinds
     /// the consumer to what it has not acknowledged, so what follows the message comes again too.
-    /// Rejecting returns once the consumer sent the request; the broker does not answer it.
+    /// Rejecting returns once the consumer sent the request; the broker does not answer it. A
+    /// refused frame that stopped the consumer closed the connection that delivered the messages,
+    /// so the broker delivers them again without a request.
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
         let connector = PULSAR.keyword();
-        let Some(consumer) = self.consumer.as_mut() else {
-            return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
-                .change_context(IngestorError::Reject { connector }));
-        };
         for position in positions {
             nervix_primitives::task::consume_budget().await;
-            consumer
+            let consumer = match &mut self.consumer {
+                PulsarConsumerSlot::Joined(consumer) => consumer,
+                PulsarConsumerSlot::Refused(_) => return Ok(()),
+                PulsarConsumerSlot::Empty => {
+                    return Err(Report::new(PulsarTopicIngestorError::ConsumerClosed)
+                        .change_context(IngestorError::Reject { connector }));
+                }
+            };
+            let Err(error) = consumer
                 .nack_with_id(&position.topic, position.message_id.clone())
                 .await
-                .map_err(PulsarTopicIngestorError::unsent_redelivery_request)
-                .change_context(IngestorError::Reject { connector })?;
+            else {
+                continue;
+            };
+            if self.refused_frame_behind(&error).await.is_some() {
+                return Ok(());
+            }
+            return Err(PulsarTopicIngestorError::unsent_redelivery_request(error)
+                .change_context(IngestorError::Reject { connector }));
         }
         Ok(())
     }

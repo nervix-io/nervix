@@ -773,9 +773,11 @@ pyo3-build-config = "0.30"
 # ends with its broker's close, and a connection attempt that outlives the caller that started it;
 # a registration lost on a connection the driver stopped using ends that connection instead of
 # waiting for the producer's close there; a frame larger than the broker's announced maxMessageSize
-# and 10 KiB of room for its command and metadata refused before it is read whole, and a consumer
-# that ends with that refusal instead of connecting again to the same message.
-pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "a3ee86a97aba9c2e0d5e6a180383f017c651f7fd", default-features = false, features = [
+# and 10 KiB of room for its command and metadata refused before it is read whole, a refusal that
+# stays the connection's failure and the failure of every request after it, a consumer that ends
+# with that refusal instead of connecting again to the same message, and a request that consumer's
+# ended engine never took answered as closed.
+pulsar = { git = "https://github.com/nervix-io/pulsar-rs.git", rev = "b4b8746f119a8d351bf15fb1afc5d7d1112f1a44", default-features = false, features = [
   "compression",
   "tokio-rustls-runtime",
 ] }

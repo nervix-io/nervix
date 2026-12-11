@@ -1149,6 +1149,61 @@ async fn a_frame_above_the_announced_size_fails_the_read_as_misconfigured_and_en
     );
 }
 
+/// An `ACK` mode acknowledges a message before it reads the next one, so the acknowledgement is
+/// what finds the consumer stopped by the refused frame behind it: it reports the refusal, the
+/// redelivery request after it needs none, and the next read resumes.
+#[nervix_primitives::test]
+async fn an_acknowledgement_after_a_refused_frame_reports_the_refusal_and_the_next_read_resumes() {
+    let broker = LoopbackBroker::start_announcing(
+        vec![Delivery::standard(0), Delivery::sized(1, 64 * 1024)],
+        1024,
+    )
+    .await;
+    let host = host();
+    let mut ingestor = open(&broker, &host).await;
+    let positions = read(&mut ingestor, &host, 1).await;
+
+    let acknowledged = timeout(DEADLINE, ingestor.acknowledge(&positions))
+        .await
+        .assured("the acknowledgement ends once its connection stopped");
+    let error = acknowledged.expect_err("a stopped consumer confirms no acknowledgement");
+    assert!(
+        matches!(error.current_context(), IngestorError::Misconfigured { .. }),
+        "{error:?}"
+    );
+    let refused = error
+        .downcast_ref::<PulsarTopicIngestorError>()
+        .assured("the ingestor names the refused frame");
+    assert!(
+        matches!(
+            refused,
+            PulsarTopicIngestorError::FrameTooLarge { max_frame_size, .. }
+                if *max_frame_size == 1024 + 10 * 1024
+        ),
+        "{error:?}"
+    );
+
+    timeout(DEADLINE, ingestor.reject(&positions))
+        .await
+        .assured("the redelivery request ends at once")
+        .assured("the broker delivers the message again once its connection is gone");
+    let next = timeout(
+        DEADLINE,
+        ingestor.next_batch(
+            &host,
+            IngestorBatchRequest {
+                max_messages: std::num::NonZeroUsize::MIN,
+                batch_timeout: None,
+            },
+            &IngestorReadCancellation::new(),
+        ),
+    )
+    .await
+    .assured("a read after the refusal answers at once")
+    .assured("the ingestor asks to resume");
+    assert!(matches!(next, IngestorBatch::ResumeRequired));
+}
+
 #[nervix_primitives::test]
 async fn broker_redelivery_counts_reach_the_message_metadata_with_the_protocol_default() {
     use nervix_connector::{RetainedIngestMetadata, RetainedIngestMetadataValue as Value};

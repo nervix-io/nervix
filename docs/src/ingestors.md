@@ -2171,9 +2171,11 @@ client does, and of at most 5 MiB and 10 KiB until the broker answers. A broker 
 larger message, such as one it stored before its limit was lowered. The ingestor refuses that frame
 from its length, before reading it, and reports its setup: `DESCRIBE INGESTOR` shows
 `misconfigured: Connection error: Received a frame of 32901 bytes, larger than the 11264 bytes the
-broker's announced maximum message size allows`. Every new consumer receives the same message
-again, so the instance tries again on its retry policy's growing delay from `BACKOFF` to `MAX`
-until an operator raises the broker's limit or removes the message from the subscription.
+broker's announced maximum message size allows`. The refusal closes the connection, so the broker
+delivers again what the ingestor read on it without acknowledging, as after any lost connection,
+and every new consumer receives the oversized message again. The instance tries again on its retry
+policy's growing delay from `BACKOFF` to `MAX` until an operator raises the broker's limit or
+removes the message from the subscription.
 
 `ALTER PULSAR TOPIC INGESTOR <name> SET TYPE SHARED|KEY_SHARED|FAILOVER|EXCLUSIVE` changes the type
 the ingestor's next join reads as. The subscription keeps its cursor and its backlog, and the

@@ -98,12 +98,14 @@ Feature: RabbitMQ ingestion
       """
     And RabbitMQ queue "no_ack_window_{{test_id}}" exists
     When 10000 RabbitMQ messages numbered by "seq" and padded to 8192 bytes are published to queue "no_ack_window_{{test_id}}"
+    # Unfolding a payload through an ON INGESTION transformation takes a data-path permit, so with
+    # every permit held the ingestor's first payload waits and it takes nothing more.
     And data-path execution is saturated on every node
     And these Plexus statements are executed
       """
       CREATE SCHEMA event (seq I64);
-      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
-      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE JAQ JSON CODEC event_codec TO SCHEMA event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '{seq: .seq}';
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}?heartbeat=1' } <ingestor_settings>;
       CREATE RABBITMQ QUEUE INGESTOR windowed
