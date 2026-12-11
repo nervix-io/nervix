@@ -1,6 +1,6 @@
 ---
 name: plexus
-description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use when a user wants to configure domains, schemas, codecs, parametrizers, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, or complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
+description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use for parametrization and branch keys, unparametrized processing, domains, schemas, codecs, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, and complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
 license: FCL-1.0-ALv2
 ---
 
@@ -10,6 +10,10 @@ Use Plexus, the Nervix graph definition language, to turn a user's streaming req
 [Nervix Plexus documentation index](https://docs.nervix.io/llms.txt), then read the linked Markdown
 needed for the request. Treat that versioned documentation as the authority; never reconstruct
 clause order or connector options from memory.
+
+For keyed processing, open the Relay chapter in the selected documentation version and follow its
+Parametrization link. It defines the vocabulary and the lifecycle. Use the Ingestors, Runtime
+Nodes and Emitters manuals for the clauses that apply at each boundary.
 
 For Plexus connector choices, read [Connector Capabilities](https://docs.nervix.io/connector-capabilities.md)
 alongside the entity's Ingestors or Emitters section. Its generated tables show modes, option
@@ -167,8 +171,8 @@ TLS_KEY_EXCHANGE_GROUPS = ('fips');`. Read that chapter before choosing exact na
 changing both lists, or promising which connector handshakes are governed. The interconnect keeps
 its fixed provider; existing connections retain their negotiation and connector trust/identity
 remain with their declared client keys.
-For backend validation claims, follow that chapter's P-256 signing and backend-status guidance;
-selecting an approved algorithm does not establish a validated deployment.
+For backend validation claims, follow the chapter's backend-status guidance. For licensing
+document signatures, read [ML-DSA-65 Signing And Licensing Keys](../../../docs/src/cryptography.md#ml-dsa-65-signing-and-licensing-keys).
 For cluster continuity and public identity inspection, read
 [Node Settings → Permanent Cluster Identity](../../../docs/src/node-settings.md#permanent-cluster-identity).
 For node tags and detected properties, read [Selecting Nodes](../../../docs/src/placement.md#selecting-nodes)
@@ -256,10 +260,9 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   LATEST creation position, the subscription's TYPE, endpoints, delivery/ACK expectations,
   emitter publishing mode, confirmation window and timeout where applicable, retry pacing,
   ordering, and offsets.
-- Isolation: unparametrized or a branch key, the parametrizer's branch TTL and required positive
-  `MAX BRANCHES <n> EVICT LRU` per partition, and partition count when one relay owner would
-  funnel too much traffic (see
-  [Relay Partitions](https://docs.nervix.io/relay.html#relay-partitions)). For external partition
+- Isolation: decide which routes are unparametrized and which use a parametrizer. For each
+  parametrizer, use the Parametrization chapter to choose the key fields, TTL, branch limit and
+  partition policy. For external partition
   inheritance and producer eligibility, read [Inherited Partitions](../../../docs/src/partitioning.md).
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's

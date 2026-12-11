@@ -18,6 +18,64 @@
 # longer acquires one is removed.
 
 [[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-interruption"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay body resets after the receiver grants it. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-interruption"
+invariant = "An interrupted pre-admission body is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-interruption"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_body_broken_after_grant_is_resent_once_at_the_next_position"
+
+[[invocation]]
+bound_seconds = 120
+evidence = true
+features = ["testing"]
+id = "relay-body-cancellation"
+kind = "libtest-each"
+marker = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+package = "nervix-server"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+target = "lib"
+
+[[workload]]
+coverage = "A real loopback relay grant is cancelled before its body is sent. The test arms the transport's tracked fault lock, sends through its tracked fault check, and verifies one replacement admission. HTTP/2 stream handling and async waits are outside tracked-lock evidence."
+id = "owner.relay-body-cancellation"
+invariant = "A cancelled pre-admission grant is retried at the next position and admitted once without a tracked lock cycle."
+invocation = "relay-body-cancellation"
+selections = [
+  "deloxide",
+  "deloxide-order",
+  "deloxide-stress",
+  "deloxide-stress-restore",
+]
+test = "runtime::remote_dispatch::receiver_restart_tests::a_grant_cancelled_before_its_body_is_resent_once_at_the_next_position"
+
+[[invocation]]
 bound_seconds = 600
 concurrency = 1
 evidence = true
@@ -4751,6 +4809,10 @@ workloads = [
 ]
 
 [[owner]]
+path = "crates/interconnect/src/connection/relay.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
+
+[[owner]]
 gap = "The listed workloads reach the peer protocol guard through grants, registrations, cancellations and outcome retirements. They retire an attempt through its channel's next grant or cancellation only when that request overtakes the return of the attempt's terminal outcome delivery, which they leave to scheduling, so that retirement is driven directly only by the interconnect's owner and real-transport tests and the Shuttle check shuttle_the_next_grant_racing_the_outcome_return_before_it_takes_the_next_position, outside the lane."
 path = "crates/interconnect/src/connection/relay_owner.rs"
 workloads = [
@@ -4761,6 +4823,10 @@ workloads = [
   "stress.remote-ack-loss",
   "stress.remote-ack-restart",
 ]
+
+[[owner]]
+path = "crates/interconnect/src/lib.rs"
+workloads = ["owner.relay-body-interruption", "owner.relay-body-cancellation"]
 
 [[owner]]
 path = "crates/nervix-roto/src/lib.rs"
@@ -7898,7 +7964,7 @@ scenario = "An inherited topology archive restores epochs, exact key origins and
 selections = ["deloxide-stress-restore"]
 
 [[workload]]
-coverage = "Inference inspection captures replica confirmations through the existing checkpoint replication progress lock while retaining immutable native publications. Tensor publication, Arrow copying, async admission and transport are outside Deloxide; this workload claims only the progress lock acquisition and the state-store installation locks."
+coverage = "Inference inspection captures replica confirmations through the checkpoint progress lock and reaches the state-store installation locks. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "scenario.inferencer-inspection"
@@ -7908,7 +7974,7 @@ scenario = "Stateful inference publishes typed tensor inspection pages"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
-coverage = "Under scheduling stress: inference inspection captures replica confirmations through the existing checkpoint replication progress lock. Native publication, Arrow copying, async admission and transport are outside Deloxide."
+coverage = "Under scheduling stress: inference inspection captures replica confirmations through the checkpoint progress lock. Starting branches and releasing their carried state acquire the lock for shared initial tensors. Native publication, Arrow copying, async admission and transport are outside Deloxide."
 examples = 6
 feature = "tests/features/runtime/inferencer_state_inspection.feature"
 id = "stress.inferencer-inspection"
@@ -8140,3 +8206,23 @@ package = "nervix-scenarios"
 selections = ["deloxide-stress", "deloxide-stress-restore"]
 tags = ["@entity_labels_publication", "@entity_labels_restore"]
 target = "test:scenarios"
+
+[[owner]]
+gap = "The live Task Execution Template suspends the diagnostic campaigns. Inference branch startup and teardown register and retire observations, and the materialized capacity workloads also build retained captures. The registry releases its guard before it reads a publication or drops a callback."
+path = "src/runtime/state_memory.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.runtime-settings-materialized-capacity",
+  "stress.runtime-settings-materialized-capacity",
+]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The guard covers the count of branches and captures using one prepared initial tensor backing and is released before model execution or publication."
+path = "src/runtime/inferencer/stateful.rs"
+workloads = [
+  "scenario.inferencer-inspection",
+  "stress.inferencer-inspection",
+  "scenario.inferencer-relocation",
+  "stress.inferencer-relocation",
+]

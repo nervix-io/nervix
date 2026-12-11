@@ -90,6 +90,7 @@ impl PartitionedRelay {
         for index in 0..ROWS {
             let tenant = format!("{unit:?}-{index}");
             records.push(MaterializedGenerationRecord {
+                _identity: None,
                 branch: string_branch_key("tenant", &tenant),
                 row: test_runtime_row([
                     ("tenant".to_string(), RuntimeValue::String(tenant)),

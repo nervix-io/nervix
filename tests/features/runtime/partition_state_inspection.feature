@@ -238,6 +238,7 @@ Feature: A moving processor key has one inspection partition
     # opens it for every read, in restore metadata and state-read memory.
     Then within "60s" a client of every node sees window "remembered" hold 2 rows
     And the last processor state lists the moving branch under partition 1
+    And the last state page reports private bytes and shared input
     # The scenario stands for an operation that holds the node's <memory> memory and needs its whole
     # bulk memory to finish. The read waits for <memory> memory meanwhile. It must hold no bulk
     # memory while it waits, or neither of the two could go on before the read's deadline.

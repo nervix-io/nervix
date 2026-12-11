@@ -2424,7 +2424,7 @@ test-signature-vectors build="ordinary":
     cargo test --package nervix-crypto --package nervix-licensing-protocol --lib {{ aws_lc_build_features(build) }}
 
 # Rewrite the signature vectors one AWS-LC build signs, `ordinary` or `fips`: the boundary's P-256
-# signature and a compact JWS of every licensing document type. ECDSA signatures are randomized, so
+# signature and the ML-DSA-65 licensing documents. AWS-LC uses randomized signatures in both cases, so
 # every run writes new vectors. When a signed document's shape changes, rewrite and commit both
 # builds' vectors together; `just test-signature-vectors` on either build then verifies both.
 signature-vectors build:

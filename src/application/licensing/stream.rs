@@ -195,10 +195,7 @@ async fn connect(
     };
     let executor = service.inner.runtime.executor();
     let _reservation = executor
-        .reserve(
-            MemoryClass::Management,
-            executor.limits().management_event_bytes.as_u64(),
-        )
+        .reserve(MemoryClass::Management, client.environment.document_bytes())
         .await
         .change_context(StreamError::Read)?;
     let _connected = Connected::new(service.inner.licensing.clone());

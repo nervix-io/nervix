@@ -262,6 +262,19 @@ pub(super) enum WindowAccumulator {
 }
 
 impl WindowAccumulator {
+    /// Heap storage of the current aggregate. Inline storage is counted by the caller's vector.
+    pub(super) fn private_heap_bytes(&self) -> u64 {
+        match self {
+            Self::Counter(_) | Self::TruthCounter(_) | Self::IntegerSum(_) => 0,
+            Self::FloatSum(sum) => sum.private_heap_bytes(),
+            Self::Moments(moments) => moments.private_heap_bytes(),
+            Self::CoMoments(moments) => moments.private_heap_bytes(),
+            Self::Extremes(extremes) => extremes.private_heap_bytes(),
+            Self::Histogram(histogram) => histogram.private_heap_bytes(),
+            Self::Sketch(sketch) => sketch.private_heap_bytes(),
+        }
+    }
+
     /// The accumulator of an empty window for `demand`.
     pub(super) fn new(demand: &CompiledWindowDemand, layout: Option<WindowPaneLayout>) -> Self {
         match demand.storage {

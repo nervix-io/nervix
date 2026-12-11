@@ -152,6 +152,9 @@ async fn measure() {
     }
     let input = entries[0].record.batch().schema();
     let snapshot = WindowProcessorStateSnapshot {
+        live_private_bytes: 0,
+        retained: None,
+        private: None,
         entries,
         next_sequence: ROWS,
         incarnation: Some(7),

@@ -101,6 +101,7 @@ shuttle = [
 # Test-only feature used by the standard test recipes for fault injection, random multinode
 # scheduling, and lower intentionally expensive password hashing parameters.
 testing = [
+  "nervix-interconnect/testing",
   "dep:nervix-connector-fake",
   "nervix-connector-kafka/testing",
   "nervix-connector-syslog/testing",
@@ -491,9 +492,8 @@ axum = { version = "0.8.9", default-features = false, features = [
   "json",
   "tokio",
 ] }
-jose-b64 = { version = "0.1.2", default-features = false, features = ["json"] }
-jose-jws = { version = "0.1.2", default-features = false }
-jsonwebtoken = { version = "11.1.0", default-features = false, features = [
+# RFC 9964 support and key-import fixes live in the maintained Nervix integration branch.
+jsonwebtoken = { git = "https://github.com/nervix-io/jsonwebtoken.git", rev = "2529d56b4769837a11e29e9375827db1cb60f6f3", default-features = false, features = [
   "aws_lc_rs",
 ] }
 num-rational = { version = "0.4.2", default-features = false, features = [

@@ -12,8 +12,8 @@
 
 use nervix_models::{ClusterNodeName, Unit};
 pub use nervix_models::{
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRejection,
-    StateInspectionStage, WasmStateBinding, WasmUnitStateInspection,
+    ResidentStateMemory, StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin,
+    StateInspectionRejection, StateInspectionStage, WasmStateBinding, WasmUnitStateInspection,
 };
 
 use crate::{RowSchema, StateRowFrame};

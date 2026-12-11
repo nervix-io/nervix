@@ -110,7 +110,10 @@ impl Page {
             bytes_left: bounds.bytes,
             returned: 0,
             previous: None,
-            counts: StateInspectionCounts::default(),
+            counts: StateInspectionCounts {
+                resident_memory: Some(nervix_models::ResidentStateMemory::default()),
+                ..StateInspectionCounts::default()
+            },
             planned: Vec::with_capacity(branches),
             tensor_rows: vec![0; bindings],
             headers,
@@ -138,6 +141,10 @@ impl Page {
         let entries = u64::try_from(plan.bindings.len()).assured("a state declaration fits u64");
         self.counts.rows = checked_add(self.counts.rows, entries)?;
         self.counts.bytes = checked_add(self.counts.bytes, plan.bytes_per_branch)?;
+        self.counts.resident_memory = Some(nervix_models::ResidentStateMemory {
+            private_bytes: self.counts.bytes,
+            shared_input_bytes: 0,
+        });
         if self.skip > 0 && self.skip <= entries {
             self.previous = fingerprint;
         }
