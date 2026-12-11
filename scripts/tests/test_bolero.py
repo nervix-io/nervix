@@ -721,7 +721,7 @@ class InventoryTests(unittest.TestCase):
             "consensus-raft-records": 127,
             "registry-stored-models": 76,
             "registry-stored-models-corruption": 76,
-            "cluster-identity-record-rkyv": 5,
+            "cluster-identity-record-rkyv": 6,
             "node-settings-command-line": 40,
             "node-losses": 4,
             "node-records": 36,

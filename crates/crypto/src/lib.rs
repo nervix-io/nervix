@@ -18,6 +18,7 @@ pub mod jws;
 pub mod kdf;
 pub mod key_wrap;
 pub mod mac;
+pub mod ml_dsa;
 pub mod password;
 pub mod provider;
 pub mod random;
