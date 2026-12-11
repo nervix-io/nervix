@@ -4012,7 +4012,10 @@ and ClickHouse types of the mapped columns in `VALUES` order, followed by one bi
 ClickHouse checks the header against the table. Each insert carries at most `MAX MESSAGES` rows,
 and `MAX SIZE` counts the complete body, including the header. Each successful insert acknowledges
 its rows.
-[Database writes](#database-writes) describes how the emitter divides a flush.
+[Database writes](#database-writes) describes how the emitter divides a flush. If an insert with
+just one row still exceeds `MAX SIZE`, Nervix rejects that row before sending it. The diagnostic
+names the measured size, for example `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row
+measures 1219 bytes, above MAX SIZE 600B`.
 The ClickHouse driver compresses each insert body with its fixed LZ4 default, in ClickHouse's
 compressed-block format. `decompress=1` tells the server to decompress it. `MAX SIZE` measures the
 body before compression.
@@ -4047,7 +4050,9 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
+UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
 include null-only, decimal, structured and dictionary values, large strings and binaries,
 timestamps of other units, and lists of refused element types. Each `VALUES` target column name
@@ -4061,9 +4066,9 @@ in parentheses after the message, which can quote a row containing text that mat
 
 | Response | What the emitter does |
 | --- | --- |
-| A declared record refusal such as `(VIOLATED_CONSTRAINT)` | Retries a multi-row insert one row at a time. A row refused with an exception on its own follows the error arms as `refused`, with the exception name in `error.external_code`. |
-| `413 Payload Too Large` or `413 Request Entity Too Large` | Uses the same one-row isolation. A row whose separate insert is still too large follows the error arms as `destination_limit`. Its message names `PAYLOAD_TOO_LARGE` and `error.external_code` is null. |
-| A declared misconfiguration such as `(AUTHENTICATION_FAILED)` | Keeps the rows pending and shows `misconfigured:` with the exception in `DESCRIBE EMITTER`. Retries start at `BACKOFF` and grow to the retry policy's `MAX`. |
+| A declared record refusal such as `(VIOLATED_CONSTRAINT)` | Retries a multi-row insert one row at a time. A row refused with an exception on its own follows the error arms as `refused`, with the exception name in `error.external_code` and a message such as `CLICKHOUSE rejected record with VIOLATED_CONSTRAINT`. |
+| `413 Payload Too Large` or `413 Request Entity Too Large` | Uses the same one-row isolation. A row whose separate insert is still too large follows the error arms as `destination_limit`. Its message is `CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE` and `error.external_code` is null. |
+| A declared misconfiguration such as `(ACCESS_DENIED)` | Keeps the rows pending and shows the exception in `DESCRIBE EMITTER`, for example `misconfigured: CLICKHOUSE insert request failed with ACCESS_DENIED`. Retries start at `BACKOFF` and grow to the retry policy's `MAX`. |
 | A declared transient exception such as `(TYPE_MISMATCH)`, or a response that matches no entry | Keeps the rows pending and retries them according to `RETRY POLICY`. |
 
 ClickHouse can answer `REQUIRED_PASSWORD` for a wrong password on its `default` user. If the
