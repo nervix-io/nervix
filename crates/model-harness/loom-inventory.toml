@@ -171,6 +171,34 @@ id = "execution.cancellation.disarm"
 package = "nervix-execution"
 test = "cancellation::loom_models::loom_a_disarmed_obligation_never_cancels_its_job"
 
+[[invariant]]
+claim = "A release of the node's total and a request that starts to wait for room meet through the total and the count of waiting requests: the release takes its bytes off the total and then reads the count, the request counts itself and then reads the total by read-modify-write, so the release serves the request or the request sees the released bytes."
+id = "execution.data.release-meets-waiter"
+package = "nervix-execution"
+test = "data::loom_models::loom_a_release_sees_a_waiting_request_or_the_request_sees_the_release"
+
+[[qualification]]
+failure = "the release and the waiting request missed each other"
+id = "execution.data.plain-total-read"
+invariant = "execution.data.release-meets-waiter"
+original = "self.total.fetch_add(0, Ordering::AcqRel)"
+path = "crates/execution/src/data.rs"
+weakened = "self.total.load(Ordering::Acquire)"
+
+[[invariant]]
+claim = "A quiesce engagement and a request that starts to wait for room meet through the scope's engagement count and the count of waiting requests: the engagement marks its scope and then reads the waiting count by read-modify-write, the request counts itself and then reads the scope, so the engagement serves the request or the request sees the engagement."
+id = "execution.data.engagement-meets-waiter"
+package = "nervix-execution"
+test = "data::loom_models::loom_an_engagement_sees_a_waiting_request_or_the_request_sees_the_engagement"
+
+[[qualification]]
+failure = "the engagement and the waiting request missed each other"
+id = "execution.data.plain-waiting-read"
+invariant = "execution.data.engagement-meets-waiter"
+original = "self.waiting.fetch_add(0, Ordering::AcqRel) > 0"
+path = "crates/execution/src/data.rs"
+weakened = "self.waiting.load(Ordering::Acquire) > 0"
+
 [[qualification]]
 failure = "the job observed its cancellation without the write made before it"
 id = "execution.cancellation.relaxed-cancel"

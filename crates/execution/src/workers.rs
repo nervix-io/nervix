@@ -654,7 +654,7 @@ mod worker_admission_checks {
     };
 
     use super::*;
-    use crate::{Executor, MemoryClass};
+    use crate::{DataKind, Executor};
 
     /// A job that finds every worker busy waits for one, however many jobs already wait, and runs
     /// once a worker takes it. It keeps its charge while it waits, and its owner is told it waits
@@ -667,7 +667,7 @@ mod worker_admission_checks {
         let occupied = HeldWorker::new(&pool);
 
         let first_charge = executor
-            .try_reserve(MemoryClass::Relay, 1024)
+            .try_reserve(DataKind::Completion, 1024)
             .assured("the untouched relay budget has room");
         let mut first = Box::pin(pool.start(Some(&waits), first_charge, |_, _| ()));
         let first_state = poll_fn(|context| Poll::Ready(first.as_mut().poll(context))).await;
@@ -678,7 +678,7 @@ mod worker_admission_checks {
         assert!(waits.is_waiting(), "the first job's owner is told it waits");
 
         let second_charge = executor
-            .try_reserve(MemoryClass::Relay, 4096)
+            .try_reserve(DataKind::Completion, 4096)
             .assured("the relay budget has room for the second job");
         let mut second = Box::pin(pool.start(Some(&waits), second_charge, |_, _| 7));
         let second_state = poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
@@ -689,7 +689,7 @@ mod worker_admission_checks {
         let held = pool.snapshot();
         assert_eq!(held.waiting, 2, "both jobs wait for the one worker");
         assert_eq!(held.running, 1);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1024 + 4096);
+        assert_eq!(executor.snapshot().data.total_bytes, 1024 + 4096);
 
         drop(occupied);
         let first_job = first
@@ -720,7 +720,7 @@ mod worker_admission_checks {
         assert_eq!(drained.admitted, 2);
         assert_eq!(drained.waiting, 0);
         assert_eq!(drained.running, 0);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     /// A job a free worker takes at once is not a wait for capacity: its owner is never told.
@@ -730,7 +730,7 @@ mod worker_admission_checks {
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let charge = executor
-            .try_reserve(MemoryClass::Relay, 1024)
+            .try_reserve(DataKind::Completion, 1024)
             .assured("the untouched relay budget has room");
         let mut job = Box::pin(pool.run(Some(&waits), charge, |_, _| 3));
         let state = poll_fn(|context| Poll::Ready(job.as_mut().poll(context))).await;
@@ -760,7 +760,7 @@ mod simulation_checks {
     };
 
     use super::*;
-    use crate::{Executor, MemoryClass};
+    use crate::{DataKind, Executor};
 
     fn one() -> NonZeroUsize {
         NonZeroUsize::MIN
@@ -773,16 +773,16 @@ mod simulation_checks {
         let occupied = HeldWorker::new(&pool);
 
         let first_charge = executor
-            .try_reserve(MemoryClass::Relay, 1024)
+            .try_reserve(DataKind::Completion, 1024)
             .assured("the untouched relay budget has room");
         let mut first = Box::pin(pool.start(None, first_charge, |_, _| ()));
         let state = poll_fn(|context| Poll::Ready(first.as_mut().poll(context))).await;
         assert!(matches!(state, Poll::Pending));
         assert_eq!(pool.snapshot().waiting, 1);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1024);
+        assert_eq!(executor.snapshot().data.total_bytes, 1024);
 
         let second_charge = executor
-            .try_reserve(MemoryClass::Relay, 2048)
+            .try_reserve(DataKind::Completion, 2048)
             .assured("busy workers do not consume memory admission");
         let mut second = Box::pin(pool.start(None, second_charge, |_, _| ()));
         let state = poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
@@ -791,18 +791,18 @@ mod simulation_checks {
             "the next job waits for the busy worker"
         );
         assert_eq!(pool.snapshot().waiting, 2);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1024 + 2048);
+        assert_eq!(executor.snapshot().data.total_bytes, 1024 + 2048);
 
         drop(second);
         assert_eq!(pool.snapshot().waiting, 1);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1024);
+        assert_eq!(executor.snapshot().data.total_bytes, 1024);
         drop(first);
         assert_eq!(pool.snapshot().waiting, 0);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
         drop(occupied);
 
         let next_charge = executor
-            .try_reserve(MemoryClass::Relay, 4096)
+            .try_reserve(DataKind::Completion, 4096)
             .assured("the dropped jobs returned their charges");
         let next = pool
             .start(None, next_charge, |_, _| ())
@@ -815,7 +815,7 @@ mod simulation_checks {
         assert_eq!(pool.snapshot().running, 0);
         assert_eq!(pool.snapshot().waiting, 0);
         assert_eq!(pool.snapshot().completed, 1);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     #[nervix_primitives::test]
@@ -826,7 +826,7 @@ mod simulation_checks {
         let (completed, mut observed) = nervix_primitives::sync::mpsc::unbounded_channel();
 
         let first_charge = executor
-            .try_reserve(MemoryClass::Relay, 1024)
+            .try_reserve(DataKind::Completion, 1024)
             .assured("the untouched relay budget admits the first job");
         let first_completed = completed.clone();
         let mut first = Box::pin(pool.start(None, first_charge, move |_, _| {
@@ -838,7 +838,7 @@ mod simulation_checks {
         assert!(matches!(first_state, Poll::Pending));
 
         let second_charge = executor
-            .try_reserve(MemoryClass::Relay, 1024)
+            .try_reserve(DataKind::Completion, 1024)
             .assured("the relay budget admits the second job");
         let mut second = Box::pin(pool.start(None, second_charge, move |_, _| {
             completed
@@ -848,7 +848,7 @@ mod simulation_checks {
         let second_state = poll_fn(|context| Poll::Ready(second.as_mut().poll(context))).await;
         assert!(matches!(second_state, Poll::Pending));
         assert_eq!(pool.snapshot().waiting, 2);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 2048);
+        assert_eq!(executor.snapshot().data.total_bytes, 2048);
 
         drop(occupied);
         let first_job = first
@@ -873,7 +873,7 @@ mod simulation_checks {
         assert_eq!(pool.snapshot().running, 0);
         assert_eq!(pool.snapshot().waiting, 0);
         assert_eq!(pool.snapshot().completed, 2);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+        assert_eq!(executor.snapshot().data.total_bytes, 0);
     }
 
     #[nervix_primitives::test]

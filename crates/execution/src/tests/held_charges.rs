@@ -4,7 +4,7 @@
 
 use meticulous::OptionExt as _;
 
-use crate::{Executor, MemoryClass};
+use crate::{DataKind, Executor};
 
 #[test]
 fn a_charge_held_as_a_line_shows_its_bytes_wherever_the_charge_goes() {
@@ -21,8 +21,8 @@ fn a_charge_held_as_a_line_shows_its_bytes_wherever_the_charge_goes() {
         )
     };
     let grant = executor
-        .try_reserve(MemoryClass::Relay, 10_000)
-        .expect("an empty relay budget takes a small operation")
+        .try_reserve(DataKind::Completion, 10_000)
+        .expect("an empty node takes a small operation")
         .held_as(&deliveries);
     assert_eq!(figures(), (10_000, 10_000));
 
@@ -40,9 +40,9 @@ fn a_charge_held_as_a_line_shows_its_bytes_wherever_the_charge_goes() {
     );
 
     let scratch = executor
-        .try_reserve(MemoryClass::Relay, 1_000)
+        .try_reserve(DataKind::Completion, 1_000)
         .expect("the budget takes the scratch");
-    let mut body = body.merge(scratch).expect("one class rejoins");
+    let mut body = body.merge(scratch).expect("one kind rejoins");
     assert_eq!(
         figures(),
         (5_000, 5_000),
@@ -59,11 +59,11 @@ fn a_charge_held_as_a_line_shows_its_bytes_wherever_the_charge_goes() {
         (500, 500),
         "narrowing the charge narrows the line"
     );
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 500);
+    assert_eq!(executor.data_memory().total_bytes, 500);
 
     drop(charged);
     assert_eq!(figures(), (0, 0));
-    assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
+    assert_eq!(executor.data_memory().total_bytes, 0);
 }
 
 #[test]
@@ -72,8 +72,8 @@ fn an_encoded_body_shows_its_charge_once_however_many_destinations_share_it() {
     let held = executor.held_memory();
     let deliveries = held.line(nervix_models::HeldMemoryHolder::Deliveries);
     let charge = executor
-        .try_reserve(MemoryClass::Relay, 100)
-        .expect("an empty relay budget takes a small body");
+        .try_reserve(DataKind::Completion, 100)
+        .expect("an empty node takes a small body");
     let body = crate::ChargedBytes::from_owned(vec![1; 100], charge).held_as(&deliveries);
     let shared = body.clone();
     let report = held.report();
@@ -112,23 +112,23 @@ fn a_merge_shows_the_whole_charge_in_the_line_of_the_charge_it_joins() {
 
     // A part shown in a line joins a charge shown in none: the whole charge shows in that line.
     let plain = executor
-        .try_reserve(MemoryClass::Relay, 300)
-        .expect("an empty relay budget takes a small charge");
+        .try_reserve(DataKind::Completion, 300)
+        .expect("an empty node takes a small charge");
     let shown = executor
-        .try_reserve(MemoryClass::Relay, 200)
+        .try_reserve(DataKind::Completion, 200)
         .expect("the budget takes a second small charge")
         .held_as(&deliveries);
-    let merged = plain.merge(shown).expect("one class rejoins");
+    let merged = plain.merge(shown).expect("one kind rejoins");
     assert_eq!(held.report().total_bytes, 500);
     assert_eq!(line(nervix_models::HeldMemoryHolder::Deliveries), 500);
 
     // A part shown in another line leaves it as it joins this charge's line.
     let other = executor
-        .try_reserve(MemoryClass::Relay, 50)
+        .try_reserve(DataKind::Completion, 50)
         .expect("the budget takes a third small charge")
         .held_as(&emitters);
     assert_eq!(line(nervix_models::HeldMemoryHolder::Emitters), 50);
-    let merged = merged.merge(other).expect("one class rejoins");
+    let merged = merged.merge(other).expect("one kind rejoins");
     assert_eq!(line(nervix_models::HeldMemoryHolder::Emitters), 0);
     assert_eq!(line(nervix_models::HeldMemoryHolder::Deliveries), 550);
     assert_eq!(held.report().total_bytes, 550, "nothing counts twice");

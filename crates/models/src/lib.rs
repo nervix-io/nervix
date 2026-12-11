@@ -377,7 +377,7 @@ pub use names::{
 };
 pub use nervix_licensing_vocabulary::ActivationKind;
 pub use node_capabilities::{
-    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DnsAddressFamilies,
+    ConnectorHostCapabilities, ConsensusCapabilities, CpuPermitCapabilities, DataMemoryCapabilities, DnsAddressFamilies,
     DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
     NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
 };

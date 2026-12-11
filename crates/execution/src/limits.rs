@@ -6,7 +6,7 @@ use error_stack::Report;
 use thiserror::Error;
 use ubyte::ByteUnit;
 
-use crate::BlockingCapacity;
+use crate::{BlockingCapacity, DataExtra, DataLimits};
 
 /// Working memory for one command's normalized state records and the database journal beside it.
 #[cfg_attr(
@@ -75,24 +75,22 @@ const MANAGEMENT_EVENT_BYTES: ByteUnit = ByteUnit::Kibibyte(68);
 const CREDENTIAL_WORKING_BYTES: ByteUnit = ByteUnit::Byte(64);
 
 /// A reserved transient-memory budget. A class cannot borrow beyond its own ceiling, so a
-/// saturated relay or bulk transfer leaves management and command capacity untouched.
+/// saturated bulk transfer leaves management and command capacity untouched. Work in motion is not
+/// charged to a class: it reserves in the node's total, within Data ([`crate::DataKind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MemoryClass {
-    /// Retained public request input, independent from the workers which decode it.
-    Intake,
     Management,
     Commands,
-    Relay,
     /// Transient decoded materialized snapshots. Independent admission lets their readers
-    /// evaluate and dispatch through the relay pool while the source columns stay charged. What a
+    /// evaluate and dispatch work in motion while the source columns stay charged. What a
     /// state inspection keeps from one page to the next, such as its census of a moving partition, is
     /// charged here too: an operation takes this class first, so the inspection keeps it while it
     /// waits for the memory its pages take. The linear memory and table of every live WASM guest
     /// are charged here as well, for as long as the guest lives.
     StateRead,
-    /// Optional retained materialized-source views. This pool has the relay pool's capacity but
-    /// independent admission, so a cached view cannot hold up live relay work. Retention never
-    /// waits for this pool: a reader without room keeps only its current uncached read.
+    /// Optional retained materialized-source views. This pool has independent admission, so a
+    /// cached view cannot hold up work in motion. Retention never waits for this pool: a reader
+    /// without room keeps only its current uncached read.
     StateReadCache,
     Bulk,
     /// The receive window every open bulk stream grants its sender: what the transport may hold
@@ -112,9 +110,7 @@ impl MemoryClass {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Management => "management",
-            Self::Intake => "intake",
             Self::Commands => "commands",
-            Self::Relay => "relay",
             Self::StateRead => "state_read",
             Self::StateReadCache => "state_read_cache",
             Self::Bulk => "bulk",
@@ -155,10 +151,8 @@ impl CpuPermitCounts {
 /// The transient memory a node divides among its classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryBudgets {
-    pub intake: ByteUnit,
     pub management: ByteUnit,
     pub commands: ByteUnit,
-    pub relay: ByteUnit,
     pub state_read: ByteUnit,
     pub state_read_cache: ByteUnit,
     pub bulk: ByteUnit,
@@ -167,42 +161,6 @@ pub struct MemoryBudgets {
     pub restore_metadata: ByteUnit,
     /// Shared capacity for password operations and mounted credentials files.
     pub credentials: ByteUnit,
-}
-
-impl MemoryBudgets {
-    /// Every class's budget together, or `None` when they do not add up to a byte count.
-    pub fn total(&self) -> Option<ByteUnit> {
-        // The pattern names every field without a rest pattern, so a class added to the budgets
-        // does not compile here until the total counts it.
-        let Self {
-            intake,
-            management,
-            commands,
-            relay,
-            state_read,
-            state_read_cache,
-            bulk,
-            bulk_window,
-            restore_metadata,
-            credentials,
-        } = *self;
-        let mut total = 0_u64;
-        for budget in [
-            intake,
-            management,
-            commands,
-            relay,
-            state_read,
-            state_read_cache,
-            bulk,
-            bulk_window,
-            restore_metadata,
-            credentials,
-        ] {
-            total = total.checked_add(budget.as_u64())?;
-        }
-        Some(ByteUnit::Byte(total))
-    }
 }
 
 impl Default for MemoryBudgets {
@@ -320,6 +278,8 @@ pub struct ExecutionConfig {
     pub permits: CpuPermitCounts,
     pub connector_blocking_permits: Option<NonZeroUsize>,
     pub budgets: MemoryBudgets,
+    /// Data and the four extras: the limit on what the node's graphs hold.
+    pub data: DataLimits,
     pub limits: OperationLimits,
 }
 
@@ -335,14 +295,13 @@ pub(crate) struct ValidatedConfig {
     pub(crate) permits: CpuPermitCounts,
     pub(crate) blocking: BlockingCapacity,
     pub(crate) budgets: ValidatedBudgets,
+    pub(crate) data: DataLimits,
     pub(crate) limits: OperationLimits,
 }
 
 pub(crate) struct ValidatedBudgets {
-    pub(crate) intake: u32,
     pub(crate) management: u32,
     pub(crate) commands: u32,
-    pub(crate) relay: u32,
     pub(crate) state_read: u32,
     pub(crate) state_read_cache: u32,
     pub(crate) bulk: u32,
@@ -366,8 +325,14 @@ pub enum ExecutionConfigError {
     StartBlockingRuntime,
     #[error("the executor and protected runtime were resolved from different node settings")]
     BlockingCapacityMismatch,
-    #[error("the execution memory budgets of {budgets} exceed node memory {memory}")]
-    MemoryBudgetExceeded { budgets: ByteUnit, memory: ByteUnit },
+    #[error(
+        "Data and the four extras of {data_and_extras} exceed execution-graph-memory-bytes, the \
+         {graph} they share"
+    )]
+    DataAboveGraphMemory {
+        data_and_extras: ByteUnit,
+        graph: ByteUnit,
+    },
     #[error("CPU count {cpus} cannot be represented on this host")]
     CpuCountTooLarge { cpus: u64 },
     #[error("{setting} ({permits}) exceeds the primitive's {maximum} permits")]
@@ -392,6 +357,15 @@ pub enum ExecutionConfigError {
     EmptyBudget { class: &'static str },
     #[error("the configured relay operation limits do not add up to an addressable size")]
     UnaddressableRelayOperation,
+    #[error("Data and the four extras do not add up to an addressable size")]
+    UnaddressableData,
+    #[error(
+        "Data of {data} bytes cannot hold its largest operation, a pair of relay operations of \
+         {required} bytes"
+    )]
+    DataBelowOperation { data: u64, required: u64 },
+    #[error("the {extra} extra must be greater than zero")]
+    EmptyExtra { extra: &'static str },
     #[error("the configured snapshot section limits do not add up to an addressable size")]
     UnaddressableSnapshotSection,
     #[error(
@@ -410,7 +384,8 @@ pub enum ExecutionConfigError {
 impl ExecutionConfig {
     pub(crate) fn validate(self) -> Result<ValidatedConfig, Report<ExecutionConfigError>> {
         // A blocked channel must not exhaust the capacity another maximum-size channel needs, so
-        // the relay budget holds two independent maximum-size operations.
+        // Data holds two independent maximum-size relay operations, as do the materialized read
+        // classes that decode relay-sized batches.
         let relay_required = match self.limits.relay_operation_bytes() {
             Some(operation) => match operation.checked_mul(2) {
                 Some(pair) => pair,
@@ -507,16 +482,12 @@ impl ExecutionConfig {
                 ExecutionConfigError::UnaddressableManagementStorage,
             ));
         };
+        let data = validate_data(self.data, relay_required)?;
         Ok(ValidatedConfig {
             permits: self.permits,
             blocking: BlockingCapacity::resolve(self.permits, self.connector_blocking_permits)?,
+            data,
             budgets: ValidatedBudgets {
-                intake: permits(
-                    MemoryClass::Intake.as_str(),
-                    self.budgets.intake,
-                    "request input",
-                    1,
-                )?,
                 management: permits(
                     MemoryClass::Management.as_str(),
                     self.budgets.management,
@@ -528,12 +499,6 @@ impl ExecutionConfig {
                     self.budgets.commands,
                     commands_operation,
                     commands_required,
-                )?,
-                relay: permits(
-                    MemoryClass::Relay.as_str(),
-                    self.budgets.relay,
-                    "pair of relay operations",
-                    relay_required,
                 )?,
                 state_read: permits(
                     MemoryClass::StateRead.as_str(),
@@ -577,6 +542,31 @@ impl ExecutionConfig {
             limits: self.limits,
         })
     }
+}
+
+/// Check Data and the extras: together an addressable size, Data large enough for a pair of the
+/// largest relay operations, which arrive within it, and every extra able to admit something.
+fn validate_data(
+    data: DataLimits,
+    relay_required: u64,
+) -> Result<DataLimits, Report<ExecutionConfigError>> {
+    if data.total().is_none() {
+        return Err(Report::new(ExecutionConfigError::UnaddressableData));
+    }
+    if data.data.as_u64() < relay_required {
+        return Err(Report::new(ExecutionConfigError::DataBelowOperation {
+            data: data.data.as_u64(),
+            required: relay_required,
+        }));
+    }
+    for extra in DataExtra::ALL {
+        if data.extra(extra).as_u64() == 0 {
+            return Err(Report::new(ExecutionConfigError::EmptyExtra {
+                extra: extra.as_str(),
+            }));
+        }
+    }
+    Ok(data)
 }
 
 fn permits(

@@ -16,8 +16,8 @@ use nervix_models::SettingDefinition as _;
 use ubyte::ByteUnit;
 
 use crate::{
-    CpuSemaphore, ExecutionConfigError, ExecutionOverrides, ExecutionSettings, Executor,
-    ManagementMemory, MemoryClass, PermitSettings,
+    CpuSemaphore, DataLimits, ExecutionConfigError, ExecutionOverrides, ExecutionSettings,
+    Executor, ManagementMemory, MemoryClass, PermitSettings,
 };
 
 fn resolve(overrides: ExecutionOverrides, cpus: u64) -> ExecutionSettings {
@@ -102,30 +102,41 @@ fn a_permit_count_the_semaphore_cannot_represent_is_a_typed_refusal() {
     );
 }
 
+/// The node's graphs may hold 70% of its memory: Data four fifths of that, each extra a twentieth.
 #[test]
-fn one_gibibyte_holds_every_independent_pool_and_the_current_credential_profile() {
-    let config = resolve(ExecutionOverrides::default(), 8).config();
-    assert_eq!(config.budgets.relay, ByteUnit::Mebibyte(64));
-    assert_eq!(config.budgets.state_read, config.budgets.relay);
-    assert_eq!(config.budgets.state_read_cache, config.budgets.relay);
+fn one_gibibyte_gives_data_its_extras_and_every_remaining_pool_its_share() {
+    let settings = resolve(ExecutionOverrides::default(), 8);
+    let config = settings.config();
+    let graph = ByteUnit::Gibibyte(1).as_u64() * 7 / 10;
+    assert_eq!(*settings.graph_memory_bytes.value(), ByteUnit::Byte(graph));
+    let extra = ByteUnit::Byte(graph / 20);
+    assert_eq!(
+        config.data,
+        DataLimits {
+            data: ByteUnit::Byte(graph * 4 / 5),
+            completion_extra: extra,
+            transfer_extra: extra,
+            emitting_extra: extra,
+            quiesce_extra: extra,
+        }
+    );
+    assert!(
+        config.data.total().expect("Data and the extras add up") <= ByteUnit::Byte(graph),
+        "Data and the extras share the size for all five"
+    );
+    assert_eq!(config.budgets.state_read, ByteUnit::Mebibyte(64));
+    assert_eq!(config.budgets.state_read_cache, ByteUnit::Mebibyte(64));
     assert_eq!(config.budgets.credentials, ByteUnit::Mebibyte(19));
     assert_eq!(config.limits.credential_working_bytes, ByteUnit::Byte(64));
-    assert_eq!(config.budgets.total(), Some(ByteUnit::Mebibyte(555)));
     let pair = config
         .limits
         .relay_operation_bytes()
         .expect("bounded operation")
         .checked_mul(2)
         .expect("bounded pair");
-    assert!(pair <= config.budgets.relay.as_u64());
+    assert!(pair <= config.data.data.as_u64());
     let executor = Executor::new(config).expect("one GiB has room for all declared operations");
-    let reported_total = executor
-        .snapshot()
-        .memory_classes()
-        .into_iter()
-        .try_fold(0u64, |sum, (_, pool)| sum.checked_add(pool.capacity_bytes))
-        .expect("the configured total fits u64");
-    assert_eq!(Some(ByteUnit::Byte(reported_total)), config.budgets.total());
+    assert_eq!(executor.data_limits(), config.data);
     assert_eq!(
         executor.memory(MemoryClass::StateRead).capacity_bytes,
         config.budgets.state_read.as_u64()
@@ -137,20 +148,37 @@ fn one_gibibyte_holds_every_independent_pool_and_the_current_credential_profile(
 }
 
 #[test]
-fn all_configured_pools_count_toward_the_memory_claim() {
+fn explicit_data_and_extras_must_fit_the_size_they_share() {
     let error = ExecutionSettings::resolve(
         ExecutionOverrides {
-            state_read_cache_memory_bytes: Some(ByteUnit::Gibibyte(1)),
+            graph_memory_bytes: Some(ByteUnit::Mebibyte(600)),
+            data_memory_bytes: Some(ByteUnit::Mebibyte(600)),
             ..Default::default()
         },
         NonZeroU64::new(8),
         NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
     )
-    .expect_err("the independent cache pool counts too");
-    assert!(matches!(
-        error.current_context(),
-        ExecutionConfigError::MemoryBudgetExceeded { .. }
-    ));
+    .expect_err("Data alone takes the whole size, leaving the extras none");
+    assert_eq!(
+        *error.current_context(),
+        ExecutionConfigError::DataAboveGraphMemory {
+            data_and_extras: ByteUnit::Mebibyte(720),
+            graph: ByteUnit::Mebibyte(600),
+        }
+    );
+    let fitting = ExecutionSettings::resolve(
+        ExecutionOverrides {
+            graph_memory_bytes: Some(ByteUnit::Mebibyte(600)),
+            data_memory_bytes: Some(ByteUnit::Mebibyte(480)),
+            ..Default::default()
+        },
+        NonZeroU64::new(8),
+        NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
+    )
+    .expect("explicit Data and the derived extras fit the size")
+    .config();
+    assert_eq!(fitting.data.data, ByteUnit::Mebibyte(480));
+    assert_eq!(fitting.data.completion_extra, ByteUnit::Mebibyte(30));
 }
 
 #[test]
@@ -183,10 +211,13 @@ fn an_explicit_operation_limit_is_never_silently_shrunk_to_fit_a_budget() {
         NonZeroU64::new(8),
         NonZeroU64::new(ByteUnit::Gibibyte(1).as_u64()),
     )
-    .expect_err("the explicit operation needs more relay memory");
+    .expect_err("the explicit operation needs more read memory than one GiB derives");
     assert!(matches!(
         error.current_context(),
-        ExecutionConfigError::BudgetBelowOperation { class: "relay", .. }
+        ExecutionConfigError::BudgetBelowOperation {
+            class: "state_read",
+            ..
+        }
     ));
 }
 
@@ -196,7 +227,6 @@ fn every_memory_fraction_and_operation_default_is_resolved_before_construction()
     for (actual, mebibytes) in [
         (config.budgets.management, 8),
         (config.budgets.commands, 32),
-        (config.budgets.relay, 64),
         (config.budgets.state_read, 64),
         (config.budgets.state_read_cache, 64),
         (config.budgets.bulk, 32),
@@ -208,7 +238,7 @@ fn every_memory_fraction_and_operation_default_is_resolved_before_construction()
     }
     assert_eq!(
         config.limits.relay_encoded_bytes.as_u64(),
-        ByteUnit::Mebibyte(64).as_u64() / 6
+        ByteUnit::Gibibyte(1).as_u64() / 96
     );
     assert_eq!(
         config.limits.relay_decoded_bytes,
@@ -216,7 +246,7 @@ fn every_memory_fraction_and_operation_default_is_resolved_before_construction()
     );
     assert_eq!(
         config.limits.relay_scratch_bytes.as_u64(),
-        ByteUnit::Mebibyte(64).as_u64() / 12
+        ByteUnit::Gibibyte(1).as_u64() / 192
     );
     assert_eq!(config.limits.bulk_chunk_bytes, ByteUnit::Kibibyte(64));
     assert_eq!(config.limits.resident_replication_batches.get(), 4);
@@ -239,8 +269,11 @@ fn unknown_capacity_has_explicit_conservative_defaults_without_a_measured_claim(
         .expect("unknown capacity still has valid declared defaults")
         .config();
     assert_eq!(config.permits.data_path.get(), 1);
-    assert_eq!(config.budgets.total(), Some(ByteUnit::Mebibyte(2851)));
+    assert_eq!(config.data.total(), Some(ByteUnit::Mebibyte(320)));
+    assert_eq!(config.data.data, ByteUnit::Mebibyte(256));
+    assert_eq!(config.budgets.state_read, ByteUnit::Mebibyte(192));
     assert_eq!(config.limits.relay_encoded_bytes, ByteUnit::Mebibyte(32));
+    assert_eq!(config.limits.relay_scratch_bytes, ByteUnit::Mebibyte(16));
 }
 
 /// An explicit management budget that holds one management event but not the working set a
@@ -285,7 +318,8 @@ fn an_explicit_management_budget_below_one_consensus_vote_is_refused() {
 }
 
 /// A derived management budget never falls below one consensus vote's working set, so a node too
-/// small for its budgets is told its memory is short rather than that a budget it never set is.
+/// small for its memory is told so by the startup check rather than that a budget it never set is
+/// short.
 #[test]
 fn a_derived_management_budget_keeps_one_consensus_vote() {
     let small = NonZeroU64::new(ByteUnit::Mebibyte(16).as_u64());
@@ -293,15 +327,12 @@ fn a_derived_management_budget_keeps_one_consensus_vote() {
         ManagementMemory::default_value(&small),
         ByteUnit::Kibibyte(272)
     );
-    let error =
+    let settings =
         ExecutionSettings::resolve(ExecutionOverrides::default(), NonZeroU64::new(8), small)
-            .expect_err("sixteen MiB cannot hold the derived budgets");
-    assert!(
-        matches!(
-            error.current_context(),
-            ExecutionConfigError::MemoryBudgetExceeded { .. }
-        ),
-        "{error:?}"
+            .expect("the derived budgets hold their operations on sixteen MiB");
+    assert_eq!(
+        *settings.management_memory_bytes.value(),
+        ByteUnit::Kibibyte(272)
     );
 }
 

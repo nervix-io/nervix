@@ -11,7 +11,11 @@ use nervix_primitives::sync::{
 };
 use thiserror::Error;
 
-use crate::{CapacityWaits, HeldBytes, HeldLine, MemoryClass, executor::SemaphoreRef};
+use crate::{
+    CapacityWaits, DataKind, HeldBytes, HeldLine, HeldMemory, MemoryClass, QuiesceScope,
+    data::{DataAbove, DataRequest},
+    executor::SemaphoreRef,
+};
 
 /// The smallest charge an incremental writer takes. Charging every byte would put a semaphore
 /// acquisition in the middle of a serializer's inner loop; charging at least this much keeps the
@@ -48,16 +52,48 @@ pub enum AdmissionError {
         first: &'static str,
         second: &'static str,
     },
+    #[error("a {charge} charge cannot be an allowance, which only a memory class has")]
+    NoAllowance { charge: &'static str },
 }
 
-/// The whole charge an operation needed when its class had no room to grow its reservation to it.
+/// What a charge is counted against: one of the memory classes, or the node's total for one kind
+/// of work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Charge {
+    Class(MemoryClass),
+    Data(DataKind),
+}
+
+impl Charge {
+    /// The name of the budget a refusal of this charge names.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Class(class) => class.as_str(),
+            Self::Data(kind) => kind.budget_name(),
+        }
+    }
+}
+
+impl From<MemoryClass> for Charge {
+    fn from(class: MemoryClass) -> Self {
+        Self::Class(class)
+    }
+}
+
+impl From<DataKind> for Charge {
+    fn from(kind: DataKind) -> Self {
+        Self::Data(kind)
+    }
+}
+
+/// The whole charge an operation needed when its budget had no room to grow its reservation to it.
 ///
 /// A growth refusal attaches it to its [`AdmissionError::BudgetExhausted`], where it stays beneath
 /// every context the failure gains on its way out, so the owner that meets the failure can give
 /// back what the operation held and wait for exactly this charge before running it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Shortfall {
-    pub class: MemoryClass,
+    pub charge: Charge,
     pub needed: u64,
 }
 
@@ -67,7 +103,7 @@ impl Shortfall {
         Self::beneath(report).map(|shortfall| shortfall.needed)
     }
 
-    /// The shortfall beneath `report`, with the class it fell short in, when one is beneath it.
+    /// The shortfall beneath `report`, with the budget it fell short in, when one is beneath it.
     pub fn beneath<C>(report: &Report<C>) -> Option<Self> {
         for frame in report.frames() {
             if let Some(shortfall) = frame.downcast_ref::<Self>() {
@@ -100,6 +136,9 @@ pub(crate) struct MemoryBudget {
 #[derive(Debug)]
 pub(crate) struct AllowanceHold {
     _share: Reservation,
+    /// The capacity of the class the share was taken from, through every allowance it was itself
+    /// drawn from.
+    class_capacity: u32,
     peak: AtomicU64,
     wanted: AtomicU64,
 }
@@ -108,7 +147,7 @@ impl AllowanceHold {
     /// The capacity of the class the share was taken from, through every allowance it was itself
     /// drawn from: no share can be larger.
     fn class_capacity(&self) -> u32 {
-        self._share.ceiling()
+        self.class_capacity
     }
 
     /// Record that `drawn` bytes are drawn now.
@@ -176,11 +215,16 @@ impl MemoryBudget {
     }
 
     /// A budget over `share`, which an operation waited for, that every charge of its class the
-    /// operation takes is drawn from.
-    pub(crate) fn allowance(share: Reservation) -> Self {
-        let class = share.class;
-        let capacity = share.bytes;
-        Self {
+    /// operation takes is drawn from. A share of the node's total is handed back: only a memory
+    /// class has allowances.
+    pub(crate) fn allowance(share: Reservation) -> Result<Self, Reservation> {
+        let Backing::Class(charge) = &share.backing else {
+            return Err(share);
+        };
+        let class = charge.class;
+        let capacity = charge.bytes;
+        let class_capacity = charge.ceiling();
+        Ok(Self {
             class,
             capacity,
             permits: StdArc::new(Semaphore::new(capacity.arch_into())),
@@ -188,10 +232,11 @@ impl MemoryBudget {
             refused: AtomicU64::new(0),
             allowance: Some(StdArc::new(AllowanceHold {
                 _share: share,
+                class_capacity,
                 peak: AtomicU64::new(0),
                 wanted: AtomicU64::new(0),
             })),
-        }
+        })
     }
 
     pub(crate) fn class(&self) -> MemoryClass {
@@ -222,7 +267,7 @@ impl MemoryBudget {
                     hold.wanted(needed);
                 }
                 refusal.attach(Shortfall {
-                    class: self.class,
+                    charge: Charge::Class(self.class),
                     needed,
                 })
             }
@@ -359,26 +404,48 @@ impl MemoryBudget {
         if let Some(hold) = &self.allowance {
             hold.drawn(self.drawn());
         }
-        Reservation {
+        Reservation::backed_by(Backing::Class(ClassCharge {
             class: self.class,
             capacity: self.capacity,
             bytes,
             permits: StdArc::clone(&self.permits),
             permit,
             allowance: self.allowance.clone(),
-            growth_ceiling: None,
-            held: None,
-        }
+        }))
     }
 }
 
 /// Transient memory an operation has been charged for. Dropping it returns the bytes, so the
 /// charge lasts exactly as long as the allocation it stands for.
 ///
-/// A charge drawn from an allowance returns its bytes to the allowance, and keeps the allowance's
-/// share of the class held for as long as it lives.
+/// A charge is counted against one of the memory classes, or against the node's total for one kind
+/// of work ([`DataKind`]). A charge drawn from an allowance returns its bytes to the allowance, and
+/// keeps the allowance's share of the class held for as long as it lives.
 #[derive(Debug)]
 pub struct Reservation {
+    backing: Backing,
+    /// Present while the charge belongs to a growing job's inline attempt: growth beyond it is a
+    /// shortfall, so the job runs again behind its semaphore rather than on the async worker.
+    growth_ceiling: Option<StdArc<GrowthCeiling>>,
+    /// The line of the node's held memory that counts this charge's bytes too, when the charge
+    /// stands for bytes a graph holds. It follows the charge through every split, merge, growth
+    /// and narrowing, so the line and the charge never measure the same bytes twice. Boxed, since
+    /// few charges show in a line and every charge carries the field.
+    held: Option<Box<HeldBytes>>,
+}
+
+/// What a charge is counted against.
+#[derive(Debug)]
+enum Backing {
+    /// A memory class, by its permits.
+    Class(ClassCharge),
+    /// The node's total.
+    Data(DataCharge),
+}
+
+/// A charge of a memory class.
+#[derive(Debug)]
+struct ClassCharge {
     class: MemoryClass,
     capacity: u32,
     bytes: u32,
@@ -386,14 +453,21 @@ pub struct Reservation {
     /// The permits of the class these bytes took. A charge of no bytes takes none.
     permit: Option<OwnedSemaphorePermit>,
     allowance: Option<StdArc<AllowanceHold>>,
-    /// Present while the charge belongs to a growing job's inline attempt: growth beyond it is a
-    /// shortfall, so the job runs again behind its semaphore rather than on the async worker.
-    growth_ceiling: Option<StdArc<GrowthCeiling>>,
-    /// The line of the node's held memory that counts this charge's bytes too, when the charge
-    /// stands for bytes a graph holds. It follows the charge through every split, merge, growth
-    /// and narrowing, so the line and the class never measure the same bytes twice. Boxed, since
-    /// few charges show in a line and every charge carries the field.
-    held: Option<Box<HeldBytes>>,
+}
+
+/// A charge against the node's total. Dropping it gives its bytes back to the total, and the part
+/// above Data it took to the extras it took it from.
+#[derive(Debug)]
+struct DataCharge {
+    kind: DataKind,
+    bytes: u64,
+    above: DataAbove,
+    /// The largest charge of its kind the total can ever grant.
+    ceiling: u64,
+    memory: HeldMemory,
+    /// The quiesce scope of the executor the charge was taken through, which its growth asks
+    /// within.
+    quiesce: Option<QuiesceScope>,
 }
 
 /// The most a charge may grow to while the inline attempt it belongs to runs.
@@ -406,14 +480,14 @@ pub struct Reservation {
 /// charge the job handed back.
 #[derive(Debug)]
 pub(crate) struct GrowthCeiling {
-    bytes: u32,
+    bytes: u64,
     active: AtomicBool,
 }
 
 impl GrowthCeiling {
     pub(crate) fn new(bytes: u64) -> StdArc<Self> {
         StdArc::new(Self {
-            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            bytes,
             active: AtomicBool::new(true),
         })
     }
@@ -423,23 +497,66 @@ impl GrowthCeiling {
         self.active.store(false, Ordering::Release);
     }
 
-    fn bounds(&self, target: u32) -> bool {
+    fn bounds(&self, target: u64) -> bool {
         self.active.load(Ordering::Acquire) && target > self.bytes
     }
 }
 
 impl Reservation {
+    /// A charge against the node's total, which the total granted with `above` past Data.
+    pub(crate) fn data(
+        kind: DataKind,
+        bytes: u64,
+        above: DataAbove,
+        ceiling: u64,
+        memory: HeldMemory,
+        quiesce: Option<QuiesceScope>,
+    ) -> Self {
+        Self::backed_by(Backing::Data(DataCharge {
+            kind,
+            bytes,
+            above,
+            ceiling,
+            memory,
+            quiesce,
+        }))
+    }
+
+    fn backed_by(backing: Backing) -> Self {
+        Self {
+            backing,
+            growth_ceiling: None,
+            held: None,
+        }
+    }
+
     /// Bound this charge's growth by `ceiling` while the inline attempt it belongs to runs.
     pub(crate) fn bound_growth(&mut self, ceiling: &StdArc<GrowthCeiling>) {
         self.growth_ceiling = Some(StdArc::clone(ceiling));
     }
 
-    pub fn class(&self) -> MemoryClass {
-        self.class
+    /// What the charge is counted against.
+    pub fn charge(&self) -> Charge {
+        match &self.backing {
+            Backing::Class(class) => Charge::Class(class.class),
+            Backing::Data(data) => Charge::Data(data.kind),
+        }
     }
 
     pub fn bytes(&self) -> u64 {
-        self.bytes.into()
+        match &self.backing {
+            Backing::Class(class) => class.bytes.into(),
+            Backing::Data(data) => data.bytes,
+        }
+    }
+
+    /// The most this charge can ever grow to: its class's capacity, even when it was drawn from an
+    /// allowance of that class, or the largest charge of its kind the node's total can grant.
+    pub(crate) fn ceiling(&self) -> u64 {
+        match &self.backing {
+            Backing::Class(class) => class.ceiling().into(),
+            Backing::Data(data) => data.ceiling,
+        }
     }
 
     /// Divide one already admitted allocation plan without returning either part to the budget.
@@ -448,6 +565,205 @@ impl Reservation {
     /// encoded allocation and its decode/scratch overlap to different lifetimes. The two returned
     /// reservations always add up to the original charge.
     pub fn split(self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
+        let Self {
+            backing,
+            growth_ceiling,
+            mut held,
+        } = self;
+        let (first, second) = match backing {
+            Backing::Class(class) => {
+                let (first, second) = class.split(first_bytes)?;
+                (Backing::Class(first), Backing::Class(second))
+            }
+            Backing::Data(data) => {
+                let (first, second) = data.split(first_bytes)?;
+                (Backing::Data(first), Backing::Data(second))
+            }
+        };
+        let first_held = held
+            .as_mut()
+            .map(|held| Box::new(held.split_off(first_bytes)));
+        Ok((
+            Self {
+                backing: first,
+                growth_ceiling: growth_ceiling.clone(),
+                held: first_held,
+            },
+            Self {
+                backing: second,
+                growth_ceiling,
+                held,
+            },
+        ))
+    }
+
+    /// Rejoin two charges counted against the same budget: one memory class, or the node's total
+    /// for one kind of work.
+    ///
+    /// Relay admission uses this after receiving its encoded body: the body allocation then owns
+    /// the decoded/scratch overlap reserved by its grant, so dropping the last body handle releases
+    /// the whole operation atomically.
+    pub fn merge(mut self, other: Self) -> Result<Self, Report<AdmissionError>> {
+        let first = self.charge();
+        let second = other.charge();
+        let Self {
+            backing: other_backing,
+            growth_ceiling: _,
+            held: mut other_held,
+        } = other;
+        let bytes = match (&mut self.backing, other_backing) {
+            (Backing::Class(this), Backing::Class(other)) => this.merge(other)?,
+            (Backing::Data(this), Backing::Data(other)) => this.merge(other)?,
+            _ => {
+                return Err(Report::new(AdmissionError::DifferentBudget {
+                    first: first.as_str(),
+                    second: second.as_str(),
+                }));
+            }
+        };
+        // What the other charge's line counted is now this charge's to give back; bytes the other
+        // charge did not show in a line join this charge's line, as part of what it stands for.
+        match (&mut self.held, other_held.take()) {
+            (Some(held), Some(other_held)) => {
+                // A part another line counted leaves that line as it joins this one.
+                if let Err(apart) = held.absorb(*other_held) {
+                    drop(apart);
+                }
+                held.resize(bytes);
+            }
+            (Some(held), None) => held.resize(bytes),
+            (None, Some(mut other_held)) => {
+                other_held.resize(bytes);
+                self.held = Some(other_held);
+            }
+            (None, None) => {}
+        }
+        Ok(self)
+    }
+
+    /// Show this charge's bytes in `line` of the node's held memory, beside the budget that bounds
+    /// them, for as long as the charge lives and at whatever size it grows or narrows to. A charge
+    /// that already shows in a line moves to `line`.
+    ///
+    /// For a charge that stands for bytes a graph holds, such as a delivery's encoded body and the
+    /// room to decode it. A charge of a memory class counts its bytes in the node's total too, so
+    /// the total sees the bytes the class bounds without a second measurement that could disagree
+    /// with it; a charge against the node's total is already in it, and shows in the line alone.
+    pub fn held_as(mut self, line: &HeldLine) -> Self {
+        self.hold_as(line);
+        self
+    }
+
+    fn hold_as(&mut self, line: &HeldLine) {
+        let bytes = self.bytes();
+        let held = match &self.backing {
+            Backing::Class(_) => line.hold(bytes),
+            Backing::Data(_) => line.hold_shared(bytes),
+        };
+        self.held = Some(Box::new(held));
+    }
+
+    /// Charge the budget for everything up to `bytes`, so an incremental writer knows it may grow
+    /// to that size before it does. Growth that the budget cannot back now fails here, with the
+    /// writer still holding only what it had, and the [`Shortfall`] it needed attached: the
+    /// writer's owner gives back what it holds and waits for that charge, rather than waiting
+    /// while holding part of the budget.
+    pub fn grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
+        self.grow(bytes, true)
+    }
+
+    /// Grow this charge to cover `bytes` when its budget has room for the growth now, as an
+    /// optional extra its operation goes without otherwise. Unlike [`Self::grow_to`], a growth an
+    /// allowance's share has no room for is not recorded on the allowance, so the operation's own
+    /// answer without the extra stands and it does not run again within a larger share.
+    pub fn try_grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
+        self.grow(bytes, false)
+    }
+
+    /// Grow this charge to `bytes`. A growth the operation `required` that its allowance has no
+    /// room for is recorded on the allowance, so its owner runs it again within a larger share.
+    fn grow(&mut self, bytes: u64, required: bool) -> Result<(), Report<AdmissionError>> {
+        let current = self.bytes();
+        if bytes <= current {
+            return Ok(());
+        }
+        // A charge drawn from an allowance can grow past the share by a larger share, but none can
+        // grow past its class, and none past what its kind may ever hold of the node's total.
+        let ceiling = self.ceiling();
+        if bytes > ceiling {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: self.charge().as_str(),
+                requested: bytes,
+                capacity: ceiling,
+            }));
+        }
+        if let Some(growth) = &self.growth_ceiling
+            && growth.bounds(bytes)
+        {
+            return Err(Report::new(AdmissionError::BudgetExhausted {
+                class: self.charge().as_str(),
+                requested: bytes
+                    .checked_sub(current)
+                    .verified("a target at or below the charge returned above"),
+            })
+            .attach(Shortfall {
+                charge: self.charge(),
+                needed: bytes,
+            }));
+        }
+        match &mut self.backing {
+            Backing::Class(class) => class.grow(bytes, required)?,
+            Backing::Data(data) => data.grow(bytes)?,
+        }
+        if let Some(held) = &mut self.held {
+            held.resize(bytes);
+        }
+        Ok(())
+    }
+
+    /// Give back everything above `bytes`.
+    ///
+    /// A writer charges ahead of itself so it can grow without asking per byte, and most writers
+    /// stop well short of what they asked for. Returning the difference is what keeps the charge a
+    /// measure of the allocation rather than of the room the writer reserved to work in: a
+    /// five-byte heartbeat that started with a four-kibibyte reservation must not hold four
+    /// kibibytes of its budget for as long as it is queued.
+    ///
+    /// Deliberately not public. Narrowing a charge is only correct alongside narrowing the
+    /// allocation it stands for: `BudgetedBuffer::into_parts` narrows a writer's charge to what it
+    /// wrote, and `ChargedBytes::keep_charge_for` narrows a body's charge to the body and the data
+    /// decoded from it. Exposing this on its own would offer callers a way to make the budget stop
+    /// measuring the memory it bounds.
+    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+        let narrowed = match &mut self.backing {
+            Backing::Class(class) => class.shrink_to(bytes),
+            Backing::Data(data) => data.shrink_to(bytes),
+        };
+        if narrowed && let Some(held) = &mut self.held {
+            held.resize(bytes);
+        }
+    }
+}
+
+impl ClassCharge {
+    /// The most this charge can ever grow to: its class's capacity, even when it was drawn from an
+    /// allowance of that class, or from one within another.
+    fn ceiling(&self) -> u32 {
+        match &self.allowance {
+            Some(hold) => hold.class_capacity(),
+            None => self.capacity,
+        }
+    }
+
+    /// What is drawn from the budget this charge came from now.
+    fn drawn(&self) -> u64 {
+        let available: u64 = self.permits.available_permits().arch_into();
+        u64::from(self.capacity)
+            .checked_sub(available)
+            .verified("a budget never holds more permits than the capacity it was built with")
+    }
+
+    fn split(self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
         let first = u32::try_from(first_bytes).map_err(|_| {
             Report::new(AdmissionError::ExceedsBudget {
                 class: self.class.as_str(),
@@ -462,7 +778,6 @@ impl Reservation {
                 capacity: self.bytes.into(),
             }));
         }
-
         let Self {
             class,
             capacity,
@@ -470,8 +785,6 @@ impl Reservation {
             permits,
             mut permit,
             allowance,
-            growth_ceiling,
-            mut held,
         } = self;
         let first_permit = permit.as_mut().map(|permit| {
             permit
@@ -481,9 +794,6 @@ impl Reservation {
         let second = bytes
             .checked_sub(first)
             .verified("the requested first part was checked against the reservation");
-        let first_held = held
-            .as_mut()
-            .map(|held| Box::new(held.split_off(first.into())));
         Ok((
             Self {
                 class,
@@ -492,8 +802,6 @@ impl Reservation {
                 permits: StdArc::clone(&permits),
                 permit: first_permit,
                 allowance: allowance.clone(),
-                growth_ceiling: growth_ceiling.clone(),
-                held: first_held,
             },
             Self {
                 class,
@@ -502,18 +810,13 @@ impl Reservation {
                 permits,
                 permit,
                 allowance,
-                growth_ceiling,
-                held,
             },
         ))
     }
 
-    /// Rejoin two charges from the same memory class and budget.
-    ///
-    /// Relay admission uses this after receiving its encoded body: the body allocation then owns
-    /// the decoded/scratch overlap reserved by its grant, so dropping the last body handle releases
-    /// the whole operation atomically.
-    pub fn merge(mut self, other: Self) -> Result<Self, Report<AdmissionError>> {
+    /// Take over `other`'s permits, of the same class and budget, and return the bytes the two
+    /// charges hold together.
+    fn merge(&mut self, mut other: Self) -> Result<u64, Report<AdmissionError>> {
         if self.class != other.class || !StdArc::ptr_eq(&self.permits, &other.permits) {
             return Err(Report::new(AdmissionError::DifferentBudget {
                 first: self.class.as_str(),
@@ -530,45 +833,11 @@ impl Reservation {
                 capacity: self.capacity.into(),
             })
         })?;
-        let mut other = other;
         if let Some(permit) = other.permit.take() {
             self.take(permit);
         }
-        // What the other charge's line counted is now this charge's to give back; bytes the other
-        // charge did not show in a line join this charge's line, as part of what it stands for.
-        match (&mut self.held, other.held.take()) {
-            (Some(held), Some(other_held)) => {
-                // A part another line counted leaves that line as it joins this one.
-                if let Err(apart) = held.absorb(*other_held) {
-                    drop(apart);
-                }
-                held.resize(u64::from(bytes));
-            }
-            (Some(held), None) => held.resize(u64::from(bytes)),
-            (None, Some(mut other_held)) => {
-                other_held.resize(u64::from(bytes));
-                self.held = Some(other_held);
-            }
-            (None, None) => {}
-        }
         self.bytes = bytes;
-        Ok(self)
-    }
-
-    /// Show this charge's bytes in `line` of the node's held memory, beside the class that bounds
-    /// them, for as long as the charge lives and at whatever size it grows or narrows to. A charge
-    /// that already shows in a line moves to `line`.
-    ///
-    /// For a charge that stands for bytes a graph holds, such as a delivery's encoded body and the
-    /// room to decode it: the node's total then sees the bytes the class bounds without a second
-    /// measurement that could disagree with it.
-    pub fn held_as(mut self, line: &HeldLine) -> Self {
-        self.hold_as(line);
-        self
-    }
-
-    fn hold_as(&mut self, line: &HeldLine) {
-        self.held = Some(Box::new(line.hold(self.bytes.into())));
+        Ok(requested)
     }
 
     /// Hold `permit` beside the permits this charge holds already.
@@ -579,77 +848,17 @@ impl Reservation {
         }
     }
 
-    /// Charge the class for everything up to `bytes`, so an incremental writer knows it may grow
-    /// to that size before it does. Growth that the class cannot back now fails here, with the
-    /// writer still holding only what it had, and the [`Shortfall`] it needed attached: the
-    /// writer's owner gives back what it holds and waits for that charge, rather than waiting
-    /// while holding part of the class.
-    pub fn grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
-        self.grow(bytes, true)
-    }
-
-    /// Grow this charge to cover `bytes` when its budget has room for the growth now, as an
-    /// optional extra its operation goes without otherwise. Unlike [`Self::grow_to`], a growth an
-    /// allowance's share has no room for is not recorded on the allowance, so the operation's own
-    /// answer without the extra stands and it does not run again within a larger share.
-    pub fn try_grow_to(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
-        self.grow(bytes, false)
-    }
-
-    /// Grow this charge to `bytes`. A growth the operation `required` that its allowance has no
-    /// room for is recorded on the allowance, so its owner runs it again within a larger share.
+    /// Grow to `bytes`, which the caller checked is above the charge and within its ceiling.
     fn grow(&mut self, bytes: u64, required: bool) -> Result<(), Report<AdmissionError>> {
-        // A charge drawn from an allowance can grow past the share by a larger share, but none can
-        // grow past its class.
-        let ceiling = self.ceiling();
-        let capacity = ceiling.into();
-        let target = u32::try_from(bytes).map_err(|_| {
-            Report::new(AdmissionError::ExceedsBudget {
-                class: self.class.as_str(),
-                requested: bytes,
-                capacity,
-            })
-        })?;
-        if target <= self.bytes {
-            return Ok(());
-        }
-        if target > ceiling {
-            return Err(Report::new(AdmissionError::ExceedsBudget {
-                class: self.class.as_str(),
-                requested: bytes,
-                capacity,
-            }));
-        }
-        if let Some(ceiling) = &self.growth_ceiling
-            && ceiling.bounds(target)
-        {
-            return Err(Report::new(AdmissionError::BudgetExhausted {
-                class: self.class.as_str(),
-                requested: u64::from(
-                    target
-                        .checked_sub(self.bytes)
-                        .verified("a target at or below the charge returned above"),
-                ),
-            })
-            .attach(Shortfall {
-                class: self.class,
-                needed: target.into(),
-            }));
-        }
-        let additional = target.checked_sub(self.bytes).ok_or_else(|| {
-            Report::new(AdmissionError::ExceedsBudget {
-                class: self.class.as_str(),
-                requested: bytes,
-                capacity,
-            })
-        })?;
+        let target = u32::try_from(bytes)
+            .verified("the caller checked the target against the class's u32 ceiling");
+        let additional = target
+            .checked_sub(self.bytes)
+            .verified("the caller checked the target is above the charge");
         match StdArc::clone(&self.permits).try_acquire_many_owned(additional) {
             Ok(extra) => {
                 self.take(extra);
                 self.bytes = target;
-                if let Some(held) = &mut self.held {
-                    held.resize(target.into());
-                }
                 if let Some(hold) = &self.allowance {
                     hold.drawn(self.drawn());
                 }
@@ -673,7 +882,7 @@ impl Reservation {
                     requested: additional.into(),
                 })
                 .attach(Shortfall {
-                    class: self.class,
+                    charge: Charge::Class(self.class),
                     needed,
                 }))
             }
@@ -683,55 +892,121 @@ impl Reservation {
         }
     }
 
-    /// The most this charge can ever grow to: its class's capacity, even when it was drawn from an
-    /// allowance of that class, or from one within another.
-    fn ceiling(&self) -> u32 {
-        match &self.allowance {
-            Some(hold) => hold.class_capacity(),
-            None => self.capacity,
-        }
-    }
-
-    /// What is drawn from the budget this charge came from now.
-    fn drawn(&self) -> u64 {
-        let available: u64 = self.permits.available_permits().arch_into();
-        u64::from(self.capacity)
-            .checked_sub(available)
-            .verified("a budget never holds more permits than the capacity it was built with")
-    }
-
-    /// Give back everything above `bytes`.
-    ///
-    /// A writer charges ahead of itself so it can grow without asking per byte, and most writers
-    /// stop well short of what they asked for. Returning the difference is what keeps the charge a
-    /// measure of the allocation rather than of the room the writer reserved to work in: a
-    /// five-byte heartbeat that started with a four-kibibyte reservation must not hold four
-    /// kibibytes of its class for as long as it is queued.
-    ///
-    /// Deliberately not public. Narrowing a charge is only correct alongside narrowing the
-    /// allocation it stands for: `BudgetedBuffer::into_parts` narrows a writer's charge to what it
-    /// wrote, and `ChargedBytes::keep_charge_for` narrows a body's charge to the body and the data
-    /// decoded from it. Exposing this on its own would offer callers a way to make the budget stop
-    /// measuring the memory it bounds.
-    pub(crate) fn shrink_to(&mut self, bytes: u64) {
+    /// Give back everything above `bytes`; whether the charge narrowed.
+    fn shrink_to(&mut self, bytes: u64) -> bool {
         let Ok(target) = u32::try_from(bytes) else {
-            return;
+            return false;
         };
         let Some(excess) = self.bytes.checked_sub(target) else {
-            return;
+            return false;
         };
         if excess == 0 {
-            return;
+            return false;
         }
         // Dropping the split permits returns them to the class.
         if let Some(permit) = &mut self.permit
             && permit.split(excess.arch_into()).is_some()
         {
             self.bytes = target;
-            if let Some(held) = &mut self.held {
-                held.resize(target.into());
+            return true;
+        }
+        false
+    }
+}
+
+impl DataCharge {
+    fn split(mut self, first_bytes: u64) -> Result<(Self, Self), Report<AdmissionError>> {
+        let Some(second) = self.bytes.checked_sub(first_bytes) else {
+            return Err(Report::new(AdmissionError::ExceedsBudget {
+                class: self.kind.budget_name(),
+                requested: first_bytes,
+                capacity: self.bytes,
+            }));
+        };
+        let first = Self {
+            kind: self.kind,
+            bytes: first_bytes,
+            above: self.above.split_off(first_bytes),
+            ceiling: self.ceiling,
+            memory: self.memory.clone(),
+            quiesce: self.quiesce.clone(),
+        };
+        self.bytes = second;
+        Ok((first, self))
+    }
+
+    /// Take over `other`'s bytes and part above Data, of the same kind and total, and return the
+    /// bytes the two charges hold together.
+    fn merge(&mut self, mut other: Self) -> Result<u64, Report<AdmissionError>> {
+        if self.kind != other.kind || !self.memory.is(&other.memory) {
+            return Err(Report::new(AdmissionError::DifferentBudget {
+                first: self.kind.budget_name(),
+                second: other.kind.budget_name(),
+            }));
+        }
+        self.bytes = self
+            .bytes
+            .checked_add(other.bytes)
+            .assured("both charges lie within the node's total, which fits u64");
+        self.above.absorb(other.above);
+        // The bytes now belong to this charge; the emptied one has nothing left to give back.
+        other.bytes = 0;
+        other.above = DataAbove::default();
+        Ok(self.bytes)
+    }
+
+    /// Grow to `bytes`, which the caller checked is above the charge and within its ceiling, if the
+    /// total has room for the growth now. A growth takes its turn behind waiting requests like any
+    /// request does, rather than overtaking them.
+    fn grow(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
+        let additional = bytes
+            .checked_sub(self.bytes)
+            .verified("the caller checked the target is above the charge");
+        let request = DataRequest {
+            kind: self.kind,
+            quiesce: self.quiesce.as_ref(),
+        };
+        match self.memory.total().try_take(additional, request) {
+            Ok(above) => {
+                self.above.absorb(above);
+                self.bytes = bytes;
+                Ok(())
+            }
+            Err(refusal) => {
+                if !matches!(
+                    refusal.current_context(),
+                    AdmissionError::BudgetExhausted { .. }
+                ) {
+                    return Err(refusal);
+                }
+                Err(refusal.attach(Shortfall {
+                    charge: Charge::Data(self.kind),
+                    needed: bytes,
+                }))
             }
         }
+    }
+
+    /// Give back everything above `bytes`; whether the charge narrowed.
+    fn shrink_to(&mut self, bytes: u64) -> bool {
+        let Some(excess) = self.bytes.checked_sub(bytes) else {
+            return false;
+        };
+        if excess == 0 {
+            return false;
+        }
+        let released = self.above.released_by(excess);
+        self.memory.total().give_back(excess, self.kind, released);
+        self.bytes = bytes;
+        true
+    }
+}
+
+impl Drop for DataCharge {
+    fn drop(&mut self) {
+        self.memory
+            .total()
+            .give_back(self.bytes, self.kind, self.above);
     }
 }
 
@@ -776,9 +1051,9 @@ impl GrowingCharge {
     pub fn grow_by(&mut self, bytes: u64) -> Result<(), Report<AdmissionError>> {
         let Some(required) = self.required.checked_add(bytes) else {
             return Err(Report::new(AdmissionError::ExceedsBudget {
-                class: self.reservation.class.as_str(),
+                class: self.reservation.charge().as_str(),
                 requested: u64::MAX,
-                capacity: self.reservation.capacity.into(),
+                capacity: self.reservation.ceiling(),
             }));
         };
         if let Err(refusal) = self.reservation.grow_to(required) {
@@ -791,7 +1066,7 @@ impl GrowingCharge {
                 return Err(refusal);
             }
             return Err(refusal.attach(Shortfall {
-                class: self.reservation.class,
+                charge: self.reservation.charge(),
                 needed: required.max(self.peak),
             }));
         }
@@ -891,7 +1166,7 @@ impl BudgetedBuffer {
     /// Start a buffer that may grow up to `reservation`, and further only while the class can back
     /// it.
     pub fn new(reservation: Reservation) -> Self {
-        let limit = reservation.ceiling().into();
+        let limit = reservation.ceiling();
         Self::with_limit(reservation, limit)
     }
 
@@ -899,7 +1174,7 @@ impl BudgetedBuffer {
     /// declared maximum fails at that maximum rather than at whatever its class happens to have
     /// free.
     pub fn with_limit(reservation: Reservation, limit: u64) -> Self {
-        let capacity: usize = reservation.bytes.arch_into();
+        let capacity: usize = reservation.bytes().arch_into();
         Self {
             reservation,
             limit,
@@ -995,7 +1270,7 @@ impl BudgetedBuffer {
         let rounded = target
             .checked_next_multiple_of(MINIMUM_GROWTH)
             .unwrap_or(target);
-        let class_capacity = u64::from(self.reservation.ceiling());
+        let class_capacity = self.reservation.ceiling();
         let charged = rounded
             .max(doubled)
             .min(self.limit)
@@ -1007,7 +1282,7 @@ impl BudgetedBuffer {
             }
             return Err(GrowthRefusal::Admission(refusal));
         }
-        let reserve: usize = self.reservation.bytes.arch_into();
+        let reserve: usize = self.reservation.bytes().arch_into();
         if self.bytes.capacity() < reserve {
             let extra = reserve.checked_sub(self.bytes.len()).verified(
                 "the charge just grew to at least the target, which covers the written bytes",

@@ -7,7 +7,7 @@ use nervix_primitives::{task::JoinHandle, time::timeout};
 
 use super::*;
 use crate::{
-    CpuPermitCounts, CpuSemaphore, ExecutionConfig, Executor, MemoryClass,
+    CpuPermitCounts, CpuSemaphore, DataKind, ExecutionConfig, Executor, MemoryClass,
     cpu_semaphore::HeldPermit,
 };
 
@@ -150,7 +150,7 @@ async fn a_carrying_cpu_job_tells_its_owner_while_it_waits() {
     let waits = CapacityWaits::new();
     let reporting = executor.reporting_waits_to(&waits);
     let charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
+        .try_reserve(DataKind::Completion, 1)
         .expect("the relay class has room");
     let carrying = nervix_primitives::task::spawn(async move {
         let mut home = None;
