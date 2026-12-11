@@ -425,11 +425,10 @@ def admit(step: str, mode: Mode, directory: Path | None, recipe_jobs: int | None
                 readings = read_machine()
                 decision = decide(mode, readings, active, cargo_override=cargo_override)
                 if decision.start:
-                    # The kernel releases this lease when the command and its inheriting children
-                    # close the descriptor, including after SIGKILL. The next admission removes it.
+                    # The launcher owns the lease. The kernel releases it when the launcher
+                    # exits, including after SIGKILL. The next admission removes the file.
                     descriptor, _ = tempfile.mkstemp(prefix="active-", suffix=".lock", dir=directory)
                     fcntl.flock(descriptor, fcntl.LOCK_EX)
-                    os.set_inheritable(descriptor, True)
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
                 now = time.monotonic()
@@ -466,7 +465,7 @@ def remove_run_shim(path: str, directory: str | None) -> str:
     return os.pathsep.join(part for part in path.split(os.pathsep) if part != directory)
 
 
-def step_command(name: str, arguments: list[str], *, cargo: bool) -> None:
+def step_command(name: str, arguments: list[str], *, cargo: bool) -> int:
     environment = dict(os.environ)
     directory_text = environment.get(RUN_ENV)
     directory = Path(directory_text) if directory_text else None
@@ -483,17 +482,17 @@ def step_command(name: str, arguments: list[str], *, cargo: bool) -> None:
             # These analysis invocations belong to the ratchet's existing configuration runner
             # and memory-admission queue, independently of the builds of the ratchet tools.
             os.execvpe(executable, arguments, environment)
-            return
 
     if not cargo and directory is None:
         os.execvpe(arguments[0], arguments, environment)
-        return
     mode = mode_from_environment()
     recipe_jobs = environment.get(RECIPE_JOBS_ENV)
     with admit(name, mode, directory, int(recipe_jobs) if recipe_jobs else None, override, cargo=cargo) as decision:
         if cargo and override is None:
             environment[CARGO_JOBS_ENV] = decision.compiler_jobs
-        os.execvpe(arguments[0], arguments, environment)
+        # Close descriptors in the child so a helper that stays alive after Cargo exits cannot
+        # retain the step's lease.
+        return subprocess.run(arguments, env=environment, close_fds=True, check=False).returncode
 
 
 def run_command(target: Path, jobs: str, arguments: list[str]) -> int:
@@ -529,8 +528,7 @@ def main(arguments: list[str]) -> int:
     if Path(sys.argv[0]).name == "cargo":
         cargo_arguments = arguments[1:] if arguments and arguments[0].startswith("+") else arguments
         operation = cargo_arguments[0] if cargo_arguments else ""
-        step_command(f"cargo {operation} ({Path.cwd().name})", arguments, cargo=True)
-        return 0
+        return step_command(f"cargo {operation} ({Path.cwd().name})", arguments, cargo=True)
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="operation", required=True)
@@ -549,14 +547,13 @@ def main(arguments: list[str]) -> int:
     if not remaining:
         parser.error("a command must follow --")
     if parsed.operation == "run":
-        status = run_command(parsed.target_dir, parsed.recipe_jobs, remaining)
-        return status if status >= 0 else 128 - status
-    step_command(parsed.name, remaining, cargo=parsed.operation == "cargo")
-    return 0
+        return run_command(parsed.target_dir, parsed.recipe_jobs, remaining)
+    return step_command(parsed.name, remaining, cargo=parsed.operation == "cargo")
 
 
 if __name__ == "__main__":
     try:
-        sys.exit(main(sys.argv[1:]))
+        status = main(sys.argv[1:])
+        sys.exit(status if status >= 0 else 128 - status)
     except (OSError, ValueError) as error:
         sys.exit(f"build parallelism: {error}")

@@ -8,6 +8,7 @@ import io
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -196,7 +197,8 @@ class ProcessTests(unittest.TestCase):
         env = self.managed_environment()
         holder = subprocess.Popen([*self.command, "step", "holder", "--", sys.executable, "-c",
                                    f"from pathlib import Path; Path({str(holding)!r}).touch(); "
-                                   "import time; time.sleep(60)"], env=env, stderr=subprocess.DEVNULL)
+                                   "import time; time.sleep(60)"], env=env, stderr=subprocess.DEVNULL,
+                                  start_new_session=True)
         try:
             self.wait_for(holding, holder)
             second = subprocess.Popen([*self.command, "step", "second", "--", sys.executable, "-c",
@@ -206,7 +208,7 @@ class ProcessTests(unittest.TestCase):
                 self.assertTrue(select.select([second.stderr], [], [], 5)[0])
                 self.assertIn("decision=wait", second.stderr.readline())
                 self.assertFalse(started.exists())
-                holder.kill()
+                os.killpg(holder.pid, signal.SIGKILL)
                 holder.wait(timeout=5)
                 _, output = second.communicate(timeout=5)
                 self.assertEqual(second.returncode, 0, output)
@@ -219,8 +221,32 @@ class ProcessTests(unittest.TestCase):
                 second.stderr.close()
         finally:
             if holder.poll() is None:
-                holder.kill()
+                os.killpg(holder.pid, signal.SIGKILL)
                 holder.wait(timeout=5)
+
+    def test_a_detached_child_cannot_keep_a_finished_steps_slot(self) -> None:
+        pid_file = self.target / "detached-pid"
+        code = (
+            "from pathlib import Path\n"
+            "import subprocess, sys\n"
+            "helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],\n"
+            "                          close_fds=False, start_new_session=True,\n"
+            "                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            f"Path({str(pid_file)!r}).write_text(str(helper.pid))\n"
+        )
+        environment = self.managed_environment()
+        try:
+            first = subprocess.run([*self.command, "step", "first", "--", sys.executable, "-c", code],
+                                   env=environment, capture_output=True, text=True, timeout=8)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertTrue(pid_file.is_file())
+            second = subprocess.run([*self.command, "step", "second", "--", "true"],
+                                    env=environment, capture_output=True, text=True, timeout=8)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertIn("active_steps=0", second.stderr)
+        finally:
+            if pid_file.exists():
+                os.kill(int(pid_file.read_text()), signal.SIGTERM)
 
     def test_invalid_mode_refuses_before_running_command(self) -> None:
         result = subprocess.run([*self.command, "run", "--target-dir", str(self.target),
