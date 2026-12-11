@@ -10,7 +10,6 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
-use clap::CommandFactory as _;
 use nervix_consensus::RaftTimingError;
 use ubyte::ByteUnit;
 
