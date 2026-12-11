@@ -181,8 +181,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_route_endpoint ON visual_route_host PATH '/route';
       CREATE HTTP ENDPOINT INGESTOR visual_route_ingestor FROM visual_route_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_route_codec
-        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO visual_route_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -246,8 +245,7 @@ Feature: Web console visual junction and reingestor creation
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_partition_codec
         TO visual_partition_input INHERIT ALL
         PARAMETRIZED BY visual_incoming_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists
@@ -321,8 +319,7 @@ Feature: Web console visual junction and reingestor creation
       CREATE HTTP ENDPOINT visual_sensitive_endpoint ON visual_sensitive_host PATH '/sensitive';
       CREATE HTTP ENDPOINT INGESTOR visual_sensitive_ingestor FROM visual_sensitive_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_sensitive_codec
-        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO visual_sensitive_in INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     And the web console is opened on the leader node
     Then selector ".domain-menu [data-domain='{{domain}}'].active" exists

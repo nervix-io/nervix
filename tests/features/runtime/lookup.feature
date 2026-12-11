@@ -524,8 +524,7 @@ Feature: Resource-backed lookups
           INHERIT ALL
           PARAMETRIZED BY by_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE JUNCTION enrich_orders
         FROM orders

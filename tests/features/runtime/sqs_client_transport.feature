@@ -29,8 +29,7 @@ Feature: SQS client transport
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 4s MAX 4s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the silent endpoint "sqs_peer" eventually accepts a connection
@@ -77,14 +76,12 @@ Feature: SQS client transport
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS QUEUE EMITTER sqs_out FROM notifications
         TO sqs_main QUEUE 'contract_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 200ms MAX 1s
         ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "sqs_in" on the leader node contains
@@ -136,14 +133,12 @@ Feature: SQS client transport
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE SQS QUEUE EMITTER sqs_out FROM notifications
         TO sqs_main QUEUE 'proxied_out_{{test_id}}' SEND SINGLE MODE ACK RETRY POLICY BACKOFF 200ms MAX 1s
         ENCODE USING notification_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When SQS message is published to queue "proxied_in_{{test_id}}"

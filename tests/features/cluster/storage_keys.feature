@@ -57,6 +57,13 @@ Feature: Storage keys
     Then within "60s" node "node-<cluster_size>" can use dictionary entry "billing-default"
     When storage key document "keys" is written without dictionary entry "billing-default"
     Then within "60s" node "node-<cluster_size>" cannot use dictionary entry "billing-default" because it is "not_configured"
+    And node "node-<cluster_size>" can use root "customers"
+    And node "node-<cluster_size>" observability metric "nervix_storage_keys_entries" with labels eventually equals 0
+      """
+      kind="dictionary"
+      """
+    When storage key document "keys" is written whole again
+    Then within "60s" node "node-<cluster_size>" can use dictionary entry "billing-default"
     When storage key document "keys" is removed
     Then node "node-<cluster_size>" observability metric "nervix_storage_keys_state" with labels eventually equals 1
       """

@@ -28,14 +28,14 @@ Feature: Shared request limits for outbound clients
       CREATE HTTP ENDPOINT INGESTOR accept_events FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING incoming
         TO outgoing INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE <connector> CLIENT destination MAX REQUESTS 1 CONFIG { <config> };
       CREATE <entity> EMITTER first FROM outgoing TO destination <target>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s <lost_in_flight>
-        <encoding> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        <encoding> FLUSH IMMEDIATE;
       CREATE <entity> EMITTER second FROM outgoing TO destination <target>
         MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s GIVE UP AFTER 1s <lost_in_flight>
-        <encoding> FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        <encoding> FLUSH IMMEDIATE;
       CREATE PLACEMENT first_local FROM outgoing TO first REQUIRE COLOCATION;
       CREATE PLACEMENT second_local FROM outgoing TO second REQUIRE COLOCATION;
       CREATE PLACEMENT pool_test_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';

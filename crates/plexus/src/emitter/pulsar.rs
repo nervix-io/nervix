@@ -73,8 +73,7 @@ mod tests {
     fn statement(topic: &str, mode: &str) -> String {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC '{topic}' \
-             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR \
-             LOG;"
+             MODE {mode} ENCODE USING event_codec INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 
@@ -95,8 +94,7 @@ mod tests {
     fn enveloped_statement(envelope: &str) -> String {
         format!(
             "CREATE PULSAR TOPIC EMITTER publishing FROM events TO pulsar_main TOPIC 'orders' \
-             MODE {NO_ACK} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH IMMEDIATE ON \
-             GENERAL ERROR LOG;"
+             MODE {NO_ACK} ENCODE USING event_codec {envelope} INHERIT ALL FLUSH IMMEDIATE;"
         )
     }
 

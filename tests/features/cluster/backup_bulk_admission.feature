@@ -21,8 +21,7 @@ Feature: Materialized capture under bulk memory contention
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO state INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR produce USING MATERIALIZED STATE state EACH 100ms PARAMETRIZED BY by_tenant
         TO generated SET tenant = branch.tenant, value = relay_state.state.value, source = relay_state.state.source
           FLUSH IMMEDIATE;

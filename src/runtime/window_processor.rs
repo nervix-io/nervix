@@ -265,7 +265,6 @@ pub(super) async fn flush_ready_window_processor(
     let WindowFlushContext {
         node_kind,
         processor,
-        general_error_policy,
         branch,
         output_routes,
         materialized_state,
@@ -284,7 +283,6 @@ pub(super) async fn flush_ready_window_processor(
             &branch.domain,
             node_kind,
             processor,
-            general_error_policy,
             [],
             &Report::new(WindowProcessorError::AggregateProgramCount {
                 routes: output_routes.routes.len(),
@@ -308,7 +306,6 @@ pub(super) async fn flush_ready_window_processor(
                 node_kind,
                 entity_kind: ModelKind::WindowProcessor,
                 processor,
-                general_error_policy,
                 materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
                     materialized_state,
                 ),

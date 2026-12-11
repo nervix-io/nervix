@@ -1234,10 +1234,10 @@ mod tests {
     }
 
     use nervix_models::{
-        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, GeneralErrorPolicy,
-        HttpEndpointIngestor, HttpIngestor, IngestorEntity, IngestorName, ModelName,
-        NodeParametrization, ProcessorInputs, SyslogIngestor, SyslogListenerIngestor,
-        WebsocketsEndpointIngestor, WebsocketsIngestor,
+        AckMode, CodecName, CreateIngestor, CreateJunction, EndpointName, HttpEndpointIngestor,
+        HttpIngestor, IngestorEntity, IngestorName, ModelName, NodeParametrization,
+        ProcessorInputs, SyslogIngestor, SyslogListenerIngestor, WebsocketsEndpointIngestor,
+        WebsocketsIngestor,
     };
     use nonzero_ext::nonzero;
 
@@ -1406,6 +1406,7 @@ mod tests {
                         mode: AckMode::Attached,
                         filter_where: None,
                         materialized_state: Vec::new(),
+                        error_arms: nervix_models::ErrorArms::NONE,
                     }),
                     placement(
                         "follow_b",
@@ -2136,7 +2137,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),
@@ -2257,7 +2258,7 @@ mod tests {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
 
                         filter_where: None,
                     }),

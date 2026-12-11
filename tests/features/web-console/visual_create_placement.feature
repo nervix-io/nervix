@@ -55,8 +55,7 @@ Feature: Placement rules are created through the console's visual forms
       CREATE HTTP ENDPOINT visual_place_endpoint ON visual_place_host PATH '/place';
       CREATE HTTP ENDPOINT INGESTOR visual_place_listener FROM visual_place_endpoint MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING visual_place_codec
-        TO visual_place_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO visual_place_input INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE JUNCTION visual_place_junction FROM visual_place_input UNPARAMETRIZED
         TO visual_place_middle INHERIT ALL FLUSH IMMEDIATE;
       CREATE JUNCTION visual_place_finish FROM visual_place_middle UNPARAMETRIZED

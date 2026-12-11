@@ -699,8 +699,8 @@ mod tests {
     use std::time::Duration;
 
     use nervix_models::{
-        AckMode, CreateEmitter, CreateRelay, EmitterEntity, GeneralErrorPolicy, ProcessorInputs,
-        RelayParametrization, RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, CreateEmitter, CreateRelay, EmitterEntity, ProcessorInputs, RelayParametrization,
+        RetryPolicy, ScheduledDomain, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nervix_primitives::{
         sync::{atomic::AtomicBool, mpsc, oneshot, watch},
@@ -741,7 +741,6 @@ mod tests {
             batch: None,
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: nervix_models::RouteConstruction::default(),
             materialized_state: Vec::new(),

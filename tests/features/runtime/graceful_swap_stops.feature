@@ -37,8 +37,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH EACH 1h MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       CREATE JUNCTION swap_reader FROM swap_incoming
         PARAMETRIZED BY by_swap_tenant
         TO swap_delivered INHERIT ALL FLUSH IMMEDIATE;
@@ -126,8 +125,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
       CREATE HTTP ENDPOINT INGESTOR swap_in
         FROM swap_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING swap_event_codec
-        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO swap_incoming INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE REINGESTOR swap_regroup FROM swap_incoming
         TO swap_regrouped
           INHERIT ALL
@@ -237,8 +235,7 @@ Feature: A change stops the parts it replaces without cutting what they hold
           INHERIT ALL
           PARAMETRIZED BY by_swap_tenant
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR swap_synth
         USING MATERIALIZED STATE swap_state
         EACH 1h
