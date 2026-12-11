@@ -180,7 +180,7 @@ Feature: MySQL answers and table verification
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: MySQL refused the connection with error 1045 (28000)
+      misconfigured: MYSQL refused the connection with error 1045 (28000)
       """
     Given client "publisher" is connected to the leader node
     When MySQL changes the password of account "late" to "late"
@@ -228,7 +228,7 @@ Feature: MySQL answers and table verification
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use
+      misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use
       """
     Given client "publisher" is connected to the leader node
     When MySQL account "legacy" logs in with "caching_sha2_password" and password "legacy"
