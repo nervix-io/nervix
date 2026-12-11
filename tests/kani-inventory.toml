@@ -19,6 +19,102 @@ timeout_seconds = 45
 witnesses = 3
 
 [[proof]]
+assumptions = "nanoseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_nanoseconds"
+id = "duration-write-nanoseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 4
+
+[[proof]]
+assumptions = "microseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_microseconds"
+id = "duration-write-microseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "milliseconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_milliseconds"
+id = "duration-write-milliseconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "seconds as whole units and each write rounding policy"
+bound = "all i64 nanosecond inputs and the reachable ranges of signed quotient and remainder"
+harness = "count::kani_proofs::write_seconds"
+id = "duration-write-seconds"
+invariant = "writes select the prescribed whole count or refuse a fraction without a rounding rule"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 8
+
+[[proof]]
+assumptions = "nanoseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_nanoseconds"
+id = "duration-read-nanoseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "microseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_microseconds"
+id = "duration-read-microseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "milliseconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_milliseconds"
+id = "duration-read-milliseconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
+assumptions = "seconds as whole units"
+bound = "all i128 whole counts"
+harness = "count::kani_proofs::read_seconds"
+id = "duration-read-seconds"
+invariant = "reads return exact representable nanoseconds or refuse the count with its unit"
+package = "nervix-duration-interchange"
+solver = "cadical"
+source = "crates/duration-interchange/src/count/kani_proofs.rs"
+timeout_seconds = 45
+witnesses = 6
+
+[[proof]]
 assumptions = "any budget state, ending flags and waiter counts included, and any positive weight"
 bound = "all positive u64 limits, all u64 charges, all usize waiter counts, both ending flags and all positive u64 weights"
 harness = "budget::kani_proofs::every_charge_follows_the_admission_precedence"

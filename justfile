@@ -2464,9 +2464,22 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-interconnect *args:
     cargo test --package nervix-interconnect --lib -- {{ args }}
 
+# Exercise cluster peer admission and credential rotation on the selected AWS-LC build.
+test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
+        --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
+        --concurrency 2 --retry 0 {{ quote(args) }}
+
 # Run the interconnect's API examples, optionally matching one API.
 test-interconnect-docs filter="":
     cargo test --package nervix-interconnect --doc {{ quote(filter) }}
+
+# Exercise the fixed FIPS interconnect profile with OpenSSL 3.5 as each TLS peer.
+test-interconnect-openssl:
+    cargo test --package nervix-interconnect --features nervix-crypto/fips --lib -- --ignored tests::fips_tls::
 
 # Run the resolver's unit tests and its focused protocol tests, which ask local DNS authorities the
 # tests start themselves.

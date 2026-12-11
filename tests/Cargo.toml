@@ -152,6 +152,9 @@ playwright-rs = { workspace = true }
 prost = { workspace = true }
 pulsar = { workspace = true }
 rcgen = { workspace = true }
+# The interconnect fixture issues ML-DSA-65 certificates. Other scenario fixtures use the workspace
+# certificate generator and keep their existing identities.
+rcgen-pq = { workspace = true, features = ["aws_lc_rs", "pem"] }
 # The harness creates scenario-scoped users through the driver's typed ACL rules.
 redis = { workspace = true, features = ["acl"] }
 reqwest = { workspace = true, features = [
