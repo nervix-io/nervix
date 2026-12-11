@@ -3005,7 +3005,9 @@ test-relay-channel-mutants *args:
         'replace Channel<T, K>::finish_retirements with \(\)$'
         'replace != with == in Snapshot<T, K>::check$'
     )
-    arguments=(--package nervix-relay-channel --timeout 10)
+    # The ordinary tests never compile the cfg(kani) proof modules, so no test can catch a mutant
+    # of them; `just test-kani` owns their evidence.
+    arguments=(--package nervix-relay-channel --timeout 10 --exclude 'kani_proofs.rs')
     for selector in "${selectors[@]}"; do arguments+=(--re "$selector"); done
     listed=$(cargo mutants "${arguments[@]}" --list)
     for selector in "${selectors[@]}"; do

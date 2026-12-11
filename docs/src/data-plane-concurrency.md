@@ -2670,6 +2670,13 @@ checks the full retained state against an independent model. The Loom models exe
 the production atomics for link visibility, retirement, seal completion, charge
 publication and wake-up. The Shuttle checks exercise the async entry points, including
 a delayed link with another producer completing ahead of it.
+The registered Kani proofs, `just test-kani relay`, check the synchronous budget decisions for
+every input within their stated bounds: the order in which a charge refuses (closed, no readers,
+oversized, then waiting, including after a shrink) and the exact weight a grant adds, which
+states the inline budget word carries and its field layout in both directions, and the
+publication keys' layout, their separation from the inline tag and their retirement at the last
+generation. They make no claim about publication order, fairness or waiting, which the models and
+checks above cover.
 `just test-relay-channel-mutants` checks that deliberate changes to admission, refund,
 delivery, reclamation and restoration fail their ordinary tests. Miri checks the same
 ordinary tests for invalid memory access and leaks.
