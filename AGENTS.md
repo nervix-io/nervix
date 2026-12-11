@@ -1973,6 +1973,14 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.
   `just test` runs the suite and `just test-scenarios --input <feature> ...` selects scenarios.
+- A Kani proof checks a registered, bounded claim on the production decision. Register its
+  package, harness, assumptions, target, invariant and reachable witnesses in
+  `tests/kani-inventory.toml`. Use the pinned verifier through `just install-kani`,
+  `just validate-kani` and `just test-kani [proof-id]`; retain typed results and raw logs under
+  `target/kani/results`. A timeout, unsupported reachable operation, absent witness or missing
+  compiled harness is a failed claim, never a passing skip. Proofs complement owner unit tests,
+  public scenarios and applicable concurrency checks; they do not assert network delivery or
+  physical durability.
 - Run every Rust build, check, lint and test through host-configured kache. Bypassing it
   recompiles cached work and copies artifacts privately. Never unset, clear or override
   `RUSTC_WRAPPER`, `CARGO_BUILD_RUSTC_WRAPPER` or `build.rustc-wrapper` (an empty

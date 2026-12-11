@@ -40,6 +40,18 @@ default_jobs := num_jobs() || "4"
 help:
     just --list
 
+# Build the pinned Kani driver with the configured compiler wrapper intact.
+install-kani:
+    bash tools/kani/install.sh
+
+# Validate proof registrations without running the solver.
+validate-kani:
+    python3 scripts/kani_runner.py validate
+
+# Verify the selected proof and retain typed evidence and the raw log under target/.
+test-kani filter="":
+    python3 scripts/kani_runner.py test {{ quote(filter) }}
+
 # Start one bounded invocation and retain the caller's repository variable overrides.
 [private]
 run-with-jobs recipe jobs:
@@ -5044,7 +5056,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=default_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5172,7 +5184,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies test-go-ci-tool validate-fips-module validate-kani
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap

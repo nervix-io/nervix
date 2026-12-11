@@ -1,0 +1,19 @@
+cbmc_version = "6.11.0"
+kani_commit = "87c87010eda7797d7fa14033ca68bcbe17184a63"
+kani_version = "0.68.0"
+rust_toolchain = "nightly-2026-11-21"
+rustc_commit = "c7d5ba59d8e11ee2e2204b173458eec4cb41c973"
+target = "x86_64-unknown-linux-gnu"
+version = 1
+
+[[proof]]
+assumptions = "live relay, readers present, no queued writers, nonzero weight equal to the remaining room"
+bound = "all positive u64 limits and all used counts below the limit"
+harness = "budget::kani_proofs::a_live_relay_grants_every_exact_fit"
+id = "relay-exact-fit"
+invariant = "the real charge grants, fills the limit exactly, and preserves every other State field"
+package = "nervix-relay-channel"
+source = "crates/relay-channel/src/budget/kani_proofs.rs"
+solver = "cadical"
+timeout_seconds = 45
+witnesses = 3
