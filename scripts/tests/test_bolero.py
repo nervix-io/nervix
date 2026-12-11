@@ -143,6 +143,8 @@ class InventoryTests(unittest.TestCase):
     def test_inventory_has_current_targets_and_exact_corpus_paths(self) -> None:
         inventory = bolero.load_inventory()
         self.assertEqual({target.id for target in inventory.targets}, {
+            "kani-evidence-lossless",
+            "kani-evidence-malformed",
             "client-wire-entity-labels",
             "client-wire-node-inspection",
             "client-wire-command-reports",
@@ -635,6 +637,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-approx-into",
             "nervix-columnar-json",
             "nervix-ratchet",
+            "nervix-kani-evidence",
             "nervix-bounded-write",
             "nervix-connector",
             "nervix-connector-clickhouse",

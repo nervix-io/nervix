@@ -11,6 +11,36 @@ sanitizer = "address"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "tools/nervix-lint/kani-evidence/src/__fuzz__/tests__bolero_lossless_evidence_representation/corpus"
+domain_version = 1
+features = []
+id = "kani-evidence-lossless"
+invariant = "Every field in the current typed Kani result survives JSON decoding and encoding, including varied names and full-width check counts."
+manifest = "tools/nervix-lint/Cargo.toml"
+max_input_bytes = 16
+package = "nervix-kani-evidence"
+random_iterations = 256
+source = "tools/nervix-lint/kani-evidence/src/lib.rs"
+test = "tests::bolero_lossless_evidence_representation"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "tools/nervix-lint/kani-evidence/src/__fuzz__/tests__bolero_malformed_evidence_is_rejected/corpus"
+domain_version = 1
+features = []
+id = "kani-evidence-malformed"
+invariant = "Deleting any required top-level field of a current Kani result is rejected by the typed decoder."
+manifest = "tools/nervix-lint/Cargo.toml"
+max_input_bytes = 1
+package = "nervix-kani-evidence"
+random_iterations = 256
+source = "tools/nervix-lint/kani-evidence/src/lib.rs"
+test = "tests::bolero_malformed_evidence_is_rejected"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/crypto/policy/src/__fuzz__/tests__bolero_tls_algorithm_selections_preserve_order_and_membership/corpus"
 domain_version = 2
 features = []
