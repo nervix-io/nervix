@@ -66,6 +66,9 @@ mod settings;
 #[cfg(all(test, feature = "turmoil"))]
 #[path = "../tests/simulation/runner.rs"]
 mod simulation_runner;
+#[cfg(all(test, feature = "turmoil"))]
+#[path = "../tests/simulation/utc.rs"]
+mod simulation_utc;
 mod wasm_state;
 mod wire;
 

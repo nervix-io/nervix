@@ -15,6 +15,8 @@ mod runner;
 mod scenario;
 #[path = "simulation/transport.rs"]
 mod transport;
+#[path = "simulation/utc.rs"]
+mod utc;
 
 use std::{
     net::Ipv4Addr,
@@ -35,11 +37,12 @@ use nervix_primitives::{
     time::{Instant, sleep, timeout},
 };
 use runner::{
-    ClockSkew, HostSupervisor, NetworkParameters, SchedulerPhase, SemanticTrace, SimulatedEntropy,
-    SimulatedUtc, SimulationBounds, SimulationConfig, SimulationError, Topology,
+    HostSupervisor, NetworkParameters, SchedulerPhase, SemanticTrace, SimulatedEntropy,
+    SimulationBounds, SimulationConfig, SimulationError, Topology,
 };
 use rustls::time_provider::TimeProvider as _;
 use scenario::Scenario;
+use utc::{ClockSkew, SimulatedUtc};
 
 fn config(seed: u64) -> SimulationConfig {
     SimulationConfig {
