@@ -537,6 +537,50 @@ fn reorderer_held_rows(node: &OneProcessorBranch) -> u64 {
         .sum::<u64>()
 }
 
+#[nervix_primitives::test]
+async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        processor.kind = ModelKind::Reorderer;
+        let order_by = vec![expression("input.value")];
+        let program = compile_reorderer_program(
+            &named("node"),
+            &[named("incoming")],
+            &order_by,
+            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            None,
+            nervix_vm::VmSettings::default(),
+        )
+        .assured("the reorderer key compiles");
+        let mut route = pass_through_route("ordered");
+        route.flush_policy = Some(RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3600),
+            max_batch_size: 1024 * 1024,
+        });
+        processor.operation = RelayProcessorOperationTemplate::Reorderer {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![route],
+            },
+            order_by,
+            max_time: Duration::from_secs(3600),
+            compiled_program: Some(program),
+        };
+    })
+    .await;
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    assert_eq!(reorderer_held_rows(&node), 1);
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain is running before its clock stops");
+    node.stop_clock();
+    node.branch.tick(&snapshot).await;
+
+    assert_eq!(reorderer_held_rows(&node), 0);
+    assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+}
+
 fn text_batch(acks: AckSet) -> RelayRecordBatch {
     RelayRecordBatch::single(
         test_schema(&[("value", ParseAsType::String)]),
@@ -731,6 +775,172 @@ async fn a_route_its_branch_cannot_deliver_to_fails_the_batch_as_an_internal_err
         completion.wait().await,
         AckOutcome::NoAck(expected.to_string())
     );
+}
+
+#[nervix_primitives::test]
+async fn one_forward_failure_does_not_abandon_the_next_processor_route() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        processor.operation = RelayProcessorOperationTemplate::Junction {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![pass_through_route("first"), pass_through_route("second")],
+            },
+        };
+    })
+    .await;
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    node.route_schemas(vec![("first", schema.clone()), ("second", schema)]);
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+
+    let first = node.reported().await;
+    assert!(first.contains("relay 'first'"), "{first}");
+    let second = node.events.try_recv();
+    assert!(
+        matches!(second, Ok(RuntimeEvent::Error(_))),
+        "the second route must report its own failed forward: {second:?}"
+    );
+    assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+}
+
+#[nervix_primitives::test]
+async fn second_route_failure_answers_the_rows_already_handed_to_the_first_relay() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    let first_relay = named::<RelayName>("first");
+    let second_relay = named::<RelayName>("second");
+    let first_services = test_relay_boundary_services();
+    let first_metrics = runtime.inner.metrics.resolve_relay_metrics(
+        &domain,
+        &first_relay,
+        Unit::SINGLE,
+        None,
+        crate::runtime::relay_boundary::RELAY_BUFFER_DIRECTION_CONCRETE,
+        None,
+    );
+    let (mut first_receiver, _first_buffer) =
+        first_services.activate_owner_buffer(Unit::SINGLE, first_metrics);
+    let routing = runtime
+        .inner
+        .domain_routings
+        .get(&domain)
+        .assured("the test domain publishes routing")
+        .clone();
+    routing.store(StdArc::new(DomainRoutingSnapshot {
+        relay_schemas: [
+            (first_relay.clone(), schema.clone()),
+            (second_relay.clone(), schema.clone()),
+        ]
+        .into_iter()
+        .collect(),
+        relay_services: [(first_relay.clone(), first_services.clone())]
+            .into_iter()
+            .collect(),
+        ..DomainRoutingSnapshot::default()
+    }));
+
+    let mut template = junction_branch_template("node", "incoming");
+    template.relays.insert(
+        first_relay.clone(),
+        RelayProcessorRelayTemplate {
+            services: first_services,
+        },
+    );
+    let processor = template
+        .processors
+        .get_mut(&named::<ModelName>("node"))
+        .assured("the fixture declares its junction");
+    let route = |relay: &RelayName, predicate: &str| {
+        let construction = construction(predicate);
+        let compiled_program = compile_processor_output_filter_map_program(
+            &named("node"),
+            &[named("incoming")],
+            relay,
+            &construction,
+            RuntimeVmSchemaPair {
+                input: schema.arrow_schema(),
+                input_sensitivity: VmSchemaSensitivity::default(),
+                output: schema.arrow_schema(),
+                output_sensitivity: VmSchemaSensitivity::default(),
+            },
+            None,
+            RuntimeVmCompileContext {
+                settings: nervix_vm::VmSettings::default(),
+                available_materialized_streams: &HashMap::default(),
+                available_lookups: &HashMap::default(),
+                current_parametrization: &ResolvedParametrization::unparametrized(),
+                udfs: None,
+            },
+        )
+        .assured("the selected route compiles")
+        .assured("the selected route has a program");
+        RelayProcessorOutputTemplate {
+            output_relay: relay.clone(),
+            construction,
+            flush_policy: None,
+            compiled_program: Some(compiled_program),
+        }
+    };
+    processor.operation = RelayProcessorOperationTemplate::Junction {
+        output_routes: RelayProcessorOutputsTemplate {
+            routes: vec![
+                route(&first_relay, "INHERIT ALL WHERE output.value = 1"),
+                route(&second_relay, "INHERIT ALL WHERE output.value = 2"),
+            ],
+        },
+    };
+    let mut branch = template
+        .instantiate(
+            &runtime,
+            &domain,
+            None,
+            1,
+            &RetainedStateOpening::OnNodeExecutor,
+        )
+        .await
+        .assured("the selected junction instantiates")
+        .into_inner();
+    branch
+        .refresh_domain_routing()
+        .assured("the relay schemas and first relay resolve");
+    let (first_acks, first_completion) = AckSet::root();
+    let (second_acks, second_completion) = AckSet::root();
+    let batch = RelayRecordBatch::from_messages(
+        schema,
+        vec![
+            RelayMessage {
+                key: None,
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(1))]),
+                acks: first_acks,
+            },
+            RelayMessage {
+                key: None,
+                record: test_runtime_row([("value".to_string(), RuntimeValue::I64(2))]),
+                acks: second_acks,
+            },
+        ],
+    )
+    .assured("the fixture carries both rows and acknowledgement roots");
+    branch
+        .execute_processor_input(&named("node"), &named("incoming"), batch)
+        .await;
+    first_receiver
+        .recv()
+        .await
+        .assured("the first relay owner receives its selected row")
+        .ack_success();
+
+    assert_eq!(
+        nervix_primitives::time::timeout(Duration::from_secs(5), first_completion.wait())
+            .await
+            .assured("the handed-on row must finish"),
+        AckOutcome::Ack
+    );
+    assert!(matches!(
+        second_completion.wait().await,
+        AckOutcome::NoAck(_)
+    ));
 }
 
 #[nervix_primitives::test]

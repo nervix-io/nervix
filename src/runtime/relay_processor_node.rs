@@ -1719,22 +1719,30 @@ impl RelayProcessorNode {
         Box::pin(async move {
             let now = snapshot.now();
             self.flush_due_collected_inputs(branch, snapshot).await;
-            flush_due_processor_outputs(
-                ProcessorOutputDispatchContext {
-                    branch,
-                    node_kind: self.kind,
-                    entity_kind: self.kind,
-                    processor: &self.processor,
-                    general_error_policy: &self.general_error_policy,
-                    materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
-                        &self.materialized_state,
-                    ),
-                    execution_now: now,
-                },
-                self.operation.output_routes_mut(),
-                now,
-            )
-            .await;
+            // Reorderer rows live in its ordering buffers, which share these routes' flush
+            // timers. The generic output buffer has no rows to release and must not clear a
+            // reorderer's timer before the ordering buffer inspects it below.
+            if !matches!(
+                &self.operation,
+                RelayProcessorOperationNode::Reorderer { .. }
+            ) {
+                flush_due_processor_outputs(
+                    ProcessorOutputDispatchContext {
+                        branch,
+                        node_kind: self.kind,
+                        entity_kind: self.kind,
+                        processor: &self.processor,
+                        general_error_policy: &self.general_error_policy,
+                        materialized_state: ProcessorMaterializedState::ResolvedAtDispatch(
+                            &self.materialized_state,
+                        ),
+                        execution_now: now,
+                    },
+                    self.operation.output_routes_mut(),
+                    now,
+                )
+                .await;
+            }
             let domain_clock = branch.domain_clock.clone();
             match &mut self.operation {
                 RelayProcessorOperationNode::Deduplicator { .. } => {}
@@ -1789,7 +1797,7 @@ impl RelayProcessorNode {
                     ..
                 } => {
                     let mut due_outputs = Vec::new();
-                    for (output_index, output_buffer) in output_buffers.iter().enumerate() {
+                    for (output_index, output_buffer) in output_buffers.iter_mut().enumerate() {
                         if output_buffer.is_empty() {
                             continue;
                         }
@@ -1804,17 +1812,19 @@ impl RelayProcessorNode {
                         {
                             Ok(due) => due,
                             Err(error) => {
+                                let acks = output_buffer.acks().cloned().collect::<Vec<_>>();
+                                output_buffer.clear();
+                                output_routes.routes[output_index].clear_flush_timer();
                                 branch.runtime.handle_internal_processor_error_for_acks(
                                     &branch.domain,
                                     self.kind,
                                     &self.processor,
                                     &self.general_error_policy,
-                                    output_buffer.acks(),
+                                    acks.iter(),
                                     &error.change_context(RouteOutputError::InspectFlushDeadline {
                                         relay: output_routes.routes[output_index].relay.clone(),
                                     }),
                                 );
-                                output_routes.routes[output_index].clear_flush_timer();
                                 continue;
                             }
                         };

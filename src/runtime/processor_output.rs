@@ -576,6 +576,14 @@ pub(super) async fn dispatch_selected_processor_outputs(
             batch_acks.push(acks);
         }
         if batch_acks.len() != pending_batch.input_rows.len() {
+            let mut unsettled = batch_acks;
+            unsettled.extend(ack_queues.iter().flatten().cloned());
+            unsettled.extend(
+                batches_by_output
+                    .iter()
+                    .flatten()
+                    .flat_map(|batch: &RelayRecordBatch| batch.acks.iter().cloned()),
+            );
             context
                 .branch
                 .runtime
@@ -584,7 +592,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                     context.node_kind,
                     context.processor,
                     context.general_error_policy,
-                    batch_acks.iter(),
+                    unsettled.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
             return None;
@@ -605,7 +613,7 @@ pub(super) async fn dispatch_selected_processor_outputs(
                         error_acks.iter(),
                         &error,
                     );
-                return None;
+                continue;
             }
         }
     }
@@ -661,22 +669,28 @@ pub(super) async fn dispatch_selected_processor_outputs(
         }
     };
     let mut dispatched_acks = Vec::new();
-    for (output_index, mut batches) in batches_by_output.into_iter().enumerate() {
+    for (output_index, batches) in batches_by_output.into_iter().enumerate() {
         let output = &mut outputs.routes[output_index];
         let relay = &output_relays[output_index];
         if batches.is_empty() {
             continue;
         }
         let mut should_flush = false;
-        for batch in batches.drain(..) {
+        let mut enqueued = true;
+        let mut remaining = batches.into_iter();
+        loop {
+            let Some(batch) = remaining.next() else {
+                break;
+            };
             match output.enqueue(batch, &domain_clock, &flush_snapshot) {
                 Ok(flush) => should_flush |= flush,
                 Err(error) => {
                     let pending = output.take_pending();
-                    let acks = pending
+                    let mut acks = pending
                         .iter()
                         .flat_map(|batch| batch.acks.iter().cloned())
                         .collect::<Vec<_>>();
+                    acks.extend(remaining.flat_map(|batch| batch.acks.into_iter()));
                     context
                         .branch
                         .runtime
@@ -690,9 +704,13 @@ pub(super) async fn dispatch_selected_processor_outputs(
                                 relay: relay.clone(),
                             }),
                         );
-                    return None;
+                    enqueued = false;
+                    break;
                 }
             }
+        }
+        if !enqueued {
+            continue;
         }
         if flush_selected_immediately
             && selected_output.is_some_and(|selected| selected == output_index)
@@ -723,31 +741,36 @@ pub(super) async fn dispatch_selected_processor_outputs(
                             relay: relay.clone(),
                         }),
                     );
-                return None;
+                continue;
             }
         };
-        if context
+        match context
             .branch
             .dispatch_output(output, context.entity_kind, context.processor, &forwarded)
             .await
-            .is_ok()
         {
-            dispatched_acks.extend(forwarded.acks.iter().cloned());
-        } else {
-            context
-                .branch
-                .runtime
-                .handle_internal_processor_error_for_acks(
-                    &context.branch.domain,
-                    context.node_kind,
-                    context.processor,
-                    context.general_error_policy,
-                    forwarded.acks.iter(),
-                    &Report::new(RouteOutputError::Forward {
-                        relay: relay.clone(),
-                    }),
-                );
-            return None;
+            Ok(()) => dispatched_acks.extend(forwarded.acks.iter().cloned()),
+            Err(rejected) => {
+                let admitted_rows = forwarded
+                    .acks
+                    .len()
+                    .checked_sub(rejected.acks.len())
+                    .assured("a relay dispatch returns only a rejected suffix of its input");
+                dispatched_acks.extend(forwarded.acks[..admitted_rows].iter().cloned());
+                context
+                    .branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &context.branch.domain,
+                        context.node_kind,
+                        context.processor,
+                        context.general_error_policy,
+                        rejected.acks.iter(),
+                        &Report::new(RouteOutputError::Forward {
+                            relay: relay.clone(),
+                        }),
+                    );
+            }
         }
     }
     Some(dispatched_acks)
@@ -867,29 +890,35 @@ async fn flush_processor_outputs(
                 continue;
             }
         };
-        if context
+        match context
             .branch
             .dispatch_output(output, context.entity_kind, context.processor, &forwarded)
             .await
-            .is_ok()
         {
-            for ack in &forwarded.acks {
-                ack.ack_success();
+            Ok(()) => forwarded.ack_success(),
+            Err(rejected) => {
+                let admitted_rows = forwarded
+                    .acks
+                    .len()
+                    .checked_sub(rejected.acks.len())
+                    .assured("a relay dispatch returns only a rejected suffix of its input");
+                for ack in &forwarded.acks[..admitted_rows] {
+                    ack.ack_success();
+                }
+                context
+                    .branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &context.branch.domain,
+                        context.node_kind,
+                        context.processor,
+                        context.general_error_policy,
+                        rejected.acks.iter(),
+                        &Report::new(RouteOutputError::Forward {
+                            relay: output.relay.clone(),
+                        }),
+                    );
             }
-        } else {
-            context
-                .branch
-                .runtime
-                .handle_internal_processor_error_for_acks(
-                    &context.branch.domain,
-                    context.node_kind,
-                    context.processor,
-                    context.general_error_policy,
-                    forwarded.acks.iter(),
-                    &Report::new(RouteOutputError::Forward {
-                        relay: output.relay.clone(),
-                    }),
-                );
         }
     }
 }

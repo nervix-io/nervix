@@ -437,8 +437,8 @@ impl<'a> InferencerAdmission<'a> {
         )
         .await;
         // Each route took its own share of every message it forwarded or buffered, so the
-        // inferencer releases the share it was handed. A dispatch that failed has already settled
-        // its messages through the error policy and returns nothing.
+        // inferencer releases the share it was handed. Failed routes settle their own shares
+        // through the error policy; the result retains only shares handed on by other routes.
         if let Some(dispatched) = dispatched {
             for acks in dispatched {
                 acks.ack_success();

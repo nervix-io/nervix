@@ -4212,6 +4212,33 @@ impl Cluster {
         self.fault_injection.clear_emitter_fault(emitter);
     }
 
+    pub(crate) fn refuse_next_processor_forward(&self, domain: &str, processor: &str, relay: &str) {
+        let domain = nervix_models::DomainName::parse(domain)
+            .assured("the scenario names its declared domain");
+        let processor = nervix_models::ModelName::parse(processor)
+            .assured("the scenario names its declared processor");
+        let relay =
+            nervix_models::RelayName::parse(relay).assured("the scenario names its declared relay");
+        self.fault_injection
+            .refuse_next_processor_forward(&domain, &processor, &relay);
+    }
+
+    pub(crate) fn processor_forward_refusal_fired(
+        &self,
+        domain: &str,
+        processor: &str,
+        relay: &str,
+    ) -> bool {
+        let domain = nervix_models::DomainName::parse(domain)
+            .assured("the scenario names its declared domain");
+        let processor = nervix_models::ModelName::parse(processor)
+            .assured("the scenario names its declared processor");
+        let relay =
+            nervix_models::RelayName::parse(relay).assured("the scenario names its declared relay");
+        self.fault_injection
+            .processor_forward_refusal_fired(&domain, &processor, &relay)
+    }
+
     pub(crate) fn fail_emitter_client_unavailable_on_all_nodes(&self, emitter: &str) {
         self.fault_injection
             .fail_emitter_client_unavailable(emitter);

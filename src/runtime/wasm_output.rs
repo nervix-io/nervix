@@ -832,6 +832,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 processor,
                 general_error_policy,
                 arms,
+                callback,
                 execution_now,
             },
             output_batch,
@@ -848,7 +849,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 node_kind,
                 processor,
                 general_error_policy,
-                ack_map.values().map(|context| &context.acks),
+                std::iter::empty::<&AckSet>(),
                 &Report::new(WasmOutputError::Forward { output: callback }),
             );
         }
@@ -863,6 +864,7 @@ pub(super) struct WasmRouteDispatchContext<'a> {
     pub(super) general_error_policy: &'a GeneralErrorPolicy,
     /// The arms of the route the output takes.
     pub(super) arms: ErrorArmsSite,
+    pub(super) callback: WasmCallbackOutput,
     pub(super) execution_now: Timestamp,
 }
 
@@ -893,7 +895,7 @@ pub(super) async fn dispatch_wasm_output_route(
             return None;
         }
         let dispatched_acks = decoded.batch.acks.to_vec();
-        if context
+        return match context
             .branch
             .dispatch_output(
                 output,
@@ -902,24 +904,42 @@ pub(super) async fn dispatch_wasm_output_route(
                 &decoded.batch,
             )
             .await
-            .is_ok()
         {
-            return Some(dispatched_acks);
-        }
-        context
-            .branch
-            .runtime
-            .handle_internal_processor_error_for_acks(
-                &context.branch.domain,
-                context.node_kind,
-                context.processor,
-                context.general_error_policy,
-                decoded.batch.acks.iter(),
-                &Report::new(RouteOutputError::Forward {
-                    relay: output.relay.clone(),
-                }),
-            );
-        return None;
+            Ok(()) => Some(dispatched_acks),
+            Err(rejected) => {
+                let admitted_rows = dispatched_acks
+                    .len()
+                    .checked_sub(rejected.acks.len())
+                    .assured("a relay dispatch returns only a rejected suffix of its input");
+                context
+                    .branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &context.branch.domain,
+                        context.node_kind,
+                        context.processor,
+                        context.general_error_policy,
+                        rejected.acks.iter(),
+                        &Report::new(RouteOutputError::Forward {
+                            relay: output.relay.clone(),
+                        }),
+                    );
+                context
+                    .branch
+                    .runtime
+                    .handle_internal_processor_error_for_acks(
+                        &context.branch.domain,
+                        context.node_kind,
+                        context.processor,
+                        context.general_error_policy,
+                        std::iter::empty::<&AckSet>(),
+                        &Report::new(WasmOutputError::Forward {
+                            output: context.callback,
+                        }),
+                    );
+                Some(dispatched_acks.into_iter().take(admitted_rows).collect())
+            }
+        };
     };
     let execution_now = context.execution_now;
     let routing = match context.branch.domain_routing() {
@@ -1215,6 +1235,8 @@ pub(super) async fn dispatch_wasm_output_route(
     let mut batch_acks = Vec::with_capacity(success_input_rows.len());
     for row in &success_input_rows {
         let Some(acks) = ack_queues[*row].pop_front() else {
+            let mut unsettled = batch_acks;
+            unsettled.extend(ack_queues.iter().flatten().cloned());
             context
                 .branch
                 .runtime
@@ -1223,13 +1245,14 @@ pub(super) async fn dispatch_wasm_output_route(
                     context.node_kind,
                     context.processor,
                     context.general_error_policy,
-                    batch_acks.iter(),
+                    unsettled.iter(),
                     &Report::new(ProcessorOutputError::SelectedRowAcks),
                 );
             return None;
         };
         batch_acks.push(acks);
     }
+    let dispatched_acks = batch_acks.clone();
     let forwarded = match RelayRecordBatch::from_filtered_parts(
         decoded.batch.key.clone(),
         output_batch,
@@ -1238,6 +1261,8 @@ pub(super) async fn dispatch_wasm_output_route(
     ) {
         Ok(batch) => batch,
         Err(error) => {
+            let mut unsettled = dispatched_acks;
+            unsettled.extend(ack_queues.iter().flatten().cloned());
             context
                 .branch
                 .runtime
@@ -1246,7 +1271,7 @@ pub(super) async fn dispatch_wasm_output_route(
                     context.node_kind,
                     context.processor,
                     context.general_error_policy,
-                    ack_queues.iter().flatten(),
+                    unsettled.iter(),
                     &error.change_context(PlannedGeneralError::BuildOutputBatch {
                         operation: MessageErrorOperation::Set,
                     }),
@@ -1254,8 +1279,7 @@ pub(super) async fn dispatch_wasm_output_route(
             return None;
         }
     };
-    let dispatched_acks = forwarded.acks.to_vec();
-    if context
+    match context
         .branch
         .dispatch_output(
             output,
@@ -1264,24 +1288,41 @@ pub(super) async fn dispatch_wasm_output_route(
             &forwarded,
         )
         .await
-        .is_ok()
     {
-        Some(dispatched_acks)
-    } else {
-        context
-            .branch
-            .runtime
-            .handle_internal_processor_error_for_acks(
-                &context.branch.domain,
-                context.node_kind,
-                context.processor,
-                context.general_error_policy,
-                forwarded.acks.iter(),
-                &Report::new(RouteOutputError::Forward {
-                    relay: output.relay.clone(),
-                }),
-            );
-        None
+        Ok(()) => Some(dispatched_acks),
+        Err(rejected) => {
+            let admitted_rows = dispatched_acks
+                .len()
+                .checked_sub(rejected.acks.len())
+                .assured("a relay dispatch returns only a rejected suffix of its input");
+            context
+                .branch
+                .runtime
+                .handle_internal_processor_error_for_acks(
+                    &context.branch.domain,
+                    context.node_kind,
+                    context.processor,
+                    context.general_error_policy,
+                    rejected.acks.iter(),
+                    &Report::new(RouteOutputError::Forward {
+                        relay: output.relay.clone(),
+                    }),
+                );
+            context
+                .branch
+                .runtime
+                .handle_internal_processor_error_for_acks(
+                    &context.branch.domain,
+                    context.node_kind,
+                    context.processor,
+                    context.general_error_policy,
+                    std::iter::empty::<&AckSet>(),
+                    &Report::new(WasmOutputError::Forward {
+                        output: context.callback,
+                    }),
+                );
+            Some(dispatched_acks.into_iter().take(admitted_rows).collect())
+        }
     }
 }
 
@@ -1572,6 +1613,7 @@ mod tests {
                     processor: &processor,
                     general_error_policy: &policies,
                     arms: ErrorArmsSite::Route(0),
+                    callback: WasmCallbackOutput::Process,
                     execution_now,
                 },
                 WasmDecodedOutputBatch {
@@ -2032,6 +2074,122 @@ mod tests {
             .expect("the final downstream ACK must complete the input")
             .expect("ACK completion task must not panic");
         assert_eq!(outcome, AckOutcome::Ack);
+    }
+
+    #[nervix_primitives::test]
+    async fn failed_wasm_route_leaves_a_deferred_callback_input_pending() {
+        let schema = test_schema(&[("value", ParseAsType::I32)]);
+        let (input, mut ack_map) = wasm_input_for_values(&schema, &[10, 20]).await;
+        let (sent_acks, sent_completion) = AckSet::root();
+        let (deferred_acks, deferred_completion) = AckSet::root();
+        ack_map
+            .get_mut(&1)
+            .assured("the input fixture creates the first token")
+            .acks = sent_acks;
+        ack_map
+            .get_mut(&2)
+            .assured("the input fixture creates the second token")
+            .acks = deferred_acks.clone();
+        let output = wasm_test_output(
+            vec![WasmOutputColumnRef::input(0)],
+            vec![wasm_input_acks(&input).rows[0].clone()],
+        );
+
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let mut template = junction_branch_template("node", "incoming");
+        let processor_name = named::<ModelName>("node");
+        let processor = template
+            .processors
+            .get_mut(&processor_name)
+            .assured("the junction fixture creates its named processor");
+        processor.operation = RelayProcessorOperationTemplate::Junction {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![RelayProcessorOutputTemplate {
+                    output_relay: named("output"),
+                    construction: nervix_models::RouteConstruction::default(),
+                    flush_policy: None,
+                    compiled_program: None,
+                }],
+            },
+        };
+        let mut branch = template
+            .instantiate(
+                &runtime,
+                &domain,
+                None,
+                1,
+                &RetainedStateOpening::OnNodeExecutor,
+            )
+            .await
+            .assured("the fixture's junction and domain are valid")
+            .into_inner();
+        let routing = runtime
+            .inner
+            .domain_routings
+            .get(&domain)
+            .assured("the installed test domain publishes routing")
+            .clone();
+        routing.store(StdArc::new(DomainRoutingSnapshot {
+            relay_schemas: [(named("output"), schema.clone())].into_iter().collect(),
+            ..DomainRoutingSnapshot::default()
+        }));
+        branch
+            .refresh_domain_routing()
+            .assured("the fixture publishes the output relay's schema");
+        let mut processor = branch
+            .processors
+            .remove(&processor_name)
+            .assured("the instantiated junction branch holds its processor");
+        let output_schemas = vec![(named("output"), schema.clone())];
+        let module = WasmBranchModule {
+            processor: processor_name.clone(),
+            branch: None,
+            resource: ResourceId::new(domain.clone(), named("guest"), 1),
+            file: "guest.wasm".to_string(),
+        };
+        let execution_now = branch
+            .domain_clock
+            .snapshot()
+            .assured("the installed unpaced domain has a running clock")
+            .now();
+        let mut holds = WasmCheckpointHolds::default();
+        dispatch_wasm_output_envelopes(
+            WasmOutputContext {
+                branch: &mut branch,
+                node_kind: ModelKind::WasmProcessor,
+                processor: &processor_name,
+                general_error_policy: &GeneralErrorPolicy::Log,
+                output_routes: processor.operation.output_routes_mut(),
+                input_schema: &schema,
+                output_schemas: &output_schemas,
+                key: &None,
+                module: &module,
+                callback: WasmCallbackOutput::Process,
+                execution_now,
+            },
+            vec![output],
+            &mut ack_map,
+            &mut holds,
+        )
+        .await
+        .assured("the callback reports a relay refusal as a row failure");
+
+        assert!(matches!(sent_completion.wait().await, AckOutcome::NoAck(_)));
+        let deferred_task = nervix_primitives::task::spawn(deferred_completion.wait());
+        nervix_primitives::task::yield_now().await;
+        assert!(
+            !deferred_task.is_finished(),
+            "an input saved from an earlier callback has no output in this failed callback"
+        );
+        deferred_acks.ack_success();
+        assert_eq!(
+            deferred_task
+                .await
+                .assured("the deferred completion task was spawned above"),
+            AckOutcome::Ack
+        );
     }
 
     #[nervix_primitives::test]
