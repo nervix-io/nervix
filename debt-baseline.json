@@ -56,7 +56,7 @@
     "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#6}::new::instances",
+    "nervix_server::runtime::branch_runtime::{impl#4}::new::instances",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterBranchRetirements::branches",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterSourceBranches::units",
     "nervix_server::runtime::emitter_task::branch_retention::{impl#1}::expire_at::keys",
