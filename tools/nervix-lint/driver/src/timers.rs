@@ -3,8 +3,7 @@
 //! Depends on: compiler definitions, source contracts and the finite timer API catalog.
 //! Must not know: what an individual product timer does or which task will remove it.
 
-use std::collections::{HashMap, HashSet};
-
+use ahash::{HashMap, HashSet, HashSetExt as _};
 use nervix_lint_report::{TimerDisposition, TimerKind, rules};
 use rustc_attr_ir::AttrItem;
 use rustc_hir::{
