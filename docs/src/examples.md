@@ -158,7 +158,7 @@ CREATE GENERATOR synth_notifications
     FLUSH EACH 1s MAX BATCH SIZE 1MiB;
 ```
 
-A generator declares exactly one materialized relay. Every concrete materialized branch starts an
+A generator declares exactly one materialized relay. Every materialized branch starts an
 independent task, and every route sees the same immutable state snapshot for a tick.
 
 ## Codec emission with staged headers

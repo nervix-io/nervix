@@ -829,7 +829,7 @@ and finishes.
 ## Branch Semantics
 
 Ingestors are where external mixed flows enter branch-isolated processing. Every route independently
-constructs a branch or becomes unparametrized. The parametrizer owns the key schema, TTL and
+parametrizes its rows or becomes unparametrized. The parametrizer owns the key schema, TTL and
 maximum branch count.
 
 - `CREATE PARAMETRIZER <parametrizer> SCHEMA <schema> TTL <duration> MAX BRANCHES <n> EVICT LRU`
@@ -839,7 +839,7 @@ maximum branch count.
   finalization and route filtering
 - `UNPARAMETRIZED` produces an absent branch key; it is not encoded as an empty string or synthetic
   root identifier
-- the parametrizer defines both the branch identity and its key shape; downstream relays and branch-preserving processors must reference that same parametrizer
+- the parametrizer defines both the branch identity and its key shape; downstream relays and parametrization-preserving processors must reference that same parametrizer
 - decoded rows are appended to matching destination relays inside that group's branch
 - downstream normal processors keep the same group until a `REINGESTOR` or `EMITTER` boundary
 
@@ -1780,10 +1780,10 @@ polling and emitting alike:
 
 ### Kafka
 
-Kafka topic ingestors can construct [inherited branches](partitioning.md). With `OFFSET BY DOMAIN
-INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external partitions and is placed
-with the matching branch partition. Consumer-group readers using a fixed instance count still
-inherit the native partition and route records to its owner.
+Kafka topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+`OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION`, each reader takes its group's external
+partitions and is placed with the matching parametrizer partition. Consumer-group readers using a
+fixed instance count still inherit the native partition and route records to its owner.
 
 <!-- connector-matrix:ingest-kafka-topic:start -->
 ```plexus,ignore
@@ -2077,10 +2077,10 @@ absent. Quiescing does not change the auto-commit loss windows of `MODE NO ACK`.
 
 ### Pulsar
 
-Pulsar topic ingestors can construct [inherited branches](partitioning.md). With `INSTANCES PER
-TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's partition
-topics and is placed with the matching branch partition. Readers using a fixed count continue to
-route inherited keys to their branch owners.
+Pulsar topic ingestors can parametrize rows by [inherited parametrizers](partitioning.md). With
+`INSTANCES PER TRANSPORT PARTITION`, of any subscription type, each reader consumes only its group's
+partition topics and is placed with the matching parametrizer partition. Readers using a fixed count
+continue to route inherited keys to their branch owners.
 
 <!-- connector-matrix:ingest-pulsar-topic:start -->
 ```plexus,ignore
@@ -4656,7 +4656,7 @@ A transport without partitions is not followed even when an operator splits it i
 queues, subjects, topics or channels and publishes each key to one of them. Such a layout is a
 convention of the broker configuration or the publishers that Nervix cannot observe: its count
 would only be declared, growth and a key routed to two shards would go unnoticed, and a change has
-no point at which state could move safely. Declare `INSTANCES <n>` and let the branch's
+no point at which state could move safely. Declare `INSTANCES <n>` and let the parametrizer's
 `PARTITIONS n` divide the keys.
 
 `INSTANCES <n>` uses a positive 64-bit count (1 through 18,446,744,073,709,551,615). Before
@@ -4669,17 +4669,17 @@ require all its units to share an owner. Connector identities retain the global 
 moves; an owner never renumbers its local instances. Broker competition retains the transport's
 own subscription and delivery guarantees.
 
-`INSTANCES PER TRANSPORT PARTITION` creates one instance per Nervix partition of the branch its
-routes construct, and deals the transport's partitions among them: transport partition `k` is read
-by instance `k mod n`. Every constructing route must target the same ordered key-field contract and
-partition count. Branch names and retention settings may differ. At least one route must construct
-a branch; additional unparametrized routes do not define its partition structure. Instance `p` is
-colocated with partition `p` of every constructed relay. A branch with one partition places
-instance `0` with the relay's `Single` unit and deals it every transport partition. Into an
-[inherited branch](partitioning.md), instance `p` reads exactly the transport partitions of branch
-partition `p`, so no record crosses a node. Into a branch that divides its keys by fingerprint
-(`PARTITIONS n`), a transport partition still carries keys of every branch partition, and a record
-travels once to its key's partition.
+`INSTANCES PER TRANSPORT PARTITION` creates one instance per Nervix partition of the parametrizer
+its routes parametrize by, and deals the transport's partitions among them: transport partition `k`
+is read by instance `k mod n`. Every constructing route must target the same ordered key-field
+contract and partition count. Parametrizer names and retention settings may differ. At least one
+route must be parametrized; additional unparametrized routes do not define its partition structure.
+Instance `p` is colocated with partition `p` of every constructed relay. A parametrizer with one
+partition places instance `0` with the relay's `Single` unit and deals it every transport partition.
+Under an [inherited parametrizer](partitioning.md), instance `p` reads exactly the transport
+partitions of parametrizer partition `p`, so no record crosses a node. Under a parametrizer that
+divides its keys by fingerprint (`PARTITIONS n`), a transport partition still carries keys of every
+parametrizer partition, and a record travels once to its key's partition.
 
 For Pulsar, every subscription type deals partition topics this way: each instance subscribes only
 to the partition topics dealt to it, and an instance dealt none stays idle. Its instances wait,

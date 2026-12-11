@@ -231,7 +231,7 @@ Feature: Interconnect relay admission
     When the remote relay admission pause for branch '{"tenant":"cancelled"}' in domain "cancellation_{{test_id}}" is released
     Then the observed broker does not receive a payload within "500ms"
 
-  # Both relays share the branch key, under branches with different TTLs. On node-3 the endpoint
+  # Both relays share the branch key, under parametrizers with different TTLs. On node-3 the endpoint
   # ingestors hold both branches, and both relays have their owner on node-1. The expiring branch
   # belongs to the idle relay alone, so the admission the active relay's branch is still waiting
   # for must survive it.

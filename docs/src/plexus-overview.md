@@ -43,8 +43,9 @@ repeat the stored kind. Inspection and deletion address the Model kind alone, su
 `SHOW CREATE CODEC` or `DROP ENDPOINT`; wire schemas keep their format because it is part of
 their identity. See the [statement-head contract](architecture.md#statement-heads-and-body-properties).
 Input acknowledgement is a body property: write `ATTACHED | DETACHED` after the complete inputs
-and optional collection policy, as the [processor](processors.md#shared-input-and-branch-contracts)
-and [emitter](emitters.md#statement-heads-and-external-names) synopses show.
+and optional collection policy, as the
+[processor](processors.md#shared-input-and-parametrization-contracts) and
+[emitter](emitters.md#statement-heads-and-external-names) synopses show.
 
 Every creation form of a Model, a domain, a logical resource and a user accepts one optional
 trailing `LABELS { '<key>' = '<value>', ... }` clause. `SET LABELS ON <entity> { ... }` edits the
@@ -526,7 +527,7 @@ Relay-consuming processors and emitters may write `ATTACHED | DETACHED` after th
 input list and optional `COLLECT FOR`; correlators place it after `RIGHT FROM` and that side's
 collection policy. The default is `ATTACHED`. Canonical rendering writes the mode explicitly as
 its own body clause, including through `SHOW CREATE`, the formatter and configuration backups.
-See [Processors](processors.md#shared-input-and-branch-contracts) and
+See [Processors](processors.md#shared-input-and-parametrization-contracts) and
 [Emitters](emitters.md#statement-heads-and-external-names) for the complete clause order.
 
 `FROM ... WHERE` runs first. `FILTER WHERE` runs next, before the node accepts rows into its state,
@@ -558,7 +559,7 @@ This surface is available on:
 - `CREATE <CONNECTOR> <ENTITY> EMITTER`
 
 Every `TO` destination on a flush-based node requires `FLUSH EACH <duration> MAX BATCH SIZE
-<bytes>` or `FLUSH IMMEDIATE`; there are no hidden defaults. Each concrete output branch owns its
+<bytes>` or `FLUSH IMMEDIATE`; there are no hidden defaults. Each output branch owns its
 buffer and deadline. `FLUSH EACH` measures its duration on the domain clock, beginning when data
 first enters an empty buffer. Window processors use `WIDTH` and `STEP`, and WASM processors use
 guest-owned output cadence instead of `FLUSH`.
@@ -1281,6 +1282,6 @@ General notes:
   independent of branch count
 - materialized state adds scheduler-selected state replicas to the relay rather than a separate
   runtime-node kind; ordinary relays report no replicas
-- ingestors and reingestors construct branch identities, and a relay owner applies branch TTL and
+- ingestors and reingestors construct branch keys, and a relay owner applies branch TTL and
   `MAX BRANCHES` across all producers for that relay, each partition owner on its own keys
 - `DESCRIBE INGESTOR` exposes runtime-facing ingestor state, including memory-backpressure state and committed Kafka `OFFSET BY DOMAIN` partition assignment

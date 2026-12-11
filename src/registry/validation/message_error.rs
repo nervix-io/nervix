@@ -3,8 +3,8 @@
 //! Layer: decisions.
 //!
 //! - **Owns.** Validating every error arm a model declares: that an error can reach it, the scopes
-//!   its condition and records read, the relays it sends to, the branch such a relay must carry,
-//!   and the schema an error record is constructed against.
+//!   its condition and records read, the relays it sends to, the parametrization such a relay must
+//!   carry, and the schema an error record is constructed against.
 //! - **Depends on.** The schema rules and the graph's edges.
 //! - **Must not know.** How an error is handled or a record is emitted at runtime.
 
@@ -213,13 +213,13 @@ pub(in crate::registry) fn validate_model_error_arms(
             arms.outputs(&node.output_routes, schemas, None)
         }
         Model::Reingestor(node) => {
-            let (input, branch) = arms.first_input(&node.from, "reingestor error input")?;
+            let (input, parametrizer) = arms.first_input(&node.from, "reingestor error input")?;
             let schemas = MessageErrorSchemas {
                 input: Some(input),
                 ..MessageErrorSchemas::default()
             };
-            arms.node(&node.error_arms, &[], schemas, branch)?;
-            arms.outputs(&node.output_routes, schemas, branch)
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
         Model::Generator(node) => arms.outputs(
             &node.output_routes,
@@ -232,9 +232,9 @@ pub(in crate::registry) fn validate_model_error_arms(
                 input: Some(input),
                 ..MessageErrorSchemas::default()
             };
-            let branch = node.parametrized_by.parametrizer();
-            arms.node(&node.error_arms, &[], schemas, branch)?;
-            arms.outputs(&node.output_routes, schemas, branch)
+            let parametrizer = node.parametrized_by.parametrizer();
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
         Model::WasmProcessor(node) => {
             let (input, _) = arms.first_input(&node.from, "WASM processor error input")?;
@@ -242,9 +242,9 @@ pub(in crate::registry) fn validate_model_error_arms(
                 input: Some(input),
                 ..MessageErrorSchemas::default()
             };
-            let branch = node.parametrized_by.parametrizer();
-            arms.node(&node.error_arms, &[], schemas, branch)?;
-            arms.outputs(&node.output_routes, schemas, branch)
+            let parametrizer = node.parametrized_by.parametrizer();
+            arms.node(&node.error_arms, &[], schemas, parametrizer)?;
+            arms.outputs(&node.output_routes, schemas, parametrizer)
         }
         Model::Junction(node) => validate_transforming_processor_message_errors(
             site,
@@ -253,7 +253,7 @@ pub(in crate::registry) fn validate_model_error_arms(
                 inputs: &node.from,
                 outputs: &node.output_routes,
                 own: &node.error_arms,
-                branch: &node.parametrized_by,
+                parametrization: &node.parametrized_by,
             },
             "junction error input",
         ),
@@ -264,7 +264,7 @@ pub(in crate::registry) fn validate_model_error_arms(
                 inputs: &node.from,
                 outputs: &node.output_routes,
                 own: &node.error_arms,
-                branch: &node.parametrized_by,
+                parametrization: &node.parametrized_by,
             },
             "deduplicator error input",
         ),
@@ -275,7 +275,7 @@ pub(in crate::registry) fn validate_model_error_arms(
                 inputs: &node.from,
                 outputs: &node.output_routes,
                 own: &node.error_arms,
-                branch: &node.parametrized_by,
+                parametrization: &node.parametrized_by,
             },
             "reorderer error input",
         ),
@@ -357,15 +357,15 @@ impl<'a> ModelArmsValidation<'a> {
         } = self.site;
         let relay = processor_first_input_relay(domain, identifier, inputs, label)?;
         let schema = schema_for_ack_model(domain, identifier, self.models, relay)?;
-        let branch = relay_parametrizer(domain, identifier, self.models, relay)?;
-        Ok((schema, branch))
+        let parametrizer = relay_parametrizer(domain, identifier, self.models, relay)?;
+        Ok((schema, parametrizer))
     }
 
     fn window_processor(
         self,
         node: &nervix_models::CreateWindowProcessor,
     ) -> Result<(), Report<RegistryError>> {
-        let branch = node.parametrized_by.parametrizer();
+        let parametrizer = node.parametrized_by.parametrizer();
         // A window's routes build results from the rows it holds and read no input; a row the
         // window refused before admitting it is its own arms' input.
         let (input, _) = self.first_input(&node.from, "window processor error input")?;
@@ -376,9 +376,13 @@ impl<'a> ModelArmsValidation<'a> {
                 input: Some(input),
                 ..MessageErrorSchemas::default()
             },
-            branch,
+            parametrizer,
         )?;
-        self.outputs(&node.output_routes, MessageErrorSchemas::default(), branch)
+        self.outputs(
+            &node.output_routes,
+            MessageErrorSchemas::default(),
+            parametrizer,
+        )
     }
 
     fn correlator(
@@ -392,7 +396,7 @@ impl<'a> ModelArmsValidation<'a> {
             right: Some(right),
             ..MessageErrorSchemas::default()
         };
-        let branch = node.parametrized_by.parametrizer();
+        let parametrizer = node.parametrized_by.parametrizer();
         // A record fails before it is paired, on the one side it arrived on.
         self.node(
             &node.error_arms,
@@ -401,9 +405,9 @@ impl<'a> ModelArmsValidation<'a> {
                 sides_optional: true,
                 ..schemas
             },
-            branch,
+            parametrizer,
         )?;
-        self.outputs(&node.output_routes, schemas, branch)
+        self.outputs(&node.output_routes, schemas, parametrizer)
     }
 
     /// Validates an emitter's one list once for each relay it reads, each with that relay's schema
@@ -415,7 +419,7 @@ impl<'a> ModelArmsValidation<'a> {
         let partial_output = emitter_partial_output_schema(domain, identifier, self.models, node)?;
         for input_relay in node.from.relays() {
             let input = schema_for_ack_model(domain, identifier, self.models, input_relay)?;
-            let branch = relay_parametrizer(domain, identifier, self.models, input_relay)?;
+            let parametrizer = relay_parametrizer(domain, identifier, self.models, input_relay)?;
             self.node(
                 &node.error_arms,
                 &[],
@@ -424,7 +428,7 @@ impl<'a> ModelArmsValidation<'a> {
                     partial_output,
                     ..MessageErrorSchemas::default()
                 },
-                branch,
+                parametrizer,
             )?;
         }
         Ok(())
@@ -474,7 +478,7 @@ struct TransformingProcessorArms<'a> {
     inputs: &'a nervix_models::ProcessorInputs,
     outputs: &'a ProcessorOutputs,
     own: &'a ErrorArms,
-    branch: &'a NodeParametrization,
+    parametrization: &'a NodeParametrization,
 }
 
 fn validate_transforming_processor_message_errors(
@@ -490,7 +494,7 @@ fn validate_transforming_processor_message_errors(
         inputs,
         outputs,
         own,
-        branch,
+        parametrization,
     } = processor;
     let relay = processor_first_input_relay(domain, identifier, inputs, input_label)?;
     let input = schema_for_ack_model(domain, identifier, models, relay)?;
@@ -506,7 +510,7 @@ fn validate_transforming_processor_message_errors(
             input: Some(input),
             ..MessageErrorSchemas::default()
         },
-        branch.parametrizer(),
+        parametrization.parametrizer(),
     )?;
     for output in outputs.outputs() {
         validate_error_arms(
@@ -527,7 +531,7 @@ fn validate_transforming_processor_message_errors(
                 )?),
                 ..MessageErrorSchemas::default()
             },
-            branch.parametrizer(),
+            parametrization.parametrizer(),
         )?;
     }
     Ok(())
@@ -625,7 +629,7 @@ fn validate_error_condition(
     )
 }
 
-/// Refuses a `SEND TO` whose relay cannot take the records of its branch, or whose `SET` constructs
+/// Refuses a `SEND TO` whose relay lacks the expected parametrization, or whose `SET` constructs
 /// none: one that leaves a required field unset, or that the arm's scopes cannot run.
 fn validate_error_record(
     site: ErrorArmSite<'_>,
@@ -640,25 +644,27 @@ fn validate_error_record(
         identifier,
         node_kind,
     } = site.node;
-    let actual_branch = relay_parametrizer(domain, identifier, models, relay)?;
-    if actual_branch != expected_parametrizer {
-        let actual_branch = match actual_branch {
-            Some(branch) => NodeParametrization::parametrized_by(branch.clone()),
+    let actual_parametrization = relay_parametrizer(domain, identifier, models, relay)?;
+    if actual_parametrization != expected_parametrizer {
+        let actual_parametrization = match actual_parametrization {
+            Some(parametrizer) => NodeParametrization::parametrized_by(parametrizer.clone()),
             None => NodeParametrization::unparametrized(),
         };
-        let expected_branch = match expected_parametrizer {
-            Some(branch) => NodeParametrization::parametrized_by(branch.clone()),
+        let expected_parametrization = match expected_parametrizer {
+            Some(parametrizer) => NodeParametrization::parametrized_by(parametrizer.clone()),
             None => NodeParametrization::unparametrized(),
         };
-        return Err(Report::new(RegistryError::MessageErrorBranchMismatch {
-            domain: domain.clone(),
-            node_kind,
-            node: identifier.clone(),
-            list: site.owner.list(),
-            error_relay: relay.clone(),
-            actual_branch,
-            expected_branch,
-        }));
+        return Err(Report::new(
+            RegistryError::MessageErrorParametrizationMismatch {
+                domain: domain.clone(),
+                node_kind,
+                node: identifier.clone(),
+                list: site.owner.list(),
+                error_relay: relay.clone(),
+                actual_parametrization,
+                expected_parametrization,
+            },
+        ));
     }
 
     let refusal = || {
@@ -839,7 +845,7 @@ mod tests {
         mutation::RegistryMutation,
         storage::Registry,
         test_fixtures::{
-            branch, branch_schema, error_arms, explicitly_unparametrized_relay, named,
+            branch_schema, error_arms, explicitly_unparametrized_relay, named, parametrizer,
             relay_parametrized_by, schema, temp_db_path, unparametrized_correlator,
         },
     };
@@ -994,8 +1000,8 @@ mod tests {
                     schema("event_schema"),
                     schema("error_schema"),
                     branch_schema("branch_key", &["tenant"]),
-                    branch("event_branch", "branch_key"),
-                    branch("error_branch", "branch_key"),
+                    parametrizer("event_branch", "branch_key"),
+                    parametrizer("error_branch", "branch_key"),
                     relay_parametrized_by("left_events", "event_schema", "event_branch"),
                     relay_parametrized_by("right_events", "event_schema", "event_branch"),
                     relay_parametrized_by("matched_events", "event_schema", "event_branch"),
@@ -1003,19 +1009,19 @@ mod tests {
                     Model::Correlator(correlator),
                 ],
             )
-            .expect_err("structurally equal but differently named branches must be rejected");
+            .expect_err("structurally equal but differently named parametrizers must be rejected");
 
-        let RegistryError::MessageErrorBranchMismatch {
+        let RegistryError::MessageErrorParametrizationMismatch {
             domain,
             node_kind,
             node,
             list,
             error_relay,
-            actual_branch,
-            expected_branch,
+            actual_parametrization,
+            expected_parametrization,
         } = error.current_context()
         else {
-            panic!("expected a typed message error branch mismatch: {error:?}");
+            panic!("expected a typed message error parametrization mismatch: {error:?}");
         };
         assert_eq!(domain.as_str(), "default");
         assert_eq!(*node_kind, ModelKind::Correlator);
@@ -1023,11 +1029,11 @@ mod tests {
         assert_eq!(list, &ErrorArmList::Route(named("matched_events")));
         assert_eq!(error_relay.as_str(), "correlator_errors");
         assert_eq!(
-            actual_branch,
+            actual_parametrization,
             &NodeParametrization::parametrized_by(named("error_branch"))
         );
         assert_eq!(
-            expected_branch,
+            expected_parametrization,
             &NodeParametrization::parametrized_by(named("event_branch"))
         );
         let _ = fs::remove_dir_all(path);

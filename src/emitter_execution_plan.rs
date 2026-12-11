@@ -348,7 +348,7 @@ impl EmitterExecutionPlan {
     }
 
     /// The unit plan the scheduled `units` of `emitter` form, refused unless they are exactly the
-    /// units its declaration and its inputs' shared branch give it.
+    /// units its declaration and its inputs' shared parametrizer give it.
     fn decide_units<'a>(
         emitter: &CreateEmitter,
         units: impl Iterator<Item = &'a Unit>,
@@ -1010,7 +1010,7 @@ mod tests {
                 per_partition.iter(),
                 &four,
             )
-            .expect("one instance per partition of the shared branch"),
+            .expect("one instance per partition of the shared parametrizer"),
             EmitterUnitPlan::instances(nonzero!(4u64))
         );
         assert_eq!(
@@ -1048,7 +1048,7 @@ mod tests {
             ResolvedParametrization::awaiting_topology(named("by_tenant"), key_schema());
         let emitter = instanced(EmitterInstances::PerPartition);
         let plan = EmitterExecutionPlan::decide_units(&emitter, [].iter(), &parametrization)
-            .expect("an unresolved inherited branch has no execution units");
+            .expect("an unresolved inherited parametrization has no execution units");
         assert_eq!(plan, EmitterUnitPlan::AWAITING_TOPOLOGY);
         assert_eq!(
             std::mem::size_of::<EmitterUnitPlan>(),

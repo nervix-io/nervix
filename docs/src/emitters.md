@@ -258,11 +258,11 @@ CREATE KAFKA TOPIC EMITTER orders_out
 ```
 
 `INSTANCES <count>` runs that many instances, and `INSTANCES PER PARTITION` one instance for each
-partition of the branch its input relays share. Instance `i` of `n` serves the input partitions `p`
-with `p mod n = i`; with `PER PARTITION`, instance `p` serves partition `p`. One key lives in one
-partition, so one instance publishes all of a key's records, in the order its relay delivered them.
-The order of each key then holds end to end, with two exceptions: under `ACK PARALLEL` a record
-retried after a failure follows the records the destination already confirmed, as
+partition of the parametrizer its input relays share. Instance `i` of `n` serves the input
+partitions `p` with `p mod n = i`; with `PER PARTITION`, instance `p` serves partition `p`. One key
+lives in one partition, so one instance publishes all of a key's records, in the order its relay
+delivered them. The order of each key then holds end to end, with two exceptions: under `ACK
+PARALLEL` a record retried after a failure follows the records the destination already confirmed, as
 [Publishing modes](#publishing-modes) describes, and a driver that sends a request again by itself
 can reorder records where its entity's driver limits say so, as a [Kafka](#kafka) producer does
 with librdkafka's defaults under `NO ACK` and `ACK PARALLEL`. Records of different keys published
@@ -275,10 +275,11 @@ whether the partition's owner is the same node or another one. `COLLECT FOR` sti
 source relay and branch on its own. A pooled destination leases from the pool of the node
 its instance runs on.
 
-The input relays of an emitter with more than one instance share one branch, as the inputs of a
-multi-input processor do, or are all unparametrized; `INSTANCES PER PARTITION` requires a branch. An
-input that does not share the branch is refused when the emitter is created or altered. A
-`PER PARTITION` emitter whose branch has one partition runs one instance.
+The input relays of an emitter with more than one instance share one parametrizer, as the inputs of
+a multi-input processor do, or are all unparametrized; `INSTANCES PER PARTITION` requires a
+parametrizer. An input that does not share the parametrization is refused when the emitter is
+created or altered. A `PER PARTITION` emitter whose parametrizer has one partition runs one
+instance.
 
 Each instance is placed independently:
 
@@ -294,10 +295,11 @@ Draining or losing a node moves only the instances it ran. The other instances k
 buffers and open destinations. A replaced instance starts from its partitions' undelivered records
 as any restarted emitter does.
 
-[Changing the partition count](relay.md#changing-the-partition-count) of the branch the inputs share
-gates and drains the emitter together with the branch's relays, so every record placed by the
-previous count is published first. Then a `PER PARTITION` emitter runs one instance per partition of
-the new count, and instance `i` of `INSTANCES n` serves the new partitions `p` with `p mod n = i`.
+[Changing the partition count](relay.md#changing-the-partition-count) of the parametrizer the inputs
+share gates and drains the emitter together with the parametrizer's relays, so every record placed
+by the previous count is published first. Then a `PER PARTITION` emitter runs one instance per
+partition of the new count, and instance `i` of `INSTANCES n` serves the new partitions `p` with `p
+mod n = i`.
 
 Whether an entity can run several instances is declared by the entity, and the
 [capability reference](connector-capabilities.md) lists it. `CLIENT CONSUMER`, `ICEBERG TABLE` and
@@ -1107,7 +1109,7 @@ codec's format.
 
 The emitter walks the Arrow carriers released by one flush in arrival order, and each carrier's
 eligible rows in source order. A payload can span carriers only while their source relay, exact
-named and branch, key, ordered written headers, ordering group, envelope and, with a
+parametrizer and branch, key, ordered written headers, ordering group, envelope and, with a
 `SYSLOG` codec,
 syslog header other than the timestamp agree. A different value seals the open payload before the
 next row is considered; no row is skipped over or reordered. A carrier retains its own execution
@@ -1438,9 +1440,9 @@ The other operations change one part of the stored emitter and keep the rest of 
 - `SET BATCH` adds or replaces a clause, while `DROP BATCH` fails if it is absent or required by
   the entity.
 - `SET INSTANCES <count>` and `SET INSTANCES PER PARTITION` replace the emitter's
-  [instances](#emitter-instances), revalidating its inputs' shared branch and every placement rule
-  that names it. An entity that runs one instance does not offer the operation and refuses it with
-  its reason.
+  [instances](#emitter-instances), revalidating its inputs' shared parametrizer and every placement
+  rule that names it. An entity that runs one instance does not offer the operation and refuses it
+  with its reason.
 - `SET ON LOST IN FLIGHT <action>` replaces the action of the emitter's current mode and keeps the
   rest of it, and only an entity that declares a transfer can break partway offers it; the others
   refuse it with their reason. Whether the mode and the client the result names take the clause is
@@ -1663,7 +1665,7 @@ needs an explicit conversion to `STRING` or `BYTES`. Nullability and sensitivity
 at `CREATE` and `ALTER`, including the sensitivity of branch fields. An empty value is a present,
 empty key; an omitted `KEY` is a null key. Change it with `SET KEY <expression>` or `DROP KEY`.
 
-`PARTITION FROM BRANCH`, written after `KEY` and before `TIMESTAMP`, sends source branch
+`PARTITION FROM BRANCH`, written after `KEY` and before `TIMESTAMP`, sends source parametrizer
 partition `p` to destination partition `p mod P`, where `P` is the broker topic's partition count.
 A parametrizer with one partition supplies `p = 0`. The source must declare a parametrizer. Kafka
 writes an explicit record partition and Pulsar writes to the selected partition topic; the key

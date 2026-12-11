@@ -1,5 +1,5 @@
 Feature: Relay partitions
-  A branch declared with `PARTITIONS n` splits the concrete keys of every relay it branches into n
+  A parametrizer declared with `PARTITIONS n` splits the keys of every relay it parametrizes into n
   partitions, partition = the key fingerprint's seed mod n, and every partition has its own owner.
   The keys below are chosen by partition. With PARTITIONS 4: eta and theta land in partition 0,
   beta and gamma in 1, lambda and rho in 2, acme and delta in 3. With PARTITIONS 2: eta, theta,
@@ -226,7 +226,7 @@ Feature: Relay partitions
       | 1            |
       | 3            |
 
-  Scenario Outline: A branch's relay partitions are scheduled as units spread over the cluster and DESCRIBE RELAY lists each owner
+  Scenario Outline: A parametrizer's relay partitions are scheduled as units spread over the cluster and DESCRIBE RELAY lists each owner
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """

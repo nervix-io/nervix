@@ -24,7 +24,7 @@ use nervix_models::{
 
 use crate::{
     Arbitrary,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 impl Arbitrary<'_> {
@@ -58,7 +58,7 @@ impl Arbitrary<'_> {
             output_routes: self.processor_outputs(
                 RouteShape::Transforming,
                 RouteFlush::Required,
-                RouteBranch::PerRoute,
+                ParametrizationScope::PerRoute,
             ),
             input,
             timestamp_source,

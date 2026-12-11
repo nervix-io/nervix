@@ -1020,7 +1020,7 @@ Feature: Web console Plexus REPL
     And selector ".prompt-row" contains "{{domain}}"
     And selector ".graph-hit-layer" contains "http_notifications"
     And selector ".graph-hit-layer" contains "notifications"
-    And selector "path.graph-branch-body" does not exist
+    And selector "path.graph-parametrizer-body" does not exist
     And selector ".graph-hit-layer" contains "ENDPOINT"
     And selector ".graph-hit-layer" contains "http_notifications_endpoint"
     And selector ".metrics-strip" does not exist
@@ -1136,8 +1136,8 @@ Feature: Web console Plexus REPL
     And graph action edge "correlation timeout" from "correlate_profiles" to "uncorrelated_left_profiles" is visible
     And graph action edge "correlation timeout" from "correlate_profiles" to "uncorrelated_right_profiles" is visible
     And graph action edge "message error" from "correlate_profiles" to "correlator_errors" is visible
-    And selector ".graph-branch-label" does not overlap selector ".relay-hit[data-label='left_profiles']"
-    And selector ".graph-branch-label" does not overlap selector ".relay-hit[data-label='correlated_profiles']"
+    And selector ".graph-parametrizer-label" does not overlap selector ".relay-hit[data-label='left_profiles']"
+    And selector ".graph-parametrizer-label" does not overlap selector ".relay-hit[data-label='correlated_profiles']"
     When the browser viewport is resized to 1290 by 560
     Then selector ".prompt-row" is pinned to viewport bottom
     And selector ".graph-panel" does not overlap selector ".prompt-row"
@@ -2197,7 +2197,7 @@ Feature: Web console Plexus REPL
     And graph edge from "device_activity_landing" to "location_distance_alert_mapper" has at most 2 rounded turns
     And graph edge from "device_activity_landing" to "connection_distance_alert_mapper" does not share horizontal lane with graph edge from "device_activity_landing" to "location_distance_alert_mapper"
 
-  Scenario: Web console keeps branch groups aligned after adding an ingestor live
+  Scenario: Web console keeps parametrizer groups aligned after adding an ingestor live
     Given a 3 node nervix cluster is started
     Then the current leader node is saved as placeholder "leader"
     When these Plexus commands are executed on the leader node
@@ -2216,9 +2216,9 @@ Feature: Web console Plexus REPL
     And the web console is opened on the leader node
     Then selector ".topbar-status .pill.ok" contains "CONNECTED"
     And selector ".graph-hit-layer" contains "primary_telemetry"
-    And selector ".graph-branch-label" contains "by_primary_telemetry"
-    And selector ".graph-branch-label" contains "0 br"
-    And selector ".graph-branch-label" contains "(site)"
+    And selector ".graph-parametrizer-label" contains "by_primary_telemetry"
+    And selector ".graph-parametrizer-label" contains "0 br"
+    And selector ".graph-parametrizer-label" contains "(site)"
     When these Plexus commands are executed on the leader node
       """
       CREATE HTTP ENDPOINT backup_telemetry_endpoint ON edge PATH '/backup';
@@ -2234,11 +2234,11 @@ Feature: Web console Plexus REPL
       """
       { "site": "sfo-1", "value": "68" }
       """
-    Then selector ".graph-branch-label" contains "2 br"
-    When selector ".graph-branch-label" is clicked
-    Then selector ".branch-dialog" contains "site_branch"
-    And selector ".branch-dialog" contains "active branches"
-    And selector ".branch-dialog" contains "2"
+    Then selector ".graph-parametrizer-label" contains "2 br"
+    When selector ".graph-parametrizer-label" is clicked
+    Then selector ".parametrizer-dialog" contains "site_branch"
+    And selector ".parametrizer-dialog" contains "active branches"
+    And selector ".parametrizer-dialog" contains "2"
 
   Scenario: Web console renders a deduplicator between two relays
     Given a 3 node nervix cluster is started
@@ -2300,7 +2300,7 @@ Feature: Web console Plexus REPL
     Then selector ".terminal" contains "DESCRIBE WASM PROCESSOR filter_events;"
     And selector ".terminal" contains "wasm processor: filter_events"
 
-  Scenario: Web console renders branch groups across a reingestor
+  Scenario: Web console renders parametrizer groups across a reingestor
     Given a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -2353,14 +2353,14 @@ Feature: Web console Plexus REPL
     And selector ".graph-hit-layer" contains "notification_forwarder"
     And selector ".graph-hit-layer" contains "reingestor_metrics_node"
     And selector ".graph-hit-layer" contains "tenant_notifications"
-    And selector ".graph-branch-label-layer" contains "by_reingestor_metrics_source"
-    And selector ".graph-branch-label-layer" contains "by_reingestor_metrics_node"
-    And branch group "by_reingestor_metrics_source" body overlaps graph item "notification_forwarder"
-    And branch group "by_reingestor_metrics_source" body does not overlap graph item "reingestor_metrics_ingestor"
-    And branch group "by_reingestor_metrics_source" body does not overlap graph item "reingestor_metrics_node"
-    And branch group "by_reingestor_metrics_node" body does not overlap graph item "reingestor_metrics_node"
+    And selector ".graph-parametrizer-label-layer" contains "by_reingestor_metrics_source"
+    And selector ".graph-parametrizer-label-layer" contains "by_reingestor_metrics_node"
+    And parametrizer group "by_reingestor_metrics_source" body overlaps graph item "notification_forwarder"
+    And parametrizer group "by_reingestor_metrics_source" body does not overlap graph item "reingestor_metrics_ingestor"
+    And parametrizer group "by_reingestor_metrics_source" body does not overlap graph item "reingestor_metrics_node"
+    And parametrizer group "by_reingestor_metrics_node" body does not overlap graph item "reingestor_metrics_node"
 
-  Scenario: Web console routes shared emitter client edges around downstream branch groups
+  Scenario: Web console routes shared emitter client edges around downstream parametrizer groups
     Given a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -2447,7 +2447,7 @@ Feature: Web console Plexus REPL
     And graph edge from "redis_battery_alerts" to "redis_alerts" is visible
     And graph edge from "redis_battery_alerts" to "redis_alerts" starts horizontally
     And graph edge from "redis_battery_alerts" to "redis_alerts" ends horizontally
-    And graph edge from "redis_battery_alerts" to "redis_alerts" does not intersect branch group "by_device_repartition" body
+    And graph edge from "redis_battery_alerts" to "redis_alerts" does not intersect parametrizer group "by_device_repartition" body
     And graph edge from "redis_battery_alerts" to "redis_alerts" does not intersect graph item "redis_maintenance_alerts"
 
   @relay_buffer_statistics

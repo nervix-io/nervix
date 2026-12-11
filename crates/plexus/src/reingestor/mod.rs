@@ -275,7 +275,7 @@ mod tests {
                      FLUSH EACH 100ms MAX BATCH SIZE 1MiB BY tenant_branch;";
 
         parse_create_reingestor_tokens(&to_tokens(input))
-            .expect_err("bare BY is not a branch selection mode");
+            .expect_err("bare BY is not a parametrization mode");
     }
 
     #[test]

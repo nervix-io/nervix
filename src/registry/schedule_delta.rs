@@ -24,11 +24,11 @@ use sorted_vec::SortedSet;
 
 use super::{entity_gate::entity_input_relays, graph::is_schedulable_model};
 
-/// How the partition epochs of two schedules differ, branch by branch.
+/// How the partition epochs of two schedules differ, parametrizer by parametrizer.
 struct EpochChanges {
-    /// Branches whose count changed: a committed change began the next epoch.
+    /// Parametrizers whose count changed: a committed change began the next epoch.
     recounted: BTreeSet<ParametrizerName>,
-    /// Branches whose epoch and count are the same and whose transition ended.
+    /// Parametrizers whose epoch and count are the same and whose transition ended.
     retired: BTreeSet<ParametrizerName>,
 }
 
@@ -36,23 +36,23 @@ impl EpochChanges {
     fn between(existing: &DomainSchedule, desired: &DomainSchedule) -> Self {
         let mut recounted = BTreeSet::new();
         let mut retired = BTreeSet::new();
-        for (branch, epoch) in &desired.partition_epochs {
-            let Some(current) = existing.partition_epochs.get(branch) else {
-                recounted.insert(branch.clone());
+        for (parametrizer, epoch) in &desired.partition_epochs {
+            let Some(current) = existing.partition_epochs.get(parametrizer) else {
+                recounted.insert(parametrizer.clone());
                 continue;
             };
             if current == epoch {
                 continue;
             }
             if current.number == epoch.number && current.partitions == epoch.partitions {
-                retired.insert(branch.clone());
+                retired.insert(parametrizer.clone());
             } else {
-                recounted.insert(branch.clone());
+                recounted.insert(parametrizer.clone());
             }
         }
-        for branch in existing.partition_epochs.keys() {
-            if !desired.partition_epochs.contains_key(branch) {
-                recounted.insert(branch.clone());
+        for parametrizer in existing.partition_epochs.keys() {
+            if !desired.partition_epochs.contains_key(parametrizer) {
+                recounted.insert(parametrizer.clone());
             }
         }
         Self { recounted, retired }
@@ -60,7 +60,7 @@ impl EpochChanges {
 }
 
 /// The schedule residue a node may change without a rebuild, decided by how its model changed and
-/// whether its branch's partition epoch changed.
+/// whether its parametrizer's partition epoch changed.
 #[derive(Debug, Clone, Copy)]
 struct ScheduleResidueChanges {
     /// An emitter's schema fingerprint, which an entity-level model change may move.
@@ -69,7 +69,7 @@ struct ScheduleResidueChanges {
     model_derived: bool,
     /// An ingestor's unit schedule.
     ingestor_schedule: bool,
-    /// The partition count the node's branch places keys by.
+    /// The partition count the node's parametrizer places keys by.
     partitions: bool,
 }
 
@@ -110,8 +110,8 @@ impl ScheduleDelta {
         }
     }
 
-    /// Whether `desired` changes the partition count of a branch `existing` places keys by,
-    /// beginning the branch's next partition epoch.
+    /// Whether `desired` changes the partition count of a parametrizer `existing` places keys by,
+    /// beginning the parametrizer's next partition epoch.
     pub(crate) fn changes_a_partition_count(
         existing: &DomainSchedule,
         desired: &DomainSchedule,
@@ -147,7 +147,7 @@ impl ScheduleDelta {
         let mut updates = Vec::new();
         let mut entities = Vec::new();
         let mut reassignments = Vec::new();
-        // A branch whose partition count changes moves its keys between units of the same
+        // A parametrizer whose partition count changes moves its keys between units of the same
         // entities, so every entity it reaches is replaced in place rather than the domain rebuilt.
         // A retired transition changes only the entities that keep state per key, and in place:
         // their units stop claiming keys and their holding units end, while every task that keeps
@@ -272,8 +272,8 @@ impl ScheduleDelta {
                     updates.extend(aspects.dynamic_updates().iter().cloned());
                 }
                 QuiesceLevel::EntityPause => {
-                    // A declaration without a runtime of its own, such as a branch, reaches the
-                    // runtime through the entities that resolve it.
+                    // A declaration without a runtime of its own, such as a parametrizer, reaches
+                    // the runtime through the entities that resolve it.
                     if is_schedulable_model(desired_node.config.as_ref()) {
                         entities.push(desired_node.identity());
                     }
@@ -350,9 +350,9 @@ impl ScheduleDelta {
         .into_vec()
     }
 
-    /// Every node of `schedule` that keeps state per key in a unit of one of `branches`: each
-    /// deduplicator, window and WASM processor the branches divide, and each materialized relay
-    /// they branch.
+    /// Every node of `schedule` that keeps state per key in a unit of one of `parametrizers`: each
+    /// deduplicator, window and WASM processor the parametrizers divide, and each materialized
+    /// relay they parametrize.
     fn keyed_entities(
         schedule: &DomainSchedule,
         parametrizers: &BTreeSet<ParametrizerName>,
@@ -362,19 +362,19 @@ impl ScheduleDelta {
             return entities;
         }
         for node in schedule.nodes.values() {
-            let Some(branch) = node.partition_parametrizer() else {
+            let Some(parametrizer) = node.partition_parametrizer() else {
                 continue;
             };
-            if parametrizers.contains(branch) && node.keeps_state_per_key() {
+            if parametrizers.contains(parametrizer) && node.keeps_state_per_key() {
                 entities.insert(node.identity());
             }
         }
         entities
     }
 
-    /// Every entity of `schedule` a change of the partition epochs of `branches` replaces: each
-    /// relay they branch, each node they divide into units, and each node producing into, reading
-    /// from or resolving materialized state in one of those relays.
+    /// Every entity of `schedule` a change of the partition epochs of `parametrizers` replaces:
+    /// each relay they parametrize, each node they divide into units, and each node producing into,
+    /// reading from or resolving materialized state in one of those relays.
     fn repartitioned_entities(
         schedule: &DomainSchedule,
         parametrizers: &BTreeSet<ParametrizerName>,
@@ -385,14 +385,14 @@ impl ScheduleDelta {
         }
         let mut relays = BTreeSet::<RelayName>::new();
         for node in schedule.nodes.values() {
-            let branch = match node.resolved_parametrization.as_ref() {
+            let parametrizer = match node.resolved_parametrization.as_ref() {
                 Some(parametrization) => parametrization.parametrizer(),
                 None => None,
             };
-            let Some(branch) = branch else {
+            let Some(parametrizer) = parametrizer else {
                 continue;
             };
-            if !parametrizers.contains(branch) {
+            if !parametrizers.contains(parametrizer) {
                 continue;
             }
             if node.kind() == ModelKind::Relay {
@@ -429,8 +429,8 @@ impl ScheduleDelta {
         entities
     }
 
-    /// Whether two resolutions name the same branch with the same key schema, whatever partition
-    /// count each places keys by.
+    /// Whether two resolutions name the same parametrizer with the same key schema, whatever
+    /// partition count each places keys by.
     fn same_parametrization_apart_from_partitions(
         existing: Option<&ResolvedParametrization>,
         desired: Option<&ResolvedParametrization>,
@@ -1269,8 +1269,8 @@ mod tests {
         );
     }
 
-    /// One branch of eight partitions with a materialized relay, which keeps state per key, and a
-    /// plain relay beside it, both placed on one node, in partition epoch two.
+    /// One parametrizer of eight partitions with a materialized relay, which keeps state per key,
+    /// and a plain relay beside it, both placed on one node, in partition epoch two.
     fn repartitioned_schedule(transition: bool) -> ScheduledDomain {
         let parametrizer = || named::<nervix_models::ParametrizerName>("by_tenant");
         let partitions = |count: u16| {
@@ -1389,7 +1389,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_epoch_swaps_every_entity_its_branch_reaches() {
+    fn a_new_epoch_swaps_every_entity_its_parametrizer_reaches() {
         let settled = repartitioned_schedule(false);
         let mut changed = repartitioned_schedule(true);
         let next = nervix_models::ParametrizerPartitionEpoch {
@@ -1410,7 +1410,7 @@ mod tests {
         let ScheduleDelta::EntitySwap { entities, .. } =
             ScheduleDelta::classify(&settled, &changed)
         else {
-            panic!("a new partition epoch swaps the branch's entities");
+            panic!("a new partition epoch swaps the parametrizer's entities");
         };
         assert_eq!(
             entities,

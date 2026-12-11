@@ -126,7 +126,7 @@ mapping, metadata fields, header contract, buffering and intake-ending behavior.
 
 ## Configure A Native Graph
 
-This complete graph accepts application events, constructs a branch per tenant and exports the
+This complete graph accepts application events, parametrizes them by tenant and exports the
 declared output. It requires a running Nervix cluster and authenticated session credentials;
 there is no external broker, queue, codec, resource upload or connector client to provision.
 The `private_note` value is deliberately exported through explicit leakage.

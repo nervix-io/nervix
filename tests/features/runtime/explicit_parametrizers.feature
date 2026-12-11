@@ -1,5 +1,5 @@
-Feature: Explicit branches
-  Scenario Outline: Distinct named branches cannot be substituted when their key schemas match
+Feature: Explicit parametrizers
+  Scenario Outline: Distinct parametrizers cannot be substituted when their key schemas match
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -45,7 +45,7 @@ Feature: Explicit branches
       | 1            |
       | 3            |
 
-  Scenario Outline: Explicit branch LRU eviction removes the least recently used branch
+  Scenario Outline: LRU eviction of an explicit parametrizer's branches removes the least recently used branch
     Given branch expiration scan interval is configured as "100ms"
     And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started

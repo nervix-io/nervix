@@ -262,7 +262,7 @@ Feature: Web console visual junction and reingestor creation
     And selector ".create-processor-branch-fields .create-choice-search" is filled with "tenant"
     Then selector ".create-processor-branch-fields [data-value='tenant']" exists
     When selector ".create-processor-branch-fields [data-value='tenant']" is clicked
-    And selector ".create-processor-branch-assignment-expression" is filled with "LOWER(input.tenant)"
+    And selector ".create-processor-key-assignment-expression" is filled with "LOWER(input.tenant)"
     And selector ".create-processor-route-relay .create-choice-search" is filled with "visual_partition_output"
     Then selector ".create-processor-route-relay [data-value='visual_partition_output']" exists
     When selector ".create-processor-route-relay [data-value='visual_partition_output']" is clicked

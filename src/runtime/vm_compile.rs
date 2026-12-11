@@ -124,10 +124,10 @@ impl KeyPartErrors {
 #[derive(Debug, Error)]
 pub(in crate::runtime) enum RuntimeVmCompileError {
     #[error(
-        "materialized relay 'relay_state.{relay}' uses branch fields \
+        "materialized relay 'relay_state.{relay}' uses parametrization \
          {materialized_parametrization:?} but current input uses {current_parametrization:?}"
     )]
-    MaterializedBranchMismatch {
+    MaterializedParametrizationMismatch {
         relay: RelayName,
         materialized_parametrization: ResolvedParametrization,
         current_parametrization: ResolvedParametrization,
@@ -466,13 +466,13 @@ pub(super) fn referenced_materialized_stream_bindings(
             continue;
         };
         // A program reads the materialized relay by its key's fields, which are the same under
-        // every partition count of the branch; while a count change activates, the relay and its
-        // readers are rebound in turn and may name the branch with different counts.
+        // every partition count of the parametrizer; while a count change activates, the relay and
+        // its readers are rebound in turn and may name the branch with different counts.
         if !spec.parametrization.is_unparametrized()
             && !spec.parametrization.same_key_as(current_parametrization)
         {
             return Err(Report::new(
-                RuntimeVmCompileError::MaterializedBranchMismatch {
+                RuntimeVmCompileError::MaterializedParametrizationMismatch {
                     relay,
                     materialized_parametrization: spec.parametrization.clone(),
                     current_parametrization: current_parametrization.clone(),
@@ -2115,8 +2115,8 @@ mod tests {
             &available,
             &expected_current_parametrization,
         )
-        .expect_err("different branch contracts must be rejected");
-        let RuntimeVmCompileError::MaterializedBranchMismatch {
+        .expect_err("different parametrizations must be rejected");
+        let RuntimeVmCompileError::MaterializedParametrizationMismatch {
             relay: actual_relay,
             materialized_parametrization,
             current_parametrization,

@@ -246,7 +246,7 @@ Feature: Web console visual ingestor creation
     Then selector ".terminal" contains "CREATE HTTP ENDPOINT INGESTOR visual_reconnected_ingestor"
 
   @visual_ingestor_branch
-  Scenario: A visual route constructs a branch and leaks one selected sensitive field explicitly
+  Scenario: A visual route parametrizes its rows and leaks one selected sensitive field explicitly
     Given a 1 node nervix cluster is started
     And the active domain is "{{domain}}"
     When these Plexus commands are executed on the leader node
@@ -285,7 +285,7 @@ Feature: Web console visual ingestor creation
     When selector ".create-ingestor-route .create-ingestor-parametrizer [data-value='visual_branch']" is clicked
     Then selector ".create-ingestor-branch-fields [data-value='tenant']" exists
     When selector ".create-ingestor-branch-fields [data-value='tenant']" is clicked
-    And selector ".create-ingestor-branch-assignments .create-ingestor-assignment-expression" is filled with "message.tenant"
+    And selector ".create-ingestor-key-assignments .create-ingestor-assignment-expression" is filled with "message.tenant"
     And selector ".create-ingestor-route .create-ingestor-relay .create-choice-search" is filled with "visual_branch_relay"
     Then selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_branch_relay']" exists
     When selector ".create-ingestor-route .create-ingestor-relay [data-value='visual_branch_relay']" is clicked

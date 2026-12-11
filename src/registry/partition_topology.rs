@@ -104,7 +104,7 @@ pub(crate) struct PartitionSourceSpec {
     pub(crate) fingerprint: PartitionSourceFingerprint,
     pub(crate) parametrizers: BTreeSet<ParametrizerName>,
     /// Whether the ingestor is a Pulsar reader declared `INSTANCES PER TRANSPORT PARTITION`, whose
-    /// instances are dealt the topic's partition topics whatever branch it constructs.
+    /// instances are dealt the topic's partition topics whatever parametrization it applies.
     pub(crate) deals_partition_topics: bool,
 }
 
@@ -165,25 +165,25 @@ pub(crate) fn source_specs(
         let Model::Ingestor(ingestor) = model else {
             continue;
         };
-        let mut branches = BTreeSet::new();
+        let mut parametrizers = BTreeSet::new();
         for route in ingestor.output_routes.outputs() {
             let Some(parametrization) = &route.parametrization else {
                 continue;
             };
-            let Some(branch) = parametrization.constructed_parametrizer() else {
+            let Some(parametrizer) = parametrization.constructed_parametrizer() else {
                 continue;
             };
             if let Some(Model::Parametrizer(declaration)) =
-                models.model(&NodeRef::new(ModelKind::Parametrizer, branch))
+                models.model(&NodeRef::new(ModelKind::Parametrizer, parametrizer))
                 && declaration.partitions.is_inherited()
             {
-                branches.insert(branch.clone());
+                parametrizers.insert(parametrizer.clone());
             }
         }
         let entity = ingestor.input.transport_entity();
         let domain_offsets = owns_domain_offsets(ingestor);
         let deals_partition_topics = deals_pulsar_partition_topics(ingestor);
-        if branches.is_empty() && !domain_offsets && !deals_partition_topics {
+        if parametrizers.is_empty() && !domain_offsets && !deals_partition_topics {
             continue;
         }
         let missing = || {
@@ -242,7 +242,7 @@ pub(crate) fn source_specs(
                 ingestor: ingestor.name.clone(),
                 source,
                 fingerprint,
-                parametrizers: branches,
+                parametrizers,
                 deals_partition_topics,
             },
         );
@@ -250,8 +250,8 @@ pub(crate) fn source_specs(
     Ok(sources)
 }
 
-/// Rejects construction without position provenance while preserving ordinary branch-preserving
-/// processor and reingestor routes.
+/// Rejects construction without position provenance while preserving ordinary
+/// parametrization-preserving processor and reingestor routes.
 pub(in crate::registry) fn validate_producers(
     domain: &DomainName,
     models: &ModelIndex,
@@ -433,7 +433,7 @@ pub(crate) fn decide(
 
 /// A source replacement can move keys without changing the count. Every coherent change to the
 /// producer set, locator or external set therefore uses the same state-claim epoch as regrouping.
-pub(in crate::registry) fn changed_source_branches(
+pub(in crate::registry) fn changed_source_parametrizers(
     domain: &DomainName,
     specs: &BTreeMap<IngestorName, PartitionSourceSpec>,
     topology: &PartitionTopology,
@@ -484,7 +484,8 @@ pub(in crate::registry) fn changed_source_branches(
     Ok(changed)
 }
 
-/// Domain-offset intake remains observed even when it constructs no inherited branch.
+/// Domain-offset intake remains observed even when it constructs no keys for an inherited
+/// parametrizer.
 pub(in crate::registry) fn owns_domain_offsets(ingestor: &nervix_models::CreateIngestor) -> bool {
     matches!(ingestor.input.transport_entity(),
         Some(IngestorEntity::Kafka(KafkaIngestor::Topic(topic)))
@@ -492,7 +493,8 @@ pub(in crate::registry) fn owns_domain_offsets(ingestor: &nervix_models::CreateI
 }
 
 /// A Pulsar reader declared `INSTANCES PER TRANSPORT PARTITION` is dealt the topic's partition
-/// topics whatever branch it constructs, so its topic is observed even without an inherited branch.
+/// topics whatever parametrization it applies, so its topic is observed even without an inherited
+/// parametrizer.
 pub(in crate::registry) fn deals_pulsar_partition_topics(
     ingestor: &nervix_models::CreateIngestor,
 ) -> bool {
@@ -551,9 +553,9 @@ mod tests {
     use crate::registry::{domain_state::DomainState, test_fixtures::*};
 
     fn models(partitions: ParametrizerPartitions, producers: &[&str]) -> ModelIndex {
-        let mut branch = branch_for_relay("events", "row");
-        let Model::Parametrizer(declaration) = &mut branch else {
-            unreachable!("the fixture declares a branch")
+        let mut parametrizer = parametrizer_for_relay("events", "row");
+        let Model::Parametrizer(declaration) = &mut parametrizer else {
+            unreachable!("the fixture declares a parametrizer")
         };
         declaration.partitions = partitions;
         let mut values = vec![
@@ -561,7 +563,7 @@ mod tests {
             wire_schema("event_wire"),
             codec("json", "row"),
             client_model("broker"),
-            branch,
+            parametrizer,
             materialized_relay("events", "row"),
         ];
         for name in producers {
@@ -621,11 +623,11 @@ mod tests {
         assert!(decision.topology.parametrizers.is_empty());
     }
 
-    /// One Pulsar reader of `orders` into a branch Nervix partitions by key.
+    /// One Pulsar reader of `orders` into a parametrizer Nervix partitions by key.
     fn pulsar_reader(instances: IngestorInstances) -> ModelIndex {
-        let mut branch = branch_for_relay("events", "row");
-        let Model::Parametrizer(declaration) = &mut branch else {
-            unreachable!("the fixture declares a branch")
+        let mut parametrizer = parametrizer_for_relay("events", "row");
+        let Model::Parametrizer(declaration) = &mut parametrizer else {
+            unreachable!("the fixture declares a parametrizer")
         };
         declaration.partitions = ParametrizerPartitions::Direct(nonzero!(4u16));
         let mut source = ingestor_statement("reader", "events", "json", "broker", &["value"]);
@@ -657,7 +659,7 @@ mod tests {
             wire_schema("event_wire"),
             codec("json", "row"),
             client,
-            branch,
+            parametrizer,
             materialized_relay("events", "row"),
             Model::Ingestor(source),
         ]
@@ -666,14 +668,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pulsar_reader_dealt_partition_topics_waits_for_its_topic_into_any_branch() {
+    fn a_pulsar_reader_dealt_partition_topics_waits_for_its_topic_into_any_parametrization() {
         let dealt = pulsar_reader(IngestorInstances::PerTransportPartition);
         let specs = source_specs(&named("orders"), &dealt).assured("the fixture client resolves");
         let reader: IngestorName = named("reader");
         let spec = &specs[&reader];
         assert!(
             spec.parametrizers.is_empty(),
-            "the reader builds no inherited branch"
+            "the reader declares no parametrizer with inherited partitions"
         );
         assert!(spec.waits_for_observation());
 

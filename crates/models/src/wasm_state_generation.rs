@@ -783,9 +783,9 @@ mod tests {
         let Model::WasmProcessor(processor) = node.node.config.as_mut() else {
             unreachable!("the fixture constructs a WASM processor");
         };
-        let branch =
+        let parametrizer =
             crate::ParametrizerName::try_from("tenants").assured("tenants is a valid name");
-        processor.parametrized_by = NodeParametrization::parametrized_by(branch.clone());
+        processor.parametrized_by = NodeParametrization::parametrized_by(parametrizer.clone());
         let schema = crate::CreateSchema {
             labels: Default::default(),
             name: "tenant_key"
@@ -800,7 +800,7 @@ mod tests {
         };
         let partitions = crate::ResolvedParametrizerPartitions::Direct(nonzero!(2u16));
         let node = node.with_resolved_parametrization(Some(
-            crate::ResolvedParametrization::parametrized(branch, schema, partitions),
+            crate::ResolvedParametrization::parametrized(parametrizer, schema, partitions),
         ));
         assert!(node.placed().units_match_declaration(&[]));
         node

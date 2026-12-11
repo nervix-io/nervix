@@ -33,7 +33,7 @@ Feature: Positive count settings
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED CAPACITY 3;
       """
 
-  Scenario: Branch MAX BRANCHES must be a positive count
+  Scenario: Parametrizer MAX BRANCHES must be a positive count
     When these Plexus commands fail with "MAX BRANCHES must be greater than 0"
       """
       CREATE SCHEMA tenant_branch ( tenant STRING );

@@ -810,11 +810,11 @@ recorded stay applied.
 Node drain, the ownership move of a graceful-shutdown drain, placement consolidation, and `RELOCATE`
 are planned ownership handoffs.
 The schedule names each moved execution by its logical node and `Unit`: one `Partition` unit per
-partition for a relay of a partitioned branch, each moving on its own, and one `Single` unit for
-every other node. Capture, preparation, activation, freeze and forced-recovery records carry that
-unit, so a sibling unit's checkpoint or prepared transition cannot satisfy the move. A gate freezes
-every unit of the entities it holds, and a handoff that checks its gate reads the freeze of the unit
-it moves.
+partition for a relay of a partitioned parametrizer, each moving on its own, and one `Single` unit
+for every other node. Capture, preparation, activation, freeze and forced-recovery records carry
+that unit, so a sibling unit's checkpoint or prepared transition cannot satisfy the move. A gate
+freezes every unit of the entities it holds, and a handoff that checks its gate reads the freeze of
+the unit it moves.
 Nervix computes the complete target schedule before it engages a hold. It then fences dispatch at
 the affected subgraph boundary on every live node that runs part of it, stops new intake for each
 moved ingestor, and drains work already admitted to the moved unit. Ownership-handoff intake does
@@ -1014,9 +1014,9 @@ promotes a live replica or chooses a fresh owner. Failover does not wait for the
 If a former owner disappears while a planned hold is active, that hold aborts without publishing its
 candidate; ordinary failover then relocates from the last committed schedule.
 
-Every survivor applies the failover revision on its own, and a partitioned branch promotes each
-unit's replica separately, so a relay unit and an attached consumer it routes to can continue on
-different survivors. A survivor can then route a batch to a survivor that has not yet started the
+Every survivor applies the failover revision on its own, and a partitioned parametrizer promotes
+each unit's replica separately, so a relay unit and an attached consumer it routes to can continue
+on different survivors. A survivor can then route a batch to a survivor that has not yet started the
 consumer the revision gives it. A routed batch that finds no attached consumer of its relay on the
 node it reaches is refused: its record acknowledgements fail, and an ingestor with acknowledgements
 redelivers the records. Failover is therefore at least once, not exactly once. A stateful processor

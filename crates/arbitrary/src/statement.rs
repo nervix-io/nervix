@@ -41,7 +41,7 @@ use strum::IntoEnumIterator as _;
 
 use crate::{
     Arbitrary, Domain, GeneratedName,
-    route::{RouteBranch, RouteFlush, RouteShape},
+    route::{ParametrizationScope, RouteFlush, RouteShape},
 };
 
 /// The most items a generated operation list, member list or binding list holds.
@@ -617,7 +617,7 @@ impl Arbitrary<'_> {
             StatementVariant::AlterParametrizer => {
                 let operations =
                     self.operations(|arbitrary| AlterParametrizerOperation::SetPartitions {
-                        partitions: arbitrary.branch_partitions(),
+                        partitions: arbitrary.parametrizer_partitions(),
                     });
                 Statement::AlterParametrizer(AlterParametrizer {
                     parametrizer: self.name(),
@@ -1365,16 +1365,17 @@ impl Arbitrary<'_> {
     }
 
     /// An operation every processor `ALTER` shares. `parametrization` says whether the processor
-    /// declares its branch node-wide, which a reingestor, parametrization per route, does not.
+    /// declares its parametrization node-wide, which a reingestor, parametrization per route, does
+    /// not.
     fn alter_processor_operation(
         &mut self,
         shape: RouteShape,
         parametrization: bool,
     ) -> AlterProcessorOperation {
-        let route_branch = if parametrization {
-            RouteBranch::NodeWide
+        let scope = if parametrization {
+            ParametrizationScope::NodeWide
         } else {
-            RouteBranch::PerRoute
+            ParametrizationScope::PerRoute
         };
         let choices = if parametrization { 18 } else { 17 };
         match self.entropy.byte() % choices {
@@ -1415,11 +1416,11 @@ impl Arbitrary<'_> {
                 }
             }
             12 => AlterProcessorOperation::AddRoute {
-                route: self.single_route(shape, RouteFlush::Required, route_branch),
+                route: self.single_route(shape, RouteFlush::Required, scope),
             },
             13 => AlterProcessorOperation::DropRoute { relay: self.name() },
             14 => AlterProcessorOperation::ReplaceRoute {
-                route: self.single_route(shape, RouteFlush::Required, route_branch),
+                route: self.single_route(shape, RouteFlush::Required, scope),
             },
             15 => AlterProcessorOperation::AlterRouteErrorArms {
                 relay: self.name(),
@@ -1429,7 +1430,7 @@ impl Arbitrary<'_> {
                 alteration: self.error_arms_alteration(),
             },
             _ => AlterProcessorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+                parametrization: self.node_parametrization(),
             },
         }
     }
@@ -1452,9 +1453,9 @@ impl Arbitrary<'_> {
         &mut self,
         shape: RouteShape,
         flush: RouteFlush,
-        branch: RouteBranch,
+        scope: ParametrizationScope,
     ) -> nervix_models::ProcessorOutput {
-        self.processor_outputs(shape, flush, branch)
+        self.processor_outputs(shape, flush, scope)
             .routes
             .into_iter()
             .next()
@@ -1782,7 +1783,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::Transforming,
                     RouteFlush::Required,
-                    RouteBranch::PerRoute,
+                    ParametrizationScope::PerRoute,
                 ),
             },
             9 => AlterIngestorOperation::DropRoute { relay: self.name() },
@@ -1790,7 +1791,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::Transforming,
                     RouteFlush::Required,
-                    RouteBranch::PerRoute,
+                    ParametrizationScope::PerRoute,
                 ),
             },
             11 => AlterIngestorOperation::AlterRoute {
@@ -1822,13 +1823,13 @@ impl Arbitrary<'_> {
                 each: self.clock_period(),
             },
             2 => AlterGeneratorOperation::SetParametrization {
-                parametrization: self.branch_selection(),
+                parametrization: self.node_parametrization(),
             },
             3 => AlterGeneratorOperation::AddRoute {
                 route: self.single_route(
                     RouteShape::SetOnly,
                     RouteFlush::Required,
-                    RouteBranch::NodeWide,
+                    ParametrizationScope::NodeWide,
                 ),
             },
             4 => AlterGeneratorOperation::DropRoute { relay: self.name() },
@@ -1840,7 +1841,7 @@ impl Arbitrary<'_> {
                 route: self.single_route(
                     RouteShape::SetOnly,
                     RouteFlush::Required,
-                    RouteBranch::NodeWide,
+                    ParametrizationScope::NodeWide,
                 ),
             },
         }

@@ -711,8 +711,8 @@ pub(in crate::application) fn format_relay_describe_output(
     lines.extend([
         format!("schema: {}", relay.schema.as_str()),
         format!("parametrized by: {}", {
-            if let Some(branch) = relay.parametrization.parametrizer() {
-                branch.as_str()
+            if let Some(parametrizer) = relay.parametrization.parametrizer() {
+                parametrizer.as_str()
             } else if relay.parametrization.is_unparametrized() {
                 "UNPARAMETRIZED"
             } else {

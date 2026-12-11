@@ -2776,7 +2776,7 @@ leaves the source to send the whole backlog again after `START`, the delivered l
 Every record crosses two relays between nodes, from `node-1` to `node-3` and from `node-3` to
 `node-2`, so finishing the stop moves the resting lanes across both. The records of each lane
 alternate between two branch keys. The graph keeps out every kind a stop still cuts by design: it
-has no reorderer, correlator, window or `REQUIRED WAIT`; its branch has no instance limit; its
+has no reorderer, correlator, window or `REQUIRED WAIT`; its parametrizer has no instance limit; its
 relays have room to spare, so no producer waits on a full relay and no relay holds a batch its
 consumer cannot take; and its destination comes back. Every record in motion is therefore one the
 stop must finish, which is what makes the strict verdict right.
@@ -3098,8 +3098,8 @@ The baseline path keeps its own traffic in its own domain, and its ledger stays 
 **The graph.** `fixtures/alteration-handover.plexus` runs in its own domain, `chaos_alter`. A Kafka
 ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
 topic into one parametrized relay. A deduplicator keyed on the event ID, parametrized by the record's branch
-name, feeds a Kafka emitter with an idempotent producer. Its branch has no instance limit, and its
-relays have room to spare.
+name, feeds a Kafka emitter with an idempotent producer. Its parametrizer has no instance limit, and
+its relays have room to spare.
 
 **The trigger.** Before the graph runs, `ALTER CLUSTER SET DOMAIN_DRAIN_TIMEOUT = 1500ms` lowers the
 drain timeout. An image that still gives a stopping task a stop grace of its own, one fifteenth of

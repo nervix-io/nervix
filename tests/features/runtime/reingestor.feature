@@ -698,7 +698,7 @@ Feature: Reingestor repartitioning
       | 3            | 0             |
 
   @reingestor_node_filter
-  Scenario Outline: Reingestor source and node filters drop input before its routes construct a branch
+  Scenario Outline: Reingestor source and node filters drop input before its routes parametrize it
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

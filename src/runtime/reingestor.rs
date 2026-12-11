@@ -1,4 +1,4 @@
-//! Branch-boundary reingestor execution.
+//! Parametrization-boundary reingestor execution.
 //!
 //! Layer: data plane.
 //! - **Owns.** Reingestor input evaluation, parametrization and route-local buffering.

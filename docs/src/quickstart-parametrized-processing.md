@@ -1,9 +1,9 @@
 # Parametrized Processing
 
 One external feed usually mixes many tenants, customers, or devices. Branches are how Nervix
-processes those groups independently: when a new group key appears, the parametrized part of the graph
-gets its own relay presence and processor state for that group, fully isolated from every other
-group. See [Streams, Branch Keys, And Branches](relay.md#streams-branch-keys-and-branches).
+processes those groups independently: when a new group key appears, the parametrized part of the
+graph gets its own relay presence and processor state for that group, fully isolated from every
+other group. See [Streams, Branch Keys, And Branches](relay.md#streams-branch-keys-and-branches).
 
 This step partitions orders per customer and deduplicates them inside each customer's branch, so
 one customer's duplicates can never suppress another customer's orders.
@@ -31,7 +31,7 @@ CREATE RELAY orders_deduped SCHEMA order_record PARAMETRIZED BY by_customer;
 ## Construct The Branch Key
 
 Only ingestors and reingestors construct branch keys. Since `orders` is already flowing, a
-[reingestor](processors.md#reingestor) — a branch-boundary node — re-partitions it without
+[reingestor](processors.md#reingestor) — a parametrization-boundary node — re-partitions it without
 touching the existing graph:
 
 ```plexus
@@ -98,8 +98,8 @@ docker exec redis redis-cli SUBSCRIBE orders_deduped_out
 
 The first two records pass — `acme` and `globex` each have their own deduplication history. The
 third is dropped as a duplicate inside the `acme` branch only. That is branch isolation: state,
-batching, and routing for one group never interfere with another. For sizing parametrized graphs, see
-[Capacity Planning For Parametrized Graphs](capacity-planning.md).
+batching, and routing for one group never interfere with another. For sizing parametrized graphs,
+see [Capacity Planning For Parametrized Graphs](capacity-planning.md).
 
 Next: [Error Routes](./quickstart-error-routes.md) handles records that fail instead of dropping
 them.

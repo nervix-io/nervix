@@ -419,7 +419,7 @@ pub(super) struct ArchivedMaterializedUnit<'a> {
 }
 
 impl<'a> ArchivedMaterializedUnit<'a> {
-    /// The archived units of every materialized relay a branch's partitions divide under
+    /// The archived units of every materialized relay a parametrizer's partitions divide under
     /// `partitions`, by relay. A unit archived under a schema the restored relay no longer has is
     /// left out, as installation leaves out any such state.
     pub(super) fn of_divided_relays(
@@ -603,11 +603,12 @@ async fn inherited_row_owners(
     Ok(Some(Arc::new(owners)))
 }
 
-/// The native sealed checkpoint of `unit` of the materialized relay `node`, a node a branch's
-/// partitions divide: every row archived in any of `archived` whose key the restored count places
-/// in `unit`. `archived` lists the archived unit that is `unit` first, so a key archived in two
-/// units keeps the row of its own unit, where its claim installed it. None when no archived row
-/// lands in `unit`. Every kept row's key is admitted under `declarations` before it is staged.
+/// The native sealed checkpoint of `unit` of the materialized relay `node`, a node a
+/// parametrizer's partitions divide: every row archived in any of `archived` whose key the restored
+/// count places in `unit`. `archived` lists the archived unit that is `unit` first, so a key
+/// archived in two units keeps the row of its own unit, where its claim installed it. None when no
+/// archived row lands in `unit`. Every kept row's key is admitted under `declarations` before it is
+/// staged.
 pub(super) async fn regroup_materialized_checkpoint(
     runtime: &Runtime,
     archive: &VerifiedArchive,
@@ -865,7 +866,7 @@ impl ScannedIdentities {
                     section: section.clone(),
                     record: record_number,
                 })?;
-            // A branch's partitions divide only concrete keys.
+            // A parametrizer's partitions divide only concrete keys.
             let Some(key) = key else {
                 return Err(Report::new(MaterializedRestoreError::Identities));
             };

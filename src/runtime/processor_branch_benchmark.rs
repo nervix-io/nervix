@@ -270,7 +270,7 @@ impl ProcessorBranchFixture {
                 stop: None,
             },
         )]));
-        let processor = name::<ModelName>("branched");
+        let processor = name::<ModelName>("measured");
         let kind = processor_shape.kind();
         let node = NodeRef::new(kind, processor.clone());
         let schema = event_schema();

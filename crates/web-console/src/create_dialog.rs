@@ -274,7 +274,7 @@ pub(crate) enum ChoiceControl {
     ProcessorRouteLeftField,
     /// Inserts a field of the right side's record into the last output assignment.
     ProcessorRouteRightField,
-    /// A generator's materialized relay, on exactly the generator's branch.
+    /// A generator's materialized relay, under exactly the generator's parametrization.
     GeneratorRelay,
     /// Inserts a field of a generator's materialized state into the last output assignment.
     GeneratorStateField,
@@ -1870,13 +1870,14 @@ impl CreateSignals {
                         ChoiceTarget::IngestUnparametrizedRelay
                     }
                     RouteParametrizationDraft::Parametrized { .. } => {
-                        let Some(branch) = route.parametrization.current_parametrizer() else {
+                        let Some(parametrizer) = route.parametrization.current_parametrizer()
+                        else {
                             return Err("Choose the parametrizer before its relay");
                         };
                         dependencies.push(ChoiceSelection {
                             value: ChoiceValue::Model(nervix_models::NodeRef::new(
                                 ModelKind::Parametrizer,
-                                branch,
+                                parametrizer,
                             )),
                         });
                         ChoiceTarget::IngestParametrizedRelay
@@ -1928,7 +1929,7 @@ impl CreateSignals {
                     return Err("Select a domain before choosing a branch field");
                 };
                 let draft = self.ingestor.get_untracked();
-                let Some(branch) = draft
+                let Some(parametrizer) = draft
                     .active_route()
                     .and_then(|route| route.parametrization.current_parametrizer())
                 else {
@@ -1943,7 +1944,7 @@ impl CreateSignals {
                         ChoiceSelection {
                             value: ChoiceValue::Model(nervix_models::NodeRef::new(
                                 ModelKind::Parametrizer,
-                                branch,
+                                parametrizer,
                             )),
                         },
                     ],
@@ -2053,7 +2054,8 @@ impl CreateSignals {
                     ),
                     _ => {
                         let format = kind.wire_format().assured(
-                            "the structured kinds left after schema and branch are wire schemas",
+                            "the structured kinds left after schema and parametrizer are wire \
+                             schemas",
                         );
                         let draft = drafts.wire(format);
                         (

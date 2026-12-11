@@ -207,7 +207,7 @@ payload-group and bounded-encoding properties preserve the bytes through these r
   not read. A JSON payload must hold exactly one object, and a JSON object that repeats a key keeps
   one of its values.
 - A remote branch key is read field by field and keyed by name, so a key that repeats a field keeps
-  its last value, and a key is not checked against the branch its relay declares.
+  its last value, and a key is not checked against the parametrization its relay declares.
 - The relay body travels as HTTP/2 data frames the transport reassembles by appending them, and a
   client consumer stream reassembles its delivery chunks inside the serving loop. Neither has a
   pure reassembly API a property could split arbitrarily; the interconnect simulation owns

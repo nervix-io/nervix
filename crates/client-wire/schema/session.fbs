@@ -178,11 +178,11 @@ enum ChoiceTarget : ubyte {
   IngestParametrizedRelay,
   /// Fields of the key schema selected by one parametrizer reference.
   BranchField,
-  /// Relays with the same declared schema and exact branch as one selected input relay.
+  /// Relays with the same declared schema and exact parametrization as one selected input relay.
   ProcessorCompatibleInputRelay,
-  /// Relays with the same exact branch as one selected input relay.
-  ProcessorInputBranchRelay,
-  /// Materialized relays with the same exact branch as one selected input relay.
+  /// Relays with the same exact parametrization as one selected input relay.
+  ProcessorInputParametrizationRelay,
+  /// Materialized relays with the same exact parametrization as one selected input relay.
   ProcessorMaterializedRelay,
   /// The configured NATS clients a NATS STREAM source reads a durable consumer through.
   IngestNatsStreamSource,
@@ -743,7 +743,7 @@ table ResourceBindingImpact {
 /// The one unit of a node that is divided into neither partitions nor instances.
 table SingleUnit {}
 
-/// One partition of a relay whose branch declares several partitions.
+/// One partition of a relay whose parametrizer declares several partitions.
 table PartitionUnit {
   partition: uint;
 }
@@ -1071,7 +1071,7 @@ table RowParametrization {
 table RowSchema {
   fields: [RowField] (required);
   /// Absent exactly when the relay is unparametrized.
-  branch: RowParametrization;
+  parametrization: RowParametrization;
 }
 
 /// The field holds no value. Valid only for a nullable field, never as a list element.

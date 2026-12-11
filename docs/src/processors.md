@@ -5,7 +5,7 @@
 Processors consume relay records and create one or more route-local outputs. Relay names identify
 graph edges; expressions use language-defined scopes instead of relay-qualified fields.
 
-## Shared input and branch contracts
+## Shared input and parametrization contracts
 
 An internal worker class at capacity backpressures accepted input. The branch keeps its records,
 acknowledgements and processor state while waiting for a place, and takes no more input meanwhile.
@@ -79,7 +79,7 @@ and any Roto or WASM call made for that execution all see that same instant. A b
 `COLLECT FOR` starts a new execution with a fresh snapshot; the collection deadline itself remains
 bound to the source relay, branch, domain, and `START` generation.
 
-Branch-preserving processors declare one node-wide contract:
+Parametrization-preserving processors declare one node-wide contract:
 
 ```plexus,ignore
 PARAMETRIZED BY <parametrizer>
@@ -107,10 +107,10 @@ confirmed its rows as it admitted them, so a dropped window reports nothing it d
 ### Partitioned processing
 
 A processor or generator whose parametrizer declares `PARTITIONS n` runs as one independently
-owned unit per partition. A concrete key selects the same partition index throughout the branch.
-Each unit has its own supervisor, branch registry, collection and output buffers, retained state,
-and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry; account for
-all partitions when sizing a parametrized graph.
+owned unit per partition. A concrete key selects the same partition index throughout the
+parametrizer. Each unit has its own supervisor, branch registry, collection and output buffers,
+retained state, and state replicas. Branch TTL and `MAX BRANCHES` apply inside each unit's registry;
+account for all partitions when sizing a parametrized graph.
 
 The scheduler prefers the corresponding upstream partition's owner. A materialized dependency
 reads the branch from that relay partition's owner, locally when colocated and remotely
@@ -184,7 +184,7 @@ USING MATERIALIZED STATE preferences DEFAULT {
 ```
 
 State is read as `relay_state.<relay>.<field>`. Each relay must be materialized, in the same domain,
-and exactly branch-compatible. Duplicate dependencies are invalid.
+and share the processor's exact parametrization. Duplicate dependencies are invalid.
 
 Dependencies execute in written order. Real state binds immediately; `DEFAULT` binds a typed
 constant record; `REQUIRED SKIP` suppresses the input successfully; and `REQUIRED WAIT` retains the
@@ -260,7 +260,7 @@ Filter, per-input `WHERE`, construction, flush, collect, and error arm changes t
 error relays are classified dynamic and hot-applied from the published schedule. Existing input
 collectors, buffered route output, pending materialized-state work, subscriptions, and branch-local
 processor state remain in place. Before publication, the runtime binds a complete typed plan for
-each changed processor against its installed schemas, branch contract, lookups and UDFs. Existing
+each changed processor against its installed schemas, parametrization, lookups and UDFs. Existing
 branches adopt that plan by typed revision identity, and branches that appear later start from the
 same plan. Unchanged processors retain the exact prepared programs they already hold. A flush-policy
 update also forces an immediate convergence pass so buffered output is evaluated against the new

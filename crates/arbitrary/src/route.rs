@@ -41,29 +41,30 @@ pub enum RouteFlush {
     Absent,
 }
 
-/// Where a route's branch identity comes from.
+/// Where a route's parametrization comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RouteBranch {
-    /// Each route constructs its own outgoing branch, or declares itself unparametrized.
+pub enum ParametrizationScope {
+    /// Each route names its own outgoing parametrization, or declares itself unparametrized.
     PerRoute,
-    /// The node declares one branch for every route, so no route names one.
+    /// The node declares one parametrization for every route, so no route names one.
     NodeWide,
 }
 
 impl Arbitrary<'_> {
-    /// Between one and three routes of the given shape, flush rule and branch source, in order.
+    /// Between one and three routes of the given shape, flush rule and parametrization scope, in
+    /// order.
     pub fn processor_outputs(
         &mut self,
         shape: RouteShape,
         flush: RouteFlush,
-        branch: RouteBranch,
+        scope: ParametrizationScope,
     ) -> ProcessorOutputs {
         let count = self
             .entropy
             .positive_count(NonZeroUsize::new(ITEMS).assured("a node writes at least one route"));
         let mut routes = Vec::with_capacity(count);
         for _ in 0..count {
-            routes.push(self.processor_output(shape, flush, branch));
+            routes.push(self.processor_output(shape, flush, scope));
         }
         ProcessorOutputs::new(routes)
     }
@@ -72,13 +73,13 @@ impl Arbitrary<'_> {
         &mut self,
         shape: RouteShape,
         flush: RouteFlush,
-        branch: RouteBranch,
+        scope: ParametrizationScope,
     ) -> ProcessorOutput {
         let relay = self.name();
         let construction = self.route_construction(shape);
-        let branch = match branch {
-            RouteBranch::NodeWide => None,
-            RouteBranch::PerRoute => Some(self.output_branch()),
+        let parametrization = match scope {
+            ParametrizationScope::NodeWide => None,
+            ParametrizationScope::PerRoute => Some(self.output_parametrization()),
         };
         let flush_policy = match flush {
             RouteFlush::Required => Some(self.flush_policy()),
@@ -89,7 +90,7 @@ impl Arbitrary<'_> {
             construction,
             flush_policy,
             error_arms: self.error_arms(),
-            parametrization: branch,
+            parametrization,
         }
     }
 
@@ -221,7 +222,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    fn output_branch(&mut self) -> RouteParametrization {
+    fn output_parametrization(&mut self) -> RouteParametrization {
         if self.entropy.flag() {
             RouteParametrization::ParametrizedBy {
                 parametrizer: self.name(),
@@ -245,7 +246,7 @@ impl Arbitrary<'_> {
     }
 
     /// A node-wide parametrization: a named parametrizer, or none.
-    pub fn branch_selection(&mut self) -> NodeParametrization {
+    pub fn node_parametrization(&mut self) -> NodeParametrization {
         if self.entropy.flag() {
             NodeParametrization::parametrized_by(self.name())
         } else {

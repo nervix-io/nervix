@@ -165,10 +165,10 @@ batch: none
 A payload may select rows from successive buffered Arrow carriers released by one emitter flush.
 Each carrier retains its source relay, branch or typed absence, execution time and row
 membership. A relay has one fixed named parametrization, so the source relay and its concrete
-key identify the exact branch, including when another named branch has an equal key. One payload
-never mixes relays or branches. Each carrier's materialized dependencies and construction run in
-its own execution context before packing; packing does not rerun those expressions or substitute
-another carrier's execution time for their error attribution.
+key identify the exact branch, including when a branch of another parametrization has an equal key.
+One payload never mixes relays or branches. Each carrier's materialized dependencies and
+construction run in its own execution context before packing; packing does not rerun those
+expressions or substitute another carrier's execution time for their error attribution.
 
 Within a flush, two records are batch-compatible when every attribute the container
 carries once is equal for both:

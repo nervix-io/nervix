@@ -23,11 +23,11 @@ retains its qualification results.
 The language parses the `HTTP REQUEST EMITTER` head and, after `TO <client>`, its ordered `METHOD`,
 `PATH`, optional `HEADERS`, `MODE ACK RETRY POLICY`, and body selection into semantic Models. The
 registry validates the complete candidate against the same domain's `HTTP CLIENT`, codec, request
-head, sensitivity, source branches, and error route. The decision layer lowers the validated model
-into a typed execution plan, whose HTTP part carries the method, the target normalized on the
-client's origin and the declared headers. A running data-plane task receives that plan; it does
-not read a Model or reparse Plexus. The server composes the HTTP connector with the emitter host.
-These conversions and their installation boundary are described in
+head, sensitivity, source parametrizations, and error route. The decision layer lowers the validated
+model into a typed execution plan, whose HTTP part carries the method, the target normalized on the
+client's origin and the declared headers. A running data-plane task receives that plan; it does not
+read a Model or reparse Plexus. The server composes the HTTP connector with the emitter host. These
+conversions and their installation boundary are described in
 [Execution Plans](./execution-plans.md).
 
 The HTTP crate is an engine in this path. Its `HTTP REQUEST` emitter sends the prepared request and

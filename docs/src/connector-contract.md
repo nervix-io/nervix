@@ -167,7 +167,7 @@ connector crate.
 
 | Layer | Responsibility |
 | --- | --- |
-| Vocabulary and registry | Define and validate ingestor capabilities, schemas, delivery modes, header availability, branches, and references before activation. The vocabulary nests every ingestor and emitter Model by connector and entity, and each pair declares its capabilities once there. The registry names no connector crate. |
+| Vocabulary and registry | Define and validate ingestor capabilities, schemas, delivery modes, header availability, parametrizations, and references before activation. The vocabulary nests every ingestor and emitter Model by connector and entity, and each pair declares its capabilities once there. The registry names no connector crate. |
 | Decision and composition | Convert a validated Model into a typed ingestor or emitter start plan once. The registry decides every ingestor's connector plan together with its codec and lowered routes, validating the ingestor name, kind, client and route identities as one decision. The server is the composition root and the only crate that names every integration. One composition path on each side resolves client resource mounts, opens the connector and pairs it with the host. |
 | `nervix-connector` | Define ingestor and emitter operations, typed boundary values, the host handle of each side with the services it hands over, and the pooled client a host opens and leases. It knows neither a driver nor graph execution state. |
 | `nervix-connector-*` | Own one integration's driver, connection and configuration interpretation, transport headers, protocol acknowledgements, and per-record results. A crate implements the ingestor contract, the emitter contract, or both. |
@@ -3790,8 +3790,9 @@ finish quiescence and capture fresh materialized state while the installed gener
 
 When an error arm reads a failed emitter record, the host executes the condition and the SET
 programs bound during domain installation or replacement. The prepared arms retain the input and
-optional attempted codec-record schemas, the source branch, and each relay target and flush cadence.
-The connector receives no error-record Model or VM program and makes no error-arm decision.
+optional attempted codec-record schemas, the source's parametrization, and each relay target and
+flush cadence. The connector receives no error-record Model or VM program and makes no error-arm
+decision.
 
 Terminal node or domain teardown is a different boundary from a successful stop request. After
 its drain budget ends, it cancels an emitter task even when the connector is waiting for an

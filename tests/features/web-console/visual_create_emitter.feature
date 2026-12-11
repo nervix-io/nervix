@@ -107,7 +107,7 @@ Feature: Web console visual emitter creation
       | 3            |
 
   @visual_emitter_kafka
-  Scenario Outline: A visually created confirmed Kafka emitter publishes from inputs with different branches
+  Scenario Outline: A visually created confirmed Kafka emitter publishes from inputs with different parametrizations
     Given Kafka is running
     And a <cluster_size> node nervix cluster is started
     And Kafka topic "visual_output_{{test_id}}" exists with 1 partitions
