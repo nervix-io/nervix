@@ -278,8 +278,8 @@ Feature: HTTP poll answers read value by value
       CREATE RELAY tenant_events SCHEMA tenant_event UNPARAMETRIZED;
       CREATE RELAY undecodable SCHEMA undecodable_value UNPARAMETRIZED;
       CREATE HTTP CLIENT feed CONFIG {
-        'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000, 'idle_timeout_ms' = 5000
-      };
+        'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000
+      } INGESTOR { 'idle_timeout_ms' = 5000 };
       CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         ON CODEC ERROR SEND TO undecodable SET body = leak_sensitive(error.payload)
