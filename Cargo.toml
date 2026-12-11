@@ -1001,6 +1001,8 @@ async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "3d010776
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead
 # runs rather than outgrow the message, until a release bounds them.
 chitchat = { git = "https://github.com/nervix-io/chitchat.git", rev = "668d8becb065309585e2430536b688ba1557beb5" }
+# Keep h2 0.4.20 and let Turmoil expire locally reset streams on the host's paused clock.
+h2 = { git = "https://github.com/nervix-io/h2.git", rev = "f81b35a091efff45439e4785b3c53c85949a7b7f" }
 # zeromq 0.4.1 reserves whatever frame length a peer announces, before any of the frame arrives:
 # one connection announcing a terabyte aborts the node. Its decoder also calls itself once per
 # frame, so a burst of empty frames overflows the stack of the task that reads them, and a command

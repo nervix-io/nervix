@@ -4466,8 +4466,7 @@ checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
 [[package]]
 name = "h2"
 version = "0.4.20"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7d29020232d6aa3fb1daca64c1127cf662cf97f254ae16c18c05b8ab635fc118"
+source = "git+https://github.com/nervix-io/h2.git?rev=f81b35a091efff45439e4785b3c53c85949a7b7f#f81b35a091efff45439e4785b3c53c85949a7b7f"
 dependencies = [
  "atomic-waker",
  "bytes",

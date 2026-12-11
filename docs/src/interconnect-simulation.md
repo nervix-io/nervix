@@ -202,6 +202,11 @@ differently.
 | Physical UTC | The configured epoch plus simulated elapsed time. A transport certificate fixture can supply its own skew | Rustls verification on interconnect handshakes, HTTP and gRPC response dates, node-incarnation time, prerequisite observations, and the node's physical UTC owners |
 | Domain time | The application domain clock uses the simulated host's timer and physical UTC inputs under its committed authority | Clock attachment and execution time, owned by [Domain Clock](./domain-clock.md) |
 
+HTTP/2 also uses the paused clock to record and expire locally reset streams.
+`nervix-interconnect/turmoil` selects `h2/tokio-time` from the
+[h2 fork based on 0.4.20](https://github.com/nervix-io/h2/pull/2). The ordinary build measures
+the same retention period and expiry boundary with the system's monotonic clock.
+
 Outside a simulated host the simulated UTC clock has no reading, and a certificate check fails
 instead of falling back to the host wall clock. The certificate fixtures' epoch,
 2027-01-15T00:00:00Z, lies after the wall clock of any machine the suite runs on today, so a check
@@ -905,6 +910,7 @@ qualification run found no further product defect and no behavior-affecting trac
 | An incoming append stream started an OpenRaft worker outside the seed scope used at node startup | The follower starts that worker in its own seeded context when it accepts the stream | The whole-node startup scenario, seed 41 |
 | Version 7 UUIDs carried the machine's current timestamp in a virtual host | The primitive boundary uses the virtual clock and preserves issuance order within a millisecond | The simulated-host primitive conformance test |
 | A discarded host's transport registrations kept its registry open | The application's host binding releases the registrations when the simulation drops the host | The whole-node fault scenario, seed 41 |
+| HTTP/2 reset retention read the system clock, so the restarted host could finish recovery at two different times with the same seed | The HTTP/2 stack records and expires locally reset streams on Tokio's paused clock in Turmoil | The whole-node fault scenario, seed 41, and the fork's paused-clock test covering the retention boundary |
 
 ## Guarantees And Limits
 
