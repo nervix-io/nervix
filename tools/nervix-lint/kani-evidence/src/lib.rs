@@ -94,6 +94,15 @@ pub struct Expected<'a> {
 }
 
 pub fn check(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static str> {
+    check_identity(record, expected)?;
+    check_selection(record)?;
+    let harness = &record.harnesses[0];
+    check_harness(harness, expected)?;
+    check_assertions(&harness.checks)?;
+    check_witnesses(&harness.covers, expected.witnesses)
+}
+
+fn check_identity(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static str> {
     if record.schema_version != "0.1.0"
         || record.kani_commit != expected.commit
         || !record.tools.cbmc.starts_with(expected.cbmc)
@@ -102,6 +111,10 @@ pub fn check(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static 
     {
         return Err("verifier identity differs from the inventory");
     }
+    Ok(())
+}
+
+fn check_selection(record: &Evidence) -> Result<(), &'static str> {
     if record.run_state != "COMPLETE"
         || record.outcome.kind != "COMPLETED"
         || record.harness_selection.matched_count != 1
@@ -110,7 +123,10 @@ pub fn check(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static 
     {
         return Err("verifier run or harness selection is incomplete");
     }
-    let h = &record.harnesses[0];
+    Ok(())
+}
+
+fn check_harness(h: &Harness, expected: &Expected<'_>) -> Result<(), &'static str> {
     if !h.name.ends_with(expected.harness_name)
         || h.file != expected.source
         || h.resolved_solver != expected.solver
@@ -121,7 +137,10 @@ pub fn check(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static 
     {
         return Err("the registered harness did not succeed");
     }
-    let c = &h.checks;
+    Ok(())
+}
+
+fn check_assertions(c: &Properties) -> Result<(), &'static str> {
     if c.total == 0
         || c.success != c.total
         || !c.failure.is_empty()
@@ -133,9 +152,12 @@ pub fn check(record: &Evidence, expected: &Expected<'_>) -> Result<(), &'static 
     {
         return Err("assertion evidence is incomplete");
     }
-    let c = &h.covers;
-    if c.total != expected.witnesses
-        || c.satisfied.len() != expected.witnesses
+    Ok(())
+}
+
+fn check_witnesses(c: &Covers, witnesses: usize) -> Result<(), &'static str> {
+    if c.total != witnesses
+        || c.satisfied.len() != witnesses
         || !c.unsatisfiable.is_empty()
         || !c.unreachable.is_empty()
         || !c.undetermined.is_empty()
