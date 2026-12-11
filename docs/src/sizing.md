@@ -127,8 +127,8 @@ watermarks follow from the same memory:
 | Largest bulk chunk the node accepts from a peer | `--interconnect-bulk-chunk-bytes` | The node's own bulk chunk |
 | Memory-pressure high and low watermarks | `--memory-high-watermark`, `--memory-low-watermark` | 7/8 and 3/4 of memory; none with unknown memory |
 
-A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks are given together or not at all, the low one
-below the high one, and the high one within known memory; an explicit pair keeps its exact values.
+A peer receive bound given explicitly cannot exceed the node's own operation limit. The watermarks
+are given together or not at all, the low one below the high one, and the high one within known memory; an explicit pair keeps its exact values.
 They govern the bytes the node's allocator reports allocated, pausing every ingestor at the high
 watermark until allocation falls to the low one, and reserve nothing.
 [Execution Capabilities](node-settings.md#execution-capabilities) owns these relationships.
@@ -151,7 +151,10 @@ budgets come to a little under half of its memory:
 Client producers and consumers add nothing to these budgets. A producer's credit is held in the
 `intake` pool for each batch it is about to send, and a consumer's deliveries in the `bulk` pool
 until the application settles them, so they wait for room there rather than being refused
-([Client Session Protocol](client-session-protocol.md)).
+([Client Session Protocol](client-session-protocol.md)). A consumer attached through another node
+holds its whole window in that node's `bulk` pool while it is open, so a node serves at most as many
+such consumers at once as its `bulk` pool holds windows, fewer while backups or state copies use the
+pool: four default 8 MiB windows on a 1 GiB node. The next one's open waits for room.
 
 These are ceilings that admission charges work against, not memory allocated at startup. Graph
 state, engines and thread stacks need memory beside them; the 8 MiB `--runtime-thread-stack-size`

@@ -563,6 +563,18 @@ A session serves each request on one of two lanes:
   before it, so it is sent once the operation it names is known to wait. In a batch with other
   statements it keeps its place on the ordered lane.
 
+A consumer open served through another node than the emitter's can hold the ordered lane for as
+long as that node's `bulk` pool has no room for the consumer's window, because the node reserves the
+window before it answers ([Emitter Consumers](#emitter-consumers)). Every request the client wrote
+after the open on this lane waits with it: commands, `SHOW` and `DESCRIBE` included, transaction
+attach, subscriptions, domain clock attach and detach, and other opens. The concurrent lane keeps
+serving, including reads, settlements and closes of consumers already open, and so do producers'
+credit requests and batches. A `CancelRequest` after admission does not end the wait; ending the
+session withdraws the open. A client that must keep its commands answered opens consumers that may
+wait on a session of their own. This lasts until [Client consumers: Relay a forwarded consumer's
+deliveries as its client reads them](https://app.clickup.com/t/86bd91e5q) removes the window's
+reservation, so that no open waits for memory.
+
 A cancellation is on neither lane: it is answered as soon as it arrives. Neither is a submitted
 batch or a producer close: the receive loop hands both to the producer's own task and reads the
 next request at once, and a producer's credit request runs beside the ordered lane; see
@@ -1920,8 +1932,8 @@ credit and its batches without a terminal reply; a request beyond the window end
 more than the largest batch is answered at once `ProducerCreditNotGranted` with `BatchTooLarge`, and
 the producer stays open, as a batch above the largest batch always did. The serving node reserves
 the bytes in its `intake` memory pool, and for a producer attached through another node, that node
-reserves them in its own `intake` pool too. While a pool is short the request waits, and so does the batch behind
-it, while every other request of the session keeps moving. The reply, `ProducerCreditOutcome`, is
+reserves them in its own `intake` pool too. While a pool is short the request waits, and so does
+the batch behind it, while every other request of the session keeps moving. The reply, `ProducerCreditOutcome`, is
 `ProducerCreditGranted` once the memory is held, or `ProducerCreditNotGranted` with nothing held and
 a typed `ProducerCreditRefusal`: `ProducerEnded` when the producer is not open (it was closing,
 closed or ended, or this session never opened it), or `BatchTooLarge`. Like a submitted batch, a
@@ -2092,8 +2104,12 @@ delivery to its `bulk` memory pool when it prepares it, waiting while the pool i
 application settles it. A consumer attached through another node holds its window in that serving
 node's `bulk` pool from its open, which waits for room instead of refusing, so the deliveries it
 relays never wait for memory
-([Client Consumer Streams](./interconnect.md#client-consumer-streams)). At most 32 consumer handles
-belong to one session. The request identity of the open is its `ConsumerId`. The protocol and its
+([Client Consumer Streams](./interconnect.md#client-consumer-streams)). Consumers attached through
+one node therefore share its `bulk` pool: while the pool has no room for another window, the next
+such open waits until a consumer closes or other work frees room, however long that takes. The
+wait holds the session's ordered lane ([Two Lanes](#two-lanes)), and ending the session withdraws
+the open. At most 32 consumer handles belong to one session. The request identity of the open is
+its `ConsumerId`. The protocol and its
 FlatBuffers shape are identical over native gRPC and the console WebSocket. An opened reply also
 carries the domain `START` generation and the emitter endpoint contract fingerprint. The fingerprint
 is BLAKE3 of canonical emitter Plexus with flush cadence normalized to immediate, a `0xff` separator,

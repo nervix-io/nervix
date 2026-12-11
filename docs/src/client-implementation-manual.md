@@ -791,10 +791,19 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   emitter and exact ordered output fields, including optionality and sensitivity. It MUST supply
   nonzero batch and byte limits, a batch limit no larger than 1,024; the requested byte limit MUST
   hold one maximum-sized IPC batch.
-  An open inside a transaction is refused. The open's `request_id` becomes its `ConsumerId`.
+  An open inside a transaction is refused. The open's `request_id` becomes its `ConsumerId`. An
+  open served through another node than the emitter's waits while that node's `bulk` pool has no
+  room for the window, so its reply can take as long as that lasts; C-10 and C-12 apply to a client
+  that bounds its wait. The open waits on the session's ordered lane, so every request the client
+  writes after it on that lane waits as well, commands included
+  ([Two Lanes](./client-session-protocol.md#two-lanes)). A `CancelRequest` after admission and a
+  client that stops waiting (C-10) leave that wait in place; ending the session withdraws the open.
+  A client whose commands must stay answered SHOULD open consumers that may wait on a session of
+  their own. This lasts until [Client consumers: Relay a forwarded consumer's deliveries as its
+  client reads them](https://app.clickup.com/t/86bd91e5q) removes the window's reservation.
 - **E-2.** A client MUST continue reading transport frames while an application waits for
-  room in its consumer window or processes an output batch. A pending `ReadEmitterBatchRequest` does not
-  acknowledge delivery and MUST NOT block command replies, producer outcomes, domain clock
+  room in its consumer window or processes an output batch. A pending `ReadEmitterBatchRequest`
+  does not acknowledge delivery and MUST NOT block command replies, producer outcomes, domain clock
   frames, or `SettleEmitterBatchRequest` replies. A client whose caller stops waiting for a read
   SHOULD keep the read and hand its reply to the next read of the same attachment: the server may
   already have assigned an attempt to it, and a reply nobody reads leaves that attempt unsettled

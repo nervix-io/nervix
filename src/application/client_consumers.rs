@@ -164,6 +164,16 @@ pub(in crate::application) struct OpenedConsumerRoute {
     pub(in crate::application) deliveries: mpsc::UnboundedReceiver<ConsumerDelivery>,
 }
 
+/// Why [`ClientConsumerRouter::open`] attached no consumer.
+pub(in crate::application) enum ConsumerOpenFailure {
+    /// The consumer was refused, for the reason its client receives.
+    Refused(EmitterOpenRefusal),
+    /// The session that asked ended while the open waited for room for the consumer's window in
+    /// this node's bulk pool. The open was put down at that point of rest, holding nothing, and no
+    /// one is left to answer it.
+    SessionEnded,
+}
+
 pub(in crate::application) enum ConsumerResponder {
     Local(ClientEmitterResponder),
     Forwarded(ForwardedResponder),
@@ -241,6 +251,10 @@ impl ClientConsumerRouter {
         )
     }
 
+    /// Attaches a consumer to `emitter` on `owner`, the node that executes it. A consumer this node
+    /// serves for another one first holds its window in this node's bulk pool, waiting for room;
+    /// `session_ended` resolves once the session that asked has ended, which withdraws the open
+    /// from that wait.
     pub(in crate::application) async fn open(
         &self,
         owner: &ClusterNodeName,
@@ -248,7 +262,8 @@ impl ClientConsumerRouter {
         emitter: EmitterName,
         expected_fields: Vec<SchemaField>,
         limits: ClientConsumerLimits,
-    ) -> Result<OpenedConsumerRoute, EmitterOpenRefusal> {
+        session_ended: impl Future<Output = ()>,
+    ) -> Result<OpenedConsumerRoute, ConsumerOpenFailure> {
         if *owner == self.local_node {
             let (description, consumer) = self
                 .runtime
@@ -261,7 +276,7 @@ impl ClientConsumerRouter {
                     false,
                 )
                 .await
-                .map_err(refusal_for)?;
+                .map_err(|refusal| ConsumerOpenFailure::Refused(refusal_for(refusal)))?;
             let (responder, mut local) = consumer.split();
             let (deliveries, received) = mpsc::unbounded_channel();
             nervix_primitives::task::spawn(async move {
@@ -299,16 +314,31 @@ impl ClientConsumerRouter {
             .get();
         let Some(largest_chunk) = ConsumerEvent::largest_chunk_within(committed_bound) else {
             debug!(%owner, "this node's relay batch bound cannot carry a delivery chunk");
-            return Err(EmitterOpenRefusal::NodeCapacityExhausted);
+            return Err(ConsumerOpenFailure::Refused(
+                EmitterOpenRefusal::NodeCapacityExhausted,
+            ));
         };
         // Taken before the stream opens, while this open holds nothing else, and waiting for room
-        // rather than refusing the consumer.
-        let window = match self
+        // rather than refusing the consumer. The wait is a point of rest: when the session that
+        // asked ends, the open is put down there, leaves the pool's line and holds nothing, so the
+        // session's end waits for no consumer to close.
+        let reserving = self
             .runtime
             .executor()
-            .reserve(MemoryClass::Bulk, limits.bytes.get())
-            .await
-        {
+            .reserve(MemoryClass::Bulk, limits.bytes.get());
+        let reserved = nervix_primitives::select! {
+            biased;
+            () = session_ended => {
+                debug!(
+                    %owner,
+                    "the session ended while its forwarded consumer's open waited for room in this \
+                     node's bulk pool"
+                );
+                return Err(ConsumerOpenFailure::SessionEnded);
+            }
+            reserved = reserving => reserved,
+        };
+        let window = match reserved {
             Ok(window) => window,
             Err(error) => {
                 debug!(
@@ -316,10 +346,11 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer's window could not be held in this node's bulk pool"
                 );
-                return Err(match error.current_context() {
+                let refusal = match error.current_context() {
                     AdmissionError::ExceedsBudget { .. } => EmitterOpenRefusal::InvalidLimits,
                     _ => EmitterOpenRefusal::EndpointUnavailable,
-                });
+                };
+                return Err(ConsumerOpenFailure::Refused(refusal));
             }
         };
         let opening = OpenConsumerStream {
@@ -347,11 +378,15 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream did not open"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Err(_) => {
                 debug!(%owner, "opening a forwarded consumer stream outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
         };
         let (sender, mut receiver) = stream;
@@ -360,7 +395,9 @@ impl ClientConsumerRouter {
             Ok(Ok(Some(first))) => first,
             Ok(Ok(None)) => {
                 debug!(%owner, "a forwarded consumer stream ended before its open was answered");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Ok(Err(error)) => {
                 debug!(
@@ -368,11 +405,15 @@ impl ClientConsumerRouter {
                     error = %format_args!("{error:#}"),
                     "a forwarded consumer stream failed before its open was answered"
                 );
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
             Err(_) => {
                 debug!(%owner, "a forwarded consumer open outlived its deadline");
-                return Err(EmitterOpenRefusal::EndpointUnavailable);
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
             }
         };
         let (description, peer_heartbeat) = match first {
@@ -387,9 +428,13 @@ impl ClientConsumerRouter {
                     elapsed = ?started.elapsed(),
                     "the executing node refused a forwarded consumer"
                 );
-                return Err(refusal_for(refusal));
+                return Err(ConsumerOpenFailure::Refused(refusal_for(refusal)));
             }
-            _ => return Err(EmitterOpenRefusal::EndpointUnavailable),
+            _ => {
+                return Err(ConsumerOpenFailure::Refused(
+                    EmitterOpenRefusal::EndpointUnavailable,
+                ));
+            }
         };
         debug!(
             %owner,

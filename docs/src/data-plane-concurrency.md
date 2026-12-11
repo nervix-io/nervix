@@ -1025,14 +1025,19 @@ nothing in the loop and run there.
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
 answering its commands while a batch waits for room in a full branch](https://app.clickup.com/t/86bd8azzr)
-removes it once every branch reads its own relay channel. Two other owners still serve both planes
-from one task, each with the task that splits it:
+removes it once every branch reads its own relay channel. Three other owners still serve both
+planes from one task, each with the task that splits it:
 
 - a processor branch's task, whose inspections, checkpoints and stop wait behind the batch it runs
   ([its task](https://app.clickup.com/t/86bd8azya));
 - a branched entry point's lifecycle task, which answers a checkpoint request only once its
   dispatches have ended and builds a new key's branch inline
-  ([its task](https://app.clickup.com/t/86bd8azyw)).
+  ([its task](https://app.clickup.com/t/86bd8azyw));
+- a client session's ordered lane, where a consumer open served through another node waits for room
+  for its window in that node's `bulk` pool, and the session's later requests, commands included,
+  wait behind it until room frees or the session ends
+  ([its task](https://app.clickup.com/t/86bd91e5q);
+  [Two Lanes](./client-session-protocol.md#two-lanes)).
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -1906,9 +1911,12 @@ A retained payload holds a charge on the emitter node's `bulk` pool, taken by a 
 reservation when the emitter publishes it, until application settlement or cancellation, and its
 prepared Arrow bytes and source members remain owned by the emitter host until the result is
 applied. A consumer attached through another node holds its window in its serving node's `bulk`
-pool from its open, taken while it holds nothing, so relaying a delivery never waits for memory.
-Both `bulk` charges stand in for the removed consumer node credit until [Node Memory
-07](https://app.clickup.com/t/86bd821tg) removes the `bulk` pool. A session's consumer count and
+pool from its open, taken while it holds nothing, so relaying a delivery never waits for memory;
+the open's wait for it ends when its session ends. Both `bulk` charges stand in for the removed
+consumer node credit: the serving node's window until [Client consumers: Relay a forwarded
+consumer's deliveries as its client reads them](https://app.clickup.com/t/86bd91e5q) removes it,
+and the emitter node's charge until [Node Memory 07](https://app.clickup.com/t/86bd821tg) removes
+the `bulk` pool. A session's consumer count and
 window use one short mutex; neither that mutex nor a runtime map guard
 crosses an await. A consumer read uses an asynchronous receiver lock only for that consumer; it
 cannot hold the session receive loop or the ordered command lane. Settlement is a concurrent
@@ -1917,7 +1925,8 @@ The `shuttle_consumer_loss_and_ack_race_release_one_retained_delivery` check run
 delivery owner with deterministic attempt references and no timer wakeups to explore ACK versus
 consumer detachment. The `shuttle_publish_cancellation_and_ack_race_release_one_reservation`
 check also races publisher cancellation against application ACK and verifies the retained
-delivery's bulk charge returns once. Timeout revocation is covered by the ordinary owner and public scenarios.
+delivery's bulk charge returns once. Timeout revocation is covered by the ordinary owner and
+public scenarios.
 
 ### Rust client request interruption
 

@@ -457,7 +457,7 @@ Producer and consumer reservations are separate and cannot borrow from each othe
 | Requested outstanding batch count | 1 through 1,024 per handle |
 | Session window bytes | Committed producer and consumer caps, independently 32 MiB by default |
 | Node memory | No client budget of its own: each producer batch's credit is reserved in the `intake` pool of every node that holds it, before the client may send it, and credit waits while a pool is full |
-| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool, and to the serving node's when it is forwarded, until the application settles it; the emitter waits while the pool is full |
+| Retained emitter IPC | Each prepared delivery is charged to the executing node's `bulk` pool until the application settles it, and a consumer attached through another node holds its whole window in that serving node's `bulk` pool from its open until it closes; the emitter waits while the pool is full |
 | Native batch rows | The producer grant captures the committed client-row cap (65,536 by default); emitter `BATCH` has its own committed count cap |
 | Session frame | 4 MiB by default, including the complete FlatBuffers envelope |
 | Reassembled reply | 64 MiB by default, with each transfer part fitting the frame limit |

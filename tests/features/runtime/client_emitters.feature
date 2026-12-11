@@ -852,10 +852,13 @@ Feature: Client emitters
 
   # A node limited to 1 GiB of memory once allowed its consumers 32 MiB of windows in total, four
   # default 8 MiB windows, and refused every consumer beyond that with "node capacity exhausted".
-  # A window reserves nothing now: each batch prepared for a consumer is charged when it is ready.
+  # A consumer on the emitter's own node reserves nothing for its window now: each batch prepared
+  # for a consumer is charged when it is ready. The emitter is pinned to the sessions' node, so on
+  # three nodes no consumer is served through another node.
   @client_emitter
-  Scenario Outline: Consumers whose windows together exceed what a small node once allowed all open, and the last one receives
+  Scenario Outline: Consumers on the emitter's node whose windows together exceed what a small node once allowed all open, and the last one receives
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
     And node-1 starts with memory-limit = 1GiB
     And node-2 starts with memory-limit = 1GiB
     And node-3 starts with memory-limit = 1GiB
@@ -871,18 +874,23 @@ Feature: Client emitters
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
           ON QUIESCE SUSPEND
         TIMESTAMP NOW
-        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON MESSAGE ERROR LOG
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE CLIENT CONSUMER EMITTER app_output FROM orders
         TO SCHEMA outgoing
           MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
         INHERIT id SET cents = input.amount * 100
-        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
-        ON MESSAGE ERROR LOG ON GENERAL ERROR LOG;
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       START;
       """
-    And <first> is connected to the leader node
-    And <second> is connected to the leader node
+    Then the current leader node is saved as placeholder "entry"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{entry}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "entry"
+    Given <first> is connected to node "{{entry}}"
+    And <second> is connected to node "{{entry}}"
     When <first> opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
     And <first> opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
     And <first> opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
@@ -905,6 +913,137 @@ Feature: Client emitters
       | cluster_size | first                     | second                     |
       | 1            | client "first"            | client "second"            |
       | 3            | WebSocket session "first" | WebSocket session "second" |
+
+  # A consumer served through another node holds its whole window in that node's bulk pool while it
+  # is open, so that relaying a delivery never waits for memory. On a 1 GiB node the pool holds
+  # 32 MiB, four default 8 MiB windows: the next such consumer's open waits for one of them to close,
+  # instead of being refused.
+  @client_emitter
+  Scenario: A consumer served through another node waits at open while that node's bulk pool holds four windows, and opens and receives once one closes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with memory-limit = 1GiB
+    And node-2 starts with memory-limit = 1GiB
+    And node-3 starts with memory-limit = 1GiB
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in
+        FROM SCHEMA incoming
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ON QUIESCE SUSPEND
+        TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "first" is connected to node "{{entry}}"
+    And client "second" is connected to node "{{entry}}"
+    When client "first" opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      forwarded consumers: 4
+      forwarded credit: 33554432 bytes
+      """
+    When client "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then the open of consumer "fifth" is still waiting
+    When consumer "one" closes
+    And consumer "fifth" finishes opening
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      forwarded consumers: 4
+      forwarded credit: 33554432 bytes
+      """
+    When consumer "two" closes
+    And consumer "three" closes
+    And consumer "four" closes
+    And client "second" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
+    And producer "input" submits batch "for the fifth" with rows
+      | id  | amount |
+      | o-5 | 5      |
+    And consumer "fifth" reads output batch "received by the fifth"
+    Then output batch "received by the fifth" contains id "o-5" and cents 500
+    When output batch "received by the fifth" is acknowledged
+    Then batch "for the fifth" completes
+
+  # A consumer open runs on its session's ordered lane, and the session's end waits for that lane.
+  # An open that waits for room in its serving node's bulk pool is withdrawn when its session's
+  # connection ends, so the session ends at once and the open takes no window.
+  @client_emitter
+  Scenario: A session whose connection ends while its consumer's open waits for the serving node's bulk pool ends there at once
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And node-1 starts with memory-limit = 1GiB
+    And node-2 starts with memory-limit = 1GiB
+    And node-3 starts with memory-limit = 1GiB
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA incoming (id STRING, amount I64);
+      CREATE SCHEMA outgoing (id STRING, cents I64);
+      CREATE RELAY orders SCHEMA incoming UNPARAMETRIZED;
+      CREATE CLIENT CONSUMER EMITTER app_output FROM orders
+        TO SCHEMA outgoing
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        INHERIT id SET cents = input.amount * 100
+        BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      START;
+      """
+    Then the current leader node is saved as placeholder "entry"
+    And a node other than placeholder "entry" is saved as placeholder "owner"
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE EMITTER app_output ONTO NODE {{owner}} IGNORE PREFERENCES;
+      """
+    Then within "30s" node "{{entry}}" eventually reports scheduled "emitter" "app_output" owner equals placeholder "owner"
+    Given client "first" is connected to node "{{entry}}"
+    And WebSocket session "second" is connected to node "{{entry}}"
+    When client "first" opens consumer "one" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "two" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "three" on emitter "app_output" expecting fields "id STRING, cents I64"
+    And client "first" opens consumer "four" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 1
+      """
+      transport="console"
+      """
+    When WebSocket session "second" starts opening consumer "fifth" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then node "{{entry}}" observability metric "nervix_session_requests_total" with labels eventually equals 1
+      """
+      request="open_emitter"
+      transport="console"
+      """
+    When WebSocket session "second" goes away while consumer "fifth" is still opening
+    Then node "{{entry}}" observability metric "nervix_sessions" with labels eventually equals 0
+      """
+      transport="console"
+      """
+    When consumer "one" closes
+    And client "first" opens consumer "five" on emitter "app_output" expecting fields "id STRING, cents I64"
+    Then within "30s" the leader node describes emitter "app_output" with
+      """
+      forwarded consumers: 4
+      forwarded credit: 33554432 bytes
+      """
 
   @client_emitter
   Scenario: A killed client emitter owner restarts with a fresh consumer endpoint

@@ -2621,8 +2621,8 @@ producers forwarded in both directions between two nodes never each hold one nod
 waiting for the other's. The owning node reserves its share on a task of its own, so a wait for
 memory never holds up the link's other frames, and answers `CreditGranted`, or `CreditNotGranted`
 when the producer is no longer attached there and nothing is held. Only once both nodes hold the
-bytes does the serving node grant the client. `Submit` names the credit its batch uses; the owning node
-retains the batch under that credit's reservation until the batch's outcome, and drops an unused
+bytes does the serving node grant the client. `Submit` names the credit its batch uses; the owning
+node retains the batch under that credit's reservation until the batch's outcome, and drops an unused
 credit's reservation when the producer is released. The link adds no reservation of its own
 beyond the transport's per-frame charge.
 [Client Session Protocol](./client-session-protocol.md#producers) describes what the client sees.

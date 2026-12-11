@@ -284,8 +284,11 @@ it, and while the pool is full the emitter waits, which holds back the graph fee
 on the emitter's own node reserves nothing when it opens. When the session's node forwards the
 consumer to another node, the session's node reserves the consumer's window in its own `bulk` pool
 when the consumer opens, waiting for room rather than refusing, and holds it until the consumer
-closes, so the deliveries it relays never wait for memory. No consumer means retained output fills
-that memory and backpressures the graph.
+closes, so the deliveries it relays never wait for memory. While such an open waits, the session's
+later commands, subscriptions and opens wait behind it on the ordered lane until a consumer on that
+node closes or the session ends, so an application that must keep its commands answered opens such
+consumers on a session of their own ([Two Lanes](./client-session-protocol.md#two-lanes)). No
+consumer means retained output fills that memory and backpressures the graph.
 
 `OpenEmitter`, `ReadEmitterBatch`, `SettleEmitterBatch`, and `CloseEmitter` are session operations,
 not relay subscriptions. A read is concurrent with the session's ordered control lane; the
