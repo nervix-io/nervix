@@ -7,7 +7,7 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
   when the branch ends, every input its guest still holds is answered as not processed at once, with
   the reason, and a source with acknowledgements sends it again.
 
-  Scenario Outline: A WASM guest's summary rows carry no input, and a STOP waits for them to be published on <cluster_size> nodes
+  Scenario Outline: A WASM guest's summary rows carry no input, and a domain drain and a STOP wait for them to be published on <cluster_size> nodes
     Given Kafka is running
     And HTTP receiver "slow" is running
     And HTTP receiver "slow" answers unscripted requests with "hold response until released"
@@ -64,6 +64,8 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING summary_codec
         INHERIT ALL
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE SCHEMA remark ( body STRING );
+      CREATE RELAY remarks SCHEMA remark UNPARAMETRIZED;
       START;
       """
     Then Kafka consumer group "wasm_summary_{{test_id}}" eventually has 1 consumers
@@ -78,6 +80,37 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
     # the guest emits later are still in motion.
     Then within "30s" Kafka consumer group "wasm_summary_{{test_id}}" next offset for topic "wasm_summary_{{test_id}}" partition 0 is "at least 4"
     And HTTP receiver "slow" eventually receives at least 1 request
+    # Adding a field to a schema pauses the whole domain, and the domain drain before the change
+    # waits for the summary the destination holds on the wire.
+    When these Plexus commands begin executing in the background
+      """
+      ALTER SCHEMA remark ADD FIELD detail STRING OPTIONAL;
+      """
+    Then the background Plexus execution is still running after "3s"
+    When HTTP receiver "slow" releases its held responses with "respond 204"
+    Then within "60s" the background Plexus execution reaches a successful outcome
+    And HTTP receiver "slow" eventually captures one request that is
+      """
+      POST /summaries
+
+      {"total": 30}
+      """
+    And HTTP receiver "slow" eventually captures one request that is
+      """
+      POST /summaries
+
+      {"total": 300}
+      """
+    Given HTTP receiver "slow" holds scripted responses again
+    When these Kafka messages are rapidly published to topic "wasm_summary_{{test_id}}"
+      """
+      {"tenant":"acme","amount":5}
+      {"tenant":"globex","amount":50}
+      """
+    Then within "30s" Kafka consumer group "wasm_summary_{{test_id}}" next offset for topic "wasm_summary_{{test_id}}" partition 0 is "at least 6"
+    # The emitter has one request awaiting its response at a time, so the first summary of this round
+    # is held on the wire and the other waits behind it.
+    And HTTP receiver "slow" eventually receives at least 3 requests
     When these Plexus commands begin executing in the background
       """
       STOP;
@@ -98,13 +131,13 @@ Feature: WASM processor acknowledgements for a guest's own rows and the input it
       """
       POST /summaries
 
-      {"total": 30}
+      {"total": 35}
       """
     And HTTP receiver "slow" eventually captures one request that is
       """
       POST /summaries
 
-      {"total": 300}
+      {"total": 350}
       """
 
     Examples:
