@@ -131,9 +131,9 @@ fn schema() -> RowSchema {
             ),
             field("wait", ParseAsType::Duration),
         ],
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(name("tenants"), vec![field("tenant", ParseAsType::String)])
-                .assured("the branch has a key field"),
+                .assured("the parametrization has a key field"),
         ),
     }
 }

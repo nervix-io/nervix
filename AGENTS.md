@@ -768,13 +768,13 @@ own contract.
 - Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
   unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
   or reserved user identifier.
-- Ingestors construct outgoing branches route by route.
-- Reingestors are branch-boundary nodes. Each route becomes unparametrized or constructs a key for a
-  named parametrization distinct from every input relay's. Equal key schemas or values still
-  require the route to evaluate the destination's key assignments.
+- Ingestors parametrize their output route by route.
+- Reingestors are parametrization-boundary nodes. Each route becomes unparametrized or constructs a
+  key for a named parametrization distinct from every input relay's. Equal key schemas or values
+  still require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
-  and generators preserve branch identity. Their parametrizer is declared node-wide, and every input
-  and output uses that exact parametrizer.
+  and generators preserve the parametrization. Their parametrizer is declared node-wide, and every
+  input and output uses that exact parametrizer.
 - Emitters collapse branch identity only at the successful external boundary. Their envelope and
   ordering-group expressions may read each source branch's typed fields before that boundary;
   every input retains its own branch schema and partition count through evaluation and publication.
@@ -802,7 +802,7 @@ ingestors, emitters and generators are templates that branches instantiate.
 - Unparametrized execution uses the single-instance case of this ownership.
 - Each hop from the creating route to the ending reingestor or emitter keeps the message in the
   same partition of the same parametrizer. Crossing requires a reingestor route computing a new
-  branch or leaving parametrized execution. Repartition moves a whole branch and its state while
+  branch key or leaving parametrized execution. Repartition moves a whole branch and its state while
   preserving exactly one partition owner at every moment. Write placement rules against graph
   nodes and apply them uniformly to every partition. No rule, node or task addresses another
   partition's data from its own.
@@ -835,7 +835,7 @@ precedent.
   partition removes a branch, its materialized records and suspended or buffered work follow that
   decision.
 - Ingestors cannot access materialized state. Reingestors resolve state in the incoming branch,
-  never a partially constructed outgoing branch.
+  never in an outgoing branch whose key is still being constructed.
 - A generator declares exactly one materialized relay in the simplified dependency form. The
   parametrizer partition's branch creation starts the generator task for that branch, and its
   removal ends the task and drops its buffered output. Generators may have multiple routes, all
@@ -1663,7 +1663,11 @@ aliases, qualified paths and conditional documentation attributes are not those 
 when a structural count exceeds `debt-baseline.json`. A change may lower a count, never raise one;
 when a count falls, run `just ratchet --update` and commit the baseline.
 The branch ownership baseline also pins the resolved declarations. Its count and set of sites can
-only shrink, and each existing expectation names the task that will remove it.
+only shrink, and each existing expectation names the task that will remove it. A change that renames
+the item holding a pinned declaration lists the accepted identity and its new one under
+`branch_inversion_renames`: the gate applies each rename to the accepted baseline and refuses one
+whose old declaration the change still holds or whose new identity was already pinned, and
+`just ratchet --update` drops a rename with the site it renamed.
 `just ratchet --show <count>` lists a count's sites. Some defects have no count: the gate refuses
 authored cryptography outside AWS-LC and a second AWS-LC module outright, whatever the baseline
 holds.

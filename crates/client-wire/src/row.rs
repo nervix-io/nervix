@@ -25,18 +25,18 @@ use crate::{
 pub struct RowSchema {
     /// One entry per cell of a row, in row order.
     pub fields: Vec<SchemaField>,
-    /// The declared branch and its key fields, or `None` for an unparametrized relay.
-    pub branch: Option<RowParametrization>,
+    /// The parametrizer and its key fields, or `None` for an unparametrized relay.
+    pub parametrization: Option<RowParametrization>,
 }
 
-/// The declared branch of a parametrized relay and the fields of its key.
+/// The parametrizer of a parametrized relay and the fields of its key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowParametrization {
     parametrizer: ParametrizerName,
     fields: Vec<SchemaField>,
 }
 
-/// Why a row branch refused to be constructed.
+/// Why a row parametrization refused to be constructed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("a branch key must have at least one field")]
 pub struct EmptyBranchKey;
@@ -81,15 +81,15 @@ impl RowSchema {
         let fields = encoder.table_vector("RowSchema.fields", &self.fields, |field, encoder| {
             encode_field(field, encoder, field_depth)
         })?;
-        let branch = match &self.branch {
-            Some(branch) => {
+        let parametrization = match &self.parametrization {
+            Some(parametrization) => {
                 let name = encoder.text(
                     "RowParametrization.parametrizer",
-                    branch.parametrizer.as_str(),
+                    parametrization.parametrizer.as_str(),
                 )?;
                 let fields = encoder.table_vector(
                     "RowParametrization.fields",
-                    &branch.fields,
+                    &parametrization.fields,
                     |field, encoder| encode_field(field, encoder, branch_field_depth),
                 )?;
                 Some(wire::RowParametrization::create(
@@ -106,7 +106,7 @@ impl RowSchema {
             encoder.fbb(),
             &wire::RowSchemaArgs {
                 fields: Some(fields),
-                branch,
+                parametrization,
             },
         ))
     }
@@ -118,17 +118,19 @@ impl RowSchema {
         let fields = decoder.table_vector("RowSchema.fields", schema.fields(), |field| {
             decode_field(decoder, field)
         })?;
-        let branch = match schema.branch() {
-            Some(branch) => {
-                let name =
-                    decoder.name("RowParametrization.parametrizer", branch.parametrizer())?;
+        let parametrization = match schema.parametrization() {
+            Some(parametrization) => {
+                let name = decoder.name(
+                    "RowParametrization.parametrizer",
+                    parametrization.parametrizer(),
+                )?;
                 let fields = decoder.table_vector(
                     "RowParametrization.fields",
-                    branch.fields(),
+                    parametrization.fields(),
                     |field| decode_field(decoder, field),
                 )?;
                 match RowParametrization::new(name, fields) {
-                    Ok(branch) => Some(branch),
+                    Ok(parametrization) => Some(parametrization),
                     Err(error) => {
                         return Err(error.change_context(WireDecodeError::EmptyCollection {
                             field: "RowParametrization.fields",
@@ -138,7 +140,10 @@ impl RowSchema {
             }
             None => None,
         };
-        Ok(Self { fields, branch })
+        Ok(Self {
+            fields,
+            parametrization,
+        })
     }
 }
 
@@ -660,9 +665,9 @@ impl<'a> RowBatchView<'a> {
 
     /// Checks every cell of the batch against the schema its subscription announced.
     pub fn conform(&self, schema: &RowSchema) -> Result<(), Report<RowConformanceError>> {
-        match (self.branch_key(), &schema.branch) {
-            (Some(key), Some(branch)) => {
-                key.conform(RowLocation::BranchKey, branch.fields())?;
+        match (self.branch_key(), &schema.parametrization) {
+            (Some(key), Some(parametrization)) => {
+                key.conform(RowLocation::BranchKey, parametrization.fields())?;
             }
             (None, None) => {}
             (Some(_), None) => {

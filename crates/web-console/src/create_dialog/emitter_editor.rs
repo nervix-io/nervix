@@ -58,7 +58,7 @@ fn EmitterInputEditor(
     let pending = move || signals.progress.get().is_pending();
     view! {
         <section class="create-emitter-inputs"><h3>"Ordered input relays"</h3>
-            <p>"Inputs share one payload schema and may have different branches. Materialized and error relays must fit every input."</p>
+            <p>"Inputs share one payload schema and may have different parametrizations. Materialized and error relays must fit every input."</p>
             <For each={move || (0..signals.emitter.get().inputs.len()).collect::<Vec<_>>()} key=|index| *index children=move |index| view! {
                 <button type="button" data-input=index.to_string() class:active=move || signals.emitter.get().active_input == index disabled=pending
                     on:click=move |_| { signals.emitter.update(|draft| draft.active_input = index); signals.edit(); }>{format!("Input {}", index.checked_add(1).assured("an allocated input index is below usize::MAX"))}</button>

@@ -14,8 +14,8 @@ into a parametrized graph with conditional routing and structured error handling
   Kafka topic and publish them to a Redis Pub/Sub channel
 - [Conditional Routing](./quickstart-conditional-routing.md): split the stream with a junction,
   route filters, and computed fields
-- [Parametrized Processing](./quickstart-branched-processing.md): partition the stream per customer
-  and deduplicate independently inside each branch
+- [Parametrized Processing](./quickstart-parametrized-processing.md): partition the stream per
+  customer and deduplicate independently inside each branch
 - [Error Routes](./quickstart-error-routes.md): capture failing records as structured errors on a
   dead-letter relay
 - [HTTP Ingestion](./quickstart-http-ingestion.md): POST records straight at the server through a

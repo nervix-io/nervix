@@ -2959,8 +2959,10 @@ fn processor_output_clause(
 ) -> error_stack::Result<Clause, CanonicalPlexusError> {
     let mut nested = route_construction_clauses(&output.construction)?;
 
-    if let Some(branch) = &output.parametrization {
-        nested.push(Clause::line(route_parametrization_to_plexus(branch)?));
+    if let Some(parametrization) = &output.parametrization {
+        nested.push(Clause::line(route_parametrization_to_plexus(
+            parametrization,
+        )?));
     }
     if let Some(policy) = &output.flush_policy {
         nested.push(Clause::line(policy.to_canonical_plexus()));
@@ -2986,15 +2988,15 @@ fn processor_output_to_plexus(
     } else {
         format!(" {construction}")
     };
-    let branch = match &output.parametrization {
-        Some(branch) => format!(" {}", route_parametrization_to_plexus(branch)?),
+    let parametrization = match &output.parametrization {
+        Some(parametrization) => format!(" {}", route_parametrization_to_plexus(parametrization)?),
         None => String::new(),
     };
     Ok(format!(
         "TO {}{}{}{}{}",
         output.relay.as_str(),
         construction,
-        branch,
+        parametrization,
         flush,
         output.error_arms.inline_suffix()?
     ))

@@ -61,7 +61,7 @@ pub(crate) enum ResourcePlanError {
         relay: RelayName,
     },
     #[error("generator '{generator}' route to '{relay}' has a different parametrization")]
-    GeneratorBranch {
+    GeneratorParametrization {
         generator: GeneratorName,
         relay: RelayName,
     },
@@ -310,7 +310,7 @@ impl ResourceExecutionPlans {
                             }));
                         };
                         if relay.parametrization != source.parametrization {
-                            return Err(Report::new(ResourcePlanError::GeneratorBranch {
+                            return Err(Report::new(ResourcePlanError::GeneratorParametrization {
                                 generator: generator.name.clone(),
                                 relay: relay.name.clone(),
                             }));
@@ -407,7 +407,7 @@ mod tests {
 
     use super::*;
     use crate::registry::test_fixtures::{
-        branch, branch_schema, named, relay, schema, syslog_codec, unplaced_schedule,
+        branch_schema, named, parametrizer, relay, schema, syslog_codec, unplaced_schedule,
         wasm_processor,
     };
 
@@ -554,18 +554,18 @@ mod tests {
                 if generator == &named("refresh") && relay == &named("generated")
         ));
 
-        let mut mismatched_branch = generator_models();
-        mismatched_branch.push(branch_schema("tenant_key", &["value"]));
-        mismatched_branch.push(branch("by_tenant", "tenant_key"));
-        let Model::Relay(output) = &mut mismatched_branch[2] else {
+        let mut mismatched_parametrization = generator_models();
+        mismatched_parametrization.push(branch_schema("tenant_key", &["value"]));
+        mismatched_parametrization.push(parametrizer("by_tenant", "tenant_key"));
+        let Model::Relay(output) = &mut mismatched_parametrization[2] else {
             unreachable!("the third fixture model is the output relay");
         };
         output.parametrization = RelayParametrization::parametrized_by(named("by_tenant"));
-        let error = plan_result(mismatched_branch)
-            .expect_err("a generator route must preserve the source branch");
+        let error = plan_result(mismatched_parametrization)
+            .expect_err("a generator route must preserve the source's parametrization");
         assert!(matches!(
             error.current_context(),
-            ResourcePlanError::GeneratorBranch { generator, relay }
+            ResourcePlanError::GeneratorParametrization { generator, relay }
                 if generator == &named("refresh") && relay == &named("generated")
         ));
     }

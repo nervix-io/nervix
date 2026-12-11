@@ -250,7 +250,7 @@ pub(super) struct RelayBoundaryServices {
     /// The remote acknowledgement timing the node installed, kept from the dispatcher when these
     /// services are built. A delivery that waits reports its records alive at its alive interval.
     pub(super) remote_ack_timing: SharedRemoteAckTiming,
-    /// How the relay's concrete keys are divided among its units, as its branch declares.
+    /// How the relay's concrete keys are divided among its units, as its parametrizer declares.
     pub(super) partitioning: RelayPartitioning,
     /// Where each unit's owner runs, published whole whenever the committed schedule moves one.
     pub(super) owners: ArcSwap<RelayOwnerRoutes>,
@@ -1550,8 +1550,8 @@ impl RelayBoundaryServices {
         self.branch_presences.of(unit).is_some()
     }
 
-    /// The input of a consumer unit that holds only keys the branch's previous partition count
-    /// placed there: an audience of the relay's fan-out no producer dispatches to, since the
+    /// The input of a consumer unit that holds only keys the parametrizer's previous partition
+    /// count placed there: an audience of the relay's fan-out no producer dispatches to, since the
     /// current count places no key in `unit`. Delivery counts no such consumer.
     #[cfg_attr(
         nervix_lint,
@@ -2411,8 +2411,8 @@ impl RelayBoundaryBuilder {
             .load(Ordering::Acquire)
     }
 
-    /// The input of a consumer unit that holds only keys its branch's previous partition count
-    /// placed there: an audience no producer dispatches to, counted by no delivery.
+    /// The input of a consumer unit that holds only keys its parametrizer's previous partition
+    /// count placed there: an audience no producer dispatches to, counted by no delivery.
     pub(super) fn dormant_unit_fan_in(&self, mode: AckMode, unit: Unit) -> RelayRuntimeFanIn {
         let audiences = self.fanout.consumers().unit_audiences(unit);
         let audience = match mode {

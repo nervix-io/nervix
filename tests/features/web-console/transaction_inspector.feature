@@ -314,7 +314,7 @@ Feature: Web console transaction inspector
     And selector ".prompt-row input" is pressed with "Enter"
     Then selector ".terminal" contains "CREATE SCHEMA retained_after_reconnect"
 
-  Scenario: A parametrized affected graph names its exact branch group
+  Scenario: A parametrized affected graph names its exact parametrizer group
     Given a 1 node nervix cluster is started
     When these Plexus commands are executed on the leader node
       """
@@ -356,17 +356,17 @@ Feature: Web console transaction inspector
     Then selector ".terminal" contains "DROP RELAY d_user"
     When selector ".transaction-indicator" is pressed with "Enter"
     Then selector ".transaction-inspector .inspector-summary" contains "4 accepted"
-    And selector ".transaction-inspector .inspector-branch[data-branch='by_tenant']" exists
-    And selector ".transaction-inspector .inspector-branch-label" contains "by_tenant"
-    And selector ".transaction-inspector .inspector-branch[data-branch='by_user']" exists
-    And inspector branch group "by_tenant" contains item "a_tenant"
-    And inspector branch group "by_tenant" contains item "c_tenant"
-    And inspector branch group "by_tenant" does not contain item "b_user"
-    And inspector branch group "by_tenant" does not contain item "d_user"
-    And inspector branch group "by_user" contains item "b_user"
-    And inspector branch group "by_user" contains item "d_user"
-    And inspector branch group "by_user" does not contain item "a_tenant"
-    And inspector branch group "by_user" does not contain item "c_tenant"
+    And selector ".transaction-inspector .inspector-parametrizer[data-parametrizer='by_tenant']" exists
+    And selector ".transaction-inspector .inspector-parametrizer-label" contains "by_tenant"
+    And selector ".transaction-inspector .inspector-parametrizer[data-parametrizer='by_user']" exists
+    And inspector parametrizer group "by_tenant" contains item "a_tenant"
+    And inspector parametrizer group "by_tenant" contains item "c_tenant"
+    And inspector parametrizer group "by_tenant" does not contain item "b_user"
+    And inspector parametrizer group "by_tenant" does not contain item "d_user"
+    And inspector parametrizer group "by_user" contains item "b_user"
+    And inspector parametrizer group "by_user" contains item "d_user"
+    And inspector parametrizer group "by_user" does not contain item "a_tenant"
+    And inspector parametrizer group "by_user" does not contain item "c_tenant"
 
   Scenario: A retained inspection shows an applying prefix and final actual outcomes
     Given a 1 node nervix cluster is started

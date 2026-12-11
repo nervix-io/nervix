@@ -3,7 +3,8 @@
 Individual orders are flowing; now summarize them. A
 [window processor](processors.md#window-processor) collects records into sliding windows and
 constructs aggregate output. Declared `PARAMETRIZED BY by_customer`, it windows each customer
-independently — building directly on [Parametrized Processing](./quickstart-branched-processing.md).
+independently — building directly on [Parametrized
+Processing](./quickstart-parametrized-processing.md).
 
 ## The Summary Model
 

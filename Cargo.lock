@@ -8726,6 +8726,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "async-trait",
  "bolero",
  "bytes",
  "error-stack",

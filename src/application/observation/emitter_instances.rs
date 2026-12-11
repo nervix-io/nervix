@@ -4,8 +4,8 @@
 //!
 //! - **Owns.** Each instance's scheduled owner, the input partitions it serves and whether its task
 //!   runs there, asked of every owner concurrently.
-//! - **Depends on.** The schedule's instance units, the inputs' shared branch, the runtime's local
-//!   task registry and the dataflow node status request its owners answer.
+//! - **Depends on.** The schedule's instance units, the inputs' shared parametrizer, the runtime's
+//!   local task registry and the dataflow node status request its owners answer.
 //! - **Must not know.** How an instance's task publishes or how its inputs are delivered.
 
 #![cfg_attr(
@@ -82,7 +82,7 @@ impl SessionServiceImpl {
     }
 
     /// The partitions of an instanced emitter's inputs. Validation admits instances only over
-    /// inputs that share one branch, so the first input's partitions are every input's.
+    /// inputs that share one parametrizer, so the first input's partitions are every input's.
     fn emitter_input_partitions(
         emitter: &CreateEmitter,
         scheduled_domain: &ScheduledDomain,

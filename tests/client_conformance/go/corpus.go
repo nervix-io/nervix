@@ -172,11 +172,11 @@ func rowSchemaLines(schema *session.RowSchema) ([]field, []field, []string, erro
 		fields = append(fields, parsed)
 		lines = append(lines, parsed.line("FIELD"))
 	}
-	if branch := schema.Branch(nil); branch != nil {
-		lines = append(lines, "PARAMETRIZER "+string(branch.Parametrizer()))
-		for index := 0; index < branch.FieldsLength(); index++ {
+	if parametrization := schema.Parametrization(nil); parametrization != nil {
+		lines = append(lines, "PARAMETRIZER "+string(parametrization.Parametrizer()))
+		for index := 0; index < parametrization.FieldsLength(); index++ {
 			row := new(session.RowField)
-			branch.Fields(row, index)
+			parametrization.Fields(row, index)
 			parsed, err := readField(row)
 			if err != nil {
 				return nil, nil, nil, err

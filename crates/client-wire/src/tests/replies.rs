@@ -543,7 +543,7 @@ fn subscription_lifecycle_replies_round_trip() {
         diagnostics: Vec::new(),
     }));
     let mut unparametrized = row_schema();
-    unparametrized.branch = None;
+    unparametrized.parametrization = None;
     unparametrized.fields.clear();
     assert_round_trips(ReplyBody::Subscribe(SubscribeOutcome {
         disposition: SubscribeDisposition::Opened(Box::new(SubscriptionOpened {
