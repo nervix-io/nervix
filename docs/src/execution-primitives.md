@@ -193,6 +193,18 @@ through evaluation and dispatch. Neither active nor retained source views occupy
 capacity that their evaluation, IPC encoding and remote acknowledgement storage need to finish.
 Retention adds no wait, worker pool or execution-mode backend.
 
+A live WASM guest's linear memory and table are charged to `state_read` too, for as long as the
+guest lives. Its charge follows the sizes Wasmtime reports, from the initial ones at instantiation to
+each growth, which is charged before Wasmtime performs it. A growth the class has no room for waits
+inside the guest's call while the guest keeps what it holds: the guest cannot finish without the
+memory, and a callback has made nothing visible before it returns. A guest the whole class could
+never hold is refused at once. A guest created only to be discarded draws its memory from a share
+instead (`Executor::reserve_allowance`), which it takes again, larger, when the guest outgrows it.
+A state inspection's render takes its share before its data-path permit. The guest an ownership move
+or forced recovery restores to prove a copy takes its share before it reads the copy into restore
+metadata, the order every operation takes those two classes in. See
+[Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
+
 A snapshot decoder already holds its encoded input under bulk admission, so it never queues for its
 scratch behind that input. It draws the scratch from its owner's share of the class: within a share
 a charge never waits, and one the share has no room for fails at once with the share the owner
@@ -513,6 +525,13 @@ has no room for them, it gives its description back with them, waits for both as
 its archive again. It holds that room only in the step that converts keys, until the last of them has
 converted, because its other steps wait for imports and for the work of other nodes, which may need
 the room.
+
+A WASM guest's growth is the exception. The guest keeps its linear memory and table while a growth
+waits for room, because they are the state it keeps between calls rather than a working set it could
+give back and take again, and the call that grows cannot finish without the memory it asks for.
+That call has made nothing visible before it returns, so its wait is a point of rest. When every
+guest that holds the class waits to grow, nothing frees room until a branch ends; see
+[Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
 
 Work an operation waits for on another task, such as a processor's checkpoint a backup cut asks for,
 runs before the operation takes its shares, so the operation never holds a share while that task

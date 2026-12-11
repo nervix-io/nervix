@@ -280,6 +280,8 @@ Feature: Drain node
     And Kafka is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
+    And Kafka topic "wait_events_{{test_id}}" exists with 1 partitions
+    And Kafka topic "wait_state_{{test_id}}" exists with 1 partitions
     When these Plexus commands are executed through the client on node "node-1"
       """
       CORDON NODE node-2;

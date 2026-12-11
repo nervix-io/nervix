@@ -50,6 +50,10 @@ struct Baseline {
     #[serde(flatten)]
     counts: BTreeMap<String, usize>,
     branch_inversion_sites: BTreeSet<String>,
+    /// Pinned declarations a change renamed: each accepted identity and the one that replaces it.
+    /// The previous-baseline check applies them; see `branches::renamed`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    branch_inversion_renames: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, clap::Args)]
@@ -312,6 +316,18 @@ fn read_baseline(path: &Path) -> Result<Baseline> {
         baseline.counts[BRANCH_INVERSIONS] == baseline.branch_inversion_sites.len(),
         "the branch ownership baseline count must match its pinned declarations"
     );
+    let mut renamed_to = BTreeSet::new();
+    for (old, new) in &baseline.branch_inversion_renames {
+        ensure!(old != new, "the debt baseline renames {old} to itself");
+        ensure!(
+            renamed_to.insert(new),
+            "the debt baseline renames two declarations to {new}"
+        );
+        ensure!(
+            !baseline.branch_inversion_sites.contains(old),
+            "the debt baseline renames {old}, which it still pins"
+        );
+    }
     Ok(baseline)
 }
 
@@ -383,16 +399,33 @@ fn report(
         update || branch_declarations == baseline.branch_inversion_sites,
         "branch ownership sites were retired; run `just ratchet --update` and commit their removal"
     );
+    ensure!(
+        update
+            || baseline
+                .branch_inversion_renames
+                .values()
+                .all(|new| branch_declarations.contains(new)),
+        "a renamed branch ownership site was retired; run `just ratchet --update` and commit its \
+         removal"
+    );
     if update {
         let counts: BTreeMap<_, _> = sites
             .iter()
             .map(|(name, values)| (name.clone(), values.len()))
+            .collect();
+        // A rename stays while its new identity is pinned, and leaves with the site it renamed.
+        let branch_inversion_renames = baseline
+            .branch_inversion_renames
+            .iter()
+            .filter(|(_, new)| branch_declarations.contains(*new))
+            .map(|(old, new)| (old.clone(), new.clone()))
             .collect();
         crate::io::atomic_pretty_json(
             path,
             &Baseline {
                 counts,
                 branch_inversion_sites: branch_declarations,
+                branch_inversion_renames,
             },
         )
         .map_err(|error| anyhow::anyhow!("cannot write the debt baseline: {error:?}"))?;
@@ -414,7 +447,11 @@ impl Options {
             self.show,
             || {
                 let baseline = read_baseline(&root.join(BASELINE))?;
-                branches::verify_previous_baseline(&root, &baseline.branch_inversion_sites)?;
+                branches::verify_previous_baseline(
+                    &root,
+                    &baseline.branch_inversion_sites,
+                    &baseline.branch_inversion_renames,
+                )?;
                 let problems = source::provenance::check(&root)?;
                 ensure!(
                     problems.is_empty(),
@@ -519,6 +556,7 @@ mod tests {
             branch_inversion_sites: (0..count)
                 .map(|index| format!("owner::field_{index}"))
                 .collect(),
+            branch_inversion_renames: BTreeMap::new(),
         }
     }
 
@@ -934,6 +972,7 @@ mod tests {
                 branch_inversion_sites: (0..branch_count)
                     .map(|index| format!("owner::field_{index}_{}", seed[21 + index]))
                     .collect(),
+                branch_inversion_renames: BTreeMap::new(),
             };
             fs::write(
                 &path,
@@ -942,5 +981,141 @@ mod tests {
             .unwrap();
             assert_eq!(read_baseline(&path).unwrap(), values);
         });
+    }
+
+    fn identities(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn renames(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(old, new)| ((*old).to_owned(), (*new).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_declared_rename_keeps_the_pin_of_a_renamed_declaration() {
+        let accepted = identities(&["owner::old_name::keys", "owner::other::keys"]);
+        let current = identities(&["owner::new_name::keys", "owner::other::keys"]);
+        let declared = renames(&[("owner::old_name::keys", "owner::new_name::keys")]);
+        let renamed = branches::renamed(&accepted, &current, &declared).unwrap();
+        assert!(branches::added(&current, &renamed).unwrap().is_empty());
+        assert_eq!(
+            branches::added(&current, &accepted).unwrap(),
+            vec![&"owner::new_name::keys".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_rename_neither_keeps_its_old_site_nor_takes_a_pinned_identity() {
+        let accepted = identities(&["owner::old_name::keys", "owner::other::keys"]);
+        let declared = renames(&[("owner::old_name::keys", "owner::new_name::keys")]);
+        let both = identities(&[
+            "owner::old_name::keys",
+            "owner::new_name::keys",
+            "owner::other::keys",
+        ]);
+        let error = branches::renamed(&accepted, &both, &declared).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("which the change still declares")
+        );
+        let onto_pinned = renames(&[("owner::old_name::keys", "owner::other::keys")]);
+        let error = branches::renamed(
+            &accepted,
+            &identities(&["owner::other::keys"]),
+            &onto_pinned,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("already pins"));
+    }
+
+    #[test]
+    fn a_settled_rename_applies_to_nothing_and_a_renumbered_one_still_applies() {
+        let accepted = identities(&["owner::{impl#3}::new_name::keys"]);
+        let current = identities(&["owner::{impl#2}::new_name::keys"]);
+        let settled = renames(&[(
+            "owner::{impl#3}::old_name::keys",
+            "owner::{impl#3}::new_name::keys",
+        )]);
+        assert_eq!(
+            branches::renamed(&accepted, &current, &settled).unwrap(),
+            accepted
+        );
+        let accepted = identities(&["owner::{impl#4}::old_name::keys"]);
+        let current = identities(&["owner::{impl#3}::new_name::keys"]);
+        let declared = renames(&[(
+            "owner::{impl#3}::old_name::keys",
+            "owner::{impl#3}::new_name::keys",
+        )]);
+        let renamed = branches::renamed(&accepted, &current, &declared).unwrap();
+        assert!(branches::added(&current, &renamed).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_baseline_refuses_inconsistent_renames() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(BASELINE);
+        for (pairs, refusal) in [
+            (
+                vec![("owner::field_0", "owner::moved")],
+                "which it still pins",
+            ),
+            (vec![("owner::gone", "owner::gone")], "to itself"),
+            (
+                vec![
+                    ("owner::gone", "owner::field_0"),
+                    ("owner::left", "owner::field_0"),
+                ],
+                "renames two declarations",
+            ),
+        ] {
+            let mut pinned = baseline(1);
+            pinned.branch_inversion_renames = renames(&pairs);
+            fs::write(&path, serde_json::to_string(&pinned).unwrap()).unwrap();
+            let error = read_baseline(&path).unwrap_err().to_string();
+            assert!(error.contains(refusal), "{error}");
+        }
+    }
+
+    #[test]
+    fn an_update_keeps_a_live_rename_and_drops_one_whose_site_retired() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let path = root.join(BASELINE);
+        let mut pinned = baseline(2);
+        pinned.branch_inversion_renames = renames(&[
+            ("owner::old_0", "owner::field_0"),
+            ("owner::old_1", "owner::field_1"),
+        ]);
+        fs::write(&path, serde_json::to_string(&pinned).unwrap()).unwrap();
+        let unchanged = report(
+            &counts(2),
+            &read_baseline(&path).unwrap(),
+            pinned.branch_inversion_sites.clone(),
+            false,
+            &path,
+        );
+        assert_eq!(unchanged.unwrap(), 0);
+        let mut retired = counts(2);
+        retired.insert(
+            BRANCH_INVERSIONS.into(),
+            counts(1)[BRANCH_INVERSIONS].clone(),
+        );
+        let result = report(
+            &retired,
+            &read_baseline(&path).unwrap(),
+            identities(&["owner::field_0"]),
+            true,
+            &path,
+        );
+        assert_eq!(result.unwrap(), 0);
+        let written: Baseline = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            written.branch_inversion_renames,
+            renames(&[("owner::old_0", "owner::field_0")])
+        );
     }
 }

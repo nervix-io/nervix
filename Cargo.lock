@@ -2285,6 +2285,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "clickhouse_rowbinary"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa4537e30b27954090c55c229176292cf0e063e741a358815793ff996b049c13"
+dependencies = [
+ "half",
+ "num-bigint",
+ "num-traits",
+ "thiserror 2.0.21",
+ "time",
+ "uuid",
+ "zeekstd",
+]
+
+[[package]]
 name = "clipboard-win"
 version = "5.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7201,19 +7216,21 @@ dependencies = [
  "bolero",
  "bytes",
  "clickhouse",
+ "clickhouse_rowbinary",
  "error-stack",
  "futures-util",
  "hyper-rustls",
  "hyper-util",
  "lz4_flex 0.14.0",
  "meticulous",
- "nervix-columnar-json",
+ "nervix-approx-into",
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -8718,6 +8735,7 @@ dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
+ "async-trait",
  "bolero",
  "bytes",
  "error-stack",
@@ -15548,6 +15566,15 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure 0.14.0",
+]
+
+[[package]]
+name = "zeekstd"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5f1379c45a7b52ed4aa3442da2cf5cc39abf1d8d178a5c02797be29c072ede2"
+dependencies = [
+ "zstd-safe",
 ]
 
 [[package]]

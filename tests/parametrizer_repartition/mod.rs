@@ -2,9 +2,9 @@
 //!
 //! Outside the layer order: a scenario harness.
 //!
-//! - **Owns.** Waiting on `DESCRIBE PARAMETRIZER` until it reports a parametrizer's partition epoch, the
-//!   transition from its previous partition count and the keys that transition still moves, while a
-//!   running domain changes the parametrizer's partition count.
+//! - **Owns.** Waiting on `DESCRIBE PARAMETRIZER` until it reports a parametrizer's partition
+//!   epoch, the transition from its previous partition count and the keys that transition still
+//!   moves, while a running domain changes the parametrizer's partition count.
 //! - **Depends on.** The public command path of the in-process cluster.
 //! - **Must not know.** How the runtime moves a key between partitions or decides that an epoch
 //!   retires.
@@ -93,8 +93,8 @@ impl DescribeParametrizerExpectation {
     }
 }
 
-/// Asks node `node_id` to describe `parametrizer` until its output meets `expectation`, failing with
-/// the last output once `duration` passes.
+/// Asks node `node_id` to describe `parametrizer` until its output meets `expectation`, failing
+/// with the last output once `duration` passes.
 async fn wait_for_describe_parametrizer(
     world: &mut ScenarioWorld,
     duration: &str,
@@ -213,8 +213,9 @@ async fn then_within_duration_describe_parametrizer_reports_no_transition(
     .await;
 }
 
-/// The partitions `SHOW CLUSTER STATUS` schedules for one processor or relay: while a parametrizer's keys
-/// move, an entity that keeps state per key keeps the units of the previous count as holding units.
+/// The partitions `SHOW CLUSTER STATUS` schedules for one processor or relay: while a
+/// parametrizer's keys move, an entity that keeps state per key keeps the units of the previous
+/// count as holding units.
 #[then(expr = "the last cluster status schedules {int} partitions of {word} {string}")]
 async fn then_last_cluster_status_schedules_partitions(
     world: &mut ScenarioWorld,

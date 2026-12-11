@@ -53,15 +53,15 @@ The [Data-Plane Concurrency](./data-plane-concurrency.md) chapter defines how th
 shared lock acquisition, publishes reconfigurable state, owns per-row mutation, and retains only
 the ordering fences required by delivery and ownership contracts.
 
-Every relay has one scheduled owner, and a relay whose branch declares several partitions has one
-owner per partition, each placed on its own; see [Relay Partitions](./relay.md#relay-partitions).
-Producers on other cluster nodes use one fixed dispatch slot per relay, and per partition of a
-partitioned relay, and serialize each batch once for the owner of its key. An owner alone maintains
-the bounded relay buffer, branch presence, metrics, subscriptions, and fan-out for the keys
-it owns. It sends at most one
-serialized copy to each remote consuming cluster node, where all runtime consumers and any local
-subscription share that delivery. Only a relay's optional materialized records have
-scheduler-selected state replicas; the relay's hot-path runtime is never replicated.
+Every relay has one scheduled owner, and a relay whose parametrizer declares several partitions has
+one owner per partition, each placed on its own; see [Relay
+Partitions](./relay.md#relay-partitions). Producers on other cluster nodes use one fixed dispatch
+slot per relay, and per partition of a partitioned relay, and serialize each batch once for the
+owner of its key. An owner alone maintains the bounded relay buffer, branch presence, metrics,
+subscriptions, and fan-out for the keys it owns. It sends at most one serialized copy to each remote
+consuming cluster node, where all runtime consumers and any local subscription share that delivery.
+Only a relay's optional materialized records have scheduler-selected state replicas; the relay's
+hot-path runtime is never replicated.
 
 Subscription delivery observes relay fan-out, independently of the materialized state task that
 consumes its own queued batches. Receiving a row through a subscription does not establish that
@@ -71,16 +71,16 @@ inspection before relying on its changed cut.
 
 Nervix is not a durable event log for every in-flight row. If hot-path message or ACK state is lost, external systems and ingestors react according to their delivery mode, offsets, and retry policy.
 
-Branch grouping is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
+Parametrization is native runtime isolation based on explicit `CREATE PARAMETRIZER` declarations. A
 parametrizer declares the branch-key schema shape with `SCHEMA <schema>`, TTL, its partition count,
 and optional eviction policy. The parametrizer's name is part of the branch identity: branches of
 differently named parametrizers remain incompatible even when they reference the same schema. Ingestor and reingestor routes construct keys with
 `PARAMETRIZED BY <parametrizer> SET ...` or send records unparametrized. A reingestor's named destination must
-differ from the parametrizations of all its inputs. Relays and branch-preserving processors use
-their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers, deduplicator
-state, window state, and materialized
-entries remain scoped to one branch; batches for those branches share the declared
-relay's owner buffer, or the buffer of the owner of their partition.
+differ from the parametrizations of all its inputs. Relays and parametrization-preserving processors
+use their exact parametrizer or declare `UNPARAMETRIZED`. Relay presence, processor buffers,
+deduplicator state, window state, and materialized entries remain scoped to one branch; batches for
+those branches share the declared relay's owner buffer, or the buffer of the owner of their
+partition.
 
 A parametrized processor or generator has one supervisor per partition index, placed independently.
 Each supervisor owns its branch registry, buffers, state and lifecycle metrics; prepared programs
@@ -103,6 +103,12 @@ Relay fan-out gives each attached runtime consumer a descendant of the incoming 
 Detached consumers receive the batch without an upstream ACK dependency. The ingestor ACK succeeds
 only when all attached descendants succeed. Any attached failure fails the shared ingestor attempt,
 even when another descendant has already completed an external side effect.
+
+A descendant follows its rows through every pass-through node, which gives each output row shares
+of the input rows it came from. A terminal node ends it: a node that cannot say which input rows a
+result came from, such as a window, answers each input row at its own completion point, and each of
+its results starts an acknowledgement of its own. [Pass-through and terminal
+nodes](data-plane-concurrency.md#pass-through-and-terminal-nodes) classifies every node kind.
 
 The relay owner holds a dispatch permit while it selects and fans out to attached consumers. If a
 schedule swap has already closed that gate before a buffered batch begins fan-out, the batch waits
@@ -160,7 +166,7 @@ while the attached ACK chain reports downstream processing after admission. A bo
 does not mean the runtime admitted the batch. Control traffic such as lookups and state-sync RPCs
 still uses separate control-envelope formats.
 
-Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where a concrete relay branch is being inspected. See [Metrics And Observability](metrics-and-observability.md).
+Runtime graph metrics are maintained alongside the data plane. Prometheus export uses branch-aggregated series to keep label cardinality bounded, while `DESCRIBE` can report branch-local metrics where one branch's part on a relay is being inspected. See [Metrics And Observability](metrics-and-observability.md).
 
 The runtime ownership above produces a per-branch resource cost. See
 [Capacity Planning For Parametrized Graphs](capacity-planning.md) for the operator-facing cost

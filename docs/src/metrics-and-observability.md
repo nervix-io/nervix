@@ -137,11 +137,11 @@ families for ingestors and emitters. Nervix also records these raw metric famili
   node records
 - `nervix_placement_waiting_units{domain}`: units of the domain with no live owner their node rules
   admit and no cluster node that satisfies them, as the physical node observes them
-- `nervix_branch_partition_epoch`: the partition epoch a parametrizer executes in on the physical
-  node
-- `nervix_branch_partition_keys_pending`: concrete keys the physical node's units still have to move
-  while their parametrizer changes its partition count
-- `nervix_branch_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
+- `nervix_parametrizer_partition_epoch`: the partition epoch a parametrizer executes in on the
+  physical node
+- `nervix_parametrizer_partition_keys_pending`: concrete keys the physical node's units still have
+  to move while their parametrizer changes its partition count
+- `nervix_parametrizer_partition_keys_claimed_total`: total concrete keys the physical node's units claimed
   from the unit a previous partition count placed them in
 - `nervix_inferencer_state_bytes`: declared native tensor bytes held by active stateful branches
 - `nervix_inferencer_snapshot_failures_total`: failed inferencer snapshot publication or persistence
@@ -992,10 +992,10 @@ Below it, `transient error:` shows the failure the emitter is retrying, and `rec
 the destination asked for with that failure and the field it stated it in, such as
 `Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
 `reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
-the operation. The emitter retries that failure at its policy's maximum. The status line that
-does not apply reads `-`. `give up in:` shows how long remains before the
-emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
-milliseconds, or `-` when no unit's clock runs.
+the operation. The first retry waits `BACKOFF`. Further failures grow the delay up to `MAX`, and
+success resets it to `BACKOFF`. The status line that does not apply reads `-`. `give up in:` shows
+how many milliseconds remain before the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up
+the oldest unit it retries, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
 `transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
@@ -1092,17 +1092,17 @@ Prometheus exposes branch lifecycle state without a branch-key label:
   once when branch eviction begins on that physical node, even if multiple local graph nodes hold
   the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction; `reason="ttl"` is
   idle expiration.
-- `nervix_branch_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch the
-  parametrizer executes in on that physical node: `1` until its first partition count change, then one more for
-  each committed change.
-- `nervix_branch_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
+- `nervix_parametrizer_partition_epoch{domain,parametrizer,physical_node_id}` is the partition epoch
+  the parametrizer executes in on that physical node: `1` until its first partition count change,
+  then one more for each committed change.
+- `nervix_parametrizer_partition_keys_pending{domain,parametrizer,physical_node_id}` is a gauge of the concrete
   keys the physical node's units of the parametrizer's deduplicators, window and WASM processors,
   inferencers that declare state and materialized relays still have to move while the parametrizer
   changes its partition count: the keys
   each holds that the current count places in another unit, and the keys each is claiming. It is
   `0` once every key lies in its partition; the summed value across the cluster is what
   `DESCRIBE PARAMETRIZER` reports as `keys pending`.
-- `nervix_branch_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
+- `nervix_parametrizer_partition_keys_claimed_total{domain,parametrizer,physical_node_id}` counts each key the
   physical node's units claimed from the unit the previous count placed it in; within one epoch,
   the summed value across the cluster is what `DESCRIBE PARAMETRIZER` reports as `keys claimed`.
 
@@ -1171,7 +1171,7 @@ the last naming branch-local state whose branch lifecycle no surviving node held
 [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
 
 Prometheus export is a separate, live process-local registry. Traffic metrics ignore branch
-identity, while lifecycle metrics retain only the bounded declared branch name. Prometheus
+identity, while lifecycle metrics retain only the bounded parametrizer name. Prometheus
 registry values are not snapshotted into Nervix internal metric state and do not migrate during a
 planned handoff or failover.
 
