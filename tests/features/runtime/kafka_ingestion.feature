@@ -59,6 +59,74 @@ Feature: Kafka ingestion
       | 3            | 1         | 1             |
       | 3            | 2         | 1             |
 
+  @kafka_group_worker
+  Scenario Outline: Kafka takes up a changed group assignment on connector workers and keeps reading
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "group_worker_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      } INGESTOR {
+        'session.timeout.ms' = '6000',
+        'heartbeat.interval.ms' = '500'
+      };
+      CREATE KAFKA TOPIC INGESTOR incoming
+        FROM kafka_main TOPIC 'group_worker_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'group_worker_{{test_id}}' START AT EARLIEST
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 200ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
+        ON GENERAL ERROR LOG;
+      CREATE SUBSCRIPTION observations TO events;
+      START;
+      """
+    Then within "30s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR incoming;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    # Opening the consumer, subscribing, and accepting the assignment each use the connector executor.
+    And within "10s" node "{{ingestor_owner}}" sees at least 3 connector calls completed
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":1}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":1
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 1"
+    When an external member joins Kafka consumer group "group_worker_{{test_id}}" on topic "group_worker_{{test_id}}"
+    Then within "15s" the external member of Kafka consumer group "group_worker_{{test_id}}" holds topic "group_worker_{{test_id}}" partition 0
+    When the external member leaves Kafka consumer group "group_worker_{{test_id}}"
+    Then within "10s" Kafka consumer group "group_worker_{{test_id}}" eventually has 1 consumers
+    When Kafka message is published to topic "group_worker_{{test_id}}"
+      """
+      {"seq":2}
+      """
+    Then within "15s" the relay subscription receives a payload
+      """
+      "seq":2
+      """
+    And within "10s" Kafka consumer group "group_worker_{{test_id}}" next offset for topic "group_worker_{{test_id}}" partition 0 is "at least 2"
+    And the relay subscription does not receive a payload within "1s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: Kafka emitter forwards a multi-chunk unparametrized batch with exact count parity
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
