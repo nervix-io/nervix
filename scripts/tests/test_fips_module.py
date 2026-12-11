@@ -1057,7 +1057,10 @@ class ImageCommandTests(unittest.TestCase):
         }
         for path, content in files.items():
             self.file(path, fips_module.ELF_MAGIC + content)
-        self.file("etc/os-release", OS_RELEASE.encode())
+        # Amazon Linux's /etc/os-release is a symbolic link to the file it names.
+        self.file("usr/lib/os-release", OS_RELEASE.encode())
+        (self.image / "etc").mkdir()
+        (self.image / "etc/os-release").symlink_to("../usr/lib/os-release")
         self.file("usr/share/nervix/fips/build.toml", BUILD_RECORD.encode())
         self.nm = self.script("nm", f"""if grep -q mixed "$2"; then cat <<'EOF'
 {FIPS_SYMBOLS}{nm_lines(("aws_lc_0_47_0_SSL_CTX_new", "T"))}EOF
@@ -1101,7 +1104,11 @@ image) cat <<'EOF'
 EOF
 ;;
 create) echo container-1 ;;
-cp) cp -R "{self.image}${{2#container-1:}}" "$3" ;;
+cp)
+    # docker cp keeps a symbolic link unless --follow-link asks for the file it names.
+    if [ "$2" = --follow-link ]; then cp -RL "{self.image}${{3#container-1:}}" "$4"
+    else cp -RP "{self.image}${{2#container-1:}}" "$3"; fi
+    ;;
 rm) ;;
 run)
     shift

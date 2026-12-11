@@ -1674,14 +1674,15 @@ def _last_json(text: str) -> Mapping[str, object] | None:
 
 
 def _copy_from_image(docker: str, image: str, platform: str, paths: Sequence[str], workdir: Path) -> None:
-    """Copy files out of an image, each to its own path under the working directory."""
+    """Copy files out of an image, each to its own path under the working directory. A path that is
+    a symbolic link, such as Amazon Linux's /etc/os-release, is copied as the file it names."""
 
     container = _tool_output([docker, "create", "--platform", platform, image]).strip()
     try:
         for path in paths:
             destination = workdir / path.lstrip("/")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            _tool_output([docker, "cp", f"{container}:{path}", str(destination)])
+            _tool_output([docker, "cp", "--follow-link", f"{container}:{path}", str(destination)])
     finally:
         _tool_output([docker, "rm", container])
 
