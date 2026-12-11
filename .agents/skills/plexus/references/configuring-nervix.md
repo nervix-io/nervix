@@ -34,7 +34,8 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |
 | Roto language syntax for UDF bodies | `Roto Language Reference` |
-| Branches, relays, capacity, TTL, and materialized state | `Relay` |
+| Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
+| Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
@@ -126,7 +127,7 @@ Capture these decisions before choosing syntax:
 | Domain | Is input paced by event time or admitted on arrival? What are period, skew and restart semantics? |
 | Input contract | What sample payload and wire format arrive? Which fields are optional or sensitive? |
 | Runtime record | What exact internal type and nullability does each field have? |
-| Isolation | Which fields form the branch key? How long should inactive branches live? Is an instance cap required? |
+| Isolation | Which routes are unparametrized? For each parametrizer, which fields form the key, how long can a branch stay idle, and what branch limit and partition policy should apply? |
 | Ingest | Which connector/client, external entity, offset policy, delivery mode, ordering, timestamp source, and headers are required? Or does an application publish typed batches through a client ingestor, and with which acknowledgement window, ACK timeout, and retry backoff? |
 | Processing | Which records are filtered, transformed, deduplicated, reordered, aggregated, correlated, inferred, enriched, or handled by a trusted Roto UDF? |
 | State | Which relays are materialized? Should missing state wait, skip, or use a typed default? |

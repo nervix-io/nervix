@@ -128,7 +128,8 @@ That means:
 - the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
-- `branch.field` is unavailable to successful emitter expressions
+- connector envelope and ordering expressions can read `branch.<field>` where the connector
+  declares that scope, such as [Kafka keys](#kafka) and [SQS FIFO groups](#sqs)
 - branch identity collapses only after successful external publication
 
 A node-wide materialized-state dependency and a relay the error arms send to must be
