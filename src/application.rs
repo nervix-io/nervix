@@ -878,6 +878,7 @@ impl Application {
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
         let node_observations = NodeObservations::new(
             runtime.executor().clone(),
+            runtime.state_memory_observations(),
             interconnect.clone(),
             consensus.observer(),
             cluster.prerequisites_view(),

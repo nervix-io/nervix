@@ -33,16 +33,9 @@ fn figure_name(world: &ScenarioWorld, figure: &str) -> String {
     let figure = expand_placeholders(world, figure);
     assert!(
         figure == "total"
-            || [
-                "ingest",
-                "buffers",
-                "relays",
-                "waiting_for_room",
-                "deliveries",
-                "emitters",
-                "generators",
-            ]
-            .contains(&figure.as_str()),
+            || nervix_models::HeldMemoryHolder::ALL
+                .iter()
+                .any(|holder| holder.as_str() == figure),
         "a step reads the total or one kind of holder, not '{figure}'"
     );
     figure

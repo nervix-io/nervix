@@ -368,6 +368,7 @@ impl WireValues<'_> {
                 branches: self.arbitrary.entropy().any_u64(),
                 rows: self.arbitrary.entropy().any_u64(),
                 bytes: self.arbitrary.entropy().any_u64(),
+                resident_memory: self.arbitrary.resident_state_memory(),
             }),
             DescribeUnitResult::Inferencer(nervix_models::InferencerStateSummary {
                 branches: self.arbitrary.entropy().any_u64(),

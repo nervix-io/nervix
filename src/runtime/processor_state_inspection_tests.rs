@@ -35,7 +35,7 @@ use crate::{
 
 /// One batch of `rows` rows whose sequences, and order keys, continue at `first`, each with a note
 /// of the same length so every row carries the same payload bytes.
-fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<super::super::ReordererOrdering>) {
     let schema = test_schema(&[
         ("sequence", ParseAsType::U64),
         ("note", ParseAsType::String),
@@ -61,7 +61,10 @@ fn batch(first: u64, rows: u64) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>
     }
     let batch = RelayRecordBatch::from_messages(schema, messages)
         .assured("every fixture row matches the fixture schema");
-    (batch, Arc::new(order))
+    (
+        batch,
+        Arc::new(super::super::ReordererOrdering::new(order, None)),
+    )
 }
 
 /// A buffer holding batches of the given sizes, whose sequences run on from zero.
@@ -109,6 +112,7 @@ fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
     )
     .assured("the fixture's order key compiles");
     HeldRowsView::Reorderer(ReordererHeldRows {
+        pending_bytes: 0,
         key: Some((
             program.program.clone(),
             program.key_column_offset,
@@ -116,10 +120,14 @@ fn held_view(buffer: &mut ReordererOutputBuffer) -> HeldRowsView {
         )),
         max_time: Duration::from_secs(600),
         taken_at: Timestamp::from_unix_nanos(9_000),
-        routes: vec![ReordererRouteHeld {
-            batches: buffer.held_snapshot(),
-            flush: Some(RouteFlush::Unarmed),
-        }],
+        routes: Some(
+            [ReordererRouteHeld {
+                batches: buffer.held_snapshot(),
+                flush: Some(RouteFlush::Unarmed),
+            }]
+            .into_iter()
+            .collect(),
+        ),
     })
 }
 
@@ -254,6 +262,7 @@ fn held_reorderer_branch(key: Option<BranchKey>, sequences: &[u64], held: u64) -
     CopiedBranch {
         key,
         held: HeldBranchRows {
+            memory: Default::default(),
             rows: held,
             bytes: 0,
             copied_bytes: 0,
@@ -380,6 +389,7 @@ fn correlator_sections_split_each_side_and_keep_its_timeout() {
         vec![CopiedBranch {
             key: tenant.clone(),
             held: HeldBranchRows {
+                memory: Default::default(),
                 rows: 5,
                 bytes: 0,
                 copied_bytes: 0,
@@ -575,10 +585,11 @@ async fn a_unit_still_restoring_its_branches_refuses_its_page_without_reading_a_
             7,
             HandledEvents::default(),
             HeldRowsView::Reorderer(ReordererHeldRows {
+                pending_bytes: 0,
                 key: None,
                 max_time: Duration::from_secs(600),
                 taken_at: Timestamp::from_unix_nanos(9_000),
-                routes: Vec::new(),
+                routes: None,
             }),
         );
     });
@@ -622,7 +633,7 @@ fn wide_batch(
     first: u64,
     rows: u64,
     width: usize,
-) -> (RelayRecordBatch, Arc<Vec<ReordererRowOrder>>) {
+) -> (RelayRecordBatch, Arc<super::super::ReordererOrdering>) {
     let schema = test_schema(&[
         ("sequence", ParseAsType::U64),
         ("note", ParseAsType::String),
@@ -648,7 +659,10 @@ fn wide_batch(
     }
     let batch = RelayRecordBatch::from_messages(schema, messages)
         .assured("every fixture row matches the fixture schema");
-    (batch, Arc::new(order))
+    (
+        batch,
+        Arc::new(super::super::ReordererOrdering::new(order, None)),
+    )
 }
 
 /// A buffer holding `rows` rows of `width`-byte notes, one batch each, whose sequences run on from
@@ -1011,4 +1025,45 @@ fn a_key_part_outside_its_column_type_fails_the_section() {
         error.current_context(),
         ProcessorStatePageError::Columns
     ));
+}
+
+#[test]
+fn reorderer_state_memory_follows_two_interleaved_branches_and_an_old_read() {
+    let executor = Executor::default();
+    let pool = crate::runtime_schema::HeldArrowPool::of(&executor);
+    let line = super::super::state_memory::line(&executor);
+    let mut buffers = [
+        ReordererOutputBuffer::counted(&line),
+        ReordererOutputBuffer::counted(&line),
+    ];
+    let mut previous = 0;
+    for round in 0..2 {
+        for (branch, buffer) in buffers.iter_mut().enumerate() {
+            let first = u64::try_from(branch).assured("the fixture has two branches") * 10 + round;
+            let (mut batch, order) = batch(first, 1);
+            batch.claim_once(&pool);
+            buffer.push(batch, order, Timestamp::from_unix_nanos(0));
+        }
+        let mut memory = super::super::state_memory::StateMemoryMeasure::default();
+        for buffer in &mut buffers {
+            held_view(buffer).measure_memory(&mut memory);
+        }
+        let current = memory.report().shared_input_bytes;
+        assert!(current > previous, "new batches keep more backing alive");
+        previous = current;
+    }
+    let old = held_view(&mut buffers[0]);
+    for buffer in &mut buffers {
+        buffer.clear();
+        let mut memory = super::super::state_memory::StateMemoryMeasure::default();
+        held_view(buffer).measure_memory(&mut memory);
+        assert_eq!(memory.report().shared_input_bytes, 0);
+    }
+    drop(buffers);
+    assert!(
+        executor.held_memory().report().total_bytes > 0,
+        "the old read still holds its batch"
+    );
+    drop(old);
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
 }
