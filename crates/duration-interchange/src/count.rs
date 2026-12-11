@@ -23,6 +23,9 @@ use crate::{
     binary64::{self, NearestWhole},
 };
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// How a duration is written as a number of `unit`: exactly, or rounded in the direction the
 /// rounding names when it is not a whole number of the unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,15 +87,23 @@ impl UnitCount {
     /// which moves it to the whole number in its direction. The count of a coarser unit is always
     /// a smaller number than the nanoseconds, so it never overflows.
     pub fn write_whole(self, nanoseconds: i64) -> Result<i64, Report<WriteRefusal>> {
-        let per_unit = i64::try_from(self.unit.nanoseconds())
-            .assured("every unit holds fewer nanoseconds than a 64-bit integer");
-        let quotient = nanoseconds / per_unit;
-        let remainder = nanoseconds % per_unit;
+        match self.whole_count(nanoseconds) {
+            Ok(whole) => Ok(whole),
+            Err(refusal) => Err(Report::new(refusal)),
+        }
+    }
+
+    fn whole_count(self, nanoseconds: i64) -> Result<i64, WriteRefusal> {
+        let (quotient, remainder) = self.unit.split_whole(nanoseconds);
+        self.round_whole_count(quotient, remainder)
+    }
+
+    fn round_whole_count(self, quotient: i64, remainder: i64) -> Result<i64, WriteRefusal> {
         if remainder == 0 {
             return Ok(quotient);
         }
         let Some(rounding) = self.rounding else {
-            return Err(Report::new(WriteRefusal::NotWhole { unit: self.unit }));
+            return Err(WriteRefusal::NotWhole { unit: self.unit });
         };
         // Division truncates towards zero, so the quotient is already the whole number on the
         // side of zero, and the remainder carries the sign of the duration.
@@ -145,10 +156,25 @@ impl UnitCount {
 
 /// The nanoseconds a whole count of `unit` names.
 pub(crate) fn read_whole(unit: Unit, count: i128) -> Result<i64, Report<ReadRefusal>> {
-    let nanoseconds = count.checked_mul(i128::from(unit.nanoseconds()));
-    match nanoseconds.map(i64::try_from) {
-        Some(Ok(nanoseconds)) => Ok(nanoseconds),
-        Some(Err(_)) | None => Err(Report::new(ReadRefusal::OutOfRange { unit })),
+    match unit.whole_nanoseconds(count) {
+        Ok(nanoseconds) => Ok(nanoseconds),
+        Err(refusal) => Err(Report::new(refusal)),
+    }
+}
+
+impl Unit {
+    fn split_whole(self, nanoseconds: i64) -> (i64, i64) {
+        let per_unit = i64::try_from(self.nanoseconds())
+            .assured("every unit holds fewer nanoseconds than a 64-bit integer");
+        (nanoseconds / per_unit, nanoseconds % per_unit)
+    }
+
+    fn whole_nanoseconds(self, count: i128) -> Result<i64, ReadRefusal> {
+        let nanoseconds = count.checked_mul(i128::from(self.nanoseconds()));
+        match nanoseconds.map(i64::try_from) {
+            Some(Ok(nanoseconds)) => Ok(nanoseconds),
+            Some(Err(_)) | None => Err(ReadRefusal::OutOfRange { unit: self }),
+        }
     }
 }
 
