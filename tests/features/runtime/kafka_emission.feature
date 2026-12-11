@@ -175,6 +175,7 @@ Feature: Kafka emission
       """
       CREATE UNPACED DOMAIN {{domain}};
       """
+    And client "observer" is connected to the leader node
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA event ( seq I64 );
@@ -215,6 +216,7 @@ Feature: Kafka emission
       """
       misconfigured: topic 'vanishing_{{test_id}}' does not exist
       """
+    And within "60s" client "observer" receives a runtime error containing "failed to flush KAFKA rows for emitter 'publishing'"
     And scenario-owned Kafka topic "vanishing_{{test_id}}" does not exist
 
     Examples:
@@ -1019,11 +1021,9 @@ Feature: Kafka emission
     And mock Kafka topic "flowing_out_{{test_id}}" is observed
     And a nervix-server process is started with these command-line options
       | option                                 | value |
-      | --execution-control-cpu-workers        | 1     |
-      | --execution-data-cpu-workers           | 1     |
-      | --execution-bulk-cpu-workers           | 1     |
       | --execution-data-path-permits          | 1     |
       | --execution-password-permits           | 1     |
+      | --execution-control-permits            | 1     |
       | --execution-connector-blocking-permits | 1     |
       | --domain-drain-timeout                 | 60s   |
     And the server process is configured with these Plexus commands

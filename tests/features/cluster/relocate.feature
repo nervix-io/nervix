@@ -42,6 +42,12 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
       """
+    And node "{{state_owner}}" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="relay"
+      node="moving_state"
+      """
     When these Plexus commands are executed on the active session
       """
       RELOCATE RELAY moving_state ONTO NODE {{state_destination}} IGNORE PREFERENCES;
@@ -49,6 +55,13 @@ Feature: Relocating runtime nodes onto a named cluster node
     Then within "10s" node "{{state_destination}}" eventually reports materialized state for relay "moving_state" containing
       """
       {"branch":{"tenant":"acme"},"fields":{"id":1,"tenant":"acme"}}
+      """
+
+    And node "{{state_destination}}" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="relay"
+      node="moving_state"
       """
 
   @ownership-state-handoff
@@ -778,6 +791,18 @@ Feature: Relocating runtime nodes onto a named cluster node
     Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
     # The refused activation releases the move's hold once each node runs the move, so fresh
     # transactions show when records reach the moved deduplicator again before repeats are checked.
+    And node "node-2" observability metric "nervix_graph_node_private_state_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="deduplicator"
+      node="dedup_txns"
+      """
+    And node "node-1" observability metric "nervix_graph_node_private_state_bytes" with labels is eventually absent
+      """
+      domain="{{domain}}"
+      kind="deduplicator"
+      node="dedup_txns"
+      """
     When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/relocate"
       """
       {"tenant":"acme","transaction_id":"txn-probe","amount":3}

@@ -1515,6 +1515,8 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
         uint64_t license_branches = 0, license_rows = 0, license_bytes = 0;
         REQUIRE(nx_inspection_counts(license_inspection, &license_branches, &license_rows, &license_bytes));
         REQUIRE(license_branches == 0 && license_rows == 3 && license_bytes > 0);
+        uint64_t license_private_bytes = 0, license_shared_bytes = 0;
+        REQUIRE(!nx_inspection_state_memory(license_inspection, &license_private_bytes, &license_shared_bytes));
         nx_schema *license_facts = NULL; /* the `summary` section's columns, one per fact */
         suite_check(nx_inspection_schema(license_inspection, 0, 0, &license_facts));
         HOLD(nx_schema, license_facts);
@@ -1548,6 +1550,9 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     uint64_t branches = 0, rows = 0, bytes = 0;
     REQUIRE(nx_inspection_counts(inspection, &branches, &rows, &bytes)); /* false when refused */
     REQUIRE(branches == 0 && rows == 1 && bytes > 0); /* one row: the last of an unparametrized relay */
+    uint64_t private_bytes = 0, shared_input_bytes = 0;
+    REQUIRE(nx_inspection_state_memory(inspection, &private_bytes, &shared_input_bytes));
+    REQUIRE(private_bytes > 0 && shared_input_bytes > 0);
     const uint8_t *json = NULL;
     size_t json_len = 0;
     nx_inspection_json(inspection, &json, &json_len);
@@ -1573,6 +1578,7 @@ static void test_inspection_retains_typed_state_after_its_outcome_is_released(vo
     suite_check(nx_outcome_inspection(refused, &rejection));
     HOLD(nx_inspection, rejection);
     REQUIRE(!nx_inspection_counts(rejection, &branches, &rows, &bytes));
+    REQUIRE(!nx_inspection_state_memory(rejection, &private_bytes, &shared_input_bytes));
     nx_schema *absent = NULL;
     suite_kind(nx_inspection_schema(rejection, 0, 0, &absent), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(absent == NULL);

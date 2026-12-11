@@ -212,71 +212,75 @@ impl Runtime {
             selection,
         };
         let captured = executor
-            .run_cpu(CpuClass::Bulk, memory, move |mut memory, cancellation| {
-                let installed = routing
-                    .processor_plans
-                    .get(&NodeUnitRef::new(processor.clone(), unit))
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-                let template = installed
-                    .template
-                    .processors
-                    .get(&processor.identifier)
-                    .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
-                let plan = ReadPlan::prepare(&template.operation, &mut memory, cancellation)?;
-                let mut captured = Vec::new();
-                match state_kind {
-                    RuntimeStateKind::Deduplicator => {
-                        for entry in runtime.inner.replicated_deduplicator_states.iter() {
-                            cancellation
-                                .check()
-                                .change_context(ProcessorStatePageError::Admission)?;
-                            let placement = entry.key();
-                            if !selection.includes(placement) {
-                                continue;
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    let installed = routing
+                        .processor_plans
+                        .get(&NodeUnitRef::new(processor.clone(), unit))
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let template = installed
+                        .template
+                        .processors
+                        .get(&processor.identifier)
+                        .ok_or_else(|| Report::new(ProcessorStatePageError::Unavailable))?;
+                    let plan = ReadPlan::prepare(&template.operation, &mut memory, cancellation)?;
+                    let mut captured = Vec::new();
+                    match state_kind {
+                        RuntimeStateKind::Deduplicator => {
+                            for entry in runtime.inner.replicated_deduplicator_states.iter() {
+                                cancellation
+                                    .check()
+                                    .change_context(ProcessorStatePageError::Admission)?;
+                                let placement = entry.key();
+                                if !selection.includes(placement) {
+                                    continue;
+                                }
+                                page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
+                                let generation = entry.value().generations.load();
+                                captured.push(CapturedBranch {
+                                    key: placement.branch_key.clone(),
+                                    registration: entry.value().inspection_identity().ok_or_else(
+                                        || Report::new(ProcessorStatePageError::Unrestored),
+                                    )?,
+                                    revision: generation.revision,
+                                    state: CapturedState::Keys(generation),
+                                });
                             }
-                            page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
-                            let generation = entry.value().generations.load();
-                            captured.push(CapturedBranch {
-                                key: placement.branch_key.clone(),
-                                registration: entry.value().inspection_identity().ok_or_else(
-                                    || Report::new(ProcessorStatePageError::Unrestored),
-                                )?,
-                                revision: generation.revision,
-                                state: CapturedState::Keys(generation),
-                            });
                         }
-                    }
-                    RuntimeStateKind::WindowProcessor => {
-                        for entry in runtime.inner.replicated_window_processor_states.iter() {
-                            cancellation
-                                .check()
-                                .change_context(ProcessorStatePageError::Admission)?;
-                            let placement = entry.key();
-                            if !selection.includes(placement) {
-                                continue;
+                        RuntimeStateKind::WindowProcessor => {
+                            for entry in runtime.inner.replicated_window_processor_states.iter() {
+                                cancellation
+                                    .check()
+                                    .change_context(ProcessorStatePageError::Admission)?;
+                                let placement = entry.key();
+                                if !selection.includes(placement) {
+                                    continue;
+                                }
+                                page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
+                                let generation = entry.value().generations.load();
+                                captured.push(CapturedBranch {
+                                    key: placement.branch_key.clone(),
+                                    registration: entry.value().inspection_identity().ok_or_else(
+                                        || Report::new(ProcessorStatePageError::Unrestored),
+                                    )?,
+                                    revision: generation.revision,
+                                    state: CapturedState::Window(generation),
+                                });
                             }
-                            page_memory::VecGrowth::reserve(&mut memory, &mut captured)?;
-                            let generation = entry.value().generations.load();
-                            captured.push(CapturedBranch {
-                                key: placement.branch_key.clone(),
-                                registration: entry.value().inspection_identity().ok_or_else(
-                                    || Report::new(ProcessorStatePageError::Unrestored),
-                                )?,
-                                revision: generation.revision,
-                                state: CapturedState::Window(generation),
-                            });
                         }
+                        _ => return Err(Report::new(ProcessorStatePageError::Columns)),
                     }
-                    _ => return Err(Report::new(ProcessorStatePageError::Columns)),
-                }
-                CapturedPage::new(
-                    captured,
-                    plan,
-                    memory,
-                    selection.selection.partition_exclusions.as_ref(),
-                    cancellation,
-                )
-            })
+                    CapturedPage::new(
+                        captured,
+                        plan,
+                        memory,
+                        selection.selection.partition_exclusions.as_ref(),
+                        cancellation,
+                    )
+                },
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)??;
         let CapturedPage {
@@ -303,7 +307,7 @@ impl Runtime {
                     ) => {
                         let decoded = open_sealed_window(
                             &executor,
-                            generation,
+                            generation.clone(),
                             WindowSnapshotSchemas { input, arguments },
                         )
                         .await?;
@@ -311,7 +315,10 @@ impl Runtime {
                             &mut memory,
                             page_memory::slots::<AdmittedWindowSnapshot>(1)?,
                         )?;
-                        OpenState::Window(WindowRead::Decoded(Box::new(decoded)))
+                        OpenState::Window(WindowRead::Decoded {
+                            admitted: Box::new(decoded),
+                            source: generation,
+                        })
                     }
                     _ => OpenState::Window(WindowRead::Published(generation)),
                 },
@@ -324,12 +331,23 @@ impl Runtime {
             });
         }
         executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                let mut page =
-                    PublishedPage::build(opened, plan, now, after, bounds, memory, cancellation)?;
-                page.partition_catalog = partition_catalog;
-                Ok::<_, Report<ProcessorStatePageError>>(page)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |memory, cancellation| {
+                    let mut page = PublishedPage::build(
+                        opened,
+                        plan,
+                        now,
+                        after,
+                        bounds,
+                        memory,
+                        cancellation,
+                    )?;
+                    page.partition_catalog = partition_catalog;
+                    Ok::<_, Report<ProcessorStatePageError>>(page)
+                },
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }
@@ -375,7 +393,7 @@ fn sealed_publication(
     generation: &StdArc<Generation<Option<WindowPublishedSnapshot>>>,
 ) -> Option<&[u8]> {
     match &generation.value {
-        Some(WindowPublishedSnapshot::Sealed(payload)) => Some(payload),
+        Some(WindowPublishedSnapshot::Sealed(sealed)) => Some(sealed.bytes()),
         Some(WindowPublishedSnapshot::Live(_)) | None => None,
     }
 }
@@ -402,6 +420,8 @@ mod tests {
         let first = key("beta");
         let second = key("eta");
         let generation = StdArc::new(Generation {
+            owner_bytes: 0,
+            _private: None,
             revision: 7,
             value: vec![PublishedDeduplicatorKey {
                 key: Arc::new(DeduplicatorKey::new(vec![ReorderKeyPart::UInt64(42)])),
@@ -415,36 +435,40 @@ mod tests {
             .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
             .assured("bounded fixture admission");
         let captured = executor
-            .run_cpu(CpuClass::Bulk, memory, move |memory, cancellation| {
-                let branches = vec![
-                    CapturedBranch {
-                        key: Some(first),
-                        registration: [1; 16],
-                        revision: 7,
-                        state: CapturedState::Keys(generation.clone()),
-                    },
-                    CapturedBranch {
-                        key: Some(second),
-                        registration: [2; 16],
-                        revision: 7,
-                        state: CapturedState::Keys(generation),
-                    },
-                ];
-                CapturedPage::new(
-                    branches,
-                    ReadPlan::Keys {
-                        fields: vec![StdArc::new(arrow_schema::Field::new(
-                            "key",
-                            DataType::UInt64,
-                            true,
-                        ))],
-                        max_time: std::time::Duration::from_secs(3600),
-                    },
-                    memory,
-                    Some(&excluded),
-                    cancellation,
-                )
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                memory,
+                move |memory, cancellation| {
+                    let branches = vec![
+                        CapturedBranch {
+                            key: Some(first),
+                            registration: [1; 16],
+                            revision: 7,
+                            state: CapturedState::Keys(generation.clone()),
+                        },
+                        CapturedBranch {
+                            key: Some(second),
+                            registration: [2; 16],
+                            revision: 7,
+                            state: CapturedState::Keys(generation),
+                        },
+                    ];
+                    CapturedPage::new(
+                        branches,
+                        ReadPlan::Keys {
+                            fields: vec![StdArc::new(arrow_schema::Field::new(
+                                "key",
+                                DataType::UInt64,
+                                true,
+                            ))],
+                            max_time: std::time::Duration::from_secs(3600),
+                        },
+                        memory,
+                        Some(&excluded),
+                        cancellation,
+                    )
+                },
+            )
             .await
             .assured("the bounded capture completes")
             .assured("one copy can be excluded");

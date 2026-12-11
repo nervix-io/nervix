@@ -17,8 +17,8 @@ Feature: Interconnection observability
       """
       class="bulk_window"
       """
-    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_job_queue_seconds_total"
-    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_job_work_seconds_total"
+    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_wait_seconds_total"
+    And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_work_seconds_total"
     And node "<node_id>" observability metric "nervix_execution_permits" with labels eventually reaches at least 1
       """
       semaphore="data_path"
@@ -26,6 +26,10 @@ Feature: Interconnection observability
     And node "<node_id>" observability metric "nervix_execution_permits" with labels eventually reaches at least 1
       """
       semaphore="password"
+      """
+    And node "<node_id>" observability metric "nervix_execution_permits" with labels eventually reaches at least 1
+      """
+      semaphore="control"
       """
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_execution_permit_wait_seconds_total"
     And node "<node_id>" observability path "/metrics" eventually responds with 200 and contains "nervix_node_scheduler_delay_seconds_total"
@@ -43,13 +47,13 @@ Feature: Interconnection observability
       | 3            | node-1  |
       | 3            | node-3  |
 
-  Scenario: Occupied bulk execution leaves the reserved management budget intact
+  Scenario: Saturated data-path execution leaves the reserved management budget intact
     Given node-2 starts with execution-management-memory-bytes = 8MiB
     And a 3 node nervix cluster is started
-    When bulk execution on node "node-2" is occupied
-    Then node "node-2" observability metric "nervix_execution_jobs_running" with labels eventually reaches at least 1
+    When data-path execution on node "node-2" is saturated
+    Then node "node-2" observability metric "nervix_execution_permit_jobs_running" with labels eventually reaches at least 1
       """
-      class="bulk_cpu"
+      semaphore="data_path"
       """
     And node "node-2" observability metric "nervix_execution_memory_capacity_bytes" with labels eventually equals 8388608
       """
@@ -59,7 +63,7 @@ Feature: Interconnection observability
       """
       CREATE DOMAIN interconnect_observability;
       """
-    When bulk execution on node "node-2" is released
+    When data-path execution is released on every node
     Then node "node-2" eventually observes a stable leader
 
   Scenario: Cross-node relay delivery advances transport and admission series
@@ -111,10 +115,6 @@ Feature: Interconnection observability
     And node "node-1" observability metric "nervix_interconnect_connections" with labels eventually reaches at least 1
       """
       class="relay"
-      """
-    And node "node-3" observability metric "nervix_execution_jobs_total" with labels eventually reaches at least 1
-      """
-      class="data_cpu"
       """
 
   Scenario: A bulk transfer reports its progress without spending management capacity

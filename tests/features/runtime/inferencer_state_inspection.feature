@@ -45,6 +45,7 @@ Feature: Bounded typed inferencer state inspection
       SHOW INFERENCER running STATE FORMAT JSON;
       """
     Then the last processor state counts 0 rows in 0 branches
+    And every node eventually reports held memory "state" between 0 and 0 bytes
     When http payload is posted to node "node-1" with host "infer-lifecycle-{{test_id}}.example.com" path "/features"
       """
       {"tenant":"acme","hint":"confidential","vector":[1.0,10.0]}
@@ -84,6 +85,16 @@ Feature: Bounded typed inferencer state inspection
       {"branch":{"tenant":"<second_branch>"},"fields":{"input":"state_in","output":"state_out","shape":[2],"values":<second_values>}}
       """
     And the last inspection JSON is the complete typed envelope
+    And the last state page reports 16 private state bytes and 0 shared input bytes
+
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE INFERENCER running;
+      """
+    Then the last command output contains
+      """
+      private state bytes: 16
+      """
 
     And client "reader" reads inferencer "running" state one row per page with unchanged complete counts
     When inspection client "reader" connects away from the last relay owner when possible
@@ -114,6 +125,11 @@ Feature: Bounded typed inferencer state inspection
       SHOW INFERENCER absent STATE FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size | replica_count | input_type    | output_type   | tensor_type       | input_sensitivity | branch_sensitivity | first_branch | second_branch | first_values | second_values  |

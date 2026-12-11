@@ -176,7 +176,7 @@ async fn accepted_work_route_keeps_every_row_while_the_data_class_is_full() {
     let side_inputs = HashMap::default();
     let outcomes = accepted_work_after_cpu_room(
         &executor,
-        nervix_execution::CpuClass::Data,
+        nervix_execution::CpuSemaphore::DataPath,
         evaluate_filter_map_on_batch(
             &executor,
             &SharedRemoteAckTiming::default(),
@@ -192,7 +192,7 @@ async fn accepted_work_route_keeps_every_row_while_the_data_class_is_full() {
         ),
     )
     .await
-    .assured("a full worker class cannot fail an accepted route");
+    .assured("held data-path permits cannot fail an accepted route");
     assert_eq!(outcomes.len(), 1025);
     for (value, outcome) in outcomes.into_iter().enumerate() {
         let SingleRecordFilterMapOutcome::Output(row) = outcome else {

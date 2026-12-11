@@ -474,6 +474,7 @@ pub(super) async fn flush_branch_wasm_processor(
         limits,
         rejected_state_policy,
         replicated_state,
+        result_roots,
         execution_now,
     } = context;
     if pending.is_empty() {
@@ -671,6 +672,7 @@ pub(super) async fn flush_branch_wasm_processor(
                         )
                         .module,
                     callback: WasmCallbackOutput::Process,
+                    result_roots,
                     execution_now,
                 },
                 outputs,

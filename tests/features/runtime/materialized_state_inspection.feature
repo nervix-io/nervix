@@ -295,6 +295,7 @@ Feature: Bounded typed materialized relay inspection
       SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
+    And the last state page reports private bytes and shared input
     And the last inspection JSON is the complete typed envelope
     And the last typed inspection rows match
       """
@@ -310,6 +311,14 @@ Feature: Bounded typed materialized relay inspection
     Then the last typed inspection has 1 returned rows and 2 complete rows
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     And client "reader" describes relay "events" with the last inspection's exact counts
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE RELAY events;
+      """
+    Then the last command output contains
+      """
+      shared memory held by node:
+      """
     And the last inspection page is the saved complete inspection's first row
     And the typed inspection preserves redaction and distinct watermark columns
     And the inspection continuation is saved with its complete counts and rows
@@ -395,6 +404,7 @@ Feature: Bounded typed materialized relay inspection
       """
     Then the last typed inspection has 2 returned rows and 2 complete rows
     And client "reader" describes relay "events" with the last inspection's exact counts
+    And every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -514,6 +524,8 @@ Feature: Bounded typed materialized relay inspection
       partition 0: branches: 0
       partition 0: rows: 0
       partition 0: state bytes: 0
+      partition 0: private state bytes: 0
+      partition 0: shared memory held by node: 0
       partition 1: branches: unavailable (owner_unavailable)
       partition 1: rows: unavailable (owner_unavailable)
       partition 1: state bytes: unavailable (owner_unavailable)

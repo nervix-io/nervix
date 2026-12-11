@@ -524,11 +524,11 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 1            |
       | 3            |
 
-  # The reingestor's route program runs on the data workers. Its batch is held at its first poll
-  # until every node's data class is full, so the batch then waits for a worker that never frees
+  # The reingestor's route program runs behind the data-path semaphore. Its batch is held at its first poll
+  # until every node's data-path permits are held, so the batch then waits for a permit that never frees
   # while the drop runs.
   @drop_entity_reingestor_waiting_batch
-  Scenario Outline: DROP REINGESTOR ends the wait of a batch for a data worker and the source hears its messages acknowledged on <cluster_size> nodes
+  Scenario Outline: DROP REINGESTOR ends the wait of a batch for a data-path permit and the source hears its messages acknowledged on <cluster_size> nodes
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -570,10 +570,10 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       [{"tenant":"acme","id":"1"},{"tenant":"globex","id":"2"}]
       """
     Then processor "reingestor" "regroup" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reingestor" "regroup" first polls its paused input
     And processor "reingestor" "regroup" resumes its paused input
-    # The batch waits for a data worker, so the source's acknowledgement waits with it.
+    # The batch waits for a data-path permit, so the source's acknowledgement waits with it.
     Then within "2s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "below 1"
     # A second session runs the drop, so the subscription stays open across it.
     Given client "operator" is connected to the leader node
@@ -594,7 +594,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
     Then within "15s" Kafka consumer group "drop_waiting_group_{{test_id}}" next offset for topic "drop_waiting_{{test_id}}" partition 0 is "at least 1"
     # The source heard both messages done rather than refused: it sent neither of them again.
     And within "5s" DESCRIBE DOMAIN section "input_output" metric "messages_total" "sent" relay "incoming" across physical nodes totals 2
-    # The waiting batch is destroyed, not finished once the class frees: the subscription receives
+    # The waiting batch is destroyed, not finished once the permits free: the subscription receives
     # neither message.
     And the relay subscription does not receive a payload within "3s"
 
@@ -604,7 +604,7 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       | 3            |
 
   @drop_entity_reorderer_waiting
-  Scenario Outline: DROP REORDERER throws away a batch waiting for a data worker at once and releases the rows it held on <cluster_size> nodes
+  Scenario Outline: DROP REORDERER throws away a batch waiting for a data-path permit at once and releases the rows it held on <cluster_size> nodes
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -655,11 +655,11 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       {"region":"east","sequence":1}
       """
     Then processor "reorderer" "held_notifications" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reorderer" "held_notifications" first polls its paused input
     And processor "reorderer" "held_notifications" resumes its paused input
-    # The east branch's batch waits for a data worker for its order key. The drop waits for
-    # nothing: it throws that batch away while the class stays full, and releases the two rows the
+    # The east branch's batch waits for a data-path permit for its order key. The drop waits for
+    # nothing: it throws that batch away while the permits stay held, and releases the two rows the
     # reorderer held.
     When within "15s" client "operator" executes these Plexus commands
       """

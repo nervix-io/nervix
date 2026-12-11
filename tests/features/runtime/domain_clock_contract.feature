@@ -38,7 +38,7 @@ Feature: Domain clock contract regressions
           FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION http2_clock_subscription TO http2_clock_observations;
       """
-    When bulk execution on node "node-2" is occupied
+    When data-path execution on node "node-2" is saturated
     When these Plexus commands are executed
       """
       START AT '2000-01-01T00:00:00Z' TIME RATE <time_rate>;
@@ -78,7 +78,7 @@ Feature: Domain clock contract regressions
     And timestamp placeholder "node_1_http2_clock" is before "2000-01-01T01:00:00Z"
     And timestamp placeholder "node_3_http2_clock" is before "2000-01-01T01:00:00Z"
     And timestamp placeholders "node_1_http2_clock" and "node_3_http2_clock" differ by no more than <cross_node_bound>
-    When bulk execution on node "node-2" is released
+    When data-path execution is released on every node
     Then node "node-2" eventually observes a stable leader
 
     Examples:

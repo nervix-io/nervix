@@ -254,9 +254,10 @@ truncated, and it can never mix two reads of the server's state. Parts of one re
 but other replies and unsolicited frames may arrive between them, which is why a client keeps one
 reassembly per request identity. A reply above the transfer limit is not sent at all: the request
 receives the typed rejection `ReplyTooLarge` instead. A reply that carries an impact report is
-encoded on the bulk workers under the bulk memory class. A full class or worker queue holds the
-reply back until it frees; the request receives `ServerBusy` only when the bulk workers do not run
-the encoding, because the node is stopping or the job failed, which is safe to repeat because such a
+encoded through the bounded executor under the bulk memory class, inline while its charge is at most
+64 KiB and behind the control semaphore above it. Held control permits hold the reply back until
+one frees; the request receives `ServerBusy` only when the executor does not run the encoding,
+because the node is stopping or the job failed, which is safe to repeat because such a
 reply belongs to a request that changes nothing.
 
 ### One Current Form
@@ -722,7 +723,7 @@ when there is one, and a message for display. The session keeps serving after an
 | `DuplicateRequestId` | The request identity is already in flight in this session. |
 | `TooManyRequestsInFlight` | The session already has 64 requests in flight. Nothing was admitted. |
 | `ReplyTooLarge` | The complete reply cannot be encoded within the session limits, above all because it exceeds the transfer limit. |
-| `ServerBusy` | The server's workers did not prepare the reply of an inspection: the node is stopping, or the job failed. A full memory class or worker queue holds a reply back instead. |
+| `ServerBusy` | The server's executor did not prepare the reply of an inspection: the node is stopping, or the job failed. A full memory class or held CPU permits hold a reply back instead. |
 
 The first five refuse a request before anything about it runs. `ReplyTooLarge` and `ServerBusy`
 replace a reply that could not be prepared. For a read, repeating the request reads again. For a
@@ -2954,6 +2955,12 @@ metrics lines the owners reported. The terminal outcome's message is the complet
 in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
 limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
 admission. The records' lines are a presentation; a client reads the typed facts.
+
+`StateInspectionCounts` carries the optional `resident_memory` table in both inspection
+envelopes and typed description records. Its two unsigned byte counts describe private state
+and the distinct backing allocations kept by shared input in the report's scope. Older replies
+without the table decode with the field absent. The node held-memory report adds the `state`
+holder. [Resident memory](state-inspection.md#resident-memory) defines what the counts include.
 
 During a repartition, `DESCRIBE PARAMETRIZER` sends `DescribeStarted` for the parametrizer and
 `DescribeParametrizerOwner` records for the nodes that answer. `DescribeDetailsRecord` carries

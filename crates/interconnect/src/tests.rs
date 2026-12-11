@@ -15,7 +15,7 @@
 use std::{collections::BTreeSet, path::PathBuf, process::Command};
 
 use futures_util::FutureExt as _;
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuSemaphore, MemoryClass};
 use nervix_models::RemoteAckOutcome;
 use nervix_primitives::{
     sync::{
@@ -2875,9 +2875,7 @@ async fn invalid_rkyv_is_rejected_before_dispatch() {
         .try_reserve(MemoryClass::Commands, 32)
         .expect("the decoding room should fit the command budget");
 
-    let result =
-        wire::decode_rkyv_within::<ControlEnvelope>(&executor, CpuClass::Control, bytes, decoding)
-            .await;
+    let result = wire::decode_rkyv_within::<ControlEnvelope>(&executor, bytes, decoding).await;
 
     let Err(error) = result else {
         panic!("invalid rkyv must be rejected before dispatch");

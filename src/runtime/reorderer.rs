@@ -592,16 +592,19 @@ mod tests {
                     acks: first_ordered_acks,
                 },
             ]),
-            Arc::new(vec![
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(3)],
-                    arrival_sequence: 0,
-                },
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(1)],
-                    arrival_sequence: 1,
-                },
-            ]),
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(3)],
+                        arrival_sequence: 0,
+                    },
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(1)],
+                        arrival_sequence: 1,
+                    },
+                ],
+                None,
+            )),
             Timestamp::from_unix_nanos(10),
         );
         buffer.push(
@@ -617,16 +620,19 @@ mod tests {
                     acks: AckSet::empty(),
                 },
             ]),
-            Arc::new(vec![
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(2)],
-                    arrival_sequence: 2,
-                },
-                ReordererRowOrder {
-                    key: vec![ReorderKeyPart::UInt64(1)],
-                    arrival_sequence: 3,
-                },
-            ]),
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(2)],
+                        arrival_sequence: 2,
+                    },
+                    ReordererRowOrder {
+                        key: vec![ReorderKeyPart::UInt64(1)],
+                        arrival_sequence: 3,
+                    },
+                ],
+                None,
+            )),
             Timestamp::from_unix_nanos(20),
         );
 
@@ -701,14 +707,15 @@ mod tests {
             .expect("test relay batch should build")
         };
         let ordering_keys = |count: u64| {
-            Arc::new(
+            Arc::new(super::super::ReordererOrdering::new(
                 (0..count)
                     .map(|sequence| ReordererRowOrder {
                         key: vec![ReorderKeyPart::UInt64(sequence)],
                         arrival_sequence: sequence,
                     })
                     .collect::<Vec<_>>(),
-            )
+                None,
+            ))
         };
         let (first_acks, first_completion) = AckSet::root();
         let (second_acks, second_completion) = AckSet::root();
@@ -776,10 +783,13 @@ mod tests {
             .expect("each fixture row must match its own schema")
         };
         let order = || {
-            Arc::new(vec![ReordererRowOrder {
-                key: vec![ReorderKeyPart::UInt64(1)],
-                arrival_sequence: 0,
-            }])
+            Arc::new(super::super::ReordererOrdering::new(
+                vec![ReordererRowOrder {
+                    key: vec![ReorderKeyPart::UInt64(1)],
+                    arrival_sequence: 0,
+                }],
+                None,
+            ))
         };
         let mut buffer = ReordererOutputBuffer::default();
         buffer.push(
@@ -950,7 +960,7 @@ mod tests {
         let executor = single_worker_executor();
         let output = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             execute_program_with_selection_in_context(
                 &executor,
                 &program.program,

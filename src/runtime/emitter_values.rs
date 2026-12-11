@@ -980,7 +980,7 @@ mod tests {
         let batch = test_batch(1025);
         let projected = accepted_work_after_cpu_room(
             &executor,
-            nervix_execution::CpuClass::Data,
+            nervix_execution::CpuSemaphore::DataPath,
             projection.project(
                 &executor,
                 &SharedRemoteAckTiming::default(),

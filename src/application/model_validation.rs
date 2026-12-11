@@ -22,7 +22,7 @@ use ahash::{HashMap, HashSet};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    Cancellation, Cancelled, CpuClass, ExecutionError, MemoryClass, Reservation,
+    Cancellation, Cancelled, CpuForm, CpuSemaphore, ExecutionError, MemoryClass, Reservation,
 };
 use nervix_models::{
     CreateInferencer, CreateLookup, DomainName, DomainPace, InferencerName,
@@ -649,9 +649,9 @@ impl SessionServiceImpl {
                 tracing::debug!(
                     node = %processor.name,
                     model_file = %processor.file,
-                    workers = snapshot.bulk_cpu.workers,
-                    running = snapshot.bulk_cpu.running,
-                    waiting = snapshot.bulk_cpu.waiting,
+                    permits = snapshot.control.permits,
+                    running = snapshot.control.running,
+                    waiting = snapshot.control.waiting,
                     reserved_bytes = snapshot.bulk_memory.reserved_bytes,
                     capacity_bytes = snapshot.bulk_memory.capacity_bytes,
                     "ONNX metadata inspection deadline expired"
@@ -746,34 +746,40 @@ impl SessionServiceImpl {
             "ONNX metadata inspection submitted to bulk execution"
         );
         match executor
-            .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                tracing::debug!(
-                    node = %processor_name,
-                    model_file = %processor_file,
-                    "ONNX metadata inspection worker started"
-                );
-                let configured_image = crate::runtime::onnx_runtime_library_path()
-                    .change_context_lazy(|| InferencerBindingValidationError::SessionBuilder {
-                        node: processor_name.clone(),
-                    })?;
-                tracing::debug!(
-                    node = %processor_name,
-                    model_file = %processor_file,
-                    "ONNX metadata native image preparing"
-                );
-                Self::prepare_onnx_metadata_image(&configured_image, &charge, cancellation)
-                    .change_context_lazy(|| {
-                        InferencerBindingValidationError::InspectionCancelled {
-                            node: processor_name.clone(),
-                        }
-                    })?;
-                tracing::debug!(
-                    node = %processor_name,
-                    model_file = %processor_file,
-                    "ONNX metadata native image preparation ended"
-                );
-                Self::inspect_onnx_model_metadata(&processor_name, &processor_file, &path)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |charge, cancellation| {
+                    tracing::debug!(
+                        node = %processor_name,
+                        model_file = %processor_file,
+                        "ONNX metadata inspection worker started"
+                    );
+                    let configured_image = crate::runtime::onnx_runtime_library_path()
+                        .change_context_lazy(|| {
+                            InferencerBindingValidationError::SessionBuilder {
+                                node: processor_name.clone(),
+                            }
+                        })?;
+                    tracing::debug!(
+                        node = %processor_name,
+                        model_file = %processor_file,
+                        "ONNX metadata native image preparing"
+                    );
+                    Self::prepare_onnx_metadata_image(&configured_image, &charge, cancellation)
+                        .change_context_lazy(|| {
+                            InferencerBindingValidationError::InspectionCancelled {
+                                node: processor_name.clone(),
+                            }
+                        })?;
+                    tracing::debug!(
+                        node = %processor_name,
+                        model_file = %processor_file,
+                        "ONNX metadata native image preparation ended"
+                    );
+                    Self::inspect_onnx_model_metadata(&processor_name, &processor_file, &path)
+                },
+            )
             .await
         {
             Ok(metadata) => metadata,
@@ -919,7 +925,7 @@ impl SessionServiceImpl {
             }
         })?;
         // Reading metadata executes no inference. The inspection's session takes the options
-        // every session carries, so its optimization also stays on the admitted bulk worker, and
+        // every session carries, so its optimization also stays on the job's admitted thread, and
         // it keeps no working memory.
         let mut builder = crate::runtime::OnnxSessionOptions::inspection(environment)
             .change_context_lazy(|| InferencerBindingValidationError::SessionBuilder {
@@ -963,7 +969,7 @@ mod tests {
     ))]
     #[test]
     fn deloxide_onnx_metadata_inspection() {
-        run_metadata_inspection(released_busy_bulk_workers_model_preflights());
+        run_metadata_inspection(released_control_permits_model_preflights());
         metadata_image_reads_use_a_bounded_buffer_and_leave_load_errors_to_the_loader();
         cancelling_image_preparation_stops_before_the_next_read_and_releases_its_charge();
         image_preparation_preserves_the_external_loaders_path_and_error_ownership();
@@ -1000,19 +1006,27 @@ mod tests {
                 .try_reserve(MemoryClass::Bulk, chunk_bytes)
                 .assured("one image buffer fits the bulk budget");
             let image = executor
-                .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                    let mut image = Image {
-                        bytes: std::io::Cursor::new(vec![9; size * 2 + 1]),
-                        requests: Vec::new(),
-                        interrupted: false,
-                        fail,
-                    };
-                    SessionServiceImpl::read_onnx_metadata_image(&mut image, &charge, cancellation)
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    charge,
+                    move |charge, cancellation| {
+                        let mut image = Image {
+                            bytes: std::io::Cursor::new(vec![9; size * 2 + 1]),
+                            requests: Vec::new(),
+                            interrupted: false,
+                            fail,
+                        };
+                        SessionServiceImpl::read_onnx_metadata_image(
+                            &mut image,
+                            &charge,
+                            cancellation,
+                        )
                         .assured("a read hint does not replace native loader error ownership");
-                    image
-                })
+                        image
+                    },
+                )
                 .await
-                .assured("the image read fits the bulk worker");
+                .assured("the image read fits its admitted job");
             assert!(!image.requests.is_empty());
             assert!(
                 image
@@ -1084,20 +1098,25 @@ mod tests {
         let worker = executor.clone();
         let awaiting = nervix_primitives::task::spawn(async move {
             worker
-                .run_cpu(CpuClass::Bulk, charge, move |charge, signal| {
-                    let mut image = Image {
-                        state: ReadState::Held {
-                            entered,
-                            release: released,
-                        },
-                        reads: image_reads,
-                    };
-                    let outcome =
-                        SessionServiceImpl::read_onnx_metadata_image(&mut image, &charge, signal);
-                    finished
-                        .send(outcome)
-                        .assured("the cancelling caller observes the worker's outcome");
-                })
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    charge,
+                    move |charge, signal| {
+                        let mut image = Image {
+                            state: ReadState::Held {
+                                entered,
+                                release: released,
+                            },
+                            reads: image_reads,
+                        };
+                        let outcome = SessionServiceImpl::read_onnx_metadata_image(
+                            &mut image, &charge, signal,
+                        );
+                        finished
+                            .send(outcome)
+                            .assured("the cancelling caller observes the worker's outcome");
+                    },
+                )
                 .await
         });
         reading
@@ -1126,8 +1145,8 @@ mod tests {
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let snapshot = executor.snapshot();
-                if snapshot.bulk_cpu.completed == 1
-                    && snapshot.bulk_cpu.running == 0
+                if snapshot.control.completed == 1
+                    && snapshot.control.running == 0
                     && snapshot.bulk_memory.reserved_bytes == 0
                 {
                     break;
@@ -1137,8 +1156,8 @@ mod tests {
         })
         .await
         .expect("the cancelled read returns its worker and charge");
-        assert_eq!(executor.snapshot().bulk_cpu.running, 0);
-        assert_eq!(executor.snapshot().bulk_cpu.waiting, 0);
+        assert_eq!(executor.snapshot().control.running, 0);
+        assert_eq!(executor.snapshot().control.waiting, 0);
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
     }
 
@@ -1180,10 +1199,10 @@ mod tests {
             "{failure:?}"
         );
         assert_eq!(
-            executor.snapshot().bulk_cpu.admitted,
-            before.bulk_cpu.admitted
+            executor.snapshot().control.admitted,
+            before.control.admitted
         );
-        assert_eq!(executor.snapshot().bulk_cpu.waiting, 0);
+        assert_eq!(executor.snapshot().control.waiting, 0);
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, capacity);
         drop(held);
         assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
@@ -1210,14 +1229,18 @@ mod tests {
                 )
                 .assured("one preparation buffer fits the bulk budget");
             executor
-                .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                    SessionServiceImpl::prepare_onnx_metadata_image(
-                        &configured,
-                        &charge,
-                        cancellation,
-                    )
-                    .assured("the loader owns path selection and image load failures");
-                })
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    charge,
+                    move |charge, cancellation| {
+                        SessionServiceImpl::prepare_onnx_metadata_image(
+                            &configured,
+                            &charge,
+                            cancellation,
+                        )
+                        .assured("the loader owns path selection and image load failures");
+                    },
+                )
                 .await
                 .assured("the preparation job completes");
             assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
@@ -1324,16 +1347,16 @@ mod tests {
 
     #[cfg(all(feature = "testing", not(any(feature = "shuttle", feature = "loom"))))]
     #[test]
-    fn released_busy_bulk_workers_take_concurrent_fresh_model_preflights() {
+    fn released_control_permits_take_concurrent_fresh_model_preflights() {
         isolated_metadata_inspection(
-            "application::model_validation::tests::released_busy_bulk_workers_take_concurrent_fresh_model_preflights",
-            released_busy_bulk_workers_model_preflights(),
+            "application::model_validation::tests::released_control_permits_take_concurrent_fresh_model_preflights",
+            released_control_permits_model_preflights(),
         );
     }
 
     #[cfg(all(feature = "testing", not(any(feature = "shuttle", feature = "loom"))))]
-    async fn released_busy_bulk_workers_model_preflights() {
-        // Jobs already waiting for the busy workers when the held preflight asks; nothing bounds how
+    async fn released_control_permits_model_preflights() {
+        // Jobs already waiting for the held permits when the held preflight asks; nothing bounds how
         // many may wait.
         const WAITING_JOBS: usize = 8;
         let executor = nervix_execution::Executor::default();
@@ -1371,10 +1394,10 @@ mod tests {
         };
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
-        let before = executor.snapshot().bulk_cpu;
+        let before = executor.snapshot().control;
         let mut releases = Vec::new();
         let mut holders = nervix_primitives::task::JoinSet::new();
-        for _ in 0..before.workers {
+        for _ in 0..before.permits {
             nervix_primitives::task::consume_budget().await;
             let worker = executor.clone();
             let reservation = worker
@@ -1384,17 +1407,21 @@ mod tests {
             let (release, held) = nervix_primitives::sync::blocking::mpsc::channel::<()>();
             holders.spawn(async move {
                 worker
-                    .run_cpu(CpuClass::Bulk, reservation, move |_, _| {
-                        entered
-                            .send(())
-                            .assured("the test observes each occupied worker");
-                        held.recv()
-                            .expect_err("releasing occupancy disconnects its gate");
-                    })
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::Control),
+                        reservation,
+                        move |_, _| {
+                            entered
+                                .send(())
+                                .assured("the test observes each held permit");
+                            held.recv()
+                                .expect_err("releasing occupancy disconnects its gate");
+                        },
+                    )
                     .await
-                    .assured("each holder has one admitted bulk worker");
+                    .assured("each holder has one admitted control permit");
             });
-            entry.await.assured("the holder reached its actual worker");
+            entry.await.assured("the holder reached its held permit");
             releases.push(release);
         }
         let mut empty_jobs = nervix_primitives::task::JoinSet::new();
@@ -1406,12 +1433,16 @@ mod tests {
                 .assured("an empty waiting job requires no memory charge");
             empty_jobs.spawn(async move {
                 worker
-                    .run_cpu(CpuClass::Bulk, reservation, |_, _| ())
+                    .run(
+                        CpuForm::Behind(CpuSemaphore::Control),
+                        reservation,
+                        |_, _| (),
+                    )
                     .await
-                    .assured("each empty job runs once a worker takes it");
+                    .assured("each empty job runs once it takes a permit");
             });
         }
-        while executor.snapshot().bulk_cpu.waiting != WAITING_JOBS {
+        while executor.snapshot().control.waiting != WAITING_JOBS {
             nervix_primitives::task::consume_budget().await;
             nervix_primitives::task::yield_now().await;
         }
@@ -1427,9 +1458,9 @@ mod tests {
         .await;
         assert!(
             first_poll.is_pending(),
-            "busy workers hold an uninspected model's preflight back instead of refusing it"
+            "held permits hold an uninspected model's preflight back instead of refusing it"
         );
-        assert!(executor.snapshot().bulk_cpu.waiting >= WAITING_JOBS);
+        assert!(executor.snapshot().control.waiting >= WAITING_JOBS);
         drop(releases);
         let mut preflights = nervix_primitives::task::JoinSet::new();
         for job in 0..4 {
@@ -1443,15 +1474,19 @@ mod tests {
                 service
                     .validate_inferencer_model_metadata(&processor, &model)
                     .await
-                    .assured("the released workers take a matching model within its product bound");
+                    .assured("the released permits take a matching model within its product bound");
             });
         }
-        while let Some(preflight) = preflights.join_next().await {
-            nervix_primitives::task::consume_budget().await;
-            preflight.assured("the admitted production preflight did not panic");
-        }
-        held.await
-            .assured("the held preflight inspects its model once a worker takes it");
+        // A freed permit is granted to the job that waited longest, which runs once its own task
+        // does, so the held preflight is driven beside the queued ones rather than after them.
+        let queued = async {
+            while let Some(preflight) = preflights.join_next().await {
+                nervix_primitives::task::consume_budget().await;
+                preflight.assured("the admitted production preflight did not panic");
+            }
+        };
+        let (held, ()) = futures_util::join!(held, queued);
+        held.assured("the held preflight inspects its model once it takes a permit");
         while let Some(empty) = empty_jobs.join_next().await {
             nervix_primitives::task::consume_budget().await;
             empty.assured("the waiting empty job completed");
@@ -1461,17 +1496,17 @@ mod tests {
             holder.assured("the released holder completed");
         }
         let completed = before
-            .workers
+            .permits
             .checked_add(WAITING_JOBS)
             .and_then(|jobs| jobs.checked_add(5))
-            .assured("the bounded default workers, waiting jobs and preflights fit usize");
+            .assured("the bounded default permits, waiting jobs and preflights fit usize");
         let completed =
             u64::try_from(completed).assured("the bounded job count fits the execution counters");
         let after = executor.snapshot();
-        assert_eq!(after.bulk_cpu.admitted - before.admitted, completed);
-        assert_eq!(after.bulk_cpu.completed - before.completed, completed);
-        assert_eq!(after.bulk_cpu.running, 0);
-        assert_eq!(after.bulk_cpu.waiting, 0);
+        assert_eq!(after.control.admitted - before.admitted, completed);
+        assert_eq!(after.control.completed - before.completed, completed);
+        assert_eq!(after.control.running, 0);
+        assert_eq!(after.control.waiting, 0);
         assert_eq!(after.bulk_memory.reserved_bytes, 0);
         std::fs::remove_dir_all(path).assured("the completed service fixture can be removed");
     }
@@ -1537,7 +1572,7 @@ mod tests {
         assert_eq!(session.outputs().len(), 1);
         assert_eq!(
             during, before,
-            "metadata inspection started CPU workers outside its admitted executor job"
+            "metadata inspection started threads outside its admitted executor job"
         );
     }
 
@@ -1695,14 +1730,14 @@ mod tests {
         };
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
-        let before = executor.snapshot().bulk_cpu;
+        let before = executor.snapshot().control;
 
         service
             .validate_inferencer_model_metadata(&processor, &model)
             .await
             .expect("the identity model's tensors match the declared binding");
 
-        let after = executor.snapshot().bulk_cpu;
+        let after = executor.snapshot().control;
         assert_eq!(after.admitted - before.admitted, 1);
         assert_eq!(after.completed - before.completed, 1);
         let _ = std::fs::remove_dir_all(&path);
@@ -1734,15 +1769,19 @@ mod tests {
         let occupied_executor = executor.clone();
         let occupying = nervix_primitives::task::spawn(async move {
             occupied_executor
-                .run_cpu(CpuClass::Bulk, reservation, move |_, _| {
-                    entered
-                        .send(())
-                        .assured("the test retains its worker-entry receiver");
-                    held.recv()
-                        .assured("the test releases its occupied worker after the assertion");
-                })
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    reservation,
+                    move |_, _| {
+                        entered
+                            .send(())
+                            .assured("the test retains its worker-entry receiver");
+                        held.recv()
+                            .assured("the test releases its occupying job after the assertion");
+                    },
+                )
                 .await
-                .assured("the only occupying job fits the single-worker class");
+                .assured("the only occupying job takes the single control permit");
         });
         entry
             .await
@@ -1754,30 +1793,33 @@ mod tests {
         let failure = service
             .validate_inferencer_model_metadata(&processor, &model)
             .await
-            .expect_err("the occupied worker cannot inspect a queued model within its bound");
+            .expect_err(
+                "the held control permit keeps a queued model from being inspected within its \
+                 bound",
+            );
 
         assert!(
             matches!(failure.current_context(), InferencerBindingValidationError::InspectionTimeout { node, .. } if node == &processor.name),
             "{failure:?}"
         );
         let timed_out = executor.snapshot();
-        assert_eq!(timed_out.bulk_cpu.running, 1);
-        assert_eq!(timed_out.bulk_cpu.waiting, 0);
+        assert_eq!(timed_out.control.running, 1);
+        assert_eq!(timed_out.control.waiting, 0);
         assert_eq!(timed_out.bulk_memory.reserved_bytes, 0);
         release
             .send(())
-            .assured("the occupied worker retains its release receiver");
+            .assured("the occupying job retains its release receiver");
         occupying
             .await
             .assured("the released occupying job completes");
         let _ = std::fs::remove_dir_all(&path);
     }
 
-    /// A model the bulk workers cannot take now waits for a place, within its inspection's own
-    /// timeout, and is inspected once a worker frees: a full class is no reason to refuse it.
+    /// A model no control permit can take now waits for one, within its inspection's own timeout,
+    /// and is inspected once a permit frees: a held semaphore is no reason to refuse it.
     #[cfg(feature = "testing")]
     #[nervix_primitives::test]
-    async fn a_model_the_bulk_workers_cannot_take_now_waits_and_is_inspected_once_they_free() {
+    async fn a_model_no_control_permit_can_take_now_waits_and_is_inspected_once_one_frees() {
         let executor = crate::runtime::single_worker_executor();
         let crate::application::test_fixtures::TestService {
             service,
@@ -1791,7 +1833,7 @@ mod tests {
         let processor = inferencer();
         let model = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/onnx/matrix_identity.onnx");
-        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuClass::Bulk).await;
+        let filled = crate::runtime::FilledCpuPlace::fill(&executor, CpuSemaphore::Control).await;
 
         let mut validating =
             std::pin::pin!(service.validate_inferencer_model_metadata(&processor, &model));
@@ -1799,7 +1841,7 @@ mod tests {
             nervix_primitives::time::timeout(Duration::from_millis(200), validating.as_mut())
                 .await
                 .is_err(),
-            "a full bulk class holds the inspection back instead of refusing it"
+            "a held control semaphore holds the inspection back instead of refusing it"
         );
         filled.release().await;
         // The fixture binds none of the model's inputs, so only a model that was inspected can
@@ -1813,7 +1855,7 @@ mod tests {
                 InferencerBindingValidationError::MissingBinding { node, .. }
                     if node == &processor.name
             ),
-            "the inspection ran once a bulk worker freed: {inspected:?}"
+            "the inspection ran once a control permit freed: {inspected:?}"
         );
         let _ = std::fs::remove_dir_all(&path);
     }

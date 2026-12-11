@@ -10,7 +10,7 @@
     nervix::layer(engine, reason = "owns identity archive validation")
 )]
 
-use nervix_crypto::ecdsa::P256PublicCoordinates;
+use nervix_crypto::ml_dsa::PUBLIC_KEY_BYTES;
 use nervix_licensing_protocol::keys::{KeyId, PublicKey};
 use rkyv::{
     Archive, Deserialize, Place, Serialize, SerializeUnsized,
@@ -84,34 +84,31 @@ where
     }
 }
 
-pub(super) struct PublicCoordinates;
+pub(super) struct RawPublicKey;
 
-impl ArchiveWith<PublicKey> for PublicCoordinates {
-    type Archived = <[[u8; 32]; 2] as Archive>::Archived;
-    type Resolver = <[[u8; 32]; 2] as Archive>::Resolver;
+impl ArchiveWith<PublicKey> for RawPublicKey {
+    type Archived = <[u8; PUBLIC_KEY_BYTES] as Archive>::Archived;
+    type Resolver = <[u8; PUBLIC_KEY_BYTES] as Archive>::Resolver;
 
     fn resolve_with(field: &PublicKey, resolver: Self::Resolver, out: Place<Self::Archived>) {
-        let coordinates = field.coordinates();
-        [coordinates.x, coordinates.y].resolve(resolver, out);
+        field.as_bytes().resolve(resolver, out);
     }
 }
 
-impl<S: Fallible + ?Sized> SerializeWith<PublicKey, S> for PublicCoordinates {
+impl<S: Fallible + ?Sized> SerializeWith<PublicKey, S> for RawPublicKey {
     fn serialize_with(field: &PublicKey, serializer: &mut S) -> Result<Self::Resolver, S::Error> {
-        let coordinates = field.coordinates();
-        [coordinates.x, coordinates.y].serialize(serializer)
+        field.as_bytes().serialize(serializer)
     }
 }
 
-impl<D: Fallible + ?Sized> DeserializeWith<<[[u8; 32]; 2] as Archive>::Archived, PublicKey, D>
-    for PublicCoordinates
+impl<D: Fallible + ?Sized>
+    DeserializeWith<<[u8; PUBLIC_KEY_BYTES] as Archive>::Archived, PublicKey, D> for RawPublicKey
 {
     fn deserialize_with(
-        field: &<[[u8; 32]; 2] as Archive>::Archived,
+        field: &<[u8; PUBLIC_KEY_BYTES] as Archive>::Archived,
         deserializer: &mut D,
     ) -> Result<PublicKey, D::Error> {
-        let [x, y] = field.deserialize(deserializer)?;
-        Ok(PublicKey::from_coordinates(P256PublicCoordinates { x, y }))
+        Ok(PublicKey::from_bytes(field.deserialize(deserializer)?))
     }
 }
 

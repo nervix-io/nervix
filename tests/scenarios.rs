@@ -180,7 +180,7 @@ use crate::common::{
     phase_deadline::{BeforeDeadline, PhaseDeadline},
     process_program::{
         ProcessProgram, SERVER_PROGRAM, build_tools_directory, dependency_lifecycle_helper_command,
-        scenario_executable,
+        scenario_executable, server_command,
     },
     rabbitmq_confirm_order::RabbitMqConfirmOrder,
     raw_session::{
@@ -556,11 +556,9 @@ struct ScenarioWorld {
     /// the registry sees the work in flight rather than the last work that finished.
     active_scenario: Option<ActiveScenarioRegistration>,
     cluster: Option<Cluster>,
-    /// Bulk-worker holds that cleanup releases even when a step fails before explicit release.
-    occupied_bulk_nodes: BTreeSet<nervix_models::ClusterNodeName>,
-    /// The worker classes the scenario holds full, with each node's refusals once its class was
-    /// full.
-    worker_saturation: worker_saturation::SaturatedClasses,
+    /// The CPU semaphores the scenario holds full, which cleanup releases even when a step fails
+    /// before explicit release, with each node's refusals once its semaphore was full.
+    worker_saturation: worker_saturation::SaturatedSemaphores,
     whole_class_request: Option<node_memory::WholeClassRequest>,
     active_session: Option<TestSession>,
     unread_session: Option<session_protocol::UnreadSession>,
@@ -868,6 +866,8 @@ struct ScenarioWorld {
     silent_interconnect_peers: Vec<nervix_primitives::net::TcpStream>,
     last_interconnect_attempt_error: Option<String>,
     server_process: Option<ServerProcess>,
+    /// What a server command a scenario ran to its end printed, and how it exited.
+    server_command_output: Option<std::process::Output>,
     server_process_cluster: Option<ServerProcessCluster>,
     /// The plaintext and TLS release servers the client-wire transport cost compares.
     client_wire_transport_servers: Option<TransportCostServers>,
@@ -3526,12 +3526,48 @@ async fn given_otlp_receiver_answers_with(
     }
 }
 
-#[given(
-    expr = "OTLP gRPC receiver {string} answers its next log export with an oversized response"
-)]
-fn given_otlp_receiver_oversized_log_response(world: &mut ScenarioWorld, name: String) {
-    assert!(matches!(otlp_transport(world, &name), OtlpTransport::Grpc));
-    grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
+/// The next Export request takes a success whose answer is larger than the 4 MiB an OTEL emitter
+/// reads, `uncompressed` or `gzip-compressed`. Over gRPC it is a log Export response just over the
+/// bound, which the client refuses by its size before it decodes it, whatever the export's signal;
+/// the emitter's gRPC client asks for no compressed answer, so the receiver sends none. Over HTTP
+/// it is a body generated one byte past the bound, which `gzip-compressed` sends as a gzip stream
+/// a few kilobytes long, so that only its decompression takes it past the bound.
+#[given(expr = "OTLP receiver {string} answers its next export with an oversized {word} response")]
+fn given_otlp_receiver_oversized_response(
+    world: &mut ScenarioWorld,
+    name: String,
+    encoding: String,
+) {
+    let gzip = match encoding.as_str() {
+        "uncompressed" => false,
+        "gzip-compressed" => true,
+        other => {
+            panic!("an oversized OTLP answer is uncompressed or gzip-compressed, not {other:?}")
+        }
+    };
+    match otlp_transport(world, &name) {
+        OtlpTransport::Grpc => {
+            assert!(
+                !gzip,
+                "the OTEL emitter's gRPC client asks its receiver for no compressed answer"
+            );
+            grpc_receiver(world, &name).script([GrpcAnswer::OversizedLogExportResponse]);
+        }
+        OtlpTransport::HttpProtobuf => {
+            let past_the_bound = usize::try_from(nervix_models::OTEL_EXPORT_RESPONSE_BYTES)
+                .assured("the 4 MiB Export response bound fits usize")
+                .checked_add(1)
+                .assured("one byte past 4 MiB fits usize");
+            let body = match gzip {
+                true => "gzip body bytes",
+                false => "body bytes",
+            };
+            let response = format!("respond 200; {body} {past_the_bound}")
+                .parse()
+                .assured("an oversized answer is a documented HTTP receiver script form");
+            http_receiver(world, &name).script([response]);
+        }
+    }
 }
 
 #[then(expr = "OTLP receiver {string} eventually receives at least {int} export request(s)")]
@@ -5049,6 +5085,47 @@ async fn when_nervix_server_process_is_started_with_environment_variable(
 ) {
     let option = ServerProcessOption::Environment { variable, value };
     start_server_process_without_waiting(world, ServerProcessLaunch::Direct, &[option]).await;
+}
+
+/// Runs this executable as the server with its `crypto-module` command alone: no node identity, no
+/// interconnect files and no setting, as in an image with no configuration.
+#[when("the nervix-server crypto-module command runs without any node option")]
+async fn when_server_crypto_module_command_runs(world: &mut ScenarioWorld) {
+    let output = server_command()
+        .arg("crypto-module")
+        .output()
+        .await
+        .assured("Linux runs this executable again under the server's name");
+    world.server_command_output = Some(output);
+}
+
+/// The command prints one JSON report, which must be the report this process reads from its own
+/// module: a server process is this executable, so both link the same module. Only the FIPS
+/// module runs in approved mode.
+#[then("the command reports the AWS-LC module this build links and exits with status 0")]
+fn then_command_reports_the_linked_module(world: &mut ScenarioWorld) {
+    let output = world
+        .server_command_output
+        .take()
+        .verified("the preceding step ran a server command");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "crypto-module ended with {}\nstdout: {stdout}\nstderr: {stderr}",
+        describe_exit(output.status)
+    );
+    let reported: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("crypto-module printed no JSON report: {error}\n{stdout}"));
+    let expected = serde_json::to_value(nervix_crypto::provider::read_module().report)
+        .assured("a module report holds only text and a flag, which JSON always encodes");
+    assert_eq!(reported, expected);
+    assert_eq!(
+        reported["approved_mode"] == serde_json::Value::Bool(true),
+        reported["mode"] == "fips",
+        "{reported}"
+    );
 }
 
 #[given("a nervix-server process enforces the FIPS model library policy with a replacement")]
@@ -15241,7 +15318,7 @@ async fn when_accepted_input_first_poll(world: &mut ScenarioWorld, kind: String,
         ),
     )
     .await
-    .assured("the accepted input was polled while its worker class remained full");
+    .assured("the accepted input was polled while its semaphore remained full");
 }
 
 #[when(expr = "processor {string} {string} resumes its paused input")]
@@ -15340,7 +15417,7 @@ async fn then_accepted_work_window_rows(
     }
 }
 
-/// Holds every worker of the data class, or every permit of the data-path semaphore, on every node.
+/// Holds every permit of the data-path semaphore on every node.
 #[when(expr = "accepted-work CPU place {string} is full on every node")]
 async fn when_accepted_work_place_full(world: &mut ScenarioWorld, place: String) {
     for node_id in world.cluster().node_ids() {
@@ -15348,19 +15425,13 @@ async fn when_accepted_work_place_full(world: &mut ScenarioWorld, place: String)
         let node = crate::common::cluster::node_name(&node_id);
         let occupied = async {
             match place.as_str() {
-                "data" => {
-                    world
-                        .fault_injection
-                        .occupy_execution(&node, nervix_execution::CpuClass::Data)
-                        .await
-                }
                 "data-path" => {
                     world
                         .fault_injection
                         .occupy_semaphore(&node, nervix_execution::CpuSemaphore::DataPath)
                         .await
                 }
-                _ => panic!("accepted-work fixture requires the data class or the data path"),
+                _ => panic!("accepted-work fixture requires the data path"),
             }
         };
         nervix_primitives::time::timeout(Duration::from_secs(60), occupied)
@@ -15380,17 +15451,15 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
     nervix_primitives::time::timeout(Duration::from_secs(60), async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            // A freed worker takes the job waiting for it itself, so the data class drains whole.
             // A freed data-path permit is granted to the job waiting for it, which runs once its
             // task does; a processor input the scenario holds paused keeps its granted permit until
             // the scenario resumes it. So the data path has drained once every job that started
             // behind the semaphore has ended.
             if executors.iter().all(|(_, executor)| {
-                let snapshot = executor.snapshot();
-                let data_path = snapshot.semaphore(nervix_execution::CpuSemaphore::DataPath);
-                snapshot.data_cpu.running == 0
-                    && snapshot.data_cpu.waiting == 0
-                    && data_path.admitted == data_path.completed
+                let data_path = executor
+                    .snapshot()
+                    .semaphore(nervix_execution::CpuSemaphore::DataPath);
+                data_path.admitted == data_path.completed
             }) {
                 return;
             }
@@ -15413,7 +15482,7 @@ async fn when_accepted_work_class_released(world: &mut ScenarioWorld) {
 /// [`when_accepted_work_class_released`] does.
 ///
 /// The duration is the length of the shortage the scenario imposes, not a wait for anything to
-/// happen. Work that waits for worker room keeps its place for as long as the shortage lasts, so a
+/// happen. Work that waits for a permit keeps its place for as long as the shortage lasts, so a
 /// shortage several times longer than any retry wait of the work it holds back tells work that
 /// waited apart from work given up while it waited.
 #[when(
@@ -24311,72 +24380,45 @@ async fn when_these_plexus_commands_are_executed_on_node(
     world.active_session_has_subscription = commands_update_subscription_state(false, &commands);
 }
 
-/// Fill every bulk worker on a node and hold them, so the scenario can measure management work
-/// against a class that is genuinely full rather than one that merely looks busy.
-#[when(expr = "bulk execution on node {string} is occupied")]
-async fn when_bulk_execution_is_occupied(world: &mut ScenarioWorld, node_id: String) {
-    let node_id = expand_placeholders(world, &node_id);
-    let node_name = crate::common::cluster::node_name(&node_id);
-    world.occupied_bulk_nodes.insert(node_name.clone());
-    let fault_injection = world.fault_injection.clone();
-    nervix_primitives::time::timeout(
-        Duration::from_secs(30),
-        fault_injection.occupy_execution(&node_name, nervix_execution::CpuClass::Bulk),
-    )
-    .await
-    .unwrap_or_else(|error| {
-        panic!("bulk execution on '{node_id}' never filled its workers: {error}")
-    });
-}
-
-/// Hold every node's bulk class so a management client's leader redirect stays under the fault.
-#[when("bulk execution on every node is occupied")]
-async fn when_bulk_execution_is_occupied_on_every_node(world: &mut ScenarioWorld) {
-    for node_id in world.cluster().node_ids() {
-        nervix_primitives::task::consume_budget().await;
-        when_bulk_execution_is_occupied(world, node_id).await;
-    }
-}
-
-/// Fill every bulk worker on every node, and give them all back once `duration` has passed. The
-/// scenario goes on while they are held, so work a stopping node hands its bulk workers waits out
-/// the rest of that time, and the release does not depend on the step that stops the node.
-#[when(expr = "bulk execution on every node is occupied for {string}")]
-async fn when_bulk_execution_is_occupied_on_every_node_for(
+/// Hold every byte of bulk memory on every node but `room`, and give it all back once `duration`
+/// has passed. The scenario goes on while it is held, so a state write a stopping node makes waits
+/// out the rest of that time, and the release does not depend on the step that stops the node. The
+/// release outlives this step and the scenario's own failure, so a node always gets its memory back.
+#[when(expr = "bulk memory on every node keeps only {string} bytes free for {string}")]
+async fn when_bulk_memory_on_every_node_keeps_only_bytes_free_for(
     world: &mut ScenarioWorld,
+    room: String,
     duration: String,
 ) {
+    let room = room
+        .parse::<u64>()
+        .unwrap_or_else(|error| panic!("the free bulk memory '{room}' must be bytes: {error}"));
     let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
     let fault_injection = world.fault_injection.clone();
     let mut node_names = Vec::new();
     for node_id in world.cluster().node_ids() {
         let node_name = crate::common::cluster::node_name(&node_id);
-        nervix_primitives::time::timeout(
-            Duration::from_secs(30),
-            fault_injection.occupy_execution(&node_name, nervix_execution::CpuClass::Bulk),
-        )
-        .await
-        .unwrap_or_else(|error| {
-            panic!("bulk execution on '{node_id}' never filled its workers: {error}")
-        });
+        fault_injection.hold_memory_leaving_room_on(
+            &node_name,
+            nervix_execution::MemoryClass::Bulk,
+            room,
+        );
         node_names.push(node_name);
     }
-    // The release outlives this step and the scenario's own failure, so a node that waits for its
-    // bulk workers always gets them back.
     nervix_primitives::task::spawn(async move {
         nervix_primitives::time::sleep(duration).await;
         for node_name in &node_names {
-            fault_injection.release_execution(node_name);
+            fault_injection.release_memory_on(node_name, nervix_execution::MemoryClass::Bulk);
         }
     });
 }
 
-/// Fill every data worker on `node_id`, and give them back once `duration` has passed. The
-/// scenario goes on while they are held, so a relay grant that node decodes, and every other data
-/// job it is handed, waits out the rest of that time: the node stays live and slow. The release
-/// outlives this step and the scenario's own failure, so the node always gets its workers back.
-#[when(expr = "data execution on node {string} is occupied for {string}")]
-async fn when_data_execution_is_occupied_on_node_for(
+/// Hold every data-path permit on `node_id`, and give them back once `duration` has passed. The
+/// scenario goes on while they are held, so data-path work too large to run at once on the node
+/// waits out the rest of that time: the node stays live and slow. The release outlives this step
+/// and the scenario's own failure, so the node always gets its permits back.
+#[when(expr = "data-path execution on node {string} is saturated for {string}")]
+async fn when_data_path_execution_is_saturated_on_node_for(
     world: &mut ScenarioWorld,
     node_id: String,
     duration: String,
@@ -24387,15 +24429,15 @@ async fn when_data_execution_is_occupied_on_node_for(
     let fault_injection = world.fault_injection.clone();
     nervix_primitives::time::timeout(
         Duration::from_secs(30),
-        fault_injection.occupy_execution(&node_name, nervix_execution::CpuClass::Data),
+        fault_injection.occupy_semaphore(&node_name, nervix_execution::CpuSemaphore::DataPath),
     )
     .await
     .unwrap_or_else(|error| {
-        panic!("data execution on '{node_id}' never filled its workers: {error}")
+        panic!("data-path execution on '{node_id}' never held all its permits: {error}")
     });
     nervix_primitives::task::spawn(async move {
         nervix_primitives::time::sleep(duration).await;
-        fault_injection.release_execution(&node_name);
+        fault_injection.release_semaphore(&node_name, nervix_execution::CpuSemaphore::DataPath);
     });
 }
 
@@ -25233,14 +25275,6 @@ async fn when_the_unacknowledged_source_delivers_the_payload_of_user(
         return;
     }
     source.deliver(world, user_id).await;
-}
-
-#[when(expr = "bulk execution on node {string} is released")]
-async fn when_bulk_execution_is_released(world: &mut ScenarioWorld, node_id: String) {
-    let node_id = expand_placeholders(world, &node_id);
-    let node_name = crate::common::cluster::node_name(&node_id);
-    world.fault_injection.release_execution(&node_name);
-    world.occupied_bulk_nodes.remove(&node_name);
 }
 
 /// Every node's `DESCRIBE DOMAIN` of the scenario's domain: what a stopping or stopped domain still
@@ -42679,11 +42713,7 @@ async fn run_scenarios(parallelism: TestParallelism) -> SuiteOutcome {
                 world.fault_injection.release_all_held_applications();
                 let backup_gates_released = world.fault_injection.release_all_backup_cut_pauses();
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
-                for node in std::mem::take(&mut world.occupied_bulk_nodes) {
-                    world.fault_injection.release_execution(&node);
-                    append_cucumber_log_line(&format!("bulk execution cleanup: node={node}"));
-                }
-                // A step that failed while any class was held full leaves no node's workers parked
+                // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();
 

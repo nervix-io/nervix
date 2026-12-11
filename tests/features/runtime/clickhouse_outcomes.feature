@@ -142,7 +142,7 @@ Feature: ClickHouse answers and table verification
       | 1   | kept   |
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: ClickHouse insert request failed with NO_SUCH_COLUMN_IN_TABLE
+      misconfigured: CLICKHOUSE insert request failed with NO_SUCH_COLUMN_IN_TABLE
       """
     When ClickHouse adds column "clickhouse_action" of type "String" to the table
     Then batch "held" completes
@@ -191,7 +191,7 @@ Feature: ClickHouse answers and table verification
       | 1   | granted |
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: ClickHouse insert request failed with ACCESS_DENIED
+      misconfigured: CLICKHOUSE insert request failed with ACCESS_DENIED
       """
     When ClickHouse grants INSERT on the table to user "reader_{{test_id}}"
     Then batch "held" completes
@@ -234,7 +234,7 @@ Feature: ClickHouse answers and table verification
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: access to table 'login_{{test_id}}' was refused: ClickHouse answered AUTHENTICATION_FAILED
+      misconfigured: access to table 'login_{{test_id}}' was refused: CLICKHOUSE answered AUTHENTICATION_FAILED
       """
     Given client "publisher" is connected to the leader node
     When ClickHouse user "late_{{test_id}}" with password "late" may insert the table
@@ -279,7 +279,7 @@ Feature: ClickHouse answers and table verification
       """
     Then within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """
-      misconfigured: access to table 'password_{{test_id}}' was refused: ClickHouse answered REQUIRED_PASSWORD
+      misconfigured: access to table 'password_{{test_id}}' was refused: CLICKHOUSE answered REQUIRED_PASSWORD
       """
     And within "30s" DESCRIBE EMITTER "checked" on the leader node contains
       """

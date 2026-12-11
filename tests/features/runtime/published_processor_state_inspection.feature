@@ -87,7 +87,16 @@ Feature: Typed inspection of published deduplicator keys and window state
       keys: 4
       state bytes:
       """
+    And the last command output contains
+      """
+      private state bytes:
+      """
     And the last processor description matches the last inspected counts
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -150,6 +159,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       {"branch":{"tenant":"west"},"fields":{"tenant":"west","value":200,"secret":"\u003cmasked\u003e","sequence":1,"argument_0":200,"argument_1":200,"argument_2":"\u003cmasked\u003e"}}
       """
     And the last window state has 2 branch headers for 2 retained rows each
+    And the last state page reports private bytes and shared input
     And the last processor state redacts "secret" in section "rows"
     And the last processor state redacts "argument_2" in section "rows"
     And the last processor state never carries the bytes of "east-ten", "east-twenty", "west-hundred" or "west-two-hundred"
@@ -165,6 +175,10 @@ Feature: Typed inspection of published deduplicator keys and window state
       rows: 4
       state bytes:
       """
+    And the last command output contains
+      """
+      shared memory held by node:
+      """
     And the last processor description matches the last inspected counts
 
     When http payload is posted to node "node-1" with host "published-window-{{test_id}}.example.com" path "/events"
@@ -172,6 +186,7 @@ Feature: Typed inspection of published deduplicator keys and window state
       {"tenant":"east","value":30,"secret":"east-thirty"}
       """
     Then within "30s" client "reader" sees window "retained" hold 2 rows
+    And the last state page reports less shared input
     And the last processor state counts 2 rows in 2 branches
     And the last processor state section "rows" rows match
       """
@@ -194,6 +209,11 @@ Feature: Typed inspection of published deduplicator keys and window state
     And the last processor state has no "rows" rows
     And the last window state keeps an empty branch header after sequence 3
     And the last inspection JSON is the complete typed envelope
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |

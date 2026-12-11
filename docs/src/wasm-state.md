@@ -146,7 +146,7 @@ instance uses to execute belongs to that instance.
 | Guest computation state, the bytes `nervix_dump_state` returns | The state store of the owner and of every replica that confirmed it | A restart, and an owner loss when a replica holds it |
 | Generations, the latest reset, and the recovery attempts refused lifetimes spent | The committed record of each of the processor's units | Everything consensus survives |
 | Checkpoint revisions | Stored with each checkpoint; the owner's next revision is derived from the one it restored | With the checkpoint |
-| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing |
+| Input the guest buffers, with its ACK tokens, row sidecars, and input-column references | The instance | Nothing; the branch's end answers each such input as not processed |
 | Output groups the guest has not emitted, and output already dispatched to relays | The instance and the relays | Nothing |
 | Timeout handles | The instance's host store | Nothing |
 | A guest's latched error state | The instance | Nothing |
@@ -559,7 +559,10 @@ A WASM processor participates in quiescing like every other stateful node. An `E
 change, `RELOCATE`, a drain, and a planned handoff gate the processor's input relays, force-flush
 its branches, which calls `nervix_flush`, checkpoint them, and wait for the acknowledgements those
 checkpoints hold. A guest that keeps input past `nervix_flush` leaves it unacknowledged until the
-branch resumes. See [ALTER Lock And Quiesce
+branch resumes. A branch that ends instead — evicted, stopped, handed to another node, rebuilt or
+replaced — ends its instance and every token it issued, so it answers each input its guest still
+holds as not processed at once, naming the processor and the branch, and an ingestor with
+acknowledgements sends it again. See [ALTER Lock And Quiesce
 Classification](./control-plane.md#alter-lock-and-quiesce-classification) and [Quiesce
 Flush](./wasm-processor-guests.md#quiesce-flush).
 

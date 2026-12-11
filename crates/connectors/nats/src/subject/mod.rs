@@ -65,11 +65,11 @@ use async_nats::{
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use futures_util::SinkExt;
-pub(crate) use ingestor::PENDING_LOSS_SIGNALS;
 pub use ingestor::{
     NatsMessageHeaders, NatsSubjectIngestor, NatsSubjectIngestorError, NatsSubjectIngestorMessage,
     NatsSubjectIngestorPlan,
 };
+pub(crate) use ingestor::{NatsSubscriptionCapacity, PENDING_LOSS_SIGNALS};
 use meticulous::OptionExt as _;
 use nervix_connector::{
     ConfiguredDeadline, EmitterFinish, EmitterFinishError, EmitterFinishResult, EmitterHost,

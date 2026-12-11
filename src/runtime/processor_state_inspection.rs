@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 use arrow_array::{TimestampNanosecondArray, UInt32Array};
 use arrow_schema::FieldRef;
 use error_stack::ResultExt as _;
-use nervix_execution::{Cancellation, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{ProcessorStateSection, StateInspectionBranchSelection, StateInspectionCounts};
 
 use super::*;
@@ -77,6 +77,7 @@ pub(super) struct BranchStateCopy {
 pub(super) struct HeldBranchRows {
     pub(super) rows: u64,
     pub(super) bytes: u64,
+    pub(super) memory: super::state_memory::StateMemoryMeasure,
     /// The payload bytes of the copied rows, charged against the read's byte bound.
     pub(super) copied_bytes: u64,
     pub(super) kind: HeldRowsKind,
@@ -276,7 +277,7 @@ pub(super) fn held_row_bytes(row: &RuntimeRow) -> u64 {
 #[derive(Debug, Clone)]
 pub(super) struct HeldReordererBatch {
     received_at: Timestamp,
-    row_order: Arc<Vec<ReordererRowOrder>>,
+    row_order: Arc<super::ReordererOrdering>,
     batch: Arc<RuntimeRecordBatch>,
     metadata: RecordMetadataColumns,
 }
@@ -285,7 +286,7 @@ impl HeldReordererBatch {
     /// The view of `batch`, which a route takes at `received_at` with the order keys `row_order`.
     pub(super) fn of(
         batch: &RelayRecordBatch,
-        row_order: &Arc<Vec<ReordererRowOrder>>,
+        row_order: &Arc<super::ReordererOrdering>,
         received_at: Timestamp,
     ) -> Self {
         Self {
@@ -319,6 +320,7 @@ pub(super) enum HeldRowsView {
 /// when each route releases them.
 #[derive(Debug, Clone)]
 pub(super) struct ReordererHeldRows {
+    pending_bytes: u64,
     /// The `BY` program, the place of its first order-key field among its output fields, and how
     /// many order-key fields follow from there; the fields name and type the order key's parts.
     key: Option<(Arc<VmCompiledProgram>, usize, usize)>,
@@ -326,7 +328,7 @@ pub(super) struct ReordererHeldRows {
     /// When the view was taken: a route whose flush deadline is immediate releases its rows then.
     taken_at: Timestamp,
     /// Every route's batches, in route order, or no route at all while none of them holds anything.
-    routes: Vec<ReordererRouteHeld>,
+    routes: Option<Arc<[ReordererRouteHeld]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -377,6 +379,8 @@ impl RouteFlush {
 /// What a correlator branch held at the end of one event: the records waiting on each side.
 #[derive(Debug, Clone)]
 pub(super) struct CorrelatorHeldRows {
+    pending_bytes: u64,
+    side_input_bytes: u64,
     left: HeldRowsSnapshot<HeldCorrelatorRecord>,
     right: HeldRowsSnapshot<HeldCorrelatorRecord>,
     max_time: Duration,
@@ -400,18 +404,24 @@ impl RelayProcessorNode {
                 // its events, lists no route and so allocates nothing for the view.
                 let holds_nothing = output_buffers.iter().all(ReordererOutputBuffer::is_empty);
                 let routes = if holds_nothing {
-                    Vec::new()
+                    None
                 } else {
-                    output_buffers
-                        .iter_mut()
-                        .enumerate()
-                        .map(|(index, buffer)| ReordererRouteHeld {
-                            batches: buffer.held_snapshot(),
-                            flush: output_routes.routes.get(index).map(RouteFlush::of),
-                        })
-                        .collect()
+                    Some(
+                        output_buffers
+                            .iter_mut()
+                            .enumerate()
+                            .map(|(index, buffer)| ReordererRouteHeld {
+                                batches: buffer.held_snapshot(),
+                                flush: output_routes.routes.get(index).map(RouteFlush::of),
+                            })
+                            .collect(),
+                    )
                 };
                 HeldRowsView::Reorderer(ReordererHeldRows {
+                    pending_bytes: output_buffers
+                        .iter()
+                        .map(ReordererOutputBuffer::private_state_bytes)
+                        .sum(),
                     key: compiled_program.as_deref().map(|program| {
                         (
                             program.program.clone(),
@@ -426,14 +436,7 @@ impl RelayProcessorNode {
             }
             RelayProcessorOperationNode::Correlator {
                 max_time, state, ..
-            } => {
-                let (left, right) = state.held_snapshots();
-                HeldRowsView::Correlator(CorrelatorHeldRows {
-                    left,
-                    right,
-                    max_time: *max_time,
-                })
-            }
+            } => HeldRowsView::correlator(state, *max_time),
             RelayProcessorOperationNode::Deduplicator { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
@@ -444,6 +447,78 @@ impl RelayProcessorNode {
 }
 
 impl HeldRowsView {
+    pub(super) fn correlator(state: &mut super::CorrelatorBranchState, max_time: Duration) -> Self {
+        let (left, right) = state.held_snapshots();
+        Self::Correlator(CorrelatorHeldRows {
+            pending_bytes: state.pending_storage_bytes(),
+            side_input_bytes: state.retained_side_input_bytes(),
+            left,
+            right,
+            max_time,
+        })
+    }
+
+    /// Reuse the completed event's copy with the time at which the next observation begins.
+    pub(super) fn observed_at(&self, now: Timestamp) -> Self {
+        let mut observed = self.clone();
+        if let Self::Reorderer(view) = &mut observed {
+            view.taken_at = now;
+        }
+        observed
+    }
+
+    pub(super) fn has_rows(&self) -> bool {
+        match self {
+            Self::Reorderer(reorderer) => reorderer.routes.is_some(),
+            Self::Correlator(correlator) => {
+                !correlator.left.is_empty() || !correlator.right.is_empty()
+            }
+            Self::Unsupported => false,
+        }
+    }
+
+    pub(super) fn pending_bytes(&self) -> u64 {
+        match self {
+            Self::Reorderer(reorderer) => reorderer.pending_bytes,
+            Self::Correlator(correlator) => correlator.pending_bytes,
+            Self::Unsupported => 0,
+        }
+    }
+
+    pub(super) fn measure_memory(&self, memory: &mut super::state_memory::StateMemoryMeasure) {
+        memory.add_private(self.pending_bytes());
+        let mut batches = HashSet::default();
+        match self {
+            Self::Reorderer(reorderer) => {
+                let mut orders = HashSet::default();
+                for route in reorderer.routes.as_deref().unwrap_or_default() {
+                    for entry in route.batches.entries() {
+                        if orders.insert(Arc::as_ptr(&entry.row_order)) {
+                            memory.add_private(entry.row_order.private_bytes());
+                        }
+                        if batches.insert(Arc::as_ptr(&entry.batch)) {
+                            memory.include_input(&entry.batch);
+                        }
+                    }
+                }
+            }
+            Self::Correlator(correlator) => {
+                memory.add_private(correlator.side_input_bytes);
+                for entry in correlator
+                    .left
+                    .entries()
+                    .into_iter()
+                    .chain(correlator.right.entries())
+                {
+                    if batches.insert(Arc::as_ptr(entry.row.batch())) {
+                        memory.include_input(entry.row.batch());
+                    }
+                }
+            }
+            Self::Unsupported => {}
+        }
+    }
+
     /// Copies what `read` selects of the rows this view holds, with the complete counts of all of
     /// them. The reader runs this on its own task.
     pub(super) fn copy(
@@ -477,13 +552,17 @@ impl ReordererHeldRows {
             }
             None => Vec::new(),
         };
-        let routes = self
-            .routes
+        let views = self.routes.as_deref().unwrap_or_default();
+        let routes = views
             .iter()
             .map(|route| route.batches.entries())
             .collect::<Vec<_>>();
         let mut rows = 0_u64;
         let mut bytes = 0_u64;
+        let mut resident = super::state_memory::StateMemoryMeasure::default();
+        resident.add_private(self.pending_bytes);
+        let mut orders = HashSet::default();
+        let mut batches = HashSet::default();
         for held in routes.iter().flatten() {
             let batch_rows = u64::try_from(held.batch.batch().num_rows())
                 .assured("an addressable row count fits u64");
@@ -493,10 +572,16 @@ impl ReordererHeldRows {
             bytes = bytes
                 .checked_add(held.batch.estimated_bytes())
                 .assured("bytes a node holds in memory are fewer than 2^64");
+            if batches.insert(Arc::as_ptr(&held.batch)) {
+                resident.include_input(&held.batch);
+            }
+            if orders.insert(Arc::as_ptr(&held.row_order)) {
+                resident.add_private(held.row_order.private_bytes());
+            }
         }
         let mut budget = HeldRowsBudget::new(read);
         let mut copied = Vec::new();
-        for (index, (route, batches)) in self.routes.iter().zip(&routes).enumerate() {
+        for (index, (route, batches)) in views.iter().zip(&routes).enumerate() {
             if budget.is_full() {
                 break;
             }
@@ -514,6 +599,7 @@ impl ReordererHeldRows {
         Ok(HeldBranchRows {
             rows,
             bytes,
+            memory: resident,
             copied_bytes: budget.copied_bytes,
             kind: HeldRowsKind::Reorderer {
                 key_fields,
@@ -578,12 +664,16 @@ impl CorrelatorHeldRows {
         // record once without copying it.
         let mut batches = HashSet::default();
         let mut bytes = 0_u64;
+        let mut resident = super::state_memory::StateMemoryMeasure::default();
+        resident.add_private(self.pending_bytes);
+        resident.add_private(self.side_input_bytes);
         for held in left.iter().chain(&right) {
             let batch = held.row.batch();
             if batches.insert(Arc::as_ptr(batch).addr()) {
                 bytes = bytes
                     .checked_add(batch.estimated_bytes())
                     .assured("bytes a node holds in memory are fewer than 2^64");
+                resident.include_input(batch);
             }
         }
         let mut budget = HeldRowsBudget::new(read);
@@ -609,6 +699,7 @@ impl CorrelatorHeldRows {
         HeldBranchRows {
             rows,
             bytes,
+            memory: resident,
             copied_bytes: budget.copied_bytes,
             kind: HeldRowsKind::Correlator {
                 left: left_rows,
@@ -1133,6 +1224,7 @@ impl Runtime {
         let mut rows_left = bounds.rows;
         let mut bytes_left = bounds.bytes;
         let mut counts = StateInspectionCounts::default();
+        let mut resident = super::state_memory::StateMemoryMeasure::default();
         let mut previous_branch = None;
         let mut digest = nervix_crypto::digest::Sha256::new();
         digest.update(b"nervix/state-inspection/processor-branches");
@@ -1160,6 +1252,7 @@ impl Runtime {
             digest.update(&copy.events.to_be_bytes());
             generation = generation.max(copy.incarnation);
             let held = copy.held;
+            resident.include(&held.memory);
             counts.rows = counts
                 .rows
                 .checked_add(held.rows)
@@ -1198,6 +1291,7 @@ impl Runtime {
         if start > counts.rows || after.is_some_and(|(expected, _)| expected != previous_branch) {
             return Err(Report::new(ProcessorStatePageError::Position));
         }
+        counts.resident_memory = Some(resident.report());
         let copied = CopiedPage {
             copies,
             start,
@@ -1267,29 +1361,33 @@ impl Runtime {
             bodies,
         } = memory;
         executor
-            .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(ProcessorStatePageError::Admission)?;
-                let mut memory = HeldRowsMemory {
-                    memory: charge,
-                    reply,
-                    bodies,
-                };
-                let admitted = memory.admit_copies(&mut copies, cancellation)?;
-                let gathered = match kind {
-                    ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
-                    ModelKind::Correlator => correlator_sections(copies, &admitted)?,
-                    _ => return Err(Report::new(ProcessorStatePageError::Columns)),
-                };
-                memory::assert_buffers(&gathered.sections, admitted.columns);
-                assert_eq!(gathered.runs.capacity(), admitted.runs);
-                Ok(HeldSections {
-                    gathered,
-                    memory,
-                    admitted,
-                })
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                charge,
+                move |charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(ProcessorStatePageError::Admission)?;
+                    let mut memory = HeldRowsMemory {
+                        memory: charge,
+                        reply,
+                        bodies,
+                    };
+                    let admitted = memory.admit_copies(&mut copies, cancellation)?;
+                    let gathered = match kind {
+                        ModelKind::Reorderer => reorderer_sections(copies, &admitted)?,
+                        ModelKind::Correlator => correlator_sections(copies, &admitted)?,
+                        _ => return Err(Report::new(ProcessorStatePageError::Columns)),
+                    };
+                    memory::assert_buffers(&gathered.sections, admitted.columns);
+                    assert_eq!(gathered.runs.capacity(), admitted.runs);
+                    Ok(HeldSections {
+                        gathered,
+                        memory,
+                        admitted,
+                    })
+                },
+            )
             .await
             .change_context(ProcessorStatePageError::Admission)?
     }

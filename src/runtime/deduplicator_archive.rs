@@ -150,6 +150,8 @@ impl CapturedDeduplicatorKeyspace {
                 let count = keys.len();
                 let keys = PublishedKeyspace {
                     generation: StdArc::new(Generation {
+                        owner_bytes: 0,
+                        _private: None,
                         revision: *revision,
                         value: keys,
                     }),
@@ -742,8 +744,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let admitted = keys.admit_group(&batch, cancellation);
@@ -770,8 +772,8 @@ mod tests {
             .await
             .assured("a one-byte test charge is admitted");
         executor
-            .run_cpu(
-                nervix_execution::CpuClass::Bulk,
+            .run(
+                nervix_execution::CpuForm::Behind(nervix_execution::CpuSemaphore::Control),
                 charge,
                 move |_charge, cancellation| {
                     let mut checkpoint = Vec::new();
@@ -881,6 +883,8 @@ mod tests {
                 let revision = entropy.any_u64();
                 let limit = entropy.between(1..=96);
                 let generation = StdArc::new(Generation {
+                    owner_bytes: 0,
+                    _private: None,
                     revision,
                     value: ReplicatedDeduplicatorState::published_keys(&keys),
                 });
@@ -978,6 +982,8 @@ mod tests {
         keys.insert(DeduplicatorKey::new(parts), Timestamp::from_unix_nanos(7));
         PublishedKeyspace {
             generation: StdArc::new(Generation {
+                owner_bytes: 0,
+                _private: None,
                 revision: 1,
                 value: ReplicatedDeduplicatorState::published_keys(&keys),
             }),

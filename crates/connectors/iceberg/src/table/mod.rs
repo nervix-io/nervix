@@ -109,7 +109,7 @@ use nervix_connector::{
 };
 use nervix_dns::DnsResolver;
 use nervix_execution::{
-    AdmissionError, Cancellation, CpuClass, Executor, MemoryClass, Reservation,
+    AdmissionError, Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
     ClientConfigEntry, EmitterBatchPolicy, IcebergCatalogProperties, IcebergStorageBackend,
@@ -1422,8 +1422,8 @@ impl IcebergTableEmitter {
             .await
             .change_context(EmitterWriteError::Publish { connector: ICEBERG })?;
         self.executor
-            .run_cpu(
-                CpuClass::Bulk,
+            .run(
+                CpuForm::Behind(CpuSemaphore::DataPath),
                 reservation,
                 move |_reservation, cancellation| {
                     RowRequestLimits::from(policy).try_divide(projected.num_rows(), |members| {

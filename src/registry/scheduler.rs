@@ -1162,6 +1162,11 @@ pub(crate) fn uniform_capabilities() -> NodeCapabilities {
         membership: nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
             .node_membership_capabilities(),
         listeners: crate::application::ListenerSettings::default().bounds(),
+        cpu_permits: nervix_models::CpuPermitCapabilities {
+            data_path: std::num::NonZeroU64::MIN,
+            password: std::num::NonZeroU64::MIN,
+            control: std::num::NonZeroU64::MIN,
+        },
         cpu_count: Some(std::num::NonZeroU64::MIN),
         memory_bytes: Some(std::num::NonZeroU64::MIN),
         database_volume_bytes: 1 << 40,

@@ -1,10 +1,11 @@
 Feature: Bounded execution and transient memory
 
-  @execution_class_drain @deloxide_stress
-  Scenario Outline: Occupied bulk execution leaves management work responsive
+  @saturated_execution @deloxide_stress
+  Scenario Outline: Saturated data-path and control execution leave management work responsive
     Given a <cluster_size> node nervix cluster is started
     And client "management" is connected to node "<node_id>"
-    When bulk execution on every node is occupied
+    When data-path execution is saturated on every node
+    And control execution is saturated on every node
     Then node "<node_id>" observability path "/readyz" eventually responds with 200 and "ready"
     And within "10s" client "management" completes these Plexus statements
       """
@@ -141,6 +142,103 @@ Feature: Bounded execution and transient memory
       key={"tenant":"h"} | "tenant":"h" | "seq":8
       key={"tenant":"i"} | "tenant":"i" | "seq":9
       key={"tenant":"j"} | "tenant":"j" | "seq":10
+      """
+    And the relay subscription does not receive a payload within "2s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # Operator code that keeps every CPU of the node busy takes every data-path permit, and nothing
+  # else waits behind it: consensus keeps its leader, management statements complete, a statement that
+  # compiles takes the control permit at once, and every record of the two interleaved branches is
+  # delivered exactly once.
+  @operator_code_uses_every_cpu_beside_control_work @slots_8
+  Scenario Outline: A graph that uses every CPU of an eight-CPU node leaves consensus, statements and compiles responsive on <cluster_size> nodes
+    Given node-1 starts with cpu-count = 8
+    And node-2 starts with cpu-count = 8
+    And node-3 starts with cpu-count = 8
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE UDF spin WITH ROTO_0_13 ARGS (value I64) RETURNS I64
+        CODE $roto$
+          fn spin(value: I64Column) -> I64Column {
+              let count = 0;
+              while count < 1500000000 {
+                  count = count + 1;
+              }
+              value.add_s(count - 1500000000)
+          }
+        $roto$;
+      CREATE SCHEMA job ( tenant STRING, seq I64 );
+      CREATE JAQ JSON CODEC job_codec TO SCHEMA job WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY jobs SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE RELAY done SCHEMA job PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge busy-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/jobs';
+      CREATE HTTP ENDPOINT INGESTOR job_ingestor FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING job_codec
+        TO jobs INHERIT ALL PARAMETRIZED BY by_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE JUNCTION spin_jobs FROM jobs PARAMETRIZED BY by_tenant
+        TO done SET tenant = input.tenant, seq = udf::spin(input.seq)
+        FLUSH IMMEDIATE;
+      CREATE PLACEMENT one_node DOMAIN WIDE REQUIRE NODES WHERE node.name = 'node-1';
+      CREATE SUBSCRIPTION done_subscription TO done;
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader_before"
+    Given client "management" is connected to node "node-1"
+    When http payload is posted to node "node-1" with host "busy-{{test_id}}.example.com" path "/jobs"
+      """
+      [{"tenant":"alpha","seq":1},{"tenant":"beta","seq":2},{"tenant":"c","seq":3},{"tenant":"d","seq":4},{"tenant":"e","seq":5},{"tenant":"f","seq":6},{"tenant":"g","seq":7},{"tenant":"h","seq":8},{"tenant":"i","seq":9},{"tenant":"j","seq":10}]
+      """
+    Then within "60s" node "node-1" runs 8 operator-code jobs at once
+    When http payload is posted to node "node-1" with host "busy-{{test_id}}.example.com" path "/jobs"
+      """
+      [{"tenant":"beta","seq":12},{"tenant":"alpha","seq":11},{"tenant":"beta","seq":14},{"tenant":"alpha","seq":13}]
+      """
+    Then within "10s" client "management" completes these Plexus statements
+      """
+      CREATE DOMAIN {{domain}}_busy_first;
+      CREATE DOMAIN {{domain}}_busy_second;
+      LIST DOMAINS;
+      """
+    And the last command output contains
+      """
+      {{domain}}_busy_second
+      """
+    When these Plexus commands begin executing in the background
+      """
+      CREATE UDF add_one WITH ROTO_0_13 ARGS (value I64) RETURNS I64
+        CODE $roto$ fn add_one(value: I64Column) -> I64Column { value.add_s(1) } $roto$;
+      """
+    Then within "30s" the background Plexus execution reaches a successful outcome
+    And node "node-1" eventually observes a stable leader
+    And the current leader node is saved as placeholder "leader_after"
+    And placeholder "leader_before" equals placeholder "leader_after"
+    And within "180s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":1
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":2
+      key={"tenant":"c"} | "tenant":"c" | "seq":3
+      key={"tenant":"d"} | "tenant":"d" | "seq":4
+      key={"tenant":"e"} | "tenant":"e" | "seq":5
+      key={"tenant":"f"} | "tenant":"f" | "seq":6
+      key={"tenant":"g"} | "tenant":"g" | "seq":7
+      key={"tenant":"h"} | "tenant":"h" | "seq":8
+      key={"tenant":"i"} | "tenant":"i" | "seq":9
+      key={"tenant":"j"} | "tenant":"j" | "seq":10
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":12
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":11
+      key={"tenant":"beta"} | "tenant":"beta" | "seq":14
+      key={"tenant":"alpha"} | "tenant":"alpha" | "seq":13
       """
     And the relay subscription does not receive a payload within "2s"
 
@@ -708,7 +806,7 @@ Feature: Bounded execution and transient memory
   # A consumer forwarded from another node is topology-specific: its serving node and the node that
   # owns its emitter must differ, so the scenario runs on three nodes only.
   @client_emitter
-  Scenario: A forwarded consumer keeps its stream while its serving node's data workers are full and receives the batch once they free
+  Scenario: A forwarded consumer keeps its stream while its serving node's data-path permits are held and receives the batch
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -749,10 +847,10 @@ Feature: Bounded execution and transient memory
       forwarded consumers: 1
       """
     When client "source" opens producer "input" on ingestor "orders_in" expecting fields "id STRING, amount I64"
-    # The serving node's data workers carry the forwarded consumer's heartbeats and deliveries.
-    # While they are full, those frames wait for a place instead of being refused, so the stream
-    # stays open as long as the serving node is released within its heartbeat silence limit.
-    And data execution on node "{{serving}}" is saturated
+    # The serving node encodes the forwarded consumer's heartbeats and deliveries. They are small, so
+    # they are encoded at once on the async workers while every data-path permit is held, and the
+    # stream stays open.
+    And data-path execution on node "{{serving}}" is saturated
     And producer "input" submits batch "held" with rows
       | id  | amount |
       | o-5 | 7      |
@@ -760,7 +858,7 @@ Feature: Bounded execution and transient memory
       """
       forwarded retained batches: 1
       """
-    When data execution is released on every node
+    When data-path execution is released on every node
     And consumer "remote" reads output batch "held output"
     Then output batch "held output" contains id "o-5" and cents 700
     When output batch "held output" is acknowledged

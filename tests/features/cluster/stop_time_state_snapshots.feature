@@ -47,7 +47,7 @@ Feature: State snapshots written while a node stops
       """
       "samples":2,"total":30
       """
-    When bulk execution on every node is occupied for "15s"
+    When bulk memory on every node keeps only "1" bytes free for "15s"
     And the cluster is restarted
     Then node "node-1" eventually observes a stable leader
     When these Plexus commands are executed on the leader node

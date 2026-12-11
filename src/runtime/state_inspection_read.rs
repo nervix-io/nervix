@@ -18,7 +18,7 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{AdmissionError, CpuClass, Executor, MemoryClass, Reservation};
+use nervix_execution::{AdmissionError, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{
     BranchKeyFingerprint, DomainName, ModelKind, RelayName, StateInspectionBranchSelection,
     StateInspectionCounts, StateInspectionStage, Unit,
@@ -246,7 +246,7 @@ impl Runtime {
         let captured_schema = schema.clone();
         let unit = query.unit;
         let captured = executor
-            .run_cpu(CpuClass::Bulk, views, move |mut charge, cancellation| {
+            .run(CpuForm::Behind(CpuSemaphore::Control), views, move |mut charge, cancellation| {
                 let reads = captured_routing
                     .materialized_stream_reads
                     .get(&captured_relay)
@@ -344,15 +344,19 @@ impl Runtime {
             memory: selection_memory,
         };
         executor
-            .run_cpu(CpuClass::Bulk, source.views, move |views, cancellation| {
-                selection.select(
-                    source.generation,
-                    source.stored,
-                    source.sources,
-                    views,
-                    cancellation,
-                )
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                source.views,
+                move |views, cancellation| {
+                    selection.select(
+                        source.generation,
+                        source.stored,
+                        source.sources,
+                        views,
+                        cancellation,
+                    )
+                },
+            )
             .await
             .change_context(StatePageReadError::Admission)?
     }
@@ -395,6 +399,7 @@ impl Runtime {
                     .records
                     .iter()
                     .map(|record| MaterializedGenerationRecord {
+                        _identity: None,
                         branch: record.branch.clone(),
                         row: record.row.clone(),
                     })
@@ -438,34 +443,38 @@ impl UnitCensus {
             .await
             .change_context(StatePageReadError::Admission)?;
         executor
-            .run_cpu(CpuClass::Bulk, job, move |_job, cancellation| {
-                let reads = routing
-                    .materialized_stream_reads
-                    .get(&relay)
-                    .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
-                let mut census = Self {
-                    states: 0,
-                    records: 0,
-                    largest: 0,
-                };
-                reads.visit_unit_states(unit, |_branch, state| {
-                    cancellation
-                        .check()
-                        .change_context(StatePageReadError::Admission)?;
-                    let records = state.inspection_records();
-                    census.states = census
-                        .states
-                        .checked_add(1)
-                        .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                    census.records = census
-                        .records
-                        .checked_add(records)
-                        .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
-                    census.largest = census.largest.max(records);
-                    Ok::<_, Report<StatePageReadError>>(())
-                })?;
-                Ok(census)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                job,
+                move |_job, cancellation| {
+                    let reads = routing
+                        .materialized_stream_reads
+                        .get(&relay)
+                        .ok_or_else(|| Report::new(StatePageReadError::NotReady))?;
+                    let mut census = Self {
+                        states: 0,
+                        records: 0,
+                        largest: 0,
+                    };
+                    reads.visit_unit_states(unit, |_branch, state| {
+                        cancellation
+                            .check()
+                            .change_context(StatePageReadError::Admission)?;
+                        let records = state.inspection_records();
+                        census.states = census
+                            .states
+                            .checked_add(1)
+                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
+                        census.records = census
+                            .records
+                            .checked_add(records)
+                            .ok_or_else(|| Report::new(StatePageReadError::CaptureTooLarge))?;
+                        census.largest = census.largest.max(records);
+                        Ok::<_, Report<StatePageReadError>>(())
+                    })?;
+                    Ok(census)
+                },
+            )
             .await
             .change_context(StatePageReadError::Admission)?
     }
@@ -780,6 +789,7 @@ impl PageSelection {
             &placement,
             sources,
             generation.records().len(),
+            matches!(stored, StoredSource::Live),
             reply,
         );
         for record in generation.records() {
@@ -832,6 +842,8 @@ struct PageWalk {
     catalog: nervix_models::StateInspectionKeyCatalog,
     fingerprint: nervix_crypto::digest::Sha256,
     counts: StateInspectionCounts,
+    resident: Option<super::state_memory::StateMemoryMeasure>,
+    batches: ahash::HashSet<usize>,
     selected: Vec<MaterializedGenerationRecord>,
     selected_bytes: u64,
     previous_branch: Option<BranchKeyFingerprint>,
@@ -850,6 +862,7 @@ impl PageWalk {
         placement: &super::RuntimeStatePlacement,
         sources: [u8; 32],
         records: usize,
+        live: bool,
         reply: Option<ReplySetAside>,
     ) -> Self {
         let MaterializedPageQuery {
@@ -884,6 +897,8 @@ impl PageWalk {
             catalog,
             fingerprint,
             counts: StateInspectionCounts::default(),
+            resident: live.then(super::state_memory::StateMemoryMeasure::default),
+            batches: ahash::HashSet::default(),
             selected: Vec::with_capacity(bounds.rows.min(records)),
             selected_bytes: 0,
             previous_branch: None,
@@ -917,6 +932,16 @@ impl PageWalk {
         }
         if self.excludes(branch) {
             return Ok(());
+        }
+        if let Some(resident) = &mut self.resident {
+            resident.add_private(record.private_state_bytes());
+            let batch = record.row.batch();
+            if self
+                .batches
+                .insert(nervix_primitives::sync::Arc::as_ptr(batch).addr())
+            {
+                resident.include_input(batch);
+            }
         }
         self.fingerprint_record(record, branch);
         let bytes =
@@ -1047,7 +1072,8 @@ impl PageWalk {
             catalog_form,
             catalog,
             fingerprint,
-            counts,
+            mut counts,
+            resident,
             selected,
             previous_branch,
             next,
@@ -1092,6 +1118,10 @@ impl PageWalk {
             StoredSource::Live => (StateInspectionStage::Live, None),
             StoredSource::Stored(stored) => (StateInspectionStage::Stored, stored),
         };
+        counts.resident_memory = Some(match resident {
+            Some(memory) => memory.report(),
+            None => Default::default(),
+        });
         Ok(MaterializedStateCapture {
             page: MaterializedInspectionPage {
                 fingerprint: fingerprint.finish(),

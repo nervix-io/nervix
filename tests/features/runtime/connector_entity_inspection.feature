@@ -26,6 +26,7 @@ Feature: Every connector entity uses the shared inspection rows
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'subscription_buffer_messages' = '1024', 'idle_timeout_ms' = '30000' };
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_main_stream CONFIG { 'addr' = 'nats://127.0.0.1:4222' } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
       CREATE ZEROMQ CLIENT zmq_main CONFIG { 'addr' = 'tcp://127.0.0.1:5555', 'bind' = 'false', 'max_message_size' = '16777216' };
       CREATE SQS CLIENT sqs_main CONFIG { 'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' };
@@ -70,7 +71,7 @@ Feature: Every connector entity uses the shared inspection rows
         MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE NATS STREAM INGESTOR nats_stream_ingestor
-        FROM nats_main STREAM 'Orders' CONSUMER 'Readers'
+        FROM nats_main_stream STREAM 'Orders' CONSUMER 'Readers'
         MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
@@ -148,8 +149,8 @@ Feature: Every connector entity uses the shared inspection rows
       | 3            | mqtt_ingestor          | MQTT TOPIC            | mqtt_main TOPIC 'devices/+/Orders'                     | INSTANCES 1 SESSION PERSISTENT QOS 1                                               | ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 100ms MAX 2s       | SUSPEND                                |
       | 1            | nats_ingestor          | NATS SUBJECT          | nats_main SUBJECT 'orders.*'                           | QUEUE GROUP 'Readers' INSTANCES 1                                                  | NO ACK                                                                | DROP                                   |
       | 3            | nats_ingestor          | NATS SUBJECT          | nats_main SUBJECT 'orders.*'                           | QUEUE GROUP 'Readers' INSTANCES 1                                                  | NO ACK                                                                | DROP                                   |
-      | 1            | nats_stream_ingestor   | NATS STREAM           | nats_main STREAM 'Orders'                              | CONSUMER 'Readers'                                                                 | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s      | SUSPEND                                |
-      | 3            | nats_stream_ingestor   | NATS STREAM           | nats_main STREAM 'Orders'                              | CONSUMER 'Readers'                                                                 | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s      | SUSPEND                                |
+      | 1            | nats_stream_ingestor   | NATS STREAM           | nats_main_stream STREAM 'Orders'                       | CONSUMER 'Readers'                                                                 | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s      | SUSPEND                                |
+      | 3            | nats_stream_ingestor   | NATS STREAM           | nats_main_stream STREAM 'Orders'                       | CONSUMER 'Readers'                                                                 | ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s      | SUSPEND                                |
       | 1            | sqs_ingestor           | SQS QUEUE             | sqs_main QUEUE 'Orders.fifo'                           | INSTANCES 1                                                                        | ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m         | SUSPEND                                |
       | 3            | sqs_ingestor           | SQS QUEUE             | sqs_main QUEUE 'Orders.fifo'                           | INSTANCES 1                                                                        | ACK SEQUENTIAL ACK TIMEOUT 45s RETRY POLICY BACKOFF 2s MAX 1m         | SUSPEND                                |
       | 1            | zeromq_ingestor        | ZEROMQ PULL           | zmq_main                                               | none                                                                               | NO ACK                                                                | SUSPEND                                |

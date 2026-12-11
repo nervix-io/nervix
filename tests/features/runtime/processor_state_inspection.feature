@@ -49,6 +49,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And the last processor state counts 4 rows in 2 branches
+    And the last state page reports private bytes and shared input
     And the last processor state section "pending" rows match
       """
       {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"secret":"\u003cmasked\u003e","output":0,"order_key_1":3}}
@@ -81,6 +82,14 @@ Feature: Bounded typed reorderer and correlator state inspection
       branches: 2
       rows: 4
       state bytes:
+      """
+    And the last command output contains
+      """
+      private state bytes:
+      """
+    And the last command output contains
+      """
+      shared memory held by node:
       """
     When client "reader" saves a one row page of reorderer "held_notifications" state
     And http payload is posted to node "node-1" with host "reorderer-state-{{test_id}}.example.com" path "/notifications"
@@ -118,6 +127,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       "region":"west" | "sequence":2
       """
     And within "30s" client "reader" sees reorderer "held_notifications" hold 0 rows
+    And the last state page reports less shared input
     When these Plexus commands are executed on the leader node
       """
       DESCRIBE REORDERER held_notifications;
@@ -126,7 +136,14 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       rows: 0
       state bytes: 0
+      private state bytes: 0
+      shared memory held by node: 0
       """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -192,6 +209,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     Given client "reader" is connected to node "node-1"
     Then within "30s" client "reader" sees correlator "settle_orders" hold 2 rows
     And the last processor state counts 2 rows in 2 branches
+    And the last state page reports private bytes and shared input
     And the last processor state section "left" rows match
       """
       {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":1,"note":"\u003cmasked\u003e"}}
@@ -223,6 +241,14 @@ Feature: Bounded typed reorderer and correlator state inspection
       rows: 2
       state bytes:
       """
+    And the last command output contains
+      """
+      private state bytes:
+      """
+    And the last command output contains
+      """
+      shared memory held by node:
+      """
     When http payload is posted to node "node-1" with host "correlator-state-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"acme","order_id":1,"amount":10}
@@ -232,6 +258,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       "order_id":1 | "amount":10
       """
     And within "30s" client "reader" sees correlator "settle_orders" hold 1 rows
+    And the last state page reports less shared input
     And the last processor state section "left" rows match
       """
       {"branch":{"tenant":"\u003cmasked\u003e"},"fields":{"tenant":"\u003cmasked\u003e","order_id":2,"note":"\u003cmasked\u003e"}}
@@ -251,6 +278,11 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     And every "right" row of the last processor state times out "10m" after it was received
     And the relay subscription does not receive a payload within "1s"
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then every node eventually reports held memory "state" between 0 and 0 bytes
 
     Examples:
       | cluster_size |
@@ -561,7 +593,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       | 3            |
 
   @processor_state_inspection
-  Scenario Outline: A reorderer answers inspections while one branch's batch waits for a data worker on <cluster_size> nodes
+  Scenario Outline: A reorderer answers inspections while one branch's batch waits for a data-path permit on <cluster_size> nodes
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -618,10 +650,10 @@ Feature: Bounded typed reorderer and correlator state inspection
       {"region":"east","sequence":2}
       """
     Then processor "reorderer" "held_notifications" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reorderer" "held_notifications" first polls its paused input
     And processor "reorderer" "held_notifications" resumes its paused input
-    # The east branch's batch waits for a data worker for its order key. Its branch answers every
+    # The east branch's batch waits for a data-path permit for its order key. Its branch answers every
     # read at once with the rows it held before that batch, while the batch keeps waiting.
     Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
     And the last processor state counts 4 rows in 2 branches
@@ -644,7 +676,7 @@ Feature: Bounded typed reorderer and correlator state inspection
       | 3            |
 
   @processor_state_inspection
-  Scenario: A reorderer's relocation waits for a batch that waits for a data worker while its branches keep answering inspections
+  Scenario: A reorderer's relocation waits for a batch that waits for a data-path permit while its branches keep answering inspections
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -705,11 +737,11 @@ Feature: Bounded typed reorderer and correlator state inspection
       {"region":"east","sequence":1}
       """
     Then processor "reorderer" "held_notifications" has accepted its paused input
-    When accepted-work CPU place "data" is full on every node
+    When accepted-work CPU place "data-path" is full on every node
     And processor "reorderer" "held_notifications" first polls its paused input
     And processor "reorderer" "held_notifications" resumes its paused input
     # A planned move costs backpressure, never data: the relocation drains the batch the east branch
-    # accepted, so it waits for that batch's data worker. Meanwhile both branches keep answering
+    # accepted, so it waits for that batch's data-path permit. Meanwhile both branches keep answering
     # every read with the rows they held before that batch.
     When these Plexus commands begin executing in the background as "move"
       """
@@ -721,3 +753,112 @@ Feature: Bounded typed reorderer and correlator state inspection
     And within "5s" client "reader" sees reorderer "held_notifications" hold 2 rows
     When accepted-work CPU places are released on every node
     Then within "60s" background Plexus execution "move" reaches a successful outcome
+    And node "node-1" observability metric "nervix_graph_node_shared_state_input_bytes" with labels is eventually absent
+      """
+      domain="{{domain}}"
+      kind="reorderer"
+      node="held_notifications"
+      """
+    When http payload is posted to node "node-1" with host "moving-batch-{{test_id}}.example.com" path "/notifications"
+      """
+      {"region":"east","sequence":9}
+      """
+    Then within "30s" client "reader" sees reorderer "held_notifications" hold 1 rows
+    And the last state page reports private bytes and shared input
+    And node "node-2" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="reorderer"
+      node="held_notifications"
+      """
+
+  @processor_state_inspection
+  Scenario: A moved correlator counts new waiting records at its destination
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed through the client on node "node-1"
+      """
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, id I64 );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY orders SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY payments SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY matched SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge moving-correlator-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/orders';
+      CREATE HTTP ENDPOINT INGESTOR incoming_orders FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      CREATE CORRELATOR pairing LEFT FROM orders RIGHT FROM payments
+        CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 10m
+        ON CORRELATION TIMEOUT DROP, DROP
+        PARAMETRIZED BY by_tenant
+        TO matched SET tenant = left.tenant, id = left.id FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed through the client on node "node-1"
+      """
+      UNCORDON NODE node-2;
+      UNCORDON NODE node-3;
+      """
+    And http payload is posted to node "node-1" with host "moving-correlator-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"east","id":1}
+      """
+    And http payload is posted to node "node-1" with host "moving-correlator-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"west","id":2}
+      """
+    Given client "reader" is connected to node "node-3"
+    Then within "30s" client "reader" sees correlator "pairing" hold 2 rows
+    And the last state page reports private bytes and shared input
+    And node "node-1" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="correlator"
+      node="pairing"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE CORRELATOR pairing ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Then node "node-1" observability metric "nervix_graph_node_shared_state_input_bytes" with labels is eventually absent
+      """
+      domain="{{domain}}"
+      kind="correlator"
+      node="pairing"
+      """
+    When http payload is posted to node "node-1" with host "moving-correlator-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"east","id":3}
+      """
+    And http payload is posted to node "node-1" with host "moving-correlator-{{test_id}}.example.com" path "/orders"
+      """
+      {"tenant":"west","id":4}
+      """
+    Then within "30s" client "reader" sees correlator "pairing" hold 2 rows
+    And the last state page reports private bytes and shared input
+    And the last processor state section "left" rows match
+      """
+      {"branch":{"tenant":"east"},"fields":{"id":3,"tenant":"east"}}
+      {"branch":{"tenant":"west"},"fields":{"id":4,"tenant":"west"}}
+      """
+    And node "node-2" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="correlator"
+      node="pairing"
+      """

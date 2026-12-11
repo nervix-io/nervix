@@ -18,6 +18,64 @@
 use super::*;
 
 impl Runtime {
+    /// Unload the native copies of a stopped graph once its final writes have finished.
+    pub(in crate::runtime) fn release_stopped_graph_state(&self, domain: &DomainName) {
+        self.release_durable_graph_state(domain, None);
+    }
+
+    /// Unload native copies this server no longer owns or replicates after applying a schedule.
+    pub(in crate::runtime) fn release_unassigned_graph_state(
+        &self,
+        domain: &DomainName,
+        local: &ClusterNodeName,
+    ) {
+        self.release_durable_graph_state(domain, Some(local));
+    }
+
+    fn release_durable_graph_state(&self, domain: &DomainName, local: Option<&ClusterNodeName>) {
+        let Some(store) = &self.inner.state_store else {
+            return;
+        };
+        let routing = &self.inner.state_replication_routing;
+        for route in routing.unused_graph_states(domain, local) {
+            let Some(state) = route.state() else {
+                continue;
+            };
+            let placement = route.placement();
+            let Some(published) = state.graph_state_revision() else {
+                continue;
+            };
+            // The store can replace a checkpoint independently of the live publication. Check
+            // its selected revision without reading the payload. A missing, unreadable or
+            // older checkpoint leaves this native copy available.
+            let durable = store
+                .latest_revision(placement)
+                .is_ok_and(|stored| stored.is_some_and(|revision| revision >= published));
+            if !durable {
+                continue;
+            }
+            routing.retire_unused_graph_state(&route);
+            match state.as_ref() {
+                ReplicatedState::Deduplicator(expected) => {
+                    self.inner
+                        .replicated_deduplicator_states
+                        .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
+                }
+                ReplicatedState::MaterializedRelay(expected) => {
+                    self.inner
+                        .replicated_materialized_stream_states
+                        .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
+                }
+                ReplicatedState::WindowProcessor(expected) => {
+                    self.inner
+                        .replicated_window_processor_states
+                        .remove_if(placement, |_, current| Arc::ptr_eq(current, expected));
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Drop the published generation of a concrete window branch after its empty eviction
     /// checkpoint has been flushed. The checkpoint remains available to a later appearance of the
     /// same key, but evicted branches no longer occupy the owner's in-memory state map.
@@ -183,6 +241,23 @@ impl Runtime {
         for placement in placements {
             self.inner.state_replication_routing.retire(&placement);
             self.inner.replicated_deduplicator_states.remove(&placement);
+        }
+    }
+}
+
+impl ReplicatedState {
+    fn graph_state_revision(&self) -> Option<u64> {
+        match self {
+            Self::Deduplicator(state) => Some(state.generations.load().revision),
+            Self::Inferencer(state) => Some(state.generations.load().revision),
+            Self::WindowProcessor(state) => Some(state.generations.load().revision),
+            Self::MaterializedRelay(state) => {
+                Some(ReplicatedMaterializedRelayState::read(state).current_lsm())
+            }
+            Self::BranchAggregated(_)
+            | Self::BranchLru(_)
+            | Self::KafkaOffset(_)
+            | Self::WasmProcessor(_) => None,
         }
     }
 }

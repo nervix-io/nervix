@@ -26,7 +26,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_interconnect::{
     FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope, StreamHandlerError,
     StreamingResponse,
@@ -198,51 +198,31 @@ fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
 
 impl Runtime {
     /// Describe `source` without copying it: a stored checkpoint carries its length and digest,
-    /// and a guest save is hashed in place on the bounded bulk CPU workers, so a large save never
-    /// occupies an async worker. Nothing is reserved: the bytes are already held.
+    /// and a guest save is hashed in place in cooperative units, so a large save never holds an
+    /// async worker from its other tasks. Nothing is reserved: the bytes are already held.
     ///
     /// Non-security BLAKE3: describes checkpoint consistency; the interconnect authenticates peers.
     pub(crate) async fn describe_checkpoint_source(
         &self,
-        placement: &RuntimeStatePlacement,
         source: &CheckpointSource,
-    ) -> error_stack::Result<StateSnapshotEnvelope, StateReplicationError> {
+    ) -> StateSnapshotEnvelope {
         let save = match &source.0 {
-            Held::Stored(copy) => return Ok(envelope_of(copy.metadata)),
+            Held::Stored(copy) => return envelope_of(copy.metadata),
             Held::Saved(save) => save.clone(),
         };
-        let capture = || StateReplicationError::Capture {
-            placement: placement.clone(),
-        };
-        let chunk_bytes = self
-            .inner
-            .executor
-            .limits()
-            .bulk_chunk_bytes
-            .as_u64()
-            .arch_into();
-        self.inner
-            .executor
-            .run_cpu(
-                CpuClass::Bulk,
-                self.inner.executor.charge_nothing(MemoryClass::Bulk),
-                move |_charge, cancellation| {
-                    let mut hasher = blake3::Hasher::new();
-                    for chunk in save.bytes().chunks(chunk_bytes) {
-                        cancellation.check()?;
-                        hasher.update(chunk);
-                    }
-                    Ok::<_, nervix_execution::Cancelled>(StateSnapshotEnvelope {
-                        lsm: save.revision(),
-                        length: u64::try_from(save.bytes().len())
-                            .verified("a guest save length fits u64"),
-                        digest: *hasher.finalize().as_bytes(),
-                    })
-                },
-            )
-            .await
-            .change_context_lazy(capture)?
-            .change_context_lazy(capture)
+        // Hashing runs on this task in units of one cooperative unit each, yielding between them,
+        // so a large save never keeps the async worker from its other tasks.
+        let unit: usize = nervix_execution::COOPERATIVE_UNIT_BYTES.arch_into();
+        let mut hasher = blake3::Hasher::new();
+        for chunk in save.bytes().chunks(unit) {
+            hasher.update(chunk);
+            nervix_execution::yield_unit().await;
+        }
+        StateSnapshotEnvelope {
+            lsm: save.revision(),
+            length: u64::try_from(save.bytes().len()).verified("a guest save length fits u64"),
+            digest: *hasher.finalize().as_bytes(),
+        }
     }
 
     /// The source of a copy this node holds for `placement`.
@@ -440,7 +420,7 @@ impl Runtime {
                 })
                 .change_context(failure())
             })?;
-        let described = self.describe_checkpoint_source(placement, &source).await?;
+        let described = self.describe_checkpoint_source(&source).await;
         if described.length != descriptor.length || described.digest != descriptor.digest {
             return Err(Report::new(CheckpointTransferError::DigestMismatch {
                 lsm: descriptor.lsm,
@@ -704,7 +684,7 @@ impl Runtime {
         let failure = || StateReplicationError::Capture {
             placement: placement.clone(),
         };
-        let descriptor = owner.describe_checkpoint_source(placement, &source).await?;
+        let descriptor = owner.describe_checkpoint_source(&source).await;
         let store = self
             .inner
             .state_store

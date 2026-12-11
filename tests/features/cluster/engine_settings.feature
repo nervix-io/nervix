@@ -1,6 +1,6 @@
 Feature: Local engine and client capabilities
 
-  Scenario Outline: A lowered VM inline limit admits small batches through the data workers
+  Scenario Outline: A lowered VM inline limit admits small batches behind the data-path semaphore
     Given node-1 starts with vm-inline-row-limit = 0
     And node-2 starts with vm-inline-row-limit = 0
     And node-3 starts with vm-inline-row-limit = 0
@@ -33,7 +33,7 @@ Feature: Local engine and client capabilities
       """
       wasm-parallel-compilation=false
       """
-    And the data execution count on node "node-1" is saved
+    And the data-path execution count on node "node-1" is saved
     When http payload is posted to node "node-1" with host "engine-{{test_id}}.example.com" path "/events"
       """
       {"value":41}
@@ -42,7 +42,7 @@ Feature: Local engine and client capabilities
       """
       "value":42
       """
-    And the data execution count on node "node-1" eventually increases
+    And the data-path execution count on node "node-1" eventually increases
 
     Examples:
       | cluster_size |

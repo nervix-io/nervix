@@ -288,6 +288,9 @@ impl OpenWindowFixture {
         let arguments = RuntimeRow::new(Arc::new(arguments), 0, metadata)
             .expect("the argument batch has one row");
         let window = WindowProcessorStateSnapshot {
+            live_private_bytes: 0,
+            retained: None,
+            private: None,
             entries: vec![WindowEntrySnapshot {
                 sequence: 0,
                 timestamp: at,
@@ -564,6 +567,42 @@ impl RunningProcessor {
     }
 }
 
+/// Every byte of `executor`'s bulk memory but one, held until the test releases it, so the next
+/// charge that needs more waits, and takes the one byte left as it starts waiting.
+struct HeldBulkMemory {
+    executor: Executor,
+    _held: nervix_execution::Reservation,
+}
+
+impl HeldBulkMemory {
+    fn hold(executor: &Executor) -> Self {
+        let free = executor
+            .memory(nervix_execution::MemoryClass::Bulk)
+            .available_bytes();
+        let held = executor
+            .try_reserve(
+                nervix_execution::MemoryClass::Bulk,
+                free.checked_sub(1)
+                    .assured("an idle bulk class has more than one byte free"),
+            )
+            .assured("the idle bulk class admits all but one byte of its free room");
+        Self {
+            executor: executor.clone(),
+            _held: held,
+        }
+    }
+
+    /// Whether a charge waits for the room the hold keeps: a waiting charge takes the byte left.
+    fn has_waiter(&self) -> bool {
+        self.executor
+            .memory(nervix_execution::MemoryClass::Bulk)
+            .available_bytes()
+            == 0
+    }
+
+    fn release(self) {}
+}
+
 /// Run one attempt of `restore` to its end and install what it built, as the processor task does
 /// when nothing it opens waits for capacity.
 async fn attempt_once(
@@ -814,7 +853,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .await
         .expect("the processor takes the catalog its peers answered");
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionClaim(
@@ -830,12 +869,12 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         .await
         .expect("the processor takes the claim's report");
     timeout(WAIT, async {
-        while executor.snapshot().bulk_cpu.waiting == 0 {
+        while !filled.has_waiter() {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the claimed branch's window waits for a place on the full bulk class");
+    .expect("the claimed branch's window waits for room in the full bulk memory class");
     let inspected = processor
         .inspected_branches(Selection::All)
         .await
@@ -855,11 +894,11 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
         "a unit checkpoints no branch for a key whose install still waits"
     );
     assert!(
-        executor.snapshot().bulk_cpu.waiting >= 1,
+        filled.has_waiter(),
         "the claimed branch still waits for a place while its unit answers"
     );
 
-    filled.release().await;
+    filled.release();
     timeout(WAIT, async {
         loop {
             let inspected = processor
@@ -1039,18 +1078,18 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         "a processor that never formed a lifecycle restores no branch"
     );
 
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     input
         .broadcast(fixture.input_batch(&alpha, 20, AckSet::empty()))
         .await
         .expect("the input queues");
     timeout(WAIT, async {
-        while executor.snapshot().bulk_cpu.waiting == 0 {
+        while !filled.has_waiter() {
             sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the new branch's build waits for a place on the full bulk class");
+    .expect("the new branch's build waits for room in the full bulk memory class");
     assert_eq!(
         processor
             .inspected_branches(Selection::All)
@@ -1092,11 +1131,11 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
         "the new branch is not installed while its build waits"
     );
     assert!(
-        executor.snapshot().bulk_cpu.waiting >= 1,
+        filled.has_waiter(),
         "the new branch still waits for a place while the checkpoint follows it"
     );
 
-    filled.release().await;
+    filled.release();
     let checkpointed = timeout(WAIT, checkpoint)
         .await
         .expect("the checkpoint is answered once the new branch is built")
@@ -1263,7 +1302,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
             ],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
     // The pending restore leaves this input in the relay while lifecycle commands answer.
@@ -1326,7 +1365,7 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
     }
     assert_eq!(input.len(), 1, "a refused reset keeps the input queued");
 
-    filled.release().await;
+    filled.release();
     let restored = processor.restored_lifecycle().await;
     assert_eq!(
         (restored.lsm, branch_lifetimes(&restored)),
@@ -1359,9 +1398,9 @@ async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_eve
         .expect("the fixture's output relay owner stops");
 }
 
-/// A restore that finds the bulk CPU class full waits for a place there instead of being refused.
+/// A restore that finds the bulk memory class full waits for room there instead of being refused.
 /// While it waits, its processor still answers every command as one that has not restored its
-/// branches: it refuses to checkpoint them or to name them for an inspection. The first place that
+/// branches: it refuses to checkpoint them or to name them for an inspection. The first room that
 /// frees goes to the waiting restore, which installs every branch with the window it had open at
 /// once, without a later attempt.
 #[nervix_primitives::test]
@@ -1393,7 +1432,7 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
             ],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1421,11 +1460,11 @@ async fn a_restore_that_finds_the_bulk_class_full_waits_for_a_place_while_its_pr
         "the selection is refused as unrestored, found {inspection:?}"
     );
     assert!(
-        executor.snapshot().bulk_cpu.waiting >= 1,
+        filled.has_waiter(),
         "the restore waits for a place in the full bulk class"
     );
 
-    filled.release().await;
+    filled.release();
     let restored = processor
         .checkpoint()
         .await
@@ -1474,7 +1513,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
             }],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let waiting = fixture.start(&runtime, &domain, &input, Vec::new());
     let refused = waiting
@@ -1490,7 +1529,7 @@ async fn a_processor_stopped_while_its_restore_waits_for_a_place_ends_at_once() 
     );
 
     waiting.stop().await;
-    filled.release().await;
+    filled.release();
     let successor = fixture.start(&runtime, &domain, &input, Vec::new());
     let restored = successor
         .checkpoint()
@@ -1541,7 +1580,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             ],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
 
     let restoring = fixture.start(&runtime, &domain, &input, Vec::new());
@@ -1576,7 +1615,7 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
         "a processor passes the branches handed to it on unrestored"
     );
 
-    filled.release().await;
+    filled.release();
     let successor = fixture.start(&runtime, &domain, &input, passed_on);
     let restored = successor.restored_lifecycle().await;
     assert_eq!(
@@ -1625,13 +1664,13 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
             ],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let previous = fixture.start(&runtime, &domain, &input, Vec::new());
     let error = previous
         .checkpoint()
         .await
-        .expect_err("the occupied worker holds the restore");
+        .expect_err("the held bulk memory holds the restore");
     assert!(matches!(
         error.current_context(),
         OwnershipHandoffError::BranchesUnrestored { .. }
@@ -1667,7 +1706,7 @@ async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branche
     .await
     .expect("the handover reaches the queued input while the restore waits");
     assert_eq!(input.len(), 3, "the handover leaves the batches queued");
-    filled.release().await;
+    filled.release();
     let handoff = timeout(WAIT, handoff)
         .await
         .expect("the handover finishes")
@@ -1869,7 +1908,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
             ],
         )
         .await;
-    let filled = FilledCpuPlace::fill(&executor, nervix_execution::CpuClass::Bulk).await;
+    let filled = HeldBulkMemory::hold(&executor);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1888,7 +1927,7 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
         );
     }
 
-    filled.release().await;
+    filled.release();
     let restored = processor.restored_lifecycle().await;
     assert_eq!(
         branch_lifetimes(&restored),

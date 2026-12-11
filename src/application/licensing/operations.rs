@@ -10,7 +10,7 @@ use nervix_consensus::{
     ActivationBinding, CommandExecution, CommandExecutionEffect, LeaderTenure,
     LeadershipObservation, LicensingMode, ReceivedLicenseDecision,
 };
-use nervix_execution::{CpuClass, MemoryClass};
+use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 use nervix_licensing_protocol::{
     documents::DecisionResponse, problems::ProblemKind, requests::Operation,
 };
@@ -358,15 +358,12 @@ impl SessionServiceImpl {
         let received_at = clock::observe(self.inner.runtime.fault_injection());
         let executor = self.inner.runtime.executor();
         let reservation = executor
-            .reserve(
-                MemoryClass::Management,
-                executor.limits().management_event_bytes.as_u64(),
-            )
+            .reserve(MemoryClass::Management, environment.document_bytes())
             .await
             .change_context(LicensingOperationError::Admission)?;
         let received = executor
-            .run_cpu(
-                CpuClass::Control,
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
                 reservation,
                 move |_reservation, cancellation| {
                     cancellation

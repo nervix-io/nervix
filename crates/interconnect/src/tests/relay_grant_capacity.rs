@@ -112,6 +112,11 @@ async fn receive_bound_refusal_creates_no_attempt_and_a_revised_claim_is_adopted
             listeners: nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
                 .listener_bounds(),
             cpu_count: None,
+            cpu_permits: nervix_models::CpuPermitCapabilities {
+                data_path: std::num::NonZeroU64::MIN,
+                password: std::num::NonZeroU64::MIN,
+                control: std::num::NonZeroU64::MIN,
+            },
             memory_bytes: None,
             database_volume_bytes: 1 << 40,
             receive: receive.bounds(),

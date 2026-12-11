@@ -15,15 +15,13 @@ testing = []
 base64 = { workspace = true }
 chrono = { workspace = true, features = ["serde"] }
 error-stack = { workspace = true }
-jose-b64 = { workspace = true }
-jose-jws = { workspace = true }
 meticulous = { workspace = true }
 nervix-bounded-write = { workspace = true }
 nervix-crypto = { workspace = true }
 nervix-licensing-vocabulary = { workspace = true }
 nervix-primitives = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v8"] }

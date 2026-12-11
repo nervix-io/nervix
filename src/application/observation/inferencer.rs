@@ -321,6 +321,10 @@ impl InferencerUnitDescription {
                 lines.push(format!("{prefix}branches: {}", state.branches));
                 lines.push(format!("{prefix}state bytes: {}", state.state_bytes));
                 lines.push(format!(
+                    "{prefix}private state bytes: {}",
+                    state.state_bytes
+                ));
+                lines.push(format!(
                     "{prefix}published revision: {}",
                     revision(state.published_revision)
                 ));
@@ -341,6 +345,7 @@ impl InferencerUnitDescription {
                 for count in [
                     "branches",
                     "state bytes",
+                    "private state bytes",
                     "published revision",
                     "persisted revision",
                 ] {

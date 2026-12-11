@@ -143,6 +143,9 @@ fn handed_over(batch: IngestorBatch<super::SqsQueueIngestorMessage>) -> Vec<u64>
         IngestorBatch::Oversized { payloads } => {
             panic!("an SQS read drops no message for its size, yet it dropped {payloads}")
         }
+        IngestorBatch::OversizedRejection(error) => {
+            panic!("the SQS read unexpectedly rejected an oversized message: {error:#}")
+        }
         IngestorBatch::ResumeRequired | IngestorBatch::Closed => {
             panic!("a read of a queue whose URL is known neither resumes nor closes")
         }

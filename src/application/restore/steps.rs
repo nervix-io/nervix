@@ -327,7 +327,7 @@ impl SessionServiceImpl {
             && let Some(scheduled) = scheduled
         {
             archive
-                .validate_branch_keys(&self.inner.runtime, &domain.source, scheduled)
+                .validate_branch_keys(&domain.source, scheduled)
                 .await
                 .map_err(|refusal| StepFailure::Failed(format!("{refusal:#}")))?;
         }
@@ -838,10 +838,9 @@ impl SessionServiceImpl {
                 .ok_or_else(|| {
                     StepFailure::Failed("restore state length exceeds address space".to_string())
                 })?;
-            let units =
-                RegroupedLifecycle::regroup(self.inner.runtime.executor(), node, archived.records)
-                    .await
-                    .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
+            let units = RegroupedLifecycle::regroup(node, archived.records)
+                .await
+                .map_err(|error| StepFailure::Failed(format!("{error:#}")))?;
             for lifecycle in units {
                 nervix_primitives::task::consume_budget().await;
                 let Some(placed_unit) = node.placement.unit(lifecycle.unit) else {

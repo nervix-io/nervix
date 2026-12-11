@@ -59,13 +59,13 @@ Feature: A failed entity swap keeps the running domain
       "tenant":"beta" | "samples":2 | "last_value":101
       """
     # Restart from sealed windows. The first replacement fails before the old task can reopen
-    # them, so the restored task also has to decode the stored windows on the busy bulk worker.
+    # them, so the restored task also has to decode the stored windows in full Bulk memory.
     When the next branch restore of window processor "reading_window" is held
     And the cluster is restarted
     Then within "60s" the branch restore of window processor "reading_window" reaches its hold
-    When bulk execution on node "{{window_owner}}" is saturated
+    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
     And the held branch restore of window processor "reading_window" is released
-    Then within "60s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
     When these Plexus commands are executed on the leader node
       """
       CREATE SUBSCRIPTION summaries_after_restart TO summaries;
@@ -86,7 +86,7 @@ Feature: A failed entity swap keeps the running domain
     Then within "60s" the branch restore of window processor "reading_window" reaches its hold
     And node "{{window_owner}}" reaches its runtime installation pause
     When the held branch restore of window processor "reading_window" is released
-    Then within "60s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "60s" a charge waits for bulk memory on node "{{window_owner}}"
     And the background Plexus execution is discarded
     # Those batches must reach the old processor's receive queue before the local retry fences it.
     Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
@@ -110,7 +110,7 @@ Feature: A failed entity swap keeps the running domain
     When entity swaps in domain "{{domain}}" on node "{{window_owner}}" stop failing
     And runtime installation on node "{{window_owner}}" is released
     Then within "60s" the handover reaches queued input while window processor "reading_window" is restoring
-    When bulk execution is released on every node
+    When bulk memory on every node is released
     Then the entity swap in domain "{{domain}}" on node "{{window_owner}}" reaches its replacement pause
     When the entity swap in domain "{{domain}}" on node "{{window_owner}}" is released from its replacement pause
     Then the background http publish succeeds

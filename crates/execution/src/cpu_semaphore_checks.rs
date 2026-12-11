@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The interleavings of jobs waiting for a permit, a permit's release, a caller
-//!   withdrawing its job, a carrying job's state and a running job's cancellation, on both
-//!   semaphores.
+//!   withdrawing its job, a carrying job's state and a running job's cancellation, on every
+//!   semaphore.
 //! - **Depends on.** The executor's semaphore forms, memory charges, capacity waits and the model
 //!   harness.
 //! - **Must not know.** What a job computes, or who submits it.
@@ -34,8 +34,12 @@ use crate::{
     MemoryClass, Reservation,
 };
 
-/// Both semaphores, so a check holds for each of them.
-const SEMAPHORES: [CpuSemaphore; 2] = [CpuSemaphore::DataPath, CpuSemaphore::Password];
+/// Every semaphore, so a check holds for each of them.
+const SEMAPHORES: [CpuSemaphore; 3] = [
+    CpuSemaphore::DataPath,
+    CpuSemaphore::Password,
+    CpuSemaphore::Control,
+];
 
 /// The order the jobs of a check ran in.
 type RunOrder = StdArc<Mutex<Vec<&'static str>>>;
@@ -46,6 +50,7 @@ fn executor() -> Executor {
         permits: CpuPermitCounts {
             data_path: NonZeroUsize::MIN,
             password: NonZeroUsize::MIN,
+            control: NonZeroUsize::MIN,
         },
         ..ExecutionConfig::default()
     })
@@ -53,7 +58,8 @@ fn executor() -> Executor {
 }
 
 /// The charge a job behind `semaphore` runs under in production: operator code charges the relay
-/// class and password work the credentials class. Shuttle's semaphores refuse a charge of no
+/// class, password work the credentials class and heavy control work, such as a compile, the bulk
+/// class. Shuttle's semaphores refuse a charge of no
 /// bytes, so each job is charged some.
 fn charge(executor: &Executor, semaphore: CpuSemaphore) -> Reservation {
     let class = charged_class(semaphore);
@@ -66,6 +72,7 @@ fn charged_class(semaphore: CpuSemaphore) -> MemoryClass {
     match semaphore {
         CpuSemaphore::DataPath => MemoryClass::Relay,
         CpuSemaphore::Password => MemoryClass::Credentials,
+        CpuSemaphore::Control => MemoryClass::Bulk,
     }
 }
 
@@ -77,6 +84,7 @@ fn reserved_bytes(executor: &Executor, semaphore: CpuSemaphore) -> u64 {
     match semaphore {
         CpuSemaphore::DataPath => snapshot.relay_memory.reserved_bytes,
         CpuSemaphore::Password => snapshot.credentials_memory.reserved_bytes,
+        CpuSemaphore::Control => snapshot.bulk_memory.reserved_bytes,
     }
 }
 
@@ -584,29 +592,32 @@ fn shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit() {
 fn separate_semaphores_invariant() {
     shuttle::future::block_on(async {
         let executor = executor();
-        for (held_semaphore, other) in [
-            (CpuSemaphore::DataPath, CpuSemaphore::Password),
-            (CpuSemaphore::Password, CpuSemaphore::DataPath),
-        ] {
-            let held = HeldPermit::hold(&executor, held_semaphore).await;
-            let other_charge = charge(&executor, other);
-            let value = executor
-                .run_behind(other, other_charge, |_charge, _| 7_u32)
-                .await
-                .assured("work behind one semaphore never waits for another's permits");
-            assert_eq!(value, 7);
-            let snapshot = executor.snapshot();
-            assert_eq!(snapshot.semaphore(held_semaphore).running, 1);
-            assert_eq!(snapshot.semaphore(other).waiting, 0);
-            held.release().await;
-            assert_every_permit_returned(&executor);
+        for held_semaphore in SEMAPHORES {
+            for other in SEMAPHORES {
+                if other == held_semaphore {
+                    continue;
+                }
+                let held = HeldPermit::hold(&executor, held_semaphore).await;
+                let other_charge = charge(&executor, other);
+                let value = executor
+                    .run_behind(other, other_charge, |_charge, _| 7_u32)
+                    .await
+                    .assured("work behind one semaphore never waits for another's permits");
+                assert_eq!(value, 7);
+                let snapshot = executor.snapshot();
+                assert_eq!(snapshot.semaphore(held_semaphore).running, 1);
+                assert_eq!(snapshot.semaphore(other).waiting, 0);
+                held.release().await;
+                assert_every_permit_returned(&executor);
+            }
         }
     });
 }
 
-/// Every data-path permit held, by operator code that does not return, leaves password work
-/// running, and every password permit held leaves the data path running.
+/// Every permit of one semaphore held, as by operator code that does not return or a long compile,
+/// leaves the work behind each other semaphore running: a statement's compile never waits for the
+/// data path, and the data path never waits for a compile.
 #[test]
-fn shuttle_every_held_permit_of_one_semaphore_leaves_the_other_running() {
+fn shuttle_every_held_permit_of_one_semaphore_leaves_the_others_running() {
     check_random_and_pct(separate_semaphores_invariant);
 }

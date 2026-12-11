@@ -161,6 +161,29 @@ once, even while a batch of it waits for a worker or for memory, with a snapshot
 taken at the end of its last event; the reader copies the selected rows from it on its own task.
 The WASM read never touches the instance that processes input.
 
+### Resident memory
+
+The typed `counts.resident_memory` object reports `private_bytes` and `shared_input_bytes`
+for the selected state of a deduplicator, reorderer, correlator, window processor, stateful
+inferencer or materialized relay. These counts cover every selected row or key, including the
+ones beyond the page limit. Each execution unit's report counts a shared Arrow allocation once,
+even when rows from several branches or slices refer to it. The page total adds the unit reports.
+For an exact reading across all units of one graph node on a server, use the graph-node metrics.
+
+Private bytes cover state structures and data the step owns. A correlator counts materialized
+values read at arrival once while records from that batch still wait. A window owns its entries,
+aggregate structures and newly allocated argument columns. An argument that projects an input
+column keeps the original allocation alive and reports its backing as shared input. A 64-byte row view can
+keep an 8 MiB allocation alive. Every step that holds a view reports the whole 8 MiB, including
+when the last step holds it. The server counts the allocation once in its physical total. A
+snapshot can keep the allocation in that total after the live steps let go of it.
+
+A completed stop releases the native copies once their final checkpoints are on disk.
+A previous owner also releases its checkpointed copies when it no longer serves or replicates
+that unit. A reader already holding a copy can finish with it. A stopped relay reads its
+saved records and reports zero resident memory when it has no live owner. The original `counts.bytes` keeps the meaning in the table
+above. The resident fields are present only for kinds that report this measurement.
+
 ### Partition transitions
 
 While a partitioned entity's partition count changes, a branch can be held by its old partition and
@@ -273,6 +296,9 @@ payload, and a guest render within the processor's guest limits and the host's g
 A read takes the memory it needs from the bounded executor's classes, and a full class holds it
 back; a full class never refuses it. The owner captures and encodes a page within allowances of the
 state-read, restore metadata and bulk classes, taken in that order while it holds nothing of them.
+Every capture, encoding and decoding of a page that cannot yield and is larger than an inline job
+waits for the control permit, on the owner and on the reader, so a read never waits behind the data
+work whose state it reads, even while every data-path permit is held.
 The first row of a page is required, and the read waits for room for it; every later row joins only
 while the share has room for it now, so a page ends where the share's room ends, with complete
 counts and a continuation. A window no batch has reached since its unit was restored is still the
@@ -372,7 +398,9 @@ and its validation; [Rust WASM Guest SDK](./wasm-guest-sdk.md#describing-state) 
 
 A summary asks the owner for counts with a zero-row page. `DESCRIBE RELAY` for a materialized relay,
 `DESCRIBE DEDUPLICATOR`, `DESCRIBE REORDERER`, `DESCRIBE CORRELATOR` and `DESCRIBE WINDOW PROCESSOR`
-report each execution unit's `branches:`, row or key count and `state bytes:`. A unit whose owner
+report each execution unit's `branches:`, row or key count and `state bytes:`. Resident
+counts appear as `private state bytes:` and `shared memory held by node:`. An inferencer reports
+its native tensor footprint as `private state bytes:`. A unit whose owner
 cannot answer reports the typed refusal in place of each count, as in
 `rows: unavailable (owner_unavailable)`. `DESCRIBE INFERENCER` reports each unit's published
 branches, bytes and persistence progress from its owner's typed summary, and a unit whose owner

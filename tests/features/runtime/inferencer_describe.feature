@@ -512,6 +512,7 @@ Feature: Inferencer configuration and state summaries
       """
       partition {{stopped_partition}} branches: unavailable (owner_unavailable)
       partition {{stopped_partition}} state bytes: unavailable (owner_unavailable)
+      partition {{stopped_partition}} private state bytes: unavailable (owner_unavailable)
       partition {{stopped_partition}} published revision: unavailable (owner_unavailable)
       partition {{stopped_partition}} persisted revision: unavailable (owner_unavailable)
       """
@@ -523,6 +524,7 @@ Feature: Inferencer configuration and state summaries
       """
       partition {{answering_partition}} branches: 1
       partition {{answering_partition}} state bytes: 8
+      partition {{answering_partition}} private state bytes: 8
       """
 
   @inferencer_describe
@@ -573,6 +575,7 @@ Feature: Inferencer configuration and state summaries
       replicas: -
       branches: unavailable (owner_unavailable)
       state bytes: unavailable (owner_unavailable)
+      private state bytes: unavailable (owner_unavailable)
       published revision: unavailable (owner_unavailable)
       persisted revision: unavailable (owner_unavailable)
       """
