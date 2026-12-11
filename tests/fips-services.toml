@@ -47,11 +47,12 @@ outcome = "approved"
 owner = "Nervix cluster interconnect"
 parameters = [
   "protocol",
+  "certificate_path",
   "signature_scheme",
   "negotiated_group",
   "cipher_suite",
 ]
-reason = "The cluster must authenticate peers and protect inter-node traffic."
+reason = "Both cluster peers must authenticate over a complete ML-DSA-65 certificate path and negotiate X25519MLKEM768."
 scope = "Before joining, joining, reconnecting, and rotating trust on established cluster members."
 service = "TLS authentication, key establishment and record protection"
 sources = ["crates/interconnect/src", "crates/crypto/src/tls.rs"]
