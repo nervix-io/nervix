@@ -1002,10 +1002,9 @@ impl Runtime {
             "one short lookup reads the installed service for this exact partition and releases \
              its guard before any owner request",
             self.inner.parametrizer_partitions.get(&key),
-        ) {
-            if service.subject == *subject {
-                return Ok(service.value().clone());
-            }
+        ) && service.subject == *subject
+        {
+            return Ok(service.value().clone());
         }
         // During cluster preparation, the previous epoch remains live on peers whose old
         // entry points have not switched yet. Its owner and table remain authoritative for
