@@ -152,6 +152,16 @@ pub enum PulsarTopicIngestorError {
     },
     #[error("failed to receive a {connector} message", connector = ConnectorKind::Pulsar)]
     Receive,
+    /// The broker sent a frame larger than the maximum message size it announced allows, with
+    /// room for the frame's command and metadata, so the client refused it before reading it whole
+    /// and ended the consumer. A new consumer receives the same message again: reading on needs the
+    /// broker's limit raised or the message removed.
+    #[error(
+        "the {connector} broker sent a frame of {size} bytes, larger than the {max_frame_size} \
+         bytes its announced maximum message size allows",
+        connector = ConnectorKind::Pulsar
+    )]
+    FrameTooLarge { size: usize, max_frame_size: usize },
     #[error("{connector} message {position} on '{topic}' has an unsupported publish_time", connector = ConnectorKind::Pulsar, topic = .position.topic)]
     PublishTime {
         position: PulsarTopicIngestorPosition,
@@ -271,14 +281,36 @@ impl PulsarTopicIngestorError {
     /// lookup or a join.
     fn outcome(&self, declared: &[ExternalOutcomeDeclaration]) -> Option<ConnectorOutcome> {
         match self {
-            Self::MissingSubscription { .. } | Self::MissingTopic { .. } => {
-                Some(ConnectorOutcome::Misconfiguration)
-            }
+            Self::MissingSubscription { .. }
+            | Self::MissingTopic { .. }
+            | Self::FrameTooLarge { .. } => Some(ConnectorOutcome::Misconfiguration),
             Self::SubscriptionRefused { refusal, .. } | Self::LookupRefused { refusal, .. } => {
                 Some(refusal.outcome(declared))
             }
             _ => None,
         }
+    }
+
+    /// What a failed receive means: a frame above what the broker announced, which ended the
+    /// consumer, or another failure of the client, whose error stays beneath.
+    fn receive_failure(error: PulsarError) -> Report<Self> {
+        if let PulsarError::Connection(PulsarConnectionError::FrameTooLarge {
+            size,
+            max_frame_size,
+        }) = &error
+        {
+            let context = Self::FrameTooLarge {
+                size: *size,
+                max_frame_size: *max_frame_size,
+            };
+            return Report::new(error).change_context(context);
+        }
+        Report::new(error).change_context(Self::Receive)
+    }
+
+    /// Whether the failure ended the consumer, so that the next read resumes with a new one.
+    fn ends_consumer(&self) -> bool {
+        matches!(self, Self::FrameTooLarge { .. })
     }
 
     /// What a failed acknowledgement means: the refusal the broker answered with, an answer the
@@ -1162,6 +1194,23 @@ impl PulsarTopicIngestor {
 /// or subscription, and transient otherwise.
 fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorError> {
     let connector = PULSAR.keyword();
+    classified_failure(failure, IngestorError::Resume { connector })
+}
+
+/// A failed read, classified as [`resume_failure`] classifies a resume: its setup's where the broker
+/// sent a frame above what it announced, and transient otherwise.
+fn read_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorError> {
+    let connector = PULSAR.keyword();
+    classified_failure(failure, IngestorError::Read { connector })
+}
+
+/// `failure` beneath the misconfiguration of the ingestor's setup where the outcomes it declares
+/// say the setup prevents the operation, and beneath `operation` otherwise.
+fn classified_failure(
+    failure: Report<PulsarTopicIngestorError>,
+    operation: IngestorError,
+) -> Report<IngestorError> {
+    let connector = PULSAR.keyword();
     let declared = PulsarTopicIngestor::KIND.external_outcomes();
     let misconfigured = failure.frames().any(|frame| {
         let outcome = match frame.downcast_ref::<PulsarTopicIngestorError>() {
@@ -1175,7 +1224,7 @@ fn resume_failure(failure: Report<PulsarTopicIngestorError>) -> Report<IngestorE
     let context = if misconfigured {
         IngestorError::Misconfigured { connector }
     } else {
-        IngestorError::Resume { connector }
+        operation
     };
     failure.change_context(context)
 }
@@ -1289,7 +1338,10 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
             });
         }
         if let Some(error) = self.pending_read_error.take() {
-            return Err(error.change_context(IngestorError::Read { connector }));
+            if error.current_context().ends_consumer() {
+                self.consumer = None;
+            }
+            return Err(read_failure(error));
         }
         let Some(consumer) = self.consumer.as_mut() else {
             return Ok(IngestorBatch::ResumeRequired);
@@ -1302,9 +1354,11 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
         let first = match first {
             Some(Ok(message)) => message,
             Some(Err(error)) => {
-                return Err(Report::new(error)
-                    .change_context(PulsarTopicIngestorError::Receive)
-                    .change_context(IngestorError::Read { connector }));
+                let failure = PulsarTopicIngestorError::receive_failure(error);
+                if failure.current_context().ends_consumer() {
+                    self.consumer = None;
+                }
+                return Err(read_failure(failure));
             }
             None => {
                 self.consumer = None;
@@ -1341,8 +1395,7 @@ impl BrokerIngestorConnector for PulsarTopicIngestor {
                             }
                         },
                         Some(Err(error)) => {
-                            let failure = Report::new(error)
-                                .change_context(PulsarTopicIngestorError::Receive);
+                            let failure = PulsarTopicIngestorError::receive_failure(error);
                             self.pending_read_error = Some(failure);
                             break;
                         }

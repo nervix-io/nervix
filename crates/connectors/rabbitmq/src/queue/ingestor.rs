@@ -35,7 +35,12 @@
 
 mod reader;
 
-use std::{borrow::Cow, fmt, num::NonZeroU16, time::Duration};
+use std::{
+    borrow::Cow,
+    fmt,
+    num::{NonZeroU16, NonZeroUsize},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
@@ -137,6 +142,31 @@ pub enum RabbitMqConsumerMode {
     Ack { prefetch: NonZeroU16 },
 }
 
+/// The deliveries a consumer without a prefetch window buffers before its connection stops being
+/// read: one, what its next read takes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the host gives a NO ACK read no batch timeout, so the batch reader returns the \
+                  first delivery it receives and each read takes exactly one"
+    )
+)]
+const NO_ACK_BUFFERED_DELIVERIES: NonZeroUsize = NonZeroUsize::MIN;
+
+impl RabbitMqConsumerMode {
+    /// How many deliveries the consumer's connection lets it buffer before Lapin stops reading the
+    /// connection, so that TCP holds the broker back: one under `NO ACK`, which the broker sends
+    /// every message the moment it is queued, and none of its own in an acknowledged mode, whose
+    /// prefetch window the broker already keeps.
+    pub fn consumer_buffer(self) -> Option<NonZeroUsize> {
+        match self {
+            Self::NoAck => Some(NO_ACK_BUFFERED_DELIVERIES),
+            Self::Ack { .. } => None,
+        }
+    }
+}
+
 /// What one RabbitMQ ingestor consumes: its resolved client entries, the queue, and the consumer
 /// tag each instance registers under, suffixed with its instance index.
 ///
@@ -182,7 +212,8 @@ impl RabbitMqQueueIngestorPlan {
         instance_index: u64,
     ) -> RabbitMqQueueIngestorResult<RabbitMqConsumer> {
         let broker = RabbitMqBroker::from_config(&self.config, dns)
-            .change_context(RabbitMqQueueIngestorError::Connect)?;
+            .change_context(RabbitMqQueueIngestorError::Connect)?
+            .with_consumer_buffer(self.mode.consumer_buffer());
         let opening = broker
             .connect()
             .await

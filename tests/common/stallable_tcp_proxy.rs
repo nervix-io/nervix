@@ -897,8 +897,8 @@ where
     Reader: AsyncRead + Unpin,
     Writer: AsyncWrite + Unpin,
 {
-    let mut reader = FramedRead::new(reader, PulsarCodec);
-    let mut writer = FramedWrite::new(writer, PulsarCodec);
+    let mut reader = FramedRead::new(reader, PulsarCodec::default());
+    let mut writer = FramedWrite::new(writer, PulsarCodec::default());
     loop {
         nervix_primitives::task::consume_budget().await;
         wait_for_proxy_resume(&mut gate, &cancellation).await?;

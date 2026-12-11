@@ -323,10 +323,10 @@ async fn a_pulsar_stall_holds_only_the_connection_its_producer_was_created_on() 
         .accept()
         .await
         .assured("the proxy connects the producer upstream");
-    let mut lookups = Framed::new(lookups, PulsarCodec);
-    let mut lookups_upstream = Framed::new(lookups_upstream, PulsarCodec);
-    let mut producing = Framed::new(producing, PulsarCodec);
-    let mut producing_upstream = Framed::new(producing_upstream, PulsarCodec);
+    let mut lookups = Framed::new(lookups, PulsarCodec::default());
+    let mut lookups_upstream = Framed::new(lookups_upstream, PulsarCodec::default());
+    let mut producing = Framed::new(producing, PulsarCodec::default());
+    let mut producing_upstream = Framed::new(producing_upstream, PulsarCodec::default());
     producing_upstream
         .send(PulsarFrame {
             command: BaseCommand {
@@ -386,8 +386,8 @@ async fn a_pulsar_stall_holds_only_the_connection_its_producer_was_created_on() 
         .accept()
         .await
         .assured("the proxy connects the later connection upstream");
-    let mut later = Framed::new(later, PulsarCodec);
-    let mut later_upstream = Framed::new(later_upstream, PulsarCodec);
+    let mut later = Framed::new(later, PulsarCodec::default());
+    let mut later_upstream = Framed::new(later_upstream, PulsarCodec::default());
     later.send(ping()).await.assured("the client writes a ping");
     let carried = timeout(OUTCOME_BOUND, later_upstream.next())
         .await
@@ -586,7 +586,7 @@ async fn answer_one_lookup(broker: TcpListener, broker_url: String) {
         .accept()
         .await
         .assured("the proxy connects to the broker on the client's behalf");
-    let mut frames = Framed::new(stream, PulsarCodec);
+    let mut frames = Framed::new(stream, PulsarCodec::default());
     let request = timeout(OUTCOME_BOUND, frames.next())
         .await
         .assured("the client's lookup reaches the broker within the bound")
@@ -640,7 +640,7 @@ async fn a_pulsar_proxy_advertises_itself_in_topic_lookup_answers() {
     .await
     .assured("a loopback listener accepts a connection within the bound")
     .assured("the proxy listens on its port");
-    let mut client = Framed::new(stream, PulsarCodec);
+    let mut client = Framed::new(stream, PulsarCodec::default());
 
     let lookup = PulsarFrame {
         command: BaseCommand {
@@ -717,8 +717,8 @@ impl PulsarConnection {
         let (upstream, _) = broker.accept().await.assured("the proxy connects upstream");
         Self {
             proxy,
-            broker: Framed::new(upstream, PulsarCodec),
-            client: Framed::new(client, PulsarCodec),
+            broker: Framed::new(upstream, PulsarCodec::default()),
+            client: Framed::new(client, PulsarCodec::default()),
             _port: port,
         }
     }

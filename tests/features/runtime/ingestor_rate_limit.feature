@@ -838,7 +838,6 @@ Feature: Ingestor rate limits
       CREATE HTTP ENDPOINT http_ingress ON edge PATH '/events';
       CREATE WEBSOCKETS ENDPOINT ws_ingress ON edge PATH '/stream';
       CREATE HTTP CLIENT http_main CONFIG { 'endpoint' = 'http://127.0.0.1:9', 'timeout_ms' = 5000 };
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'subscription_buffer_messages' = '1024', 'idle_timeout_ms' = '30000' };
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
@@ -860,7 +859,6 @@ Feature: Ingestor rate limits
       | HTTP ENDPOINT         | http_ingress MODE NO ACK                                                   | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT         |
       | HTTP ENDPOINT         | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s                                 | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT            |
       | WEBSOCKETS ENDPOINT   | ws_ingress MODE NO ACK                                                     | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT   |
-      | RABBITMQ QUEUE        | rabbit_main QUEUE 'orders' MODE NO ACK                                     | SUSPEND                                | RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT        |
       | MQTT TOPIC            | mqtt_main TOPIC 'devices/+/orders' SESSION PERSISTENT QOS 1 MODE NO ACK    | DROP                                   | MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT            |
       | HTTP REQUEST          | http_main METHOD 'GET' EVERY 1s MODE NO ACK                                | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                           |
       | PROMETHEUS QUERY      | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                 | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                       |
@@ -874,21 +872,22 @@ Feature: Ingestor rate limits
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = 'amqp://127.0.0.1:5672' };
-      CREATE RABBITMQ QUEUE INGESTOR held_queue FROM rabbit_main QUEUE 'orders'
+      CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
+      CREATE MQTT TOPIC INGESTOR held_topic FROM mqtt_main TOPIC 'devices/+/orders'
+        SESSION PERSISTENT QOS 1
         MODE ACK SEQUENTIAL ACK TIMEOUT 5s RETRY POLICY BACKOFF 200ms MAX 1s
         RATE LIMIT 10 PER 1s BURST 10
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       """
-    When these Plexus commands fail with "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
+    When these Plexus commands fail with "MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT"
       """
-      ALTER RABBITMQ QUEUE INGESTOR held_queue SET MODE NO ACK;
+      ALTER MQTT TOPIC INGESTOR held_topic SET MODE NO ACK;
       """
     And these Plexus commands are executed
       """
-      ALTER RABBITMQ QUEUE INGESTOR held_queue DROP RATE LIMIT, SET MODE NO ACK;
-      SHOW CREATE INGESTOR held_queue;
+      ALTER MQTT TOPIC INGESTOR held_topic DROP RATE LIMIT, SET MODE NO ACK;
+      SHOW CREATE INGESTOR held_topic;
       """
     Then the last command output contains
       """

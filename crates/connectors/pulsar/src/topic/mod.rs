@@ -1600,7 +1600,7 @@ mod tests {
                         return;
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(stream, PulsarCodec),
+                        Framed::new(stream, PulsarCodec::default()),
                         lookup_url.clone(),
                         max_message_size,
                         order.clone(),

@@ -520,7 +520,7 @@ impl LoopbackBroker {
                         subscriptions: subscriptions_tx.clone(),
                     };
                     nervix_primitives::task::spawn(Self::serve(
-                        Framed::new(connection, PulsarCodec),
+                        Framed::new(connection, PulsarCodec::default()),
                         lookup_url.clone(),
                         topics.clone(),
                         subscriptions,
@@ -679,7 +679,7 @@ impl LoopbackBroker {
     /// Reads what a later connection writes and never answers it, so the client's handshake on it
     /// waits for its connection timeout.
     async fn hold_unanswered(connection: TcpStream) {
-        let mut connection = Framed::new(connection, PulsarCodec);
+        let mut connection = Framed::new(connection, PulsarCodec::default());
         while let Some(Ok(_)) = connection.next().await {
             nervix_primitives::task::consume_budget().await;
         }

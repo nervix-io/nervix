@@ -1413,27 +1413,31 @@ mod tests {
              RATE LIMIT"
         );
 
-        let mut rabbitmq = complete(IngestorEntityKind::RabbitMq(
-            nervix_models::RabbitMqIngestorEntity::Queue,
-        ));
-        rabbitmq.delivery = Some(IngestDeliveryKind::NoAck);
-        assert!(rabbitmq.offers_rate_limits());
-        assert!(!rabbitmq.rate_limits_enabled());
-        rabbitmq.rate_limits = vec![super::RateLimitDraft {
+        let mut mqtt = complete(IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic));
+        mqtt.delivery = Some(IngestDeliveryKind::NoAck);
+        assert!(mqtt.offers_rate_limits());
+        assert!(!mqtt.rate_limits_enabled());
+        mqtt.rate_limits = vec![super::RateLimitDraft {
             count: "10".into(),
             measure: String::new(),
             period: "1s".into(),
             burst: "10".into(),
         }];
-        let error = rabbitmq
+        let error = mqtt
             .build()
-            .expect_err("RABBITMQ QUEUE holds its source back only in its ACK modes");
+            .expect_err("MQTT TOPIC holds its source back only in its ACK modes");
         assert_eq!(
             error.current_context().to_string(),
-            "RABBITMQ QUEUE ingestors in MODE NO ACK cannot hold their source back, so they take \
-             no RATE LIMIT"
+            "MQTT TOPIC ingestors in MODE NO ACK cannot hold their source back, so they take no \
+             RATE LIMIT"
         );
-        rabbitmq.delivery = Some(IngestDeliveryKind::AckSequential);
+        mqtt.delivery = Some(IngestDeliveryKind::AckSequential);
+        assert!(mqtt.rate_limits_enabled());
+
+        let mut rabbitmq = complete(IngestorEntityKind::RabbitMq(
+            nervix_models::RabbitMqIngestorEntity::Queue,
+        ));
+        rabbitmq.delivery = Some(IngestDeliveryKind::NoAck);
         assert!(rabbitmq.rate_limits_enabled());
     }
 

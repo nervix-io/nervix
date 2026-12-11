@@ -209,12 +209,20 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     assert_eq!(
         declaration.bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            capacity: BufferCapacity::Setting("one frame_max each way, at least 64 KiB"),
             overflow: BufferOverflow::Backpressure,
         }
     );
     assert_eq!(declaration.bounds.buffers[1].bound, BufferBound::Unbounded);
-    assert_eq!(declaration.bounds.buffers[2].bound, BufferBound::Unbounded);
+    assert_eq!(
+        declaration.bounds.buffers[2].bound,
+        BufferBound::Bounded {
+            capacity: BufferCapacity::Setting(
+                "1 under NO ACK and ACK SEQUENTIAL; ACK PARALLEL MAX otherwise"
+            ),
+            overflow: BufferOverflow::Backpressure,
+        }
+    );
     assert_eq!(
         declaration.bounds.buffers[3].bound,
         BufferBound::Bounded {
@@ -332,7 +340,7 @@ fn assert_emitter_buffers(bounds: DeclaredBounds) {
     assert_eq!(
         bounds.buffers[0].bound,
         BufferBound::Bounded {
-            capacity: BufferCapacity::Setting("32 times frame_max each way"),
+            capacity: BufferCapacity::Setting("one frame_max each way, at least 64 KiB"),
             overflow: BufferOverflow::Backpressure,
         }
     );
