@@ -4,8 +4,9 @@
   "harness_selection":{"matched_count":1,"unmatched_filters":[],"requested_filters":["proof"]},
   "harnesses":[{
     "name":"proof", "file":"proof.rs", "outcome":{"kind":"COMPLETED","verdict":"SUCCESS"},
-    "resolved_solver":"cadical", "n_failed":0, "unsupported_constructs":[],
-    "checks":{"total":1,"success":1,"failure":[],"unreachable":[],"undetermined":[],"error":[],"unknown":[],"other":[]},
+    "resolved_solver":"cadical", "n_failed":0,
+    "unsupported_constructs":[{"id":"proof.unsupported_construct.1","class":"unsupported_construct","status":"SUCCESS","trace_available":false}],
+    "checks":{"total":3,"success":2,"failure":[],"unreachable":["proof.assertion.2"],"undetermined":[],"error":[],"unknown":[],"other":[]},
     "covers":{"total":1,"satisfied":["witness"],"unsatisfiable":[],"unreachable":[],"undetermined":[],"error":[],"unknown":[],"other":[]},
     "extra_field":{"preserved":true}
   }],
