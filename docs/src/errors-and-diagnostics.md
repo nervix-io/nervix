@@ -304,9 +304,9 @@ provides.
 | Transaction application | `RuntimeError`'s revision preparation and readiness timeouts as the current context | Apply the cluster state again and retry, in place of failing the transaction |
 | Quiesced backup cut | `RuntimeError::ApplicationDeadline` as the current context of its pause's application, then `DomainAlterError`'s pause application and drain timeouts as the current context | The cut's timeout with its active phase, in place of a failure to stop ingestion or a capture failure |
 | Session transaction binding | `SessionTransactionBindingError` as the current context | The `TransactionTakenOver` or `TransactionDetached` disposition |
-| Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Whether the destination refused rows for good or the attempt failed as infrastructure |
+| Postgres, MySQL and ClickHouse emitters | The driver's SQLSTATE, code or named rejection in the current context | Classify the answer as a record rejection, a transient failure or a misconfiguration |
 | Connectors that resolve through a driver's DNS hook | `DnsLookupError::find_in` over the causes the driver wraps around the lookup | Keep the typed lookup failure beneath the connection failure |
-| Emitter host | The retry delay an emitter attached to its publish failure | Lengthen the retry schedule to the delay the receiver stated |
+| Emitter host | The back-off hint an emitter attached to a transient publish failure | Extend the retry delay up to the configured `MAX` |
 | WASM runtime | The saved-state verdict of the guest-call failure, an invalid emission, or an exhausted execution limit | The stage the failure is reported under, whether rejected-state recovery starts, and whether the instance is discarded |
 | Restore conversion | An execution admission or staging refusal among the report's contexts | Release what the conversion holds and convert again within its wait for room |
 
@@ -546,7 +546,7 @@ generation as committed. Successful replies build no failure context.
 | Registry, placement, and planning | Invalid domain models, references, capabilities, branch relationships, flush contracts, schedules, and placements | Reject the command before activating an invalid graph or refuse a relocation plan. |
 | Runtime installation | A committed revision this node cannot plan or apply, a domain execution it cannot build or change (`RuntimeError::BuildDomainExecution` above the `ExecutionBuildError` step that failed), and ingestors that do not start once their revision is prepared | Plan the retry of each domain from the schedule its execution runs, and report the whole chain with the failed command, the domain's instantiation error and the runtime event. |
 | Backup archive format | Records that do not encode or exceed their size limit, and archives whose structure, record headers, record values, section lengths or digests do not match what the manifest declares | Refuse to write an archive, or refuse a whole archive naming the section and the check that failed. |
-| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, branch and field of the key. |
+| Restore planning | Archives a restore cannot apply to the cluster: the wrong scope, a domain the archive lacks or the cluster has, an archived user the cluster has under `ON EXISTING USER FAIL`, resource versions the archive does not hold consistently, models that bind no restored version, and archived branch keys that are not keys of the parametrization their restored entity declares | Refuse the restore before it changes anything, naming the domain, user, resource, version, or model, or the archive section, entry, entity, parametrizer and field of the key. |
 | Interconnect | Authentication, framing, limits, transport, and the class and subject of a remote operation failure | Distinguish a transport failure from a peer's rejection, absence, unreadiness, or executed failure. |
 | Deadlock detector and diagnostic run | A detector that cannot be installed or is installed twice (`InstallError`), a diagnostic run that cannot install it or record its starting evidence (`DiagnosticError`), and evidence that does not encode, decode, fit its bounds, write or read (`EvidenceError`) | Refuse to start a diagnostic process, or refuse a whole evidence file naming the check that failed. A deadlock finding is not one of these errors: it is a diagnostic result that ends the process with its own status. |
 | Native client and its edges | A call that could not connect, was refused or cancelled, was answered outside the protocol, or lost its session (`ClientError`), above the transport status, the codec's report, a local archive's I/O error, or the failure that left a command or upload uncertain | Retry, recover the session, recover an uncertain command or upload by its reference or identity, or display the whole chain; the CLI and the C binding classify from the current context. |
@@ -956,20 +956,26 @@ configuration still fails startup, in the startup preflight, as `PreflightError:
 ### Connectors
 
 A connector reports through the contract's own contexts and keeps its integration's error beneath
-them. `IngestorError` names the connector and the failed operation or reports a setup problem
-through `Misconfigured`. `EmitterOpenError`, `EmitterLifecycleError` and `EmitterWriteError` let
-the host distinguish setup problems from transient failures. The host keeps unresolved work,
-publishes the cause of a setup problem under `misconfigured:` in `DESCRIBE`, and uses the same
-growing retry delay from `BACKOFF` to `MAX` as a transient failure.
-`GIVE UP AFTER` still applies to emitters. `EmitterFinishError` reports a finish that did not send
-everything the emitter's client still held when the emitter stopped: `Unsent` when the deadline passed,
-with the count of records the client still held, and `Flush` when the client failed while it sent
-them. The host does not retry a finish; a stop that asked for it fails, and teardown records it as
-the emitter's transient error. A record the destination refuses for good is none of
-these errors: it is a rejection in the write's per-record outcome, with the structured message
-error the route's policy receives.
-[Failure and observation](./connector-contract.md#failure-and-observation) owns the contract, and
-the paragraphs below record what each integration keeps beneath it.
+them. The entity's declared table maps the server's answer to a
+[connector outcome](./connector-contract.md#failure-and-observation). That outcome tells the host
+whether to resolve a row or retain work for another attempt. The public
+[message error class](#the-message-error-record) describes the reason once the host has an error
+to report for a record.
+
+A definitive refusal goes in the write's per-record outcome. It carries the structured error
+that the emitter's error arms receive. A connector that finds the refusal before sending uses the
+[typed local rejection helpers](./connector-contract.md#typed-local-rejections). For an attempt
+failure, `IngestorError` names the connector and operation. Setup failures use typed contexts
+`IngestorError::Misconfigured`, `EmitterOpenError::DestinationMisconfigured`,
+`EmitterLifecycleError::ResumeMisconfigured` and `EmitterWriteError::Misconfigured`. The host keeps
+unresolved work and reports those causes under `misconfigured:` in `DESCRIBE`. It reports a
+transient attempt failure separately and uses any applicable
+[back-off hint](./connector-contract.md#back-off-hints).
+
+`EmitterFinishError` reports a finish that left client-held records when the emitter stopped.
+`Unsent` names the count still held at the deadline and `Flush` keeps the failure that prevented
+the client from sending them. A stop that requested the finish fails and teardown records the
+transient error. The host makes one finish attempt.
 
 Resolving an event counter during connector construction returns `UndeclaredConnectorEvent` if
 the entity declares no such event. The typed event identity stays beneath the connector's open
@@ -1077,11 +1083,13 @@ failure keeps the back-off hint its answer stated.
 The request URL carries the PromQL and the evaluation instant, and an API root can carry
 credentials, so a request that could not be sent keeps Reqwest's error stripped of its URL beneath
 `QueryRequest`, and no report holds that URL in any rendering. The host shows the chain of a
-transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints, and the next
-poll queries again at its beat. It shows a misconfiguration's specific cause on the `misconfigured:`
-line and polls again after the node's longest reconnect wait. A sample whose value or instant cannot
-be read ends no poll: the connector hands its `InvalidSampleValue` or `InvalidTimestamp` over
-beneath `IngestorError::Decode`, and the host consumes it as a
+transient failure as the ingestor's transient error, which `DESCRIBE INGESTOR` prints. The next
+poll follows its scheduled beat and any applicable back-off hint. A misconfiguration shows its
+cause on the `misconfigured:` line and follows the
+[node's reconnect cadence](./ingestors.md#retry-cadence), beginning at its initial backoff and
+growing to its maximum. A sample whose value or instant cannot be read ends no poll. The connector
+hands its `InvalidSampleValue` or `InvalidTimestamp` over beneath `IngestorError::Decode`,
+and the host consumes it as a
 [decode rejection](#decode-rejections) whose refuser is the connector, while the samples beside it
 go on. A value of `NaN`, `+Inf` or `-Inf` is no such sample: it reaches the codec as the API's
 string, and a codec that refuses it is the refuser of its decode rejection.
@@ -1273,8 +1281,8 @@ them from the client's effective entries and checks them again: an invalid value
 pool with `RedisCommandPoolError::InvalidPoolLifetime`, naming the key above the schema's
 `ClientConfigSchemaError::InvalidValue`, which the node keeps, typed, beneath the client it could
 not open (`SharedClientError::Open`). It is a configuration failure, not a record rejection. The
-client's `timeout_ms`, which only its emitters read, is refused at `CREATE CLIENT` on the same
-terms; the pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
+client's `EMITTER` block takes `timeout_ms` under the same validation rule at `CREATE CLIENT`.
+The pool reads it through `ConfiguredDeadline`, and an invalid value fails opening the pool
 with `RedisCommandPoolError::InvalidTimeout` above the `ClientConfigError::InvalidDeadline` that
 names the key.
 
@@ -1936,7 +1944,7 @@ exactly `STRING` or `BYTES`; it neither casts another type nor turns a nullable 
 absent transport key. Its `branch` binding retains the branch schema's sensitivity, including
 during `ALTER`. Omitting `KEY` carries no key. A per-record evaluation failure instead rejects
 that record through the emitter's error arms, retaining the same outcome as other
-computed envelope values. `PARTITION FROM BRANCH` requires a named source branch before the
+computed envelope values. `PARTITION FROM BRANCH` requires a named source parametrizer before the
 emitter can become active. An `SQS QUEUE` emitter that
 writes `DELAY` for a FIFO queue, a `DELAY` other than whole seconds up to 900s, or a
 `DEDUPLICATION ID` for a standard queue is refused with `SqsFifoQueueDelay`, `SqsDelay` or
@@ -2103,14 +2111,14 @@ not lower or compile is a `SubscriptionPredicateCompileError` naming the subscri
 failure beneath, and the failed command renders the whole chain.
 
 Domain activation has typed failures for a relay or codec missing its schema, a codec missing its
-wire definition, a relay missing its branch or carrying an invalid branch TTL, an endpoint missing
-its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration. The
-report identifies the owning relay, codec, endpoint or protocol, and the missing reference or the
-text it could not read with the reason. The control plane builds activation, resources, entrypoints,
-emitters, processors, message-error routes, placement and the ownership fingerprint as one typed
-revision before runtime installation. A planning failure installs nothing, so each domain keeps the
-schedule its execution runs as the predecessor for a retry; runtime installation adds domain
-context and never selects a fallback configuration.
+wire definition, a relay missing its parametrizer or carrying an invalid branch TTL, an endpoint
+missing its VHOST or signaling protocol, and a signaling protocol whose `TIMEOUT` is not a duration.
+The report identifies the owning relay, codec, endpoint or protocol, and the missing reference or
+the text it could not read with the reason. The control plane builds activation, resources,
+entrypoints, emitters, processors, message-error routes, placement and the ownership fingerprint as
+one typed revision before runtime installation. A planning failure installs nothing, so each domain
+keeps the schedule its execution runs as the predecessor for a retry; runtime installation adds
+domain context and never selects a fallback configuration.
 
 The background runtime-installation supervisor logs a failed application's complete typed report and
 retries on the admission loop's half-second cadence, or sooner when the committed schedule or domain
@@ -2120,12 +2128,12 @@ successful command outcome, change its classification, or require a new configur
 Successful installation ends the retry cadence, and shutdown ends a pending retry wait.
 
 Resource planning checks the committed lookup key and codec, generator materialized source,
-output branch and route construction, and WASM guest-state generation before runtime binding.
-These failures name the owning node and relevant relay, codec, or field. A missing
-lookup file is rejected during candidate binding validation; malformed records remain a loader
-failure when the pinned file is decoded. A signaling protocol whose pinned version does not describe
-its protobuf messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the
-descriptor failure beneath. None of these failures silently selects another resource version.
+output parametrization and route construction, and WASM guest-state generation before runtime
+binding. These failures name the owning node and relevant relay, codec, or field. A missing lookup
+file is rejected during candidate binding validation; malformed records remain a loader failure when
+the pinned file is decoded. A signaling protocol whose pinned version does not describe its protobuf
+messages is rejected there too, as `invalid SIGNALING PROTOCOL` with its domain and the descriptor
+failure beneath. None of these failures silently selects another resource version.
 
 ONNX binding preflight preserves the distinction between invalid tensor bindings, an ONNX loading
 failure, worker refusal, worker panic and inspection timeout. Worker refusal retains the bounded
@@ -2227,12 +2235,12 @@ after its cut's deadline therefore retains the installation refusal beneath the 
 
 Ingestor and reingestor planning has typed failures for an ingestor whose connector is missing or
 resolves to another kind or name, a missing codec, a signaling protocol its client names that the
-domain does not hold, a route or input relay missing from the domain, a route whose declared branch
-is not the branch of its relay, reingestor inputs whose schemas differ, a node without inputs or
-routes, and a filter, route construction or parametrization that cannot be lowered. The report
-names the ingestor or reingestor, the route or input relay where the contract is route-local,
-and the operation. Binding the lowered programs on a node has its own typed failures: a relay or
-branch schema the node has not instantiated, a program that does not compile against the node's schemas,
+domain does not hold, a route or input relay missing from the domain, a route whose parametrizer
+is not the parametrizer of its relay, reingestor inputs whose schemas differ, a node without inputs
+or routes, and a filter, route construction or parametrization that cannot be lowered. The report
+names the ingestor or reingestor, the route or input relay where the contract is route-local, and
+the operation. Binding the lowered programs on a node has its own typed failures: a relay or branch
+schema the node has not instantiated, a program that does not compile against the node's schemas,
 lookups, state and UDFs, and a route or input the node cannot prepare.
 The last carries the runtime planning failure beneath it, such as a relay without its registry or
 an unparseable flush or collection cadence, rather than restating it. Runtime installation adds
@@ -3862,7 +3870,7 @@ branch or concrete where it runs unparametrized, a key of none of the branches a
 reingestor's routes write, or a key that is not a key of the entity's one branch, with
 `BranchKeyShapeError` naming the missing, undeclared or mistyped field and `RuntimeValueTypeError`
 the declared and found types beneath it. `UndeclaredParametrization` names an entity for which the
-restored schedule resolves no parametrization, with `RestoredBranchDeclarationError` beneath it.
+restored schedule resolves no parametrization, with `RestoreParametrizationError` beneath it.
 Installation repeats both checks before it stages any state and keeps the same chain beneath the
 failed step.
 

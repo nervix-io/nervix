@@ -278,8 +278,8 @@ pub struct RelayPayload {
     pub domain: DomainName,
     pub relay: RelayName,
     /// The unit of `relay` this payload is addressed to: the partition its key lands in for a relay
-    /// of a partitioned branch, and the relay's one `Single` unit otherwise. An owner admits an
-    /// ingress payload only for a unit it owns whose key lands there.
+    /// of a partitioned parametrizer, and the relay's one `Single` unit otherwise. An owner admits
+    /// an ingress payload only for a unit it owns whose key lands there.
     pub unit: Unit,
     pub key: nervix_models::RemoteBranchKey,
     /// The batch's Arrow IPC body, encoded once and shared. Every destination in a fanout and
@@ -870,7 +870,7 @@ pub struct DomainDrainStatusResponse {
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum EntityGatePurpose {
     ModelAlteration,
-    /// A change of a branch's partition count. It gates and holds its entities as a model
+    /// A change of a parametrizer's partition count. It gates and holds its entities as a model
     /// alteration does, while every processor unit hands its branches to its next supervisor in
     /// place, so the shares and messages a unit keeps parked travel with them, as in an ownership
     /// handoff.

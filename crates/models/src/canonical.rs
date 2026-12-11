@@ -1336,10 +1336,12 @@ impl<Version: Display + Clone> Model<Version> {
                 .connector
                 .client()
                 .assured("a configured client has a declaration on its connector");
-            *presented
+            let redacted = presented
                 .client_config_mut()
-                .assured("the cloned configured client has the same variant") =
-                declaration.config.inspection_entries(client.config);
+                .assured("the cloned configured client has the same variant");
+            for (block, entries) in client.config.blocks() {
+                *redacted.block_mut(block) = declaration.config.inspection_entries(entries);
+            }
         }
         presented.to_canonical_plexus()
     }
@@ -1706,17 +1708,15 @@ pub fn alter_avro_wire_schema_to_canonical_plexus(
 
 impl AlterClient {
     fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
-        let clause = match &self.operation {
-            AlterClientOperation::SetConfig(config) => {
-                Clause::braced("SET CONFIG", config_entry_items(config)?)
-            }
+        let clauses = match &self.operation {
+            AlterClientOperation::SetConfig(config) => client_config_clauses(config, true)?,
             AlterClientOperation::SetMaxRequests(maximum) => {
-                Clause::line(format!("SET MAX REQUESTS {maximum}"))
+                vec![Clause::line(format!("SET MAX REQUESTS {maximum}"))]
             }
         };
         Ok(clause_statement(
             format!("ALTER CLIENT {}", self.client.as_str()),
-            vec![clause],
+            clauses,
         ))
     }
 }
@@ -1759,7 +1759,7 @@ macro_rules! impl_standard_client_canonical {
                             mount.version,
                         )));
                     }
-                    clauses.push(Clause::braced("CONFIG", config_entry_items(&self.config)?));
+                    clauses.extend(client_config_clauses(&self.config, false)?);
 
                     Ok(clause_statement(
                         format!("CREATE {} CLIENT {}", Self::CONNECTOR.keyword(), self.name.as_str()),
@@ -1805,15 +1805,23 @@ impl<Version: Display> CreateClientS3<Version> {
     pub(crate) fn configuration_to_canonical_plexus(
         &self,
     ) -> error_stack::Result<String, CanonicalPlexusError> {
-        let config = config_entry_items(&self.config)?.join(", ");
+        let config = config_entry_items(&self.config.global)?.join(", ");
 
-        Ok(format!(
-            "CREATE {} CLIENT {}{} CONFIG {{{}}};",
+        let mut statement = format!(
+            "CREATE {} CLIENT {}{} CONFIG {{{}}}",
             Self::CONNECTOR.keyword(),
             self.name.as_str(),
             client_mount_clause(self.mount.as_ref()),
             config
-        ))
+        );
+        for (block, entries) in self.config.blocks() {
+            if block != crate::ClientConfigBlock::Global {
+                let items = config_entry_items(entries)?.join(", ");
+                statement.push_str(&format!(" {block} {{{items}}}"));
+            }
+        }
+        statement.push(';');
+        Ok(statement)
     }
 }
 
@@ -1842,7 +1850,7 @@ impl<Version: Display> CreateClientWebsockets<Version> {
                 mount.version,
             )));
         }
-        clauses.push(Clause::braced("CONFIG", config_entry_items(&self.config)?));
+        clauses.extend(client_config_clauses(&self.config, false)?);
         Ok(clause_statement(
             format!(
                 "CREATE {} CLIENT {}",
@@ -2121,6 +2129,25 @@ fn config_entry_items(
         .iter()
         .map(ClientConfigEntry::to_canonical_plexus)
         .collect()
+}
+
+fn client_config_clauses(
+    config: &crate::ClientConfig,
+    patch: bool,
+) -> error_stack::Result<Vec<Clause>, CanonicalPlexusError> {
+    let mut clauses = Vec::new();
+    for (block, entries) in config.blocks() {
+        if patch && entries.is_empty() {
+            continue;
+        }
+        let head = if patch && clauses.is_empty() {
+            format!("SET {block}")
+        } else {
+            block.keyword().to_string()
+        };
+        clauses.push(Clause::braced(head, config_entry_items(entries)?));
+    }
+    Ok(clauses)
 }
 
 /// Renders the JAQ programs a codec runs; `codec` names the codec a refusal reports.
@@ -2932,8 +2959,10 @@ fn processor_output_clause(
 ) -> error_stack::Result<Clause, CanonicalPlexusError> {
     let mut nested = route_construction_clauses(&output.construction)?;
 
-    if let Some(branch) = &output.parametrization {
-        nested.push(Clause::line(route_parametrization_to_plexus(branch)?));
+    if let Some(parametrization) = &output.parametrization {
+        nested.push(Clause::line(route_parametrization_to_plexus(
+            parametrization,
+        )?));
     }
     if let Some(policy) = &output.flush_policy {
         nested.push(Clause::line(policy.to_canonical_plexus()));
@@ -2959,15 +2988,15 @@ fn processor_output_to_plexus(
     } else {
         format!(" {construction}")
     };
-    let branch = match &output.parametrization {
-        Some(branch) => format!(" {}", route_parametrization_to_plexus(branch)?),
+    let parametrization = match &output.parametrization {
+        Some(parametrization) => format!(" {}", route_parametrization_to_plexus(parametrization)?),
         None => String::new(),
     };
     Ok(format!(
         "TO {}{}{}{}{}",
         output.relay.as_str(),
         construction,
-        branch,
+        parametrization,
         flush,
         output.error_arms.inline_suffix()?
     ))
@@ -4249,7 +4278,8 @@ mod tests {
             config: vec![
                 config_entry("bootstrap.servers", "host1:9092"),
                 config_entry("enable.auto.commit", "true"),
-            ],
+            ]
+            .into(),
         };
 
         let plexus = model.to_canonical_plexus().expect("must render");
@@ -4269,7 +4299,8 @@ mod tests {
             config: vec![KafkaConfigEntry {
                 key: "quoted".to_string(),
                 value: "both ' and \"".to_string(),
-            }],
+            }]
+            .into(),
         };
 
         assert_eq!(
@@ -4385,7 +4416,7 @@ mod tests {
                             key: "timeout_ms".to_string(),
                             value: "5000".to_string(),
                         },
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4399,7 +4430,7 @@ mod tests {
                     config: vec![SentryConfigEntry {
                         key: "dsn".to_string(),
                         value: "https://key@sentry.example/42".to_string(),
-                    }],
+                    }].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4410,7 +4441,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("mqtt_main"),
                     mount: None,
-                    config: vec![config_entry("host", "mqtt.internal")],
+                    config: vec![config_entry("host", "mqtt.internal")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4421,7 +4452,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("nats_main"),
                     mount: None,
-                    config: vec![config_entry("servers", "nats://localhost:4222")],
+                    config: vec![config_entry("servers", "nats://localhost:4222")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4435,7 +4466,7 @@ mod tests {
                     config: vec![PrometheusConfigEntry {
                         key: "url".to_string(),
                         value: "http://prometheus:9090".to_string(),
-                    }],
+                    }].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4446,7 +4477,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("rmq_main"),
                     mount: None,
-                    config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")],
+                    config: vec![config_entry("uri", "amqp://guest:guest@localhost:5672")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4458,7 +4489,7 @@ mod tests {
                     name: named("redis_main"),
                     pool: pool_bounds(1, 4),
                     mount: None,
-                    config: vec![config_entry("url", "redis://localhost:6379")],
+                    config: vec![config_entry("url", "redis://localhost:6379")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4479,7 +4510,7 @@ mod tests {
                             "postgresql://db.example.com/nervix?sslmode=verify-full",
                         ),
                         config_entry("tls_ca_file", "{{ dev_tls }}/ca.pem"),
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4490,7 +4521,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("zmq_main"),
                     mount: None,
-                    config: vec![config_entry("bind", "tcp://*:5555")],
+                    config: vec![config_entry("bind", "tcp://*:5555")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4508,7 +4539,7 @@ mod tests {
                         config_entry("protocol", "tls"),
                         config_entry("addr", "logs.example.com:6514"),
                         config_entry("tls_ca_file", "{{ syslog_tls }}/ca.pem"),
-                    ],
+                    ].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4519,7 +4550,7 @@ mod tests {
                     labels: Default::default(),
                     name: named("sqs_main"),
                     mount: None,
-                    config: vec![config_entry("region", "us-east-1")],
+                    config: vec![config_entry("region", "us-east-1")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4531,7 +4562,7 @@ mod tests {
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: None,
-                    config: vec![config_entry("url", "wss://example.com/socket")],
+                    config: vec![config_entry("url", "wss://example.com/socket")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -4543,7 +4574,7 @@ mod tests {
                     name: named("ws_main"),
                     mount: None,
                     signaling_protocol: Some(named("binance_ws")),
-                    config: vec![config_entry("url", "wss://example.com/socket")],
+                    config: vec![config_entry("url", "wss://example.com/socket")].into(),
                 }
                 .to_canonical_plexus()
                 .expect("must render"),
@@ -5928,7 +5959,7 @@ mod tests {
             labels: Default::default(),
             name: named("kafka_main"),
             mount: None,
-            config: vec![config_entry("bootstrap.servers", "localhost:9092")],
+            config: vec![config_entry("bootstrap.servers", "localhost:9092")].into(),
         });
 
         assert_eq!(

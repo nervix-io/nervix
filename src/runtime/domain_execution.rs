@@ -67,7 +67,7 @@ pub(crate) struct DomainRoutingSnapshot {
     /// Where the owner of each unit of every materialized relay runs, which materialized reads ask
     /// for the state of a key's unit.
     pub(super) materialized_stream_owner_nodes: HashMap<RelayName, RelayOwnerRoutes>,
-    /// How the previous partition count placed the keys of every relay whose branch is in a
+    /// How the previous partition count placed the keys of every relay whose parametrizer is in a
     /// partition transition, which materialized reads consult for a key's row that its unit has
     /// not claimed yet.
     pub(super) relay_transitions: HashMap<RelayName, RelayPartitioning>,
@@ -123,12 +123,12 @@ impl FromIterator<(NodeRef, NodeMessageErrors)> for MessageErrorCounters {
 }
 
 impl DomainRoutingSnapshot {
-    /// How the keys of `relay` are divided among its units, as its branch declares.
+    /// How the keys of `relay` are divided among its units, as its parametrizer declares.
     pub(super) fn relay_partitioning(&self, relay: &RelayName) -> RelayPartitioning {
         RelayPartitioning::of(self.relay_parametrizations.get(relay))
     }
 
-    /// How the previous partition count placed the keys of `relay`, while its branch is in a
+    /// How the previous partition count placed the keys of `relay`, while its parametrizer is in a
     /// partition transition.
     pub(super) fn relay_previous_partitioning(
         &self,

@@ -67,7 +67,7 @@ impl RoutedCase {
         // a relay with one owner.
         let layout = key
             .as_ref()
-            .map(|_| arbitrary.scheduled_branch_partitions());
+            .map(|_| arbitrary.scheduled_parametrizer_partitions());
         let partitioning = match layout {
             Some(partitions) => RelayPartitioning::of_partitions(partitions),
             None => RelayPartitioning::Whole,

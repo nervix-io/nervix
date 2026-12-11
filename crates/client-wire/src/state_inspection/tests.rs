@@ -45,12 +45,12 @@ pub(crate) fn inspection(value: u64) -> StateInspection {
             field("low", ParseAsType::Datetime, false),
             field("high", ParseAsType::Datetime, false),
         ],
-        branch: Some(
+        parametrization: Some(
             RowParametrization::new(
                 name("by_tenant"),
                 vec![field("tenant", ParseAsType::String, true)],
             )
-            .assured("the branch has one field"),
+            .assured("the parametrization has one field"),
         ),
     };
     let mut rows = StateRowsEncoder::parametrized(&limits, |writer| writer.push_redacted())
@@ -490,7 +490,7 @@ fn license_capabilities(rows: &[(&str, &str, Option<Timestamp>)]) -> StateInspec
                 ..field("permitted_until", ParseAsType::Datetime, false)
             },
         ],
-        branch: None,
+        parametrization: None,
     };
     let mut encoder = StateRowsEncoder::unparametrized(&limits);
     for (condition, state, deadline) in rows {
@@ -540,7 +540,7 @@ fn a_license_summary_renders_one_line_per_typed_cell() {
             optional("valid_until", ParseAsType::Datetime),
             optional("last_success_at", ParseAsType::Datetime),
         ],
-        branch: None,
+        parametrization: None,
     };
     let mut encoder = StateRowsEncoder::unparametrized(&limits);
     encoder

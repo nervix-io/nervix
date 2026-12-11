@@ -263,9 +263,9 @@ Feature: Fixed-format emitter batch envelopes
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_listener CONFIG {
-        'protocol' = 'tcp', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}',
-        'max_message_size' = '4096'
-      };
+        'protocol' = 'tcp',
+        'addr' = '{{syslog_ingest_addr}}'
+      } INGESTOR { 'max_connections' = '64', 'max_message_size' = '4096' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -339,11 +339,11 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG CLIENT syslog_listener
         MOUNT syslog_tls VERSION 1
         CONFIG {
-          'protocol' = 'tls', 'max_connections' = '64', 'addr' = '{{syslog_ingest_addr}}',
+          'protocol' = 'tls',
+          'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt'
-        };
+          'tls_key_file' = '{{ syslog_tls }}/tls.key'
+        } INGESTOR { 'max_connections' = '64', 'tls_client_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG LISTENER INGESTOR syslog_intake
         FROM syslog_listener MODE NO ACK
         ON QUIESCE SUSPEND DECODE USING syslog_codec
@@ -351,11 +351,11 @@ Feature: Fixed-format emitter batch envelopes
       CREATE SYSLOG CLIENT syslog_main
         MOUNT syslog_tls VERSION 1
         CONFIG {
-          'protocol' = 'tls', 'addr' = '{{syslog_ingest_addr}}',
+          'protocol' = 'tls',
+          'addr' = '{{syslog_ingest_addr}}',
           'tls_cert_file' = '{{ syslog_tls }}/tls.crt',
-          'tls_key_file' = '{{ syslog_tls }}/tls.key',
-          'tls_ca_file' = '{{ syslog_tls }}/ca.crt'
-        };
+          'tls_key_file' = '{{ syslog_tls }}/tls.key'
+        } EMITTER { 'tls_ca_file' = '{{ syslog_tls }}/ca.crt' };
       CREATE SYSLOG COLLECTOR EMITTER batched_syslog FROM events
         TO syslog_main MODE NO ACK RETRY POLICY BACKOFF 50ms MAX 1s ON LOST IN FLIGHT RESEND
           ENCODE USING syslog_codec

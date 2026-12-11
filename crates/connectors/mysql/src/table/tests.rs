@@ -843,9 +843,8 @@ fn insert_answered(code: u16, state: &str) -> Report<MySqlWriteError> {
     })
 }
 
-/// Every answer the emitter declares a misconfiguration fails the write as one, which its host
-/// shows and retries at the retry policy's maximum delay, and keeps the answer as the code the
-/// rows name if the emitter gives them up.
+/// A declared setup refusal fails the write as `misconfigured:`. The host retries with a delay
+/// that grows from `BACKOFF` to `MAX` and keeps the server's code for any rows the emitter gives up.
 #[test]
 fn every_declared_misconfiguration_fails_the_write_as_misconfigured() {
     for (code, state) in [

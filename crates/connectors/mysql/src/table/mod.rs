@@ -652,11 +652,10 @@ impl MySqlWriteError {
     /// The emitter's failure for `report`, a write to `table`, which keeps the server's code where
     /// the server answered, so a write the emitter gives up on names it as `error.external_code`.
     ///
-    /// An answer the emitter declares a misconfiguration, and a login the driver could not
-    /// complete with the authentication method MySQL asked for, fail the write as one, which its
-    /// host shows and retries at the retry policy's maximum delay; every other failure is
-    /// transient. An insert answered that its table is gone keeps the table beneath, by its
-    /// declared name, and a connection the server or the driver refused is described by why.
+    /// A declared setup refusal or an unsupported login method fails the write as
+    /// `misconfigured:`. The host shows this and retries with a delay that grows from `BACKOFF`
+    /// to `MAX`. Other failures reported here are transient. The report keeps the declared name
+    /// of a missing table and the reason a server or driver refused a connection.
     fn into_report(report: Report<Self>, table: &MySqlTableName) -> Report<EmitterWriteError> {
         let refusal = Refusal::beneath(&report);
         let reason = match report.current_context() {
@@ -904,12 +903,11 @@ impl MySqlPool {
 
     /// The pool's failure to open for `failure`, the failed validation of its first connection.
     ///
-    /// Where the server refused the connection as the client is configured, which the emitter
-    /// declares a misconfiguration, or the driver could not log in with the authentication method
-    /// MySQL asked for, the pool cannot open until the operator repairs it, and its host retries at
-    /// the retry policy's maximum delay; any other failure leaves the pool to initialize again.
-    /// The server's answer stays the failure's code, and why the connection was refused describes
-    /// it.
+    /// When the server refuses the configured connection or the driver cannot use the requested
+    /// authentication method, the pool reports `misconfigured:` and needs an operator to repair
+    /// the setup. The host retries with a delay that grows from `BACKOFF` to `MAX`. Other failures
+    /// leave the pool to initialize again. The report keeps the server's code and the reason for
+    /// the refusal.
     fn open_failure(failure: Report<MySqlWriteError>) -> Report<EmitterOpenError> {
         let Some(refusal) = Refusal::beneath(&failure) else {
             return failure.change_context(EmitterOpenError::Initialize { connector: MYSQL });

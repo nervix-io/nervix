@@ -174,6 +174,7 @@ async fn the_geo_guest_enriches_every_declared_route() {
         .expect("geo guest must compile");
     let mut branch = compiled
         .instantiate_branch(
+            &nervix_execution::Executor::default(),
             limits(),
             init(),
             WasmExecutionContext::new(Timestamp::from_unix_nanos(1_700_000_000_000_000_000)),
@@ -316,6 +317,7 @@ async fn the_geo_guest_rejects_a_destination_schema_it_cannot_fill() {
     broken.output_schemas[0].fields.pop();
     let error = compiled
         .instantiate_branch(
+            &nervix_execution::Executor::default(),
             limits(),
             broken,
             WasmExecutionContext::new(Timestamp::from_unix_nanos(0)),

@@ -604,10 +604,10 @@ impl Registry {
                         domain = domain.as_str(),
                         model = alter.parametrizer.as_str(),
                         kind = ModelKind::Parametrizer.as_str(),
-                        "staging branch alter from batch"
+                        "staging parametrizer alter from batch"
                     );
 
-                    let Some(branch) =
+                    let Some(parametrizer) =
                         candidate.configured_mut::<CreateParametrizer>(alter.parametrizer.clone())
                     else {
                         return Err(Report::new(RegistryError::NotFound {
@@ -615,7 +615,7 @@ impl Registry {
                             identifier: alter.parametrizer.as_str().to_string(),
                         }));
                     };
-                    branch.apply_alter(alter).map_err(|rejection| {
+                    parametrizer.apply_alter(alter).map_err(|rejection| {
                         RegistryError::invalid_model(domain, alter.parametrizer.as_str(), rejection)
                     })?;
                 }
@@ -1686,7 +1686,7 @@ fn deserialize_value(bytes: &[u8]) -> Result<Model, Report<RegistryError>> {
 }
 
 // The header identifies the current persisted Model shape before archive decoding.
-const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX BRANCHMAX";
+const MODEL_ARCHIVE_HEADER: &[u8; 16] = b"NERVIX CLIENTCFG";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(

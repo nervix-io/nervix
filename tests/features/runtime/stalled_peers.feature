@@ -114,7 +114,8 @@ Feature: Stalled peers
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 0 MAX 1 CONFIG {
-        'addr' = '{{redis_peer}}',
+        'addr' = '{{redis_peer}}'
+      } EMITTER {
         'timeout_ms' = '1000'
       };
       CREATE REDIS PUBSUB EMITTER redis_out FROM notifications
@@ -429,9 +430,8 @@ Feature: Stalled peers
         ON GENERAL ERROR LOG;
       CREATE SYSLOG CLIENT syslog_forwarder CONFIG {
         'protocol' = 'tcp',
-        'addr' = '{{syslog_peer}}',
-        'timeout_ms' = '1000'
-      };
+        'addr' = '{{syslog_peer}}'
+      } EMITTER { 'timeout_ms' = '1000' };
       CREATE SYSLOG COLLECTOR EMITTER syslog_forward FROM events
         TO syslog_forwarder MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND
         ENCODE USING syslog_codec INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;

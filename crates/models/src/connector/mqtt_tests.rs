@@ -725,9 +725,11 @@ fn client_declaration_names_every_key_a_connection_reads() {
         assert_eq!(key.owner, ClientConfigOwner::Nervix, "{}", key.name);
         assert_eq!(key.confidential, key.name == "password", "{}", key.name);
         let readers = if key.name == "max_packet_size" {
-            ClientConfigReaders::Ingestors
+            ClientConfigReaders::Only(&[crate::ClientConfigEntity::Ingestor(
+                IngestorEntityKind::Mqtt(MqttIngestorEntity::Topic),
+            )])
         } else {
-            ClientConfigReaders::Every
+            ClientConfigReaders::All
         };
         assert_eq!(key.readers, readers, "{}", key.name);
     }

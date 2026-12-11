@@ -463,9 +463,9 @@ coverage = "Production partition supervisors, scoped relay registrations, dispat
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "scenario.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -473,9 +473,9 @@ coverage = "Under scheduling stress: Production partition supervisors, scoped re
 examples = 2
 feature = "tests/features/runtime/processor_partitions.feature"
 id = "stress.processor-partitions-deduplicator"
-invariant = "A deduplicator runs each branch partition on its scheduled owner."
+invariant = "A deduplicator runs each parametrizer partition on its scheduled owner."
 invocation = "stress-scenarios"
-scenario = "A deduplicator runs each branch partition on its scheduled owner"
+scenario = "A deduplicator runs each parametrizer partition on its scheduled owner"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -6794,7 +6794,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "scenario.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -6804,7 +6804,7 @@ feature = "tests/features/runtime/ingestor_instances.feature"
 id = "stress.ingestor-instance-14"
 invariant = "Each global instance runs on its selected owner beside its relay partition, holds a consumer on exactly the partition topics dealt to it, and every record reaches its relay once."
 invocation = "stress-scenarios"
-scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed branch on <nodes> nodes"
+scenario = "Pulsar <subscription_type> readers deal the partition topics of a hashed parametrizer on <nodes> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -6888,7 +6888,7 @@ scenario = "NATS ingestors and emitters authenticate with <method>"
 selections = ["deloxide-stress"]
 
 [[workload]]
-coverage = "A missing token, nkey or JWT identity on one and three nodes reports the refused login as misconfigured on the SUBJECT and STREAM ingestors and emitters while their host retries at its slowest and subsequently tears down. The broker and client I/O are async and untracked; host lifecycle locks are tracked."
+coverage = "On one and three nodes, the SUBJECT and STREAM ingestors and emitters report a refused login as misconfigured when a token, nkey or JWT identity is missing. The STREAM emitter's reported delay is within its configured BACKOFF-to-MAX range. The broker and client I/O are async and untracked. Host lifecycle locks are tracked through teardown."
 examples = 6
 feature = "tests/features/runtime/nats_authentication.feature"
 id = "scenario.nats-client-authentication-refusal"
@@ -7526,9 +7526,9 @@ coverage = "Archive capture and streamed restore reach the state store installat
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "scenario.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide", "deloxide-order"]
 
 [[workload]]
@@ -7536,9 +7536,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress"]
 
 [[workload]]
@@ -7546,9 +7546,9 @@ coverage = "Under scheduling stress: Archive capture and streamed restore reach 
 examples = 2
 feature = "tests/features/cluster/inferencer_backup.feature"
 id = "stress.inferencer-backup-branch-restore"
-invariant = "A descriptor with a foreign branch field is refused before installation and names its declared branch."
+invariant = "A descriptor with a foreign branch field is refused before installation and names its parametrizer."
 invocation = "stress-restore-scenarios"
-scenario = "An inferencer descriptor with a foreign branch field is refused by branch name on <cluster_size> nodes"
+scenario = "An inferencer descriptor with a foreign branch field is refused by parametrizer name on <cluster_size> nodes"
 selections = ["deloxide-stress-restore"]
 
 [[owner]]

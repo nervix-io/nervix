@@ -105,10 +105,8 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '6000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_group_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_group_{{test_id}}' START AT EARLIEST
@@ -166,10 +164,8 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '20000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '20000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_short_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_short_{{test_id}}' START AT EARLIEST
@@ -225,10 +221,8 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'session.timeout.ms' = '6000',
-        'max.poll.interval.ms' = '6000',
-        'heartbeat.interval.ms' = '500'
-      };
+        'max.poll.interval.ms' = '6000'
+      } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_rebalance_{{test_id}}'
         OFFSET BY CONSUMER GROUP 'rate_rebalance_{{test_id}}' START AT EARLIEST

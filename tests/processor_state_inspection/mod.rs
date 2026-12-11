@@ -471,7 +471,7 @@ fn redacted(world: &mut ScenarioWorld, first: String, second: String, third: Str
                     for index in 0..key.len() {
                         let branch_field = section
                             .schema
-                            .branch
+                            .parametrization
                             .as_ref()
                             .assured("a keyed frame belongs to a parametrized section")
                             .fields()[index]

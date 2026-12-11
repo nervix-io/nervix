@@ -1,12 +1,12 @@
-//! The partition epochs a domain schedule records for its branches.
+//! The partition epochs a domain schedule records for its parametrizers.
 //!
 //! Layer: vocabulary.
 //!
-//! - **Owns.** A branch's partition epoch once its partition count first changed: the epoch's
+//! - **Owns.** A parametrizer's partition epoch once its partition count first changed: the epoch's
 //!   number and count and, while keys placed under the previous count may still lie outside their
 //!   partition under the current one, the transition from that previous count together with the
 //!   units it keeps scheduled for those keys.
-//! - **Depends on.** Branch partitions and execution-unit identity.
+//! - **Depends on.** Parametrizer partitions and execution-unit identity.
 //! - **Must not know.** How a key moves between units, how a unit's keys are counted, or when a
 //!   transition retires.
 //!
@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ResolvedParametrizerPartitions, Unit};
 
-/// The number of a branch's partition epoch: one for the count the branch was created with, and one
-/// more for each committed change of that count.
+/// The number of a parametrizer's partition epoch: one for the count the parametrizer was created
+/// with, and one more for each committed change of that count.
 #[derive(
     Debug,
     Clone,
@@ -47,7 +47,7 @@ use crate::{ResolvedParametrizerPartitions, Unit};
 pub struct PartitionEpochNumber(NonZeroU64);
 
 impl PartitionEpochNumber {
-    /// The epoch of the count a branch was created with.
+    /// The epoch of the count a parametrizer was created with.
     pub const FIRST: Self = Self(NonZeroU64::MIN);
 
     /// The epoch numbered `number`, which is never zero.
@@ -65,7 +65,7 @@ impl PartitionEpochNumber {
         Self(
             self.0
                 .checked_add(1)
-                .assured("a domain commits fewer than 2^64 changes of one branch's count"),
+                .assured("a domain commits fewer than 2^64 changes of one parametrizer's count"),
         )
     }
 }
@@ -76,10 +76,10 @@ impl fmt::Display for PartitionEpochNumber {
     }
 }
 
-/// The partition epoch of a branch whose count changed at least once since it was created.
+/// The partition epoch of a parametrizer whose count changed at least once since it was created.
 ///
-/// A branch the schedule records no epoch for keeps the count it was created with, in epoch one,
-/// and every key of it lies in its partition.
+/// A parametrizer the schedule records no epoch for keeps the count it was created with, in epoch
+/// one, and every key of it lies in its partition.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -101,7 +101,7 @@ pub struct PartitionTransition {
 }
 
 impl ParametrizerPartitionEpoch {
-    /// The epoch a committed change from `from` to `to` begins after `current`: the branch's
+    /// The epoch a committed change from `from` to `to` begins after `current`: the parametrizer's
     /// recorded epoch, or none while it keeps the count it was created with.
     pub fn changed(
         current: Option<&Self>,
@@ -119,7 +119,7 @@ impl ParametrizerPartitionEpoch {
         }
     }
 
-    /// The epoch a committed change to `to` begins after `current` for a branch none of whose
+    /// The epoch a committed change to `to` begins after `current` for a parametrizer none of whose
     /// entities keeps state per key, so no key has anything to move and no transition is needed.
     pub fn settled_change(current: Option<&Self>, to: ResolvedParametrizerPartitions) -> Self {
         let number = match current {
@@ -133,9 +133,9 @@ impl ParametrizerPartitionEpoch {
         }
     }
 
-    /// The units every node the branch branches keeps scheduled beyond the current count's units,
-    /// because they may still hold keys placed under the previous count. A growing count keeps
-    /// none, since every unit of the previous count is a unit of the current one.
+    /// The units every node the parametrizer divides keeps scheduled beyond the current count's
+    /// units, because they may still hold keys placed under the previous count. A growing count
+    /// keeps none, since every unit of the previous count is a unit of the current one.
     pub fn holding_units(&self) -> Vec<Unit> {
         let Some(transition) = &self.transition else {
             return Vec::new();
