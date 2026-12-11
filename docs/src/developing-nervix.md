@@ -142,6 +142,8 @@ reports another version. The image's `builder` stage runs the same installer,
 ```bash
 just docker-build-al2023
 just docker-build-cuda
+just docker-build-fips
+just docker-build-cuda-fips
 ```
 
 The repository's remote compiler-cache configuration is optional: `KACHE_S3_BUCKET`,
@@ -150,19 +152,24 @@ five, the builder reads and publishes the shared remote cache; with none, kache 
 compilation but keeps its cache in the builder's local store alone, so a first build compiles
 everything; with only some of them, the build is refused. The recipes build and load a local image
 by default; the existing tag, platform, push, and BuildKit cache arguments are available for
-publishing builds.
+publishing builds. Every build on a builder shares its Cargo target directory, a BuildKit cache, and
+Cargo judges a crate fresh by its files' modification times. So before it compiles, each build makes
+every copied workspace file newer than any earlier build: Cargo reconsiders every workspace crate,
+kache answers those whose content did not change, and an image never carries code older than the
+revision it names.
 
 Every image builds on and runs Amazon Linux 2023, the operating system the FIPS certificate of the
 AWS-LC module names. The `builder` stage starts from Amazon Linux 2023's standard image and installs
 its packages with dnf. GCC 14 (`gcc14`) takes the `cc`, `gcc`, `c++` and `g++` names, and clang uses
 its installation for libstdc++ and the C runtime objects. Python 3.13 takes the `python3` name the
-build's scripts use. Amazon Linux 2023 packages no LLVM newer than 18, so clang, lld, llvm-ar and
+build's scripts use. Go, beside CMake and Perl, builds AWS-LC's FIPS module for the FIPS images.
+Amazon Linux 2023 packages no LLVM newer than 18, so clang, lld, llvm-ar, llvm-nm, llvm-readelf and
 libclang of `LLVM_VERSION` come from LLVM's release archive for the build platform, at the release
 `LLVM_RELEASE` pins. The archive must match its pinned SHA-256 and carry a valid signature by the
 release key `LLVM_SIGNING_KEY` names, read from the vendored `scripts/vendor/llvm/release-keys.asc`.
 Only those tools are unpacked, under `/usr/lib/llvm-23`, and the build calls them as `clang-23`,
-`clang++-23` and `llvm-ar-23`. sysbench, which the runner diagnostics run and Amazon Linux 2023 does
-not package, is built from its pinned release.
+`clang++-23`, `llvm-ar-23`, `llvm-nm-23` and `llvm-readelf-23`. sysbench, which the runner
+diagnostics run and Amazon Linux 2023 does not package, is built from its pinned release.
 
 The arm64 binaries are cross-compiled on the build platform against a sysroot of Amazon Linux 2023's
 own aarch64 packages: glibc with its static archives, kernel headers, GCC 14's runtime objects and
@@ -199,6 +206,15 @@ so they add only their own layers. A run from this repository pushes all four to
 only, so its tag names no architecture. A pull request from a fork builds the images without
 pushing them and skips the chaos client image. Only the CPU images enter the multi-architecture
 `al2023-latest` manifest.
+
+The FIPS targets, `cpu-fips` and `cuda-fips`, take the same runtime bases. `just docker-build-fips`
+and `just docker-build-cuda-fips` run the builder with `NERVIX_CRYPTO_MODULE=fips`, which builds
+the server, its Sonic payloads and the CLI with their `fips` features into `/artifacts/fips`, in a
+kache manifest of their own. Before the image exists the builder inspects every executable and
+refuses one that links an AWS-LC module other than the FIPS module, and it records how the module
+was built ([FIPS Images](cryptography.md#fips-images)). The recipes label the image with its module
+and as a candidate. CI's Docker Build workflow builds no FIPS image; FIPS candidates come from these
+recipes.
 
 The local chaos recipes compile in the same `builder` stage, never on the host, whose C library an
 Amazon Linux 2023 image does not have: Ubuntu 24.04 and Debian 13 hosts produce binaries that need
