@@ -187,6 +187,7 @@ impl RemoteDispatcher {
                             if let RemoteDispatchError::ReceiveBounds { bounds, .. } =
                                 error.current_context()
                             {
+                                delivery = part.delivery;
                                 unused_position.retain(delivery);
                                 cursor.refuse(*bounds);
                             } else {
