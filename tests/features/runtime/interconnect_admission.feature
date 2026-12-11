@@ -713,11 +713,11 @@ Feature: Interconnect relay admission
       | to the relay's owner            | node-2      |
       | to the relay's attached emitter | node-1      |
 
-  # The relay's owner stays live while every data worker it has is busy for longer than a send
-  # attempt ever took before, so it decodes no grant until they are given back. A delivery to it
-  # waits that long: the owner's connection answers pings throughout, so nothing has ended the
-  # peer, and its slowness costs latency, never a row.
-  Scenario: A relay owner whose data workers stay busy keeps every row a NO ACK ingestor sent it
+  # The relay's owner stays live while every data-path permit it has is held for longer than a send
+  # attempt ever took before. Its small grants and bodies decode at once on its async workers, and
+  # anything larger waits for a permit: the owner's connection answers pings throughout, so nothing
+  # has ended the peer, and a held permit costs latency, never a row.
+  Scenario: A relay owner whose data-path permits stay held keeps every row a NO ACK ingestor sent it
     Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
@@ -759,7 +759,7 @@ Feature: Interconnect relay admission
       """
       {"seq":0}
       """
-    When data execution on node "node-1" is occupied for "12s"
+    When data-path execution on node "node-1" is saturated for "12s"
     And http payload is posted to node "node-3" with host "slow-owner-{{test_id}}.example.com" path "/events"
       """
       {"seq":1}

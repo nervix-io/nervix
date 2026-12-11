@@ -4,6 +4,51 @@ Feature: NATS declarations
   stream and a literal subject and can write a message ID. Declaration rules apply at CREATE
   without connecting to NATS.
 
+  Scenario Outline: A NATS STREAM ingestor requires a pull byte limit in its client
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event (value STRING);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value string);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE NATS CLIENT without_limit CONFIG { 'addr' = 'nats://127.0.0.1:1' };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS STREAM INGESTOR intake
+        FROM without_limit STREAM 'orders' CONSUMER 'reader' MODE ACK SEQUENTIAL ACK TIMEOUT 5s
+          RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    Then the last command error contains
+      """
+      missing client config key 'max_pull_bytes' in INGESTOR, required by NATS STREAM ingestor
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE NATS CLIENT with_limit CONFIG { 'addr' = 'nats://127.0.0.1:1' }
+        INGESTOR { 'max_pull_bytes' = 256 };
+      """
+    When these Plexus commands fail
+      """
+      CREATE NATS SUBJECT INGESTOR intake
+        FROM with_limit SUBJECT 'orders' QUEUE GROUP 'reader' INSTANCES 1 MODE NO ACK
+        ON QUIESCE DROP DECODE USING event_codec
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+      """
+    Then the last command error contains
+      """
+      NATS SUBJECT ingestor does not read client config key 'max_pull_bytes' in INGESTOR
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   Scenario Outline: A NATS SUBJECT emitter must choose what happens to a broken write
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands

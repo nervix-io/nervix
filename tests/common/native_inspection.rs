@@ -80,6 +80,7 @@ pub fn page(unit: Unit, stage: StateInspectionStage, value: u64) -> StateInspect
         branches: 2,
         rows: 2,
         bytes: 80,
+        resident_memory: None,
     };
     StateInspection {
         entity: DomainNodeRef::node_in(

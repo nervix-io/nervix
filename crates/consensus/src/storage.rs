@@ -110,7 +110,7 @@ const KEY_LAST_PURGED: &[u8] = b"last_purged";
 /// And Replication chapter states the convention.
 macro_rules! consensus_keyspace_name {
     ($role:literal) => {
-        concat!("raft_", "22f8f465ecc0c2a0", "_", $role)
+        concat!("raft_", "6e6e05bd028746df", "_", $role)
     };
 }
 
@@ -174,7 +174,7 @@ struct WorkingSetAdmission {
     /// Shared with each turn a working set takes, because a log chunk keeps its turn beyond the
     /// read that took it.
     commands_turns: StdArc<Semaphore>,
-    /// Shared with each admitted Bulk worker, which may outlive its asynchronous caller.
+    /// Shared with each admitted Bulk storage job, which may outlive its asynchronous caller.
     bulk_turns: StdArc<Semaphore>,
 }
 
@@ -286,7 +286,7 @@ fn keyspace_options() -> KeyspaceCreateOptions {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 enum StateEncoding {
-    ClusterState = 81,
+    ClusterState = 82,
 }
 
 #[derive(Debug)]
@@ -1600,6 +1600,7 @@ impl FjallStore {
         let opened = io
             .run(reservation, move |reservation, _| {
                 let working_set = WorkingSet { reservation, turn };
+                let empty_state = StateMachineData::empty(licensing_environment.clone());
                 for name in db.list_keyspace_names() {
                     // Consensus owns this complete database, so every keyspace must be one of
                     // the four that make up its current durable shape.
@@ -1632,7 +1633,7 @@ impl FjallStore {
                         return Err(io::Error::other(StorageFailure::InvalidState));
                     }
                     let mut batch = DurableBatch::new(&working_set.reservation)?;
-                    let metadata = StateMetadata::from(&StateMachineData::default());
+                    let metadata = StateMetadata::from(&empty_state);
                     batch.insert(&sm, KEY_METADATA, &StateMetadataRecord::from(&metadata))?;
                     batch.commit(&db)?;
                 }
@@ -1674,7 +1675,7 @@ impl FjallStore {
                                 meta,
                                 sm,
                                 snapshot,
-                                state_machine: RwLock::new(StateMachineData::default()),
+                                state_machine: RwLock::new(empty_state),
                                 snapshots: generations,
                                 log_bytes_since_snapshot: AtomicU64::new(0),
                                 retained_log_bytes: AtomicU64::new(retained_log_bytes),

@@ -2381,7 +2381,7 @@ Two measured facts, from the [VM batch-size sweep](plexus-overview.md) and from 
 workloads below, shape what an expression costs:
 
 - Per-message cost falls steeply up to about a thousand messages per batch and then flattens.
-  With the default inline limit, batches above 1,024 messages execute on the node's data workers, whose admission and hand-off
+  With the default inline limit, batches above 1,024 messages execute behind the node's data-path semaphore, whose admission and hand-off
   cost more than a small batch does to execute.
 - An expression costs what its functions do for the messages that evaluate them. Inside a
   conditional arm, some operations run only for the messages that select the arm, so their cost
@@ -2406,7 +2406,7 @@ not guarantees; the ratios between rows are what carries over.
 | Checked integer arithmetic, dense failures | 51.07 µs | 20 million |
 | Arithmetic, 1 message | 3.44 µs | 0.29 million |
 | Arithmetic, 8 messages | 3.38 µs | 2.4 million |
-| Arithmetic, 1,025 messages, on the data workers | 14.40 µs | 71 million |
+| Arithmetic, 1,025 messages, behind the data-path semaphore | 14.40 µs | 71 million |
 | Arithmetic over a sliced batch | 10.39 µs | 99 million |
 | List function over ragged `VEC` values | 384.74 µs | 2.7 million |
 | `contains_any` with a per-message set, 32-byte ASCII text | 117.76 µs | 8.7 million |

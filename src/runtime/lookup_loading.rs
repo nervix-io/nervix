@@ -186,13 +186,14 @@ impl Runtime {
             physical_node_id,
             "received",
         );
-        Ok(LookupRuntime {
-            plan: lookup,
-            schema: codec.schema(),
-            batch: Arc::new(entries.batch),
-            entries: Arc::new(index),
+        Ok(LookupRuntime::new(
+            executor,
+            lookup,
+            codec.schema(),
+            entries.batch,
+            index,
             metrics,
-        })
+        ))
     }
 }
 
@@ -727,13 +728,15 @@ impl LookupFileReading<'_> {
     async fn read_long_line_counted(&self, start: u64) -> Result<LongLine, LongLineFailure> {
         let chunk: u64 = self.chunk_bytes.arch_into();
         let mut file = File::open(self.path).await.map_err(LongLineFailure::Read)?;
+        let held = super::state_memory::line(self.executor);
         let mut needed = chunk;
         'admission: loop {
             let mut charge = self
                 .executor
                 .reserve(MemoryClass::Relay, needed)
                 .await
-                .map_err(LongLineFailure::Admission)?;
+                .map_err(LongLineFailure::Admission)?
+                .held_as(&held);
             file.seek(SeekFrom::Start(start))
                 .await
                 .map_err(LongLineFailure::Read)?;

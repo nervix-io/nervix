@@ -1,18 +1,18 @@
-//! The executor each node registers with the fault harness, and the workers, permits and memory a
-//! scenario takes from it.
+//! The executor each node registers with the fault harness, and the permits and memory a scenario
+//! takes from it.
 //!
 //! Layer: test harness, outside the product layer order.
 //!
-//! - **Owns.** Each node's registered executor, the CPU workers and semaphore permits a scenario
-//!   occupies and the memory it holds.
+//! - **Owns.** Each node's registered executor, the CPU semaphore permits a scenario holds and the
+//!   memory it holds.
 //! - **Depends on.** The bounded executor's admission and snapshot API, typed node names, and the
 //!   primitive boundary's tasks, atomics and blocking channels.
-//! - **Must not know.** Which product work runs on the executor, how a node sizes its classes, or
+//! - **Must not know.** Which product work runs on the executor, how a node sizes its permits, or
 //!   connector and runtime behavior.
 
 use ahash::HashMap;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{CpuClass, CpuSemaphore, Executor, MemoryClass, Reservation};
+use nervix_execution::{CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::sync::{
     Arc,
@@ -23,18 +23,11 @@ use nervix_recovery::Discarded as _;
 
 use super::FaultInjection;
 
-/// Where a CPU job a scenario holds runs: a worker class, or behind a CPU semaphore.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HeldPlace {
-    Class(CpuClass),
-    Semaphore(CpuSemaphore),
-}
-
-/// One worker or permit a scenario holds. Its job runs until the sender is dropped, which is how
+/// One permit a scenario holds. Its job runs until the sender is dropped, which is how
 /// the scenario releases it; nothing is ever sent.
 #[derive(Debug)]
 struct HeldWorker {
-    place: HeldPlace,
+    semaphore: CpuSemaphore,
     _release: nervix_primitives::sync::blocking::mpsc::Sender<()>,
 }
 
@@ -57,7 +50,7 @@ impl FaultInjection {
         node.executor.clone()
     }
 
-    /// Record the executor whose workers a scenario may fill.
+    /// Record the executor whose permits and memory a scenario may hold.
     pub(crate) fn register_executor(&self, node_id: ClusterNodeName, executor: Executor) {
         self.inner.executions.insert(
             node_id,
@@ -76,18 +69,9 @@ impl FaultInjection {
         drop(self.inner.executions.remove(node_id));
     }
 
-    /// Fill every CPU worker of `class` on `node_id` and return once every occupying job is running.
-    pub async fn occupy_execution(&self, node_id: &ClusterNodeName, class: CpuClass) {
-        self.occupy(node_id, HeldPlace::Class(class)).await;
-    }
-
     /// Hold every permit of `semaphore` on `node_id` and return once every occupying job is
     /// running.
     pub async fn occupy_semaphore(&self, node_id: &ClusterNodeName, semaphore: CpuSemaphore) {
-        self.occupy(node_id, HeldPlace::Semaphore(semaphore)).await;
-    }
-
-    async fn occupy(&self, node_id: &ClusterNodeName, place: HeldPlace) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),
@@ -96,10 +80,7 @@ impl FaultInjection {
         let holders = node.holders.clone();
         drop(node);
         let snapshot = executor.snapshot();
-        let places = match place {
-            HeldPlace::Class(class) => snapshot.cpu_class(class).workers,
-            HeldPlace::Semaphore(semaphore) => snapshot.semaphore(semaphore).permits,
-        };
+        let places = snapshot.semaphore(semaphore).permits;
         let started = Arc::new(AtomicUsize::new(0));
         for _ in 0..places {
             let reservation = executor
@@ -109,7 +90,7 @@ impl FaultInjection {
                 });
             let (holder, held) = nervix_primitives::sync::blocking::mpsc::channel();
             holders.lock().push(HeldWorker {
-                place,
+                semaphore,
                 _release: holder,
             });
             let executor = executor.clone();
@@ -125,12 +106,7 @@ impl FaultInjection {
                             "dropping the holder is how the scenario releases this place",
                         );
                     };
-                let ran = match place {
-                    HeldPlace::Class(class) => executor.run_cpu(class, reservation, job).await,
-                    HeldPlace::Semaphore(semaphore) => {
-                        executor.run_behind(semaphore, reservation, job).await
-                    }
-                };
+                let ran = executor.run_behind(semaphore, reservation, job).await;
                 ran.discarded(
                     "this job exists to hold a place until the scenario releases it; its outcome \
                      is not what the scenario reads",
@@ -143,8 +119,7 @@ impl FaultInjection {
         }
     }
 
-    /// Release every worker and permit a scenario occupied on `node_id`, of every class and
-    /// semaphore. The jobs waiting for them then take the freed places in the order they asked.
+    /// Release every permit a scenario held on `node_id`, of every semaphore. The jobs waiting for them then take the freed places in the order they asked.
     pub fn release_execution(&self, node_id: &ClusterNodeName) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
@@ -153,28 +128,20 @@ impl FaultInjection {
         node.holders.lock().clear();
     }
 
-    /// Release the workers of `class` a scenario occupied on `node_id`, keeping its holds of every
-    /// other class. The jobs waiting for them then take the freed workers in the order they asked.
-    pub fn release_execution_class(&self, node_id: &ClusterNodeName, class: CpuClass) {
-        self.release_place(node_id, HeldPlace::Class(class));
-    }
-
     /// Release the permits of `semaphore` a scenario occupied on `node_id`, keeping its other
     /// holds. The jobs waiting for them then take the freed permits in the order they asked.
     pub fn release_semaphore(&self, node_id: &ClusterNodeName, semaphore: CpuSemaphore) {
-        self.release_place(node_id, HeldPlace::Semaphore(semaphore));
-    }
-
-    fn release_place(&self, node_id: &ClusterNodeName, place: HeldPlace) {
         let node = match self.inner.executions.get(node_id) {
             Some(node) => node,
             None => panic!("node '{node_id}' has not registered its executor"),
         };
-        node.holders.lock().retain(|held| held.place != place);
+        node.holders
+            .lock()
+            .retain(|held| held.semaphore != semaphore);
     }
 
-    /// Release every worker and permit a scenario occupied on any node, of every class and
-    /// semaphore, and all the memory it held there. Scenario cleanup calls this before it stops
+    /// Release every permit a scenario held on any node, of every semaphore, and all the memory it
+    /// held there. Scenario cleanup calls this before it stops
     /// nodes, so a step that failed while a place was held never leaves a node's work parked behind
     /// its shutdown.
     pub fn release_all_execution(&self) {

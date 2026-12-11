@@ -40,9 +40,7 @@ use http::{Method, Request, StatusCode, Version};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::{LookupShare, OperationBudget};
-use nervix_execution::{
-    BudgetedBuffer, ChargedBytes, CpuClass, Executor, MemoryClass, Reservation,
-};
+use nervix_execution::{BudgetedBuffer, ChargedBytes, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, NodeEndpoint, RemoteAckOutcome, RemoteAckRegistration,
 };
@@ -676,13 +674,18 @@ struct RelayAdmissionProtocol {
     next_progress_at: Instant,
     progress_reporting: bool,
     phase: RelayBodyPhase,
-    rejection: Option<String>,
+    rejection: Option<RelayAdmissionRejection>,
     capacity: Option<RelayAdmissionCapacity>,
     /// The relay memory charge of the channel watermark this attempt's outcome records, reserved
     /// with its grant. Recording the outcome hands it to the channel's watermarks, and ending the
     /// attempt any other way returns it.
     note: Option<Reservation>,
     last_progress: Instant,
+}
+
+enum RelayAdmissionRejection {
+    Refused(String),
+    BodyInterrupted,
 }
 
 struct RelayAdmissionCapacity {
@@ -700,6 +703,7 @@ struct RelayAdmissionCapacity {
 struct RelayBodyCompletionGuard {
     admission: StdArc<RelayAdmissionRecord>,
     complete: bool,
+    reading: bool,
 }
 
 impl RelayBodyCompletionGuard {
@@ -707,7 +711,27 @@ impl RelayBodyCompletionGuard {
         Self {
             admission,
             complete: false,
+            reading: false,
         }
+    }
+
+    fn start_read(&mut self) {
+        self.reading = true;
+    }
+
+    fn finish_read(&mut self, result: &Result<(), Report<TransportError>>) {
+        self.reading = matches!(
+            result,
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    TransportError::Http2(_) | TransportError::Io(_) | TransportError::Closed(_)
+                )
+        );
+    }
+
+    fn mark_interrupted(&mut self) {
+        self.reading = true;
     }
 
     fn complete(&mut self) {
@@ -718,8 +742,12 @@ impl RelayBodyCompletionGuard {
 impl Drop for RelayBodyCompletionGuard {
     fn drop(&mut self) {
         if !self.complete {
-            self.admission
-                .reject("relay body transfer did not complete".to_string());
+            if self.reading {
+                self.admission.reject_body_interrupted();
+            } else {
+                self.admission
+                    .reject("relay body transfer did not complete".to_string());
+            }
         }
     }
 }
@@ -905,7 +933,12 @@ impl RelayAdmissionRecord {
             },
             ChosenAdmission::Admitted => RelayAdmissionStatus::Admitted,
             ChosenAdmission::Cancelled => match &state.rejection {
-                Some(reason) => RelayAdmissionStatus::Rejected(reason.clone()),
+                Some(RelayAdmissionRejection::Refused(reason)) => {
+                    RelayAdmissionStatus::Rejected(reason.clone())
+                }
+                Some(RelayAdmissionRejection::BodyInterrupted) => {
+                    RelayAdmissionStatus::BodyInterrupted
+                }
                 None => RelayAdmissionStatus::Cancelled,
             },
         }
@@ -927,6 +960,7 @@ impl RelayAdmissionRecord {
             RelayAdmissionStatus::BodyReceived => RelayGrantDisposition::BodyReceived,
             RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
             RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
+            RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
             RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
             RelayAdmissionStatus::Retired
             | RelayAdmissionStatus::Unknown
@@ -953,9 +987,17 @@ impl RelayAdmissionRecord {
     }
 
     fn reject(&self, reason: String) {
+        self.reject_with(RelayAdmissionRejection::Refused(reason));
+    }
+
+    fn reject_body_interrupted(&self) {
+        self.reject_with(RelayAdmissionRejection::BodyInterrupted);
+    }
+
+    fn reject_with(&self, rejection: RelayAdmissionRejection) {
         let mut state = self.state.lock();
         if self.choice.cancel() {
-            state.rejection = Some(reason);
+            state.rejection = Some(rejection);
             self.observe(RelayAdmissionOutcome::Rejected);
             self.cancellation.cancel();
         }
@@ -980,6 +1022,32 @@ impl RelayAdmissionRecord {
 pub(crate) struct TransportState {
     inner: Arc<TransportStateInner>,
 }
+
+#[cfg(feature = "testing")]
+pub(crate) struct RelayBodyFaults {
+    pub(crate) interrupt_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) interruptions: AtomicUsize,
+    pub(crate) cancel_domain:
+        nervix_primitives::sync::blocking::Mutex<Option<nervix_models::DomainName>>,
+    pub(crate) cancellations: AtomicUsize,
+}
+
+#[cfg(feature = "testing")]
+impl Default for RelayBodyFaults {
+    fn default() -> Self {
+        Self {
+            interrupt_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            interruptions: AtomicUsize::new(0),
+            cancel_domain: nervix_primitives::sync::blocking::Mutex::new(None),
+            cancellations: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[cfg(not(feature = "testing"))]
+#[derive(Default)]
+pub(crate) struct RelayBodyFaults {}
 
 pub(crate) struct TransportStateInner {
     peer_receive: crate::PeerReceiveSettings,
@@ -1021,6 +1089,7 @@ pub(crate) struct TransportStateInner {
     /// lock, and the wait for one to end.
     peer_runs: PeerRuns,
     relay_progress_changed: Notify,
+    pub(crate) _relay_body_faults: RelayBodyFaults,
     /// The relay channel retention the installed committed parameters give a delivery that starts
     /// now: an owner still awaiting membership ends after it, and the sweep passes at least once a
     /// tenth of it.
@@ -1120,6 +1189,7 @@ impl TransportState {
                 relay_owners: ArcSwap::from_pointee(RelayOwnersPublication::default()),
                 peer_runs: PeerRuns::default(),
                 relay_progress_changed: Notify::new(),
+                _relay_body_faults: RelayBodyFaults::default(),
                 relay_retention: watch::channel(RelayChannelRetention::default()).0,
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
@@ -1699,7 +1769,6 @@ impl TransportState {
             let body = wire::encode_rkyv(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 hello,
             )
@@ -1731,7 +1800,6 @@ impl TransportState {
             // exchange bounds the wait.
             let answer = wire::decode_rkyv_within::<ConnectionAnswer>(
                 &self.executor,
-                CpuClass::Control,
                 accepted.bytes,
                 accepted.decoding,
             )
@@ -1984,7 +2052,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        CpuClass::Data,
                         class.control_body_limit(&self.executor),
                         ack,
                     )
@@ -2013,7 +2080,6 @@ impl TransportState {
                     let bytes = wire::encode_rkyv(
                         &self.executor,
                         class.memory_class(),
-                        class.cpu_class(),
                         class.control_body_limit(&self.executor),
                         control,
                     )
@@ -2242,7 +2308,6 @@ impl TransportState {
             .await?;
             let hello = wire::decode_rkyv_within::<ConnectionHello>(
                 &self.executor,
-                CpuClass::Control,
                 hello.bytes,
                 hello.decoding,
             )
@@ -2275,7 +2340,6 @@ impl TransportState {
             let accepted = wire::encode_answer(
                 &self.executor,
                 MemoryClass::Management,
-                CpuClass::Control,
                 self.executor.limits().management_event_bytes.as_u64(),
                 accepted,
                 exchange_reset(&mut respond),
@@ -2494,7 +2558,6 @@ impl TransportState {
                 &mut respond,
                 wire::decode_rkyv_within::<nervix_models::RemoteAckResolution>(
                     &self.executor,
-                    CpuClass::Control,
                     received.bytes,
                     received.decoding,
                 ),

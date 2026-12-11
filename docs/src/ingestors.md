@@ -1079,8 +1079,8 @@ executor queueing, metadata and partition inspection, offset lookups, watermarks
 native default is 60 seconds, and librdkafka accepts 10 through 300000 milliseconds. The job's
 native waits share its remaining budget rather than restarting the timeout per partition.
 Exhausted executor admission and an expired budget become transient ingestor failures and follow
-its [retry cadence](#retry-cadence). Kafka control jobs have their own bounded workers, so a slow
-broker cannot take filesystem or consensus worker permits. This does not bound a consumer-group
+its [retry cadence](#retry-cadence). Kafka control jobs take the node's connector semaphore, so a slow
+broker cannot take the threads of ordinary file calls or the consensus lane. This does not bound a consumer-group
 commit's native retry lifetime: the caller waits at most 30 seconds and retains that one commit
 until its exact answer arrives before submitting another. Native subscribe, assign and unsubscribe
 cannot be cancelled; their caller's budget limits waiting while an already-running call keeps its
@@ -1735,9 +1735,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | replayable |
 | Acknowledgement confirmation | answered |
 | External outcomes | `SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
-| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches for one consumer across its partitions: queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and queued.min.messages per partition (default 100000); a fetch sent below the bound can overshoot it by one fetch response per broker, each at most fetch.max.bytes, which librdkafka derives as the queue bound capped at 52428800 and raised to message.max.bytes unless set: set by queued.max.messages.kbytes; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
-| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution has two workers per node by default. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe have no cancellable deadline; their caller waits socket.timeout.ms at most.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
+| Buffers | an inherited consumer group's unadmitted native partition position: at most 1 position per inherited group reader; when full, holds back what fills it<br>a read failure report after a gathered prefix: at most 1 report per ingestor instance; when full, holds back what fills it<br>messages librdkafka prefetches for one consumer across its partitions: queued.max.messages.kbytes (default 65536 KiB of 1000 bytes) and queued.min.messages per partition (default 100000); a fetch sent below the bound can overshoot it by one fetch response per broker, each at most fetch.max.bytes, which librdkafka derives as the queue bound capped at 52428800 and raised to message.max.bytes unless set: set by queued.max.messages.kbytes; when full, holds back what fills it<br>a consumer-group rebalance taken from the driver before its native reply: at most 1 partition list per Kafka consumer; when full, holds back what fills it<br>admitted synchronous control jobs waiting for or holding a connector worker: at most 2 jobs per Kafka client; when full, holds back what fills it |
+| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>name resolution: unbounded<br>connection setup: TCP, TLS and SASL: driver default, socket.connection.setup.timeout.ms, 30 s<br>a fetch: driver default, socket.timeout.ms, 60 s<br>a consumer-group offset commit: fixed 30s<br>metadata, partition inspection, offset lookups, watermarks and seeks including executor admission: driver default, socket.timeout.ms, 60 s per control job<br>subscribe, assign, pause, resume fetches and unsubscribe: unbounded<br>taking up or giving up a consumer-group assignment, including connector admission: unbounded<br>destroying a consumer that joined its group, for its LeaveGroup answer: driver default, 5 s per LeaveGroup request |
+| Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The ingestor supplies group.id, auto.offset.reset and enable.auto.commit, and disables enable.partition.eof. The client may set allow.auto.create.topics; otherwise librdkafka's consumer default is false.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>An inherited consumer-group reader disables automatic offset storage and stores only positions in its committed external partition set. It pauses and rewinds an unadmitted partition through connector control execution, retaining its position until that work finishes. The broker confirms that exact unread starting offset before the reader can retire, so even a subsequent START AT LATEST join cannot skip it; replacing the reader after a topology commit admits the partition.<br>Connector control execution uses the node's connector semaphore. librdkafka sends a commit again by itself while the group has no reachable coordinator, and a commit still unanswered after its caller's 30 s deadline retains its worker and the ingestor's one in-flight commit until the native call ends. Native subscribe, assign, pause, resume and unsubscribe from explicit control calls have no cancellable deadline; their caller waits socket.timeout.ms at most. A group rebalance yields its poll until the connector worker finishes the native assignment or revocation, with no separate timer and no new fetch in between.<br>While the host holds the loop, during a read allowance hold or while a payload waits for a data-path permit, a consumer-group ingestor services its group from half of max.poll.interval.ms after its last poll, the cadence on which the driver's stream wakes a waiting reader: it pauses fetching and polls through the same control turn. Each job polls once. The driver can discard its own prefetched copies; the next admitted read resumes from its unread position. No record buffer is added.<br>A consumer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes librdkafka's 5 s LeaveGroup timeout.<br>A fetch response is at most receive.message.max.bytes, which librdkafka derives as fetch.max.bytes + 512 and at least 100000000 unless set; a larger response fails the broker connection, which librdkafka reconnects. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
 See the [KAFKA TOPIC capability and mirror reference](connector-capabilities.md#kafka-topic-ingest).
@@ -1943,7 +1943,7 @@ leaves the group first, so its partitions move without that wait. `OFFSET BY DOM
 partitions through the domain schedule and waits for no group session.
 
 Stopping or dropping a Kafka ingestor returns without waiting for its consumers to be destroyed.
-The node destroys each one on its connector control workers, where a consumer that joined its group
+The node destroys each one in a blocking call behind its connector semaphore, where a consumer that joined its group
 waits up to five seconds for the coordinator to answer its LeaveGroup request; see
 [Kafka client retirement](./connector-contract.md#kafka-client-retirement).
 
@@ -3139,9 +3139,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
-| Buffers | the connection's read buffer, grown to hold a whole message; only the server's max_payload bounds it: unbounded<br>deliveries a pull request brought ahead of the host, each at most the server's max_payload; the pull sets no byte limit: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>the pull's inbox subscription, which holds the requested deliveries; a request above its capacity would overflow it: driver default, 65,536 messages; when full, drops what does not fit without counting it |
-| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Buffers | the shared connection read buffer; the driver discards an oversized JetStream body as it arrives while control responses use the connection's ordinary reader: unbounded<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3152,9 +3152,19 @@ an operator: Nervix creates neither. `STREAM` and `CONSUMER` are string literals
 exactly as written within the [external name rules](#external-names). This entity runs one instance
 and accepts no `INSTANCES` clause.
 
+Set a positive `max_pull_bytes` in the client’s `INGESTOR` block. A STREAM ingestor requires
+this key. A SUBJECT ingestor refuses a client whose INGESTOR block contains it.
+
+```plexus
+CREATE NATS CLIENT orders_reader CONFIG { 'addr' = 'nats://nats.example.net:4222' }
+  INGESTOR { 'max_pull_bytes' = 65536 };
+```
+
 After connecting and before pulling messages, the instance looks up the named consumer on the
 configured stream. A pull consumer sends messages when the instance asks for them. It must use
-explicit acknowledgements so that the server tracks each message's confirmation.
+explicit acknowledgements so that the server tracks each message's confirmation. If the consumer
+sets a `MaxRequestMaxBytes` below the client's `max_pull_bytes`, Nervix reports a
+misconfiguration with both values.
 
 A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by name, for example
 `misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
@@ -3170,7 +3180,11 @@ ends the instance's pull as misconfigured, after the deliveries it already recei
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
-`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. A pull
+`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. A request
+also ends when it reaches `max_pull_bytes`. JetStream counts the original subject,
+acknowledgement subject, serialized headers and payload toward those bytes. This means a
+payload needs room for its addressing and headers as well. The inbox has room for all the
+deliveries from one request, alongside the server's completion status. A pull
 request waits without expiry, or for the consumer's `MaxRequestExpires` where its operator set one,
 after which the next request asks again. A delivery is acknowledged once every route and error
 delivery its records unfolded into has completed, and the acknowledgement is a request the server
@@ -3179,6 +3193,13 @@ record of it failed, is negatively acknowledged, so the consumer delivers it aga
 ingestor reads it again on its `RETRY POLICY`. Where the consumer's operator set a `MaxDeliver`, it
 bounds how often the consumer delivers a message, and JetStream stops delivering one that reached
 it.
+
+When JetStream says the next message would exceed the bytes remaining in a pull, Nervix asks
+for one message by itself. A message that fits the configured limit follows its normal route.
+For a message that exceeds the limit, the driver reads and discards the body in pieces. Nervix
+asks JetStream to stop delivering that message and counts it in
+`nervix_ingestor_oversized_payloads_total`. The ingestor's `ON GENERAL ERROR` policy handles
+the permanent error with the stream sequence, size and limit. The next message can then arrive.
 
 `SUSPEND` lets the instance's pull go: the instance unsubscribes the inbox its pull requests
 deliver to, so the consumer delivers nothing to it while it is suspended. What is published
@@ -3371,6 +3392,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Node resolver | not used |
 | Position class | none |
 | Acknowledgement confirmation | none |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | UDP datagrams admitted after a fixed 65,535-byte receive scratch buffer: set by max_message_size; when full, drops and counts what does not fit<br>TCP and TLS connections the listener holds; one beyond the ceiling is accepted and closed at once: set by max_connections; when full, immediately refuses the request for its sender to retry<br>TCP and TLS frame assembly (max_message_size + 11 bytes per connection, across at most max_connections connections): set by max_message_size; when exceeded, closes only that peer's session<br>completed TCP and TLS frames waiting for the intake queue (one frame per connection, at most max_message_size bytes, across at most max_connections connections): set by max_message_size; when full, holds back what fills it<br>frames read from TCP and TLS connections: set by node setting `--syslog-intake-queue-capacity`; when full, holds back what fills it |
 | Network waits | the TLS handshake of an accepted connection: `connect_timeout_ms`; 30s when omitted<br>reading a connection: `idle_timeout_ms`; unbounded when omitted |
 | Driver limits | Datagrams wait in the kernel's UDP receive buffer, which drops what does not fit. |

@@ -58,7 +58,7 @@ native targets and none of them is compiled there.
 | `LazyLock` | `sync::blocking` | The standard library's | Unavailable | Real: the standard library's, outside every model |
 | Task spawning, joining, yielding, aborting, tracking, the cooperative budget, and polling a future outside it with `unconstrained` | `task` | Tokio's and Tokio Util's | Modeled: Shuttle's Tokio, with the boundary's abort-on-drop handle; Shuttle keeps no cooperative budget, so `unconstrained` only forwards the poll | Real: Tokio's and Tokio Util's, outside every model |
 | Blocking the runtime worker thread that calls it: the declared owners outside the executor | `task::block_in_place` | Tokio's | Unavailable | Real: Tokio's, outside every model |
-| Draining admitted CPU jobs on one worker | `task::spawn_cpu` | Tokio's blocking pool; under Turmoil, a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
+| Running admitted CPU callbacks or draining the ordered consensus lane in simulation | `task::spawn_cpu` | Tokio's blocking pool. Turmoil uses a simulated task yielding between callbacks | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running one synchronous job | `task::spawn_blocking` | Tokio's blocking pool. Turmoil runs the callback in one task of the calling simulated host | Modeled: Shuttle's `spawn_blocking` | Real: Tokio's blocking pool, outside every model |
 | Running a job on a separately sized native blocking pool | `task::spawn_blocking_on` | Ordinary and Deloxide enter the caller runtime while running on the selected native pool. Turmoil uses the dispatch above. | Shuttle uses its modeled dispatch above | Loom uses Tokio's dispatch above |
 | Timers and the monotonic clock: sleeps, deadlines, timeouts, intervals and instants | `time` | Tokio's, following the clock of the runtime that polls them: the operating system's, a test's paused clock, or the simulated host's under Turmoil | Shuttle's: a sleep or an interval's tick is one scheduling point that takes no time, and a timeout expires only when a check triggers it; `Instant::now` reads the operating system's clock | Real: Tokio's, outside every model |
@@ -236,7 +236,7 @@ every answer its broker gave before a publish failed this way. A future polled o
 is never made to yield, so its owner bounds how much it polls. Shuttle keeps no cooperative budget,
 and there `unconstrained` only forwards the poll. `std::time::Duration` remains a value in every
 mode.
-The bounded executor still owns job admission, class isolation, memory charges and cooperative
+The bounded executor still owns job admission, semaphore isolation, memory charges and cooperative
 cancellation; choosing a task primitive grants none of those permissions by itself.
 
 ## Unmodeled Primitives
@@ -301,7 +301,7 @@ library's `Instant` and sockets. Each rejection names the approved path; `tokio:
 name the node's resolver instead. It also rejects an unmodeled use without its permission, a stale
 or misplaced permission, a dependency on a library whose family the boundary selects from any
 package but the boundary, a manifest entry that renames a governed crate, `task::spawn_cpu` in
-any file but the executor's worker pools, `task::spawn_blocking` in any file but those pools and
+any file but the executor's blocking dispatch, `task::spawn_blocking` in any file but that dispatch and
 the owners a blocking permission declares, `task::block_in_place` in any file but the owners a
 blocking permission declares, and a blocking permission that lists an item its file no longer
 names. The source and manifest rules read every tracked file and every new file Git does not
@@ -407,22 +407,104 @@ that build, naming themselves. `just validate-primitive-boundary` requires the d
 form, in the crate root of every binary the release image's build compiles, and the release image
 builds the ordinary server.
 
+## Where CPU Work Runs
+
+No CPU work has priority over other CPU work: control work shares the CPUs with everything else, and each operation runs its CPU work in the form chosen for that operation:
+
+| Form | Where it runs | What runs this way |
+| --- | --- | --- |
+| Inline (`CpuForm::Inline`) | In its caller's poll, on the async worker that runs it | Small, bounded work: control messages, acknowledgements, hellos and answers, loading the cluster signer from its stored key, and small fixed encodes such as a snapshot header |
+| Cooperative | On the async worker that owns it, in bounded units with a yield between them | Loops over records, rows, keys or chunks: checkpoint-transfer BLAKE3 digests, state-inspection page digests and their checks, window checkpoint section copies, materialized resident-container copies, the open-relay record check, restore branch-key conversion, regrouping and branch-key validation, listener body growth copies, the `DESCRIBE INFERENCER` route scan and the state-inspection census |
+| Behind the data-path semaphore (`CpuForm::Behind(CpuSemaphore::DataPath)`) | On a protected blocking thread, once granted a data-path permit | Data-plane and interconnect work that cannot yield, listed below |
+| Behind the control semaphore (`CpuForm::Behind(CpuSemaphore::Control)`) | On a protected blocking thread, once granted a control permit | Heavy control-plane work that cannot yield, listed below |
+| Behind the password semaphore | On a protected blocking thread, once granted a password permit | Password hashing and verification |
+| Plain blocking (`Executor::run_blocking` over `task::spawn_blocking`, no permit) | On the runtime's shared blocking threads | Probes that use little CPU and may never return: node detection's CPU-model and GPU probes and its ONNX Runtime probe; and operator file reads |
+
+Connector-related blocking calls take the node's connector semaphore, and the consensus store keeps
+its writes ordered on one lane of its own, as
+[Blocking work outside the executor](#blocking-work-outside-the-executor) describes.
+
+An async worker runs at most 0.1 ms between two yields, Tokio's guidance for the time a task may
+run before it lets the others on its worker run. Work runs inline only when its largest input takes
+well under that bound. Cooperative work keeps each unit under it: a unit of byte work, such as
+hashing or copying one chunk of a payload, takes at most `COOPERATIVE_UNIT_BYTES` (64 KiB), and a
+unit of a loop over small items, each of which checks, moves or inserts one small value in about
+0.1 µs or less, takes at most `COOPERATIVE_UNIT_ITEMS` (1,024 items). The owner ends each unit with
+`yield_unit`, or counts its items with `CooperativeUnits`, which yields after every 1,024 of them.
+
+Work whose time follows the bytes it holds and which is usually small, such as decoding or encoding
+one message, runs as `CpuForm::BySize(semaphore)`: inline while the job's charge is at most
+`INLINE_JOB_BYTES` (64 KiB), the same bound as a cooperative unit of byte work, and behind the
+semaphore above it. A job whose charge grows while it runs (`Executor::run_growing`), such as an
+encoding that starts from a small first charge, stays within that bound while it runs inline:
+growing past 64 KiB ends the inline attempt as short of room, and the job runs again behind the
+semaphore under the larger charge. The bound comes from these measurements, taken on a shared 24-CPU
+host at a load of about 22, with synthetic payloads and the workspace's library versions:
+
+| Work | Size | Time |
+| --- | --- | --- |
+| Copying bytes | 64 KiB | 0.6 µs |
+| BLAKE3 digest | 64 KiB | 7 µs |
+| SHA-256 digest | 64 KiB | 26 µs |
+| rkyv encode / decode, payload-heavy message | 64 KiB | 1.6 µs / 2.8 µs |
+| rkyv encode / decode, many small records | 64 KiB | 10 µs / 26 µs (45 µs at the 99th percentile) |
+| rkyv encode / decode, payload-heavy message | 2 MiB | 33 µs / 64 µs |
+| rkyv encode / decode, many small records | 1 MiB | 0.16 ms / 0.44 ms (0.8 ms at the 99th percentile) |
+| rkyv encode / decode, many small records | 2 MiB | 0.32 ms / 0.89 ms |
+| Arrow IPC encode / decode | 1 MiB | 52 µs / 53 µs |
+| Arrow IPC encode / decode | 8.5 MiB | 1.7 ms / 0.8 ms |
+| One Tokio yield | | about 30 ns |
+| Handing a job to a blocking thread and back | | 4.4 µs median, up to 0.5 ms under load |
+
+64 KiB of the densest shape measured, many small records, decodes in about 26 µs, and every other
+64 KiB unit takes less, so inline jobs and cooperative units stay well under 0.1 ms. A message of
+1 MiB or more of small records takes several times the bound and runs behind its semaphore. Work
+below 64 KiB is too small to repay a hand-over to a blocking thread, which takes 4.4 µs at the
+median and up to 0.5 ms under load, while a yield costs almost nothing beside a unit.
+
+Data-plane work that cannot yield runs behind the data-path semaphore. Interconnect encoding and
+decoding runs as `BySize(DataPath)`, inline up to 64 KiB and behind the data-path semaphore above
+it, for every pool, management, commands, replication, relay and bulk alike; only a state
+inspection's page stream takes the control semaphore instead. So do Arrow relay bodies and
+snapshot sections outside an inspection page, Kafka start capture and decoding, materialized checkpoint reading and snapshot
+decoding, ingest-group branch preparation and an inferencer's initial `STATE` tensors. Always behind
+the data-path semaphore run client batch decoding, inferencer session loads and state snapshots,
+Kafka offset transfer, ingestor unit layouts, the window `COLLECT` gather, materialized snapshot seal
+identities, VM programs over batches above the inline row limit, Iceberg file division, and
+operator code: UDF calls, JAQ transformations, inferencer model runs and WASM guests.
+
+Heavy control-plane work that cannot yield runs behind the control semaphore: compiling a UDF, a
+WASM module or a protobuf descriptor and inspecting an ONNX model for a statement (model validation
+and resources), licensing decision verification, generating a cluster identity or rotation key and signing a document with it (ML-DSA-65), restore archive parsing and planning and the
+restore conversions of deduplicator, window and materialized state, backup section conversions and
+captures, state-inspection captures, selections and encodes of processor, window, inferencer,
+materialized and published state, session events larger than `INLINE_JOB_BYTES`, which run as
+`BySize(Control)`, a state-inspection page stream's descriptor, Arrow bodies and resident container,
+encoded by the owner and decoded by the reader as `BySize(Control)`, so a page never waits behind
+the data work whose state it reads, and the inspection of a stored artifact's mapped staging. Its
+one default permit keeps compiles from piling up on the node's CPUs. Consensus traffic and every
+interconnect exchange other than an inspection page never take a control permit, so they never
+queue behind a compile, and a statement never waits behind operator code, which holds data-path
+permits.
+
 ## Blocking Work Outside The Executor
 
 A node runs its variable-size encoding, decoding, validation, hashing, compilation, program
 execution and synchronous filesystem or database work through the bounded executor, which charges
-each job's memory and gives it the cancellation it checks
-between its bounded units. Operator-supplied code the node cannot bound, a Roto UDF call, a JAQ
-transformation, an inferencer's model run or the scratch WASM guest a state inspection renders a
-committed checkpoint on, runs behind the data-path semaphore (`Executor::run_behind` with
-`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such work can use
-the whole machine, and a program that never returns holds only the permit it took. Password hashing
-and verification run behind the password semaphore, which has one permit by default and its own
-memory budget, so anyone who can reach a listener spends only those, and neither data-path work
-holding every one of its permits nor saturated data or bulk work delays a login. A job behind a
-semaphore waits for a permit holding no thread, in the order the jobs asked, and once granted one it
-runs on the node's protected blocking threads and gives the permit back before its caller hears the
-outcome. A PBKDF2-HMAC-SHA-512 password operation charges its 64-byte verifier buffer; the
+each job's memory and gives it the cancellation it checks between its bounded units. Work that
+cannot yield runs in the form [Where CPU work runs](#where-cpu-work-runs) gives it
+(`Executor::run`, or `Executor::run_behind` for a job always behind a semaphore). Operator-supplied
+code the node cannot bound, a Roto UDF call, a JAQ transformation, an inferencer's model run or the
+scratch WASM guest a state inspection renders a committed checkpoint on, runs behind the data-path
+semaphore (`CpuSemaphore::DataPath`). It has one permit for each CPU by default, so a graph of such
+work can use the whole machine, and a program that never returns holds only the permit it took.
+Password hashing and verification run behind the password semaphore, which has one permit by
+default and its own memory budget, so anyone who can reach a listener spends only those, and
+neither data-path nor control work holding every one of its permits delays a login. Heavy
+control-plane work runs behind the control semaphore (`CpuSemaphore::Control`), which has one permit
+by default. A job behind a semaphore waits for a permit holding no thread, in the order the jobs
+asked, and once granted one it runs on the node's protected blocking threads and gives the permit
+back before its caller hears the outcome. A PBKDF2-HMAC-SHA-512 password operation charges its 64-byte verifier buffer; the
 Credentials memory class also carries mounted NATS credentials files and has a separate 19 MiB
 capacity. The executor's dispatch is the built-in owner of the runtime's blocking pool. No file owns
 `task::block_in_place`, which blocks the runtime worker thread that calls it.
@@ -431,9 +513,11 @@ One node-wide FIFO semaphore admits blocking connector calls before they use a b
 Kafka metadata, watermarks, timestamp queries, seeks, assignments, consumer-group commits and
 destruction of native clients take permits. A call can outlive the caller's wait and keeps its
 permit until the native work returns. Ordinary filesystem and database calls use the same I/O
-threads directly, with space left when the connector permits are full. The CPU worker classes, every
-permit of both CPU semaphores and ordered consensus I/O have protected blocking threads within the
-node's derived total.
+threads directly, with space left when the connector permits are full. Every permit of the three
+CPU semaphores and ordered consensus I/O have protected blocking threads within the node's derived
+total. Node detection's probes and operator file reads run on the same shared threads with plain
+`task::spawn_blocking` and no permit: they use little CPU, and a probe that never returns holds only
+its own thread.
 
 NATS authentication reads its immutable mounted credentials file through ordinary blocking I/O.
 Ingestor composition and the emitter host supply the actual node executor. The file's length is
@@ -485,7 +569,7 @@ wait forever. Three tools keep every wait to a moment when the operation holds n
   (`BudgetedBuffer`, `Reservation::grow_to`). When its class has no room, it gives everything back
   and reports the charge it needs (`BudgetedBuffer::shortfall`, or the `Shortfall` attached to the
   growth refusal), and its owner runs it again under that charge, at least twice the last one
-  (`Executor::run_cpu_growing`). Within an allowance the same refusal carries the share the
+  (`Executor::run_growing`). Within an allowance the same refusal carries the share the
   operation needs. An owner that counts an operation's own growth apart from its charge uses
   `GrowingCharge`, so a retry under a larger charge does not count the same bytes twice.
 
@@ -545,14 +629,14 @@ state. [Node Settings](node-settings.md#execution-capabilities) owns the sizing 
 admission check covers defaults, a tuned quantum larger than a pool fraction, and an odd-byte pool.
 
 
-The CPU worker pools and the consensus store's single lane dispatch jobs in admission order. A
-worker takes the next job directly after its current callback exits, retaining the same blocking
-dispatch while a backlog remains. In a native node `task::spawn_blocking_on` runs these
-callbacks on protected threads while preserving the submitting runtime's services. Shuttle uses
-its blocking pool to observe both. Turmoil yields on the simulated host between admitted CPU or
-consensus callbacks. Connector and ordinary I/O use `task::spawn_blocking` through the executor.
-Its simulated implementation keeps synchronous file completion in the scheduler step that did
-the work. The run's real-time wall bound still applies to that step.
+The consensus store's single lane, `OrderedConsensusIo`, dispatches its jobs in admission order.
+Its worker retains the same dispatch while a backlog remains. In a native node
+`task::spawn_blocking_on` runs its callbacks on a protected thread while preserving the submitting
+runtime's services. Shuttle uses its blocking pool to observe the lane. The Turmoil dispatch runs
+the lane on its simulated host and yields between callbacks. Connector and ordinary I/O use
+`task::spawn_blocking` through the executor. Its simulated implementation keeps synchronous file
+completion in the scheduler step that did the work. The run's real-time wall bound applies to
+that step.
 
 A CPU semaphore admits its jobs the same way with no worker of its own. A job that finds a free
 permit takes it at once; one that finds every permit held waits for one holding no thread, and the
@@ -561,102 +645,100 @@ the protected blocking threads, which hold a thread for every permit, and gives 
 before its caller hears the outcome, so an observer of the outcome sees the permit returned. Held
 permits are backpressure and never a refusal, nothing bounds how many jobs wait, and the caller's own
 limit bounds the wait; dropping the future gives up the job's place and returns its charge, and a
-permit granted to a job its caller withdrew goes back to the semaphore. Unlike a freed worker,
-which takes the job waiting for it itself, a freed permit is granted to the job that asked first, and
-that job's task dispatches it when it next runs, so a job whose task is held up keeps its granted
-permit until the task runs or withdraws it. Once a blocking thread starts the job, the job owns its
-charge and its permit until it exits and observes the caller's cancellation between its bounded
-units. Shuttle checks each semaphore over this owner: a job that
+permit granted to a job its caller withdrew goes back to the semaphore. Unlike the consensus lane's
+worker, which takes the job waiting for it itself, a freed permit is granted to the job that asked
+first, and that job's task dispatches it when it next runs, so a job whose task is held up keeps its
+granted permit until the task runs or withdraws it. Once a blocking thread starts the job, the job
+owns its charge and its permit until it exits and observes the caller's cancellation between its
+bounded units. Shuttle checks each semaphore over this owner: a job that
 finds every permit held waits until one frees, however many already wait, and never misses a
 release that races its first poll; a waiting job takes the freed permit ahead of a job that asks
 after it; a withdrawn waiting job gives its place and its charge to the job after it, holding no
 permit; a running job keeps its charge and permit until it exits; and every held permit of one
-semaphore leaves the other running.
+semaphore leaves the others running.
 
-A worker class is a fixed number of workers, like the permits of a semaphore, and nothing else: it
-has no queue of its own with places to fill. A job that finds a free worker takes it at once; one
-that finds every worker busy waits for one, and workers take waiting jobs in the order they asked.
-Nothing bounds how many jobs wait, and busy workers are backpressure, never a refusal, requests
-included. Client batch decoding, statement constants, subscription predicates, state inspection, an
-HTTP endpoint body and the frames of a request one node sends another wait exactly as the unfolding
-of a payload an ingestor handed over, relay and subscription carriage, the answer of an interconnect
+Held permits and a busy consensus lane are backpressure, never a refusal, requests included.
+Client batch decoding, statement constants, subscription predicates, state inspection, an HTTP
+endpoint body and the frames of a request one node sends another wait exactly as the unfolding of a
+payload an ingestor handed over, relay and subscription carriage, the answer of an interconnect
 request whose handler already ran, checkpoints and state captures, compilation for a committed
-change, lifecycle steps and the consensus store's jobs, which its single ordered lane,
-`OrderedConsensusIo`, admits in order. The caller's own limit bounds the wait (a statement's deadline, a request's lifetime, a
-source's quiesce, shutdown), and dropping the future gives up its turn. A wait ends in a refusal
-only once the executor admits no more work. VM execution still owns its class and charge decisions.
+change, lifecycle steps and the consensus store's jobs do. Work that runs inline or cooperatively
+waits for no permit at all. The caller's own limit bounds the wait (a statement's deadline, a
+request's lifetime, a source's quiesce, shutdown), and dropping the future gives up its turn. A wait
+ends in a refusal only once the executor admits no more work. VM execution still owns its form and
+charge decisions.
 
-Submission, exact cancellation of a waiting job, selection and the empty-to-idle transition share
-one class-local mutex fence. Each acquisition performs one insert, keyed removal or FIFO selection;
-callbacks, destruction, result delivery and notifications happen outside it. A submitter either
-finds an active worker that will take its job or claims a free worker itself, so submission racing
-the last worker's exit cannot strand an admitted job. A worker that finishes a job takes the next
-waiting job itself, retaining one blocking-pool dispatch until nothing waits, so a freed worker
-never waits for an async wake-up to hand on its place; no idle worker retains a blocking-pool
-thread.
+On the consensus lane, submission, exact cancellation of a waiting job, selection and the
+empty-to-idle transition share one lane-local mutex fence. Each acquisition performs one insert,
+keyed removal or FIFO selection; callbacks, destruction, result delivery and notifications happen
+outside it. A submitter either finds the active worker that will take its job or claims the free
+worker itself, so submission racing the worker's exit cannot strand an admitted job. The worker
+that finishes a job takes the next waiting job itself, retaining one blocking-pool dispatch until
+nothing waits, so a freed worker never waits for an async wake-up to hand on its place; an idle
+worker retains no blocking-pool thread.
 
 [Traffic And Resource Isolation](./interconnect.md#traffic-and-resource-isolation) says, for each
 interconnect protocol, which charges its frames take and what ends their waits.
 
 An owner that must keep serving others while its own work waits submits that work through
-`Executor::reporting_waits_to`, a handle on the same classes, budgets and allowances that admits
+`Executor::reporting_waits_to`, a handle on the same semaphores, budgets and allowances that admits
 exactly as the node's handle does and also tells the owner's `CapacityWaits` while a submission
-waits for capacity: a job that finds every worker of its class busy, or every permit of its
-semaphore held, which the class or semaphore also counts among its waiting jobs, or a memory charge
-its class cannot grant yet. The wait ends when a worker takes the job, a permit is granted to it or
-the charge takes its room, or when its future is dropped. A job a free worker
-takes at once never counts, although that worker still has to start it, because every job passes
-through that however idle the node is. A processor task restores its branches this way: it runs
-the restore alone while the restore makes progress, and answers its commands as unrestored beside
-it only while `CapacityWaits` reports a wait, so a command never overtakes an ordinary restore. The
-count is a watch value: an owner subscribes before it reads, so a wait that begins or ends in
-between still wakes it, and Shuttle checks that the owner sees its job begin and end waiting for a
-worker or a permit whichever of its watch and the job's wait comes first.
+waits for capacity: a job that finds every permit of its semaphore held, which the semaphore also
+counts among its waiting jobs, or a memory charge its class cannot grant yet. The wait ends when a
+permit is granted to the job or the charge takes its room, or when its future is dropped. A job
+that takes a free permit at once never counts, although a blocking thread still has to start it,
+because every job passes through that however idle the node is. A processor task restores its
+branches this way: it runs the restore alone while the restore makes progress, and answers its
+commands as unrestored beside it only while `CapacityWaits` reports a wait, so a command never
+overtakes an ordinary restore. The count is a watch value: an owner subscribes before it reads, so a
+wait that begins or ends in between still wakes it, and Shuttle checks that the owner sees its job
+begin and end waiting for a permit whichever of its watch and the job's wait comes first.
 
-A job can carry state its owner must keep (`Executor::run_cpu_carrying` on a worker class, and
-`Executor::run_behind_carrying` behind a semaphore). The job hands the state back with its outcome,
-and a job its caller withdraws before a worker or a blocking thread takes it hands the state back,
-so the owner keeps it however long the job waits, and no worker or thread is held for the job
-meanwhile. Every inferencer moves its branch's native session into the job that runs its model
-behind the data-path semaphore this way; dropping the wait leaves the session installed and returns
-the charge. Shuttle checks a withdrawal racing the worker or the permit that frees to take the job:
-either the job runs, taking its state with it, or its state is the owner's again. Only a job that
-panicked, or one a stopping runtime abandoned, takes its state with it.
+A job behind a semaphore can carry state its owner must keep (`Executor::run_behind_carrying`). The
+job hands the state back with its outcome, and a job its caller withdraws before a blocking thread
+takes it hands the state back, so the owner keeps it however long the job waits, and no thread is
+held for the job meanwhile. Every inferencer moves its branch's native session into the job that
+runs its model behind the data-path semaphore this way; dropping the wait leaves the session
+installed and returns the charge. Shuttle checks a withdrawal racing the permit that frees to take
+the job: either the job runs, taking its state with it, or its state is the owner's again. Only a
+job that panicked, or one a stopping runtime abandoned, takes its state with it.
 
 The storage submission adapter and each job's invocation carry explicit dispatch contracts for
 the caller-owned synchronous callback. Its effects remain the caller's responsibility; the
 executor's bounded contract covers admission and the transitions of its waiting jobs outside that
 callback.
 
-A caller withdrawing while its job still waits removes that exact entry and immediately returns its
-memory charge. Once a worker takes the job, the job owns its charge until its callback exits and
-observes the caller's cancellation between bounded units. A detached storage submission returns
-only after a worker has taken its job. Each callback catches its own panic, returns `JobPanicked` to
-its caller, records its completed service and leaves successors runnable. The worker publishes its
-next selection or its idle transition before delivering the completed result. Per-class admission,
-completion, wait-time and work-time counters retain their meanings; work time measures callbacks,
-excluding dispatch and the wait for a worker. A class also reports how many jobs wait for a worker:
-a job a free worker takes at once never counts, one that finds every worker busy counts from then,
-and it stops counting once a worker takes it, the pool closes or its caller drops the wait.
+A caller withdrawing while its job still waits for the consensus lane removes that exact entry and
+immediately returns its memory charge. Once the worker takes the job, the job owns its charge until
+its callback exits and observes the caller's cancellation between bounded units. A detached storage
+submission returns only after the worker has taken its job. Each callback catches its own panic,
+returns `JobPanicked` to its caller, records its completed service and leaves successors runnable.
+The worker publishes its next selection or its idle transition before delivering the completed
+result. The lane's admission, completion, wait-time and work-time counters retain their meanings;
+work time measures callbacks, excluding dispatch and the wait for the worker. The lane also reports
+how many jobs wait for its worker: a job the free worker takes at once never counts, one that finds
+the worker busy counts from then, and it stops counting once the worker takes it, the lane closes
+or its caller drops the wait.
 
-Worker state distinguishes a selected callback, a callback executing and an idle worker. Runtime
-teardown that drops a worker between callbacks, or before its blocking task starts, returns its
-active place and closes every waiting job with `PoolClosed`. Selected and waiting jobs' charges are
-released outside the fence; callbacks already running on other workers keep theirs until they
-exit. A subsequently reused class can claim a replacement worker.
+The lane's worker state distinguishes a selected callback, a callback executing and an idle worker.
+Runtime teardown that drops the worker between callbacks, or before its blocking task starts,
+returns its active place and closes every waiting job with `PoolClosed`. Selected and waiting jobs'
+charges are released outside the fence; a callback already running keeps its charge until it exits.
 
-The FIFO mutex is tracked by Deloxide. Its owner and public workloads are registered in
-`tests/deloxide-inventory.toml`; Shuttle covers submission racing worker exit as well as cancellation,
-admission ordering and class isolation. No new atomic publication protocol is introduced.
+The lane's FIFO mutex and each semaphore's waiting-job lock are tracked by Deloxide. Their owners
+and public workloads are registered in `tests/deloxide-inventory.toml`; Shuttle covers submission
+racing the worker's exit as well as cancellation, admission ordering and semaphore isolation. No new
+atomic publication protocol is introduced.
 
-The public bulk-isolation scenario occupies every node's bulk workers while six sequential
-management mutations and a subsequent domain listing complete, on one- and three-node clusters.
-A production client connects before occupation; its initial follower route and any leader redirect
-remain inside the fully occupied cluster. The mutations share one ten-second budget and the listing
-has another. The harness drives and timestamps replies independently of its cooperative scenario
-runner, checking the sixth mutation's acknowledgement explicitly. Holds remain through readiness
-and stable-leader observations, then cleanup releases them before diagnostics and node stop, even
-after a failed assertion. These harness bounds provide public class-isolation evidence and are
+The public saturated-execution scenario holds every data-path and every control permit on every
+node while six sequential management mutations and a subsequent domain listing complete, on one-
+and three-node clusters. A production client connects before the permits are held; its initial
+follower route and any leader redirect remain inside the saturated cluster. The mutations share one
+ten-second budget and the listing has another. The harness drives and timestamps replies
+independently of its cooperative scenario runner, checking the sixth mutation's acknowledgement
+explicitly. Holds remain through readiness and stable-leader observations, then cleanup releases
+them before diagnostics and node stop, even after a failed assertion. These harness bounds provide
+public evidence that consensus, interconnect and management work need neither semaphore and are
 not product deadlines: a product request waits for its peer for as long as liveness holds, as
 [Liveness And Deadlines](./interconnect.md#liveness-and-deadlines) states.
 

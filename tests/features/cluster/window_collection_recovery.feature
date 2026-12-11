@@ -130,6 +130,12 @@ Feature: Collected window sequences survive state lifecycle changes
       RELOCATE WINDOW PROCESSOR collection_window ONTO NODE {{replica}} IGNORE PREFERENCES;
       """
     Then within "90s" node "{{replica}}" eventually reports scheduled "window_processor" "collection_window" owner equals placeholder "replica"
+    And node "{{replica}}" observability metric "nervix_graph_node_shared_state_input_bytes" with labels eventually reaches at least 1
+      """
+      domain="{{domain}}"
+      kind="window_processor"
+      node="collection_window"
+      """
     Then node "{{replica}}" eventually observes a stable leader
     When these Plexus commands are executed on node "{{replica}}"
       """

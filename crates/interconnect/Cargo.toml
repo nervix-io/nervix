@@ -21,6 +21,7 @@ shuttle = [
   "nervix-model-harness/shuttle",
   "nervix-primitives/shuttle",
 ]
+testing = []
 turmoil = [
   "dep:turmoil",
   "nervix-dns/turmoil",

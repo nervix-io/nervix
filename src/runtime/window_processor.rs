@@ -164,30 +164,6 @@ pub(super) struct WindowEntry {
     pub(super) record: RuntimeRow,
 }
 
-/// Where a window branch's results start their acknowledgement roots: the domain's root tracker,
-/// which the branch resolves once, when it is created, and never per result.
-///
-/// A result is a new row. It carries no share of the rows it was computed from, whose
-/// acknowledgements the window answered as it took them in. Its root counts on the domain's
-/// tracker while the result is in motion, so a drain waits for it, and nobody waits for its
-/// outcome, as nobody waits for a generator's row.
-#[derive(Debug, Clone)]
-pub(super) struct WindowResultRoots {
-    tracker: Arc<AckRootTracker>,
-}
-
-impl WindowResultRoots {
-    pub(super) fn new(tracker: Arc<AckRootTracker>) -> Self {
-        Self { tracker }
-    }
-
-    /// The acknowledgement set of one new result row.
-    pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
-        acks
-    }
-}
-
 /// A row of an evaluated batch that the window admits.
 #[derive(Debug)]
 pub(super) struct WindowAdmission {
@@ -202,6 +178,7 @@ pub(super) struct WindowProcessorState {
     pub(super) next_sequence: u64,
     pub(super) incarnation: u64,
     pub(super) accumulators: Vec<WindowAccumulator>,
+    private: Option<nervix_execution::HeldBytes>,
     /// The copy this window lifetime published last, or the one it was restored from.
     pub(super) last_copy: LastWindowCopy,
 }
@@ -505,8 +482,45 @@ impl WindowProcessorState {
             next_sequence: 0,
             incarnation,
             accumulators: plan.empty_accumulators(),
+            private: None,
             last_copy: LastWindowCopy::Unpublished,
         }
+    }
+
+    pub(super) fn account(mut self, line: Option<&nervix_execution::HeldLine>) -> Self {
+        self.private = line.map(|line| line.hold(self.private_state_bytes()));
+        self
+    }
+
+    fn record_private_bytes(&mut self) {
+        if self.private.is_some() {
+            let bytes = self.private_state_bytes();
+            if let Some(private) = &mut self.private {
+                private.resize(bytes);
+            }
+        }
+    }
+
+    fn private_state_bytes(&self) -> u64 {
+        use super::state_memory::slots;
+        let mut bytes = slots::<WindowEntry>(self.entries.capacity())
+            + slots::<WindowAccumulator>(self.accumulators.capacity());
+        for accumulator in &self.accumulators {
+            bytes += accumulator.private_heap_bytes();
+        }
+        bytes
+    }
+
+    /// The just-restored live state keeps one set of argument columns per decoded batch.
+    pub(super) fn restored_private_state_bytes(&self) -> u64 {
+        let mut bytes = self.private_state_bytes();
+        let mut measured = ahash::HashSet::default();
+        for entry in &self.entries {
+            if measured.insert(Arc::as_ptr(&entry.row.arguments)) {
+                bytes += entry.row.arguments.private_heap_bytes();
+            }
+        }
+        bytes
     }
 
     /// The window as a copy of kind `copy`, which the snapshot task persists at `pace`.
@@ -516,6 +530,7 @@ impl WindowProcessorState {
         pace: WindowSavePace,
     ) -> error_stack::Result<WindowProcessorStateSnapshot, WindowProcessorError> {
         let mut entries = Vec::with_capacity(self.entries.len());
+        let mut private = self.private_state_bytes();
         let mut argument_batches: HashMap<*const WindowArgumentColumns, Arc<RuntimeRecordBatch>> =
             HashMap::default();
         for entry in &self.entries {
@@ -523,6 +538,7 @@ impl WindowProcessorState {
             let argument_batch = if let Some(batch) = argument_batches.get(&source) {
                 batch.clone()
             } else {
+                private += entry.row.arguments.private_heap_bytes();
                 let batch = Arc::new(entry.row.arguments.snapshot_batch()?);
                 argument_batches.insert(source, batch.clone());
                 batch
@@ -542,6 +558,9 @@ impl WindowProcessorState {
             });
         }
         Ok(WindowProcessorStateSnapshot {
+            live_private_bytes: private,
+            retained: None,
+            private: None,
             entries,
             next_sequence: self.next_sequence,
             incarnation: Some(self.incarnation),
@@ -557,10 +576,23 @@ impl WindowProcessorState {
 
     /// Rebuild a branch's live window from a published snapshot, which stays shared with every
     /// other reader and is only read here.
+    #[cfg(test)]
     pub(super) fn from_snapshot(
         plan: &WindowAccumulatorPlan,
         input_schema: &CompiledSchema,
         snapshot: &WindowProcessorStateSnapshot,
+    ) -> error_stack::Result<Self, WindowProcessorError> {
+        Self::restore(plan, input_schema, snapshot, None)
+    }
+
+    pub(super) fn restore(
+        plan: &WindowAccumulatorPlan,
+        input_schema: &CompiledSchema,
+        snapshot: &WindowProcessorStateSnapshot,
+        accounting: Option<(
+            &nervix_execution::HeldLine,
+            &crate::runtime_schema::HeldArrowPool,
+        )>,
     ) -> error_stack::Result<Self, WindowProcessorError> {
         if snapshot.accumulators.len() != plan.demands().len() {
             return Err(Report::new(WindowProcessorError::SnapshotDemandCount {
@@ -589,10 +621,12 @@ impl WindowProcessorState {
             let arguments = if let Some(arguments) = argument_batches.get(&source) {
                 arguments.clone()
             } else {
-                let arguments = Arc::new(WindowArgumentColumns::from_snapshot_batch(
-                    plan,
-                    entry.arguments.batch(),
-                )?);
+                let mut arguments =
+                    WindowArgumentColumns::from_snapshot_batch(plan, entry.arguments.batch())?;
+                if let Some((line, pool)) = accounting {
+                    arguments.account(line, None, pool);
+                }
+                let arguments = Arc::new(arguments);
                 argument_batches.insert(source, arguments.clone());
                 arguments
             };
@@ -637,6 +671,7 @@ impl WindowProcessorState {
                 "the restore caller checked this snapshot against the branch incarnation",
             ),
             accumulators,
+            private: None,
             last_copy: match snapshot.copy {
                 WindowCopy::Final => LastWindowCopy::Final,
                 WindowCopy::Running { .. } => LastWindowCopy::Running,
@@ -721,6 +756,7 @@ impl WindowProcessorState {
         for (demand, accumulator) in self.accumulators.iter_mut().enumerate() {
             accumulator.admit(demand, &self.entries, start..end, admitted_at);
         }
+        self.record_private_bytes();
         for acks in accepted {
             acks.ack_success();
         }
@@ -757,12 +793,16 @@ impl WindowProcessorState {
     pub(super) fn clear(&mut self, plan: &WindowAccumulatorPlan) {
         self.entries.clear();
         self.accumulators = plan.empty_accumulators();
+        self.record_private_bytes();
     }
 
     pub(super) fn purge_timeouts(&mut self, now: Timestamp) -> bool {
         let mut changed = false;
         for accumulator in &mut self.accumulators {
             changed |= accumulator.purge_expired(now);
+        }
+        if changed {
+            self.record_private_bytes();
         }
         changed
     }
@@ -785,7 +825,9 @@ impl WindowProcessorState {
         for (demand, accumulator) in self.accumulators.iter_mut().enumerate() {
             accumulator.retract_oldest(demand, &self.entries, count, removed_at);
         }
-        self.entries.drain(..count).collect()
+        let retracted = self.entries.drain(..count).collect();
+        self.record_private_bytes();
+        retracted
     }
 }
 
@@ -864,7 +906,12 @@ pub(super) async fn evaluate_window_arguments(
             }
         }
     }
-    let columns = WindowArgumentColumns::new(plan, arrays, row_count)?;
+    let mut columns = WindowArgumentColumns::new(plan, arrays, row_count)?;
+    columns.account(
+        &super::state_memory::line(executor),
+        Some(carrier),
+        &crate::runtime_schema::HeldArrowPool::of(executor),
+    );
     let mut evaluated = EvaluatedWindowArguments {
         columns: Arc::new(columns),
         refusals: Vec::new(),

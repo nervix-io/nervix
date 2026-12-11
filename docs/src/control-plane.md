@@ -22,6 +22,12 @@ and reads its committed declaration without leader or persistent-command admissi
 
 Execution graph configuration is part of this control-plane state. Plexus models, domain schedules, and lifecycle transitions are persisted with strong consistency guarantees before runtime nodes execute them. The committed schedule becomes an in-memory typed execution revision at the application boundary; [Execution Plans](./execution-plans.md) describes its installation and recovery.
 
+The control plane commits each parametrizer's declaration and the partition layout used in its
+domain's schedule. The registry validates that relays and processors use compatible parametrizers
+and that entry routes can build the declared keys. The schedule assigns the units that will serve
+those partitions. The data plane applies that layout as keyed records arrive. See
+[Parametrization](./parametrization.md#from-the-statement-to-the-running-graph).
+
 Schedule planning counts on the members whose recorded run is not lost, and captures the voters among
 them, each under its current run, separately from destination candidates. A run's loss is the
 committed verdict [Judging A Run Lost](./interconnect.md#judging-a-run-lost) describes; gossip
@@ -570,9 +576,9 @@ operator `PAUSE` or `RESUME` statement.
   changes use this level. Changing the membership of an emitter's `FROM` relay list also uses this
   level because it changes graph topology. Configuration entities use this level too: codec,
   client, endpoint, signaling-protocol, hash-map, and UDF definitions, vhost hostnames, adding or
-  removing a vhost's TLS, binding a vhost to another TLS resource, and branch schema, TTL, and
-  eviction settings. Their consumers read that configuration when they are built, so the domain
-  rebuilds around the new models rather than reconfiguring in place.
+  removing a vhost's TLS, binding a vhost to another TLS resource, and changing a parametrizer's
+  key schema, TTL or eviction settings. Their consumers read that configuration when they are
+  built, so the domain rebuilds around the new models.
 
 For an HTTP emitter, the method and path expressions are part of its emitter definition. Replacing
 them, the client reference, body selection, or retry mode takes `ENTITY_PAUSE`; a `FLUSH`-only
@@ -589,9 +595,9 @@ dependent node cannot observe a half-applied change through its input relay.
 ## Coordinated WASM Guest-State Reset
 
 The control plane owns one reset operation for a WASM processor. Its target is always one of three
-typed scopes: the explicit unparametrized instance, one branch, or every branch. A
-request for an unparametrized instance is rejected for a parametrized processor, and a concrete or
-all-branches request is rejected for an unparametrized processor. The operation takes the domain's
+typed scopes: unparametrized work, one branch, or every branch. For a parametrized processor, the
+request selects either one branch by key or all branches. For an unparametrized processor, it
+selects unparametrized work. The operation takes the domain's
 exclusive alteration lock, so reset, lifecycle, model, placement, ownership-handoff, and resource
 rebinding decisions cannot publish competing schedules.
 
@@ -743,8 +749,8 @@ Before admission, restore verification measures the manifest and obtains a separ
 `restore_metadata` reservation for archive descriptions, parsing, planning copies and native
 conversion scratch. The default per-node ceiling is 2 GiB; raw resources and guest saves stay on
 disk. The verified description, parsed Models and reservation share one owner that encoding jobs
-retain until they finish, including cancellation. Parsing and the pure restore planner run on
-admitted bulk CPU workers. Native checkpoints stream into quota-owned files and use the same
+retain until they finish, including cancellation. Parsing and the pure restore planner run behind
+the node's control semaphore. Native checkpoints stream into quota-owned files and use the same
 bounded installation path as guest saves. The ordinary bulk budget stays at 32 MiB, with fixed
 2 MiB conversion I/O and installation jobs. [Restore Intake And
 Preparation](backup-and-restore-architecture.md#restore-intake-and-preparation) owns the preparation

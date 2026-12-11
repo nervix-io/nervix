@@ -234,7 +234,7 @@ impl fmt::Display for RefusedWasmProposals {
 
 #[cfg(test)]
 mod tests {
-    use nervix_execution::{CpuClass, Executor, MemoryClass};
+    use nervix_execution::{CpuForm, CpuSemaphore, Executor, MemoryClass};
 
     use super::*;
 
@@ -247,9 +247,11 @@ mod tests {
             .await
             .expect("an idle executor admits one byte of bulk memory");
         executor
-            .run_cpu(CpuClass::Bulk, reservation, move |_charge, cancellation| {
-                RefusedWasmProposals::needed_by(wasm, cancellation)
-            })
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                reservation,
+                move |_charge, cancellation| RefusedWasmProposals::needed_by(wasm, cancellation),
+            )
             .await
             .expect("an idle executor runs the job")
             .expect("nothing cancels the job")

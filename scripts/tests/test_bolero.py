@@ -143,6 +143,8 @@ class InventoryTests(unittest.TestCase):
     def test_inventory_has_current_targets_and_exact_corpus_paths(self) -> None:
         inventory = bolero.load_inventory()
         self.assertEqual({target.id for target in inventory.targets}, {
+            "kani-evidence-lossless",
+            "kani-evidence-malformed",
             "client-wire-entity-labels",
             "client-wire-node-inspection",
             "client-wire-command-reports",
@@ -634,6 +636,7 @@ class InventoryTests(unittest.TestCase):
             "nervix-approx-into",
             "nervix-columnar-json",
             "nervix-ratchet",
+            "nervix-kani-evidence",
             "nervix-bounded-write",
             "nervix-connector",
             "nervix-connector-clickhouse",
@@ -692,9 +695,9 @@ class InventoryTests(unittest.TestCase):
             "backup-native-lifecycle": 9,
             "backup-runtime-state-records": 34,
             "backup-streamed-state-records": 32,
-            "consensus-raft-records-malformed": 109,
-            "interconnect-processor-state-inspection": 28,
-            "interconnect-state-inspection": 29,
+            "consensus-raft-records-malformed": 110,
+            "interconnect-processor-state-inspection": 29,
+            "interconnect-state-inspection": 30,
             "partition-transition-wire": 3,
             "relay-wire-messages": 42,
             "relay-wire-messages-malformed": 42,
@@ -719,18 +722,18 @@ class InventoryTests(unittest.TestCase):
             "plexus-format-text": 103,
             "models-archived-models": 99,
             "registry-archived-models": 84,
-            "consensus-state-records": 127,
-            "consensus-state-corruption": 127,
-            "consensus-raft-records": 128,
+            "consensus-state-records": 128,
+            "consensus-state-corruption": 128,
+            "consensus-raft-records": 129,
             "registry-stored-models": 77,
             "registry-stored-models-corruption": 77,
             "domain-writes": 6,
             "client-config-schema": 33,
             "console-client-drafts": 33,
-            "cluster-identity-record-rkyv": 5,
-            "node-settings-command-line": 40,
+            "cluster-identity-record-rkyv": 6,
+            "node-settings-command-line": 41,
             "node-losses": 4,
-            "node-records": 36,
+            "node-records": 37,
             "runtime-state-replication-wire": 38,
             "runtime-state-replication-malformed": 38,
             "client-consumer-stream-frames": 32,
@@ -770,7 +773,7 @@ class InventoryTests(unittest.TestCase):
     def test_state_inspection_representations_are_bounded_pairs(self) -> None:
         targets = {target.id: target for target in bolero.load_inventory().targets}
         for name, version in (
-            ("client-state-inspection", 29),
+            ("client-state-inspection", 30),
             ("state-inspection-cursor", 29),
             ("interconnect-wasm-state-inspection", 24),
             ("wasm-state-inspection-cursor", 19),
@@ -784,7 +787,7 @@ class InventoryTests(unittest.TestCase):
     def test_inference_inspection_transport_domain_has_tensor_sections(self) -> None:
         target = next(target for target in bolero.load_inventory().targets
                       if target.id == "interconnect-processor-state-inspection")
-        self.assertEqual(target.domain_version, 28)
+        self.assertEqual(target.domain_version, 29)
         self.assertEqual(target.max_input_bytes, 1024)
         self.assertTrue((target.corpus / "inference-tensor-layout").is_file())
 

@@ -8,8 +8,8 @@ use ubyte::ByteUnit;
 
 use crate::{
     ADMISSION_TOKEN_BYTES, AdmissionError, BudgetedBuffer, BufferGrowthError, BufferLimitExceeded,
-    CpuClass, CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor,
-    MemoryBudgets, MemoryClass, OperationLimits, WorkerCounts,
+    CpuPermitCounts, CpuSemaphore, ExecutionConfig, ExecutionConfigError, Executor, MemoryBudgets,
+    MemoryClass, OperationLimits,
 };
 
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
@@ -22,14 +22,10 @@ fn one() -> NonZeroUsize {
 
 fn small_config() -> ExecutionConfig {
     ExecutionConfig {
-        workers: WorkerCounts {
-            control_cpu: one(),
-            data_cpu: one(),
-            bulk_cpu: one(),
-        },
         permits: CpuPermitCounts {
             data_path: one(),
             password: one(),
+            control: one(),
         },
         connector_blocking_permits: Some(one()),
         budgets: MemoryBudgets::default(),
@@ -49,7 +45,7 @@ async fn default_limits_validate_together() {
         snapshot.relay_memory.capacity_bytes,
         ByteUnit::Mebibyte(192).as_u64()
     );
-    assert_eq!(snapshot.control_cpu.workers, 1);
+    assert_eq!(snapshot.control.permits, 1);
     assert_eq!(executor.connector_blocking().available, 256);
 }
 
@@ -214,42 +210,35 @@ fn connector_permits_and_blocking_threads_are_resolved_together() {
     let resolve = |cpus| {
         let cpus = std::num::NonZeroU64::new(cpus);
         let overrides = crate::ExecutionOverrides::default();
-        let workers = crate::WorkerSettings::resolve(&overrides, cpus)
+        crate::PermitSettings::resolve(&overrides, cpus)
             .expect("the CPU count fits")
-            .counts();
-        let permits = crate::PermitSettings::resolve(&overrides, cpus)
-            .expect("the CPU count fits")
-            .counts();
-        (workers, permits)
+            .counts()
     };
     let low_cpu = resolve(8);
     let high_cpu = resolve(300);
-    // Three hundred CPUs give three hundred class workers, three hundred data-path permits, one
-    // password permit and the consensus lane: 602 protected threads, beside two ordinary I/O slots.
-    for ((workers, semaphores), explicit, threads, permits) in [
+    // Three hundred CPUs give three hundred data-path permits, one password permit, one control
+    // permit and the consensus lane: 303 protected threads, beside two ordinary I/O slots.
+    for (semaphores, explicit, threads, permits) in [
         (low_cpu, None, 512, 256),
         (low_cpu, NonZeroUsize::new(400), 800, 400),
         (low_cpu, Some(one()), 512, 1),
-        (high_cpu, None, 1208, 604),
+        (high_cpu, None, 610, 305),
     ] {
-        let capacity = crate::BlockingCapacity::resolve(workers, semaphores, explicit)
+        let capacity = crate::BlockingCapacity::resolve(semaphores, explicit)
             .expect("the node derives one coherent blocking profile");
         assert_eq!(capacity.threads().get(), threads);
         assert_eq!(capacity.connector_permits().value().get(), permits);
         assert!(capacity.shared_threads().get() - permits >= 2);
         assert_eq!(
             capacity.protected_threads().get(),
-            workers.cpu_total().expect("these CPU counts fit")
-                + semaphores.total().expect("these permit counts fit")
-                + 1,
+            semaphores.total().expect("these permit counts fit") + 1,
         );
     }
-    let (low_cpu, low_permits) = low_cpu;
     assert_eq!(
         <crate::ConnectorBlockingPermits as SettingDefinition>::Class::NAME,
         NodeCapabilities::NAME,
     );
-    let error = crate::BlockingCapacity::resolve(low_cpu, low_permits, Some(NonZeroUsize::MAX))
+    let error = crate::BlockingCapacity::resolve(low_cpu, Some(NonZeroUsize::MAX))
         .expect_err("a connector permit count must fit the primitive");
     assert_eq!(
         error.current_context(),
@@ -604,158 +593,6 @@ async fn a_reservation_holds_its_class_until_it_is_dropped() {
     assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
 }
 
-/// A job that carries state for its caller hands it back when the caller withdraws it before a
-/// worker takes it, keeping the state and the charge the caller gave it, and hands it back with its
-/// outcome when it runs.
-#[nervix_primitives::test]
-async fn a_carrying_job_hands_its_state_back_when_withdrawn_and_when_it_returns() {
-    let executor = small_executor();
-    let held = crate::workers::HeldWorker::new(executor.cpu_pool(crate::CpuClass::Data));
-    let mut home: Option<Vec<u8>> = None;
-    let charge = executor
-        .reserve(MemoryClass::Relay, 1024)
-        .await
-        .expect("the operation fits");
-    {
-        let mut waiting = Box::pin(executor.run_cpu_carrying(
-            crate::CpuClass::Data,
-            charge,
-            vec![7_u8],
-            &mut home,
-            |mut state, _charge, _| {
-                state.push(8);
-                (state, 1)
-            },
-        ));
-        let first_poll = std::future::poll_fn(|context| {
-            std::task::Poll::Ready(std::future::Future::poll(waiting.as_mut(), context))
-        })
-        .await;
-        assert!(
-            first_poll.is_pending(),
-            "the carrying job waits for the busy worker instead of being refused"
-        );
-        assert_eq!(executor.snapshot().data_cpu.waiting, 1);
-        assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 1024);
-    }
-    assert_eq!(
-        home,
-        Some(vec![7]),
-        "a job withdrawn before a worker took it hands its state back unchanged"
-    );
-    assert_eq!(executor.snapshot().data_cpu.waiting, 0);
-    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
-    drop(held);
-
-    let state = home
-        .take()
-        .expect("the withdrawn job handed its state back");
-    let charge = executor
-        .reserve(MemoryClass::Relay, 1024)
-        .await
-        .expect("the returned charge is reusable");
-    let value = executor
-        .run_cpu_carrying(
-            crate::CpuClass::Data,
-            charge,
-            state,
-            &mut home,
-            |mut state, _charge, _| {
-                state.push(8);
-                (state, 2)
-            },
-        )
-        .await
-        .expect("the carrying job runs on the free worker");
-    assert_eq!(value, 2);
-    assert_eq!(
-        home,
-        Some(vec![7, 8]),
-        "the job hands the state it carried back with its outcome"
-    );
-    let snapshot = executor.snapshot();
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
-    assert_eq!(snapshot.data_cpu.waiting, 0);
-    assert_eq!(snapshot.data_cpu.running, 0);
-    assert_eq!(snapshot.data_cpu.admitted, 2);
-    assert_eq!(
-        snapshot.data_cpu.completed, 1,
-        "the withdrawn job never reached a worker"
-    );
-}
-
-/// A carrying job that finds every worker busy waits its turn behind the jobs that asked before it,
-/// holding no worker meanwhile, and the worker that frees takes those jobs first. The pool's owner
-/// hold keeps the worker busy without parking a thread.
-#[nervix_primitives::test]
-async fn a_carrying_job_waits_its_turn_without_holding_a_worker() {
-    let executor = small_executor();
-    let held = crate::workers::HeldWorker::new(executor.cpu_pool(crate::CpuClass::Data));
-    let (completed, mut observed) = nervix_primitives::sync::mpsc::unbounded_channel();
-    let first_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
-        .expect("the untouched relay class has room for the first job");
-    let first_submitter = executor.clone();
-    let first_completed = completed.clone();
-    let first = nervix_primitives::task::spawn(async move {
-        first_submitter
-            .run_cpu(crate::CpuClass::Data, first_charge, move |_charge, _| {
-                first_completed
-                    .send("job")
-                    .expect("the test holds the completion receiver");
-            })
-            .await
-    });
-    while executor.snapshot().data_cpu.waiting < 1 {
-        nervix_primitives::task::consume_budget().await;
-        nervix_primitives::task::yield_now().await;
-    }
-    let carried_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
-        .expect("the relay class has room for the carrying job");
-    let mut home: Option<&'static str> = None;
-    let mut carrying = Box::pin(executor.run_cpu_carrying(
-        crate::CpuClass::Data,
-        carried_charge,
-        "session",
-        &mut home,
-        move |state, _charge, _| {
-            completed
-                .send("carried")
-                .expect("the test holds the completion receiver");
-            (state, ())
-        },
-    ));
-    let first_poll = std::future::poll_fn(|context| {
-        std::task::Poll::Ready(std::future::Future::poll(carrying.as_mut(), context))
-    })
-    .await;
-    assert!(
-        first_poll.is_pending(),
-        "a carrying job waits for the busy worker instead of being refused"
-    );
-    let busy = executor.snapshot().data_cpu;
-    assert_eq!(busy.waiting, 2);
-    assert_eq!(busy.running, 1, "a waiting carrying job holds no worker");
-    drop(held);
-
-    carrying
-        .await
-        .expect("the carrying job runs once the job before it ran");
-    first
-        .await
-        .expect("the first job is joined")
-        .expect("the first job ran before the carrying job");
-    assert_eq!(home, Some("session"));
-    assert_eq!(observed.recv().await, Some("job"));
-    assert_eq!(observed.recv().await, Some("carried"));
-    let snapshot = executor.snapshot();
-    assert_eq!(snapshot.data_cpu.waiting, 0);
-    assert_eq!(snapshot.data_cpu.running, 0);
-    assert_eq!(snapshot.data_cpu.completed, 2);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
-}
-
 #[nervix_primitives::test]
 async fn an_operation_larger_than_its_class_is_refused_rather_than_queued() {
     let executor = small_executor();
@@ -826,8 +663,8 @@ async fn a_growing_job_that_ran_short_gives_back_its_charge_waits_and_runs_again
     let growing = executor.clone();
     let task = nervix_primitives::task::spawn(async move {
         growing
-            .run_cpu_growing(
-                crate::CpuClass::Bulk,
+            .run_growing(
+                crate::CpuForm::Behind(CpuSemaphore::Control),
                 MemoryClass::Bulk,
                 first_charge,
                 vec![7_u8; 64 * 1024],
@@ -883,6 +720,55 @@ async fn a_growing_job_that_ran_short_gives_back_its_charge_waits_and_runs_again
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
+/// A growing job sized by its charge runs inline only while it stays an inline job: one whose
+/// output outgrows that bound while it runs is short, and runs again behind its semaphore under the
+/// larger charge, while one whose output stays small never takes a permit.
+#[cfg(not(feature = "turmoil"))]
+#[nervix_primitives::test]
+async fn a_growing_job_that_outgrows_an_inline_job_runs_again_behind_its_semaphore() {
+    let executor = small_executor();
+    let small = executor
+        .run_growing(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            4096,
+            vec![7_u8; 1024],
+            |input, charge, _cancellation| write_growing(input, charge),
+        )
+        .await
+        .expect("a small output is written inline");
+    assert_eq!(small.len(), 1024);
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .admitted,
+        0,
+        "an output that stays an inline job takes no permit"
+    );
+    drop(small);
+    let output_bytes = usize::try_from(crate::INLINE_JOB_BYTES * 4).expect("the size fits usize");
+    let large = executor
+        .run_growing(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            MemoryClass::Relay,
+            4096,
+            vec![7_u8; output_bytes],
+            |input, charge, _cancellation| write_growing(input, charge),
+        )
+        .await
+        .expect("a large output is written behind the semaphore");
+    assert_eq!(large.len(), output_bytes);
+    let data_path = executor.snapshot().semaphore(CpuSemaphore::DataPath);
+    assert_eq!(
+        (data_path.admitted, data_path.completed),
+        (1, 1),
+        "the attempt that outgrew an inline job ran again behind the data-path semaphore"
+    );
+    drop(large);
+    assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 0);
+}
+
 /// A job whose need is larger than its whole class fails rather than waiting for room that could
 /// never exist.
 #[nervix_primitives::test]
@@ -890,8 +776,8 @@ async fn a_growing_job_that_needs_more_than_its_class_fails() {
     let executor = small_executor();
     let capacity = executor.memory(MemoryClass::Bulk).capacity_bytes;
     let failure = executor
-        .run_cpu_growing(
-            crate::CpuClass::Bulk,
+        .run_growing(
+            crate::CpuForm::Behind(CpuSemaphore::Control),
             MemoryClass::Bulk,
             4096,
             (),
@@ -1345,81 +1231,16 @@ async fn a_consensus_job_waits_for_its_lane_and_runs_once_it_frees() {
     assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
 }
 
-/// The same for a CPU class: a job that finds the class's one worker busy waits for it, behind
-/// every job that asked before it, and runs once it frees. The pool's owner hold keeps the worker
-/// busy without parking a thread, so the check also completes on Turmoil's simulated scheduler.
-#[nervix_primitives::test]
-async fn a_cpu_job_that_finds_every_worker_busy_waits_for_one_and_runs_once_it_frees() {
-    let executor = small_executor();
-    let held = crate::workers::HeldWorker::new(executor.cpu_pool(crate::CpuClass::Data));
-    let first_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
-        .expect("the untouched relay class has room for the first waiting job");
-    let first_submitter = executor.clone();
-    let first = nervix_primitives::task::spawn(async move {
-        first_submitter
-            .run_cpu(crate::CpuClass::Data, first_charge, |_charge, _| ())
-            .await
-    });
-    while executor.snapshot().data_cpu.waiting < 1 {
-        nervix_primitives::task::consume_budget().await;
-        nervix_primitives::task::yield_now().await;
-    }
-
-    let second_charge = executor
-        .try_reserve(MemoryClass::Relay, 1)
-        .expect("the relay class has room for the second waiting job");
-    let mut second =
-        Box::pin(executor.run_cpu(crate::CpuClass::Data, second_charge, |_charge, _| 7));
-    let first_poll = std::future::poll_fn(|context| {
-        std::task::Poll::Ready(std::future::Future::poll(second.as_mut(), context))
-    })
-    .await;
-    assert!(
-        first_poll.is_pending(),
-        "a job behind a waiting job waits too instead of being refused"
-    );
-    assert_eq!(executor.snapshot().data_cpu.waiting, 2);
-    drop(held);
-
-    first
-        .await
-        .expect("the first waiting job is joined")
-        .expect("the first waiting job runs once the worker frees");
-    let value = second
-        .await
-        .expect("the second waiting job runs once the worker takes it");
-    assert_eq!(value, 7);
-    let snapshot = executor.snapshot();
-    assert_eq!(
-        snapshot.data_cpu.completed, 2,
-        "both waiting jobs ran; the owner hold is no job"
-    );
-    assert_eq!(snapshot.data_cpu.waiting, 0);
-    assert_eq!(snapshot.relay_memory.reserved_bytes, 0);
-}
-
-/// Every admitted CPU job appears in the snapshot for its own class.
-#[nervix_primitives::test]
-async fn a_snapshot_reads_each_cpu_class_by_its_name() {
-    let executor = small_executor();
-    for class in [CpuClass::Control, CpuClass::Data, CpuClass::Bulk] {
-        nervix_primitives::task::consume_budget().await;
-        let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
-            .run_cpu(class, charge, |_, _| ())
-            .await
-            .expect("the class has room");
-        assert_eq!(executor.snapshot().cpu_class(class).admitted, 1);
-    }
-}
-
 /// Every job a CPU semaphore admits appears in the snapshot for its own semaphore, and gives its
 /// permit back by the time its caller hears the outcome.
 #[nervix_primitives::test]
 async fn a_snapshot_reads_each_cpu_semaphore_by_its_name() {
     let executor = small_executor();
-    for semaphore in [CpuSemaphore::DataPath, CpuSemaphore::Password] {
+    for semaphore in [
+        CpuSemaphore::DataPath,
+        CpuSemaphore::Password,
+        CpuSemaphore::Control,
+    ] {
         nervix_primitives::task::consume_budget().await;
         let charge = executor.charge_nothing(MemoryClass::Bulk);
         let observed = executor.clone();
@@ -1434,6 +1255,76 @@ async fn a_snapshot_reads_each_cpu_semaphore_by_its_name() {
         assert_eq!((state.admitted, state.completed), (1, 1));
         assert_eq!((state.running, state.waiting), (0, 0));
     }
+}
+
+/// An inline job runs on the calling task and takes no permit; a job sized by its input runs inline
+/// at the inline bound and behind its semaphore above it.
+#[nervix_primitives::test]
+async fn a_job_runs_inline_or_behind_its_semaphore_as_its_form_says() {
+    let executor = small_executor();
+    let caller = nervix_primitives::thread::current().id();
+    let charge = executor.charge_nothing(MemoryClass::Bulk);
+    let ran_on = executor
+        .run(crate::CpuForm::Inline, charge, |_, _| {
+            nervix_primitives::thread::current().id()
+        })
+        .await
+        .expect("an inline job always runs");
+    assert_eq!(
+        ran_on, caller,
+        "an inline job runs on the calling task's thread"
+    );
+    let charge = executor
+        .try_reserve(MemoryClass::Relay, crate::INLINE_JOB_BYTES)
+        .expect("the inline bound fits the relay class");
+    executor
+        .run(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            charge,
+            |_, _| (),
+        )
+        .await
+        .expect("a job at the inline bound runs");
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .admitted,
+        0,
+        "a job at the inline bound takes no permit"
+    );
+    let charge = executor
+        .try_reserve(MemoryClass::Relay, crate::INLINE_JOB_BYTES + 1)
+        .expect("one byte beyond the inline bound fits the relay class");
+    let observed = executor.clone();
+    let running_inside = executor
+        .run(
+            crate::CpuForm::BySize(CpuSemaphore::DataPath),
+            charge,
+            move |_, _| {
+                observed
+                    .snapshot()
+                    .semaphore(CpuSemaphore::DataPath)
+                    .running
+            },
+        )
+        .await
+        .expect("the data path has a free permit");
+    assert_eq!(
+        running_inside, 1,
+        "a job above the inline bound holds a permit"
+    );
+    let charge = executor.charge_nothing(MemoryClass::Bulk);
+    executor
+        .run(
+            crate::CpuForm::Behind(CpuSemaphore::Control),
+            charge,
+            |_, _| (),
+        )
+        .await
+        .expect("the control semaphore has a free permit");
+    let control = executor.snapshot().semaphore(CpuSemaphore::Control);
+    assert_eq!((control.admitted, control.completed), (1, 1));
 }
 
 #[cfg(not(feature = "turmoil"))]
@@ -1546,7 +1437,6 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
         let settings = crate::RuntimeThreadSettings::resolve(
             Default::default(),
             None,
-            config.workers,
             config.permits,
             config.connector_blocking_permits,
             None,
@@ -1589,8 +1479,8 @@ fn full_shared_blocking_threads_leave_cpu_and_consensus_available() {
 
         assert_eq!(executor.connector_blocking().available, 0);
         let lane = executor.ordered_consensus_io();
-        let cpu = executor.run_cpu(
-            CpuClass::Control,
+        let cpu = executor.run_behind(
+            CpuSemaphore::Control,
             executor.charge_nothing(MemoryClass::Management),
             |_, _| "control",
         );
@@ -1630,7 +1520,6 @@ fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
     let profile = crate::RuntimeThreadSettings::resolve(
         crate::RuntimeThreadOverrides::default(),
         None,
-        config.workers,
         config.permits,
         config.connector_blocking_permits,
         None,
@@ -1693,13 +1582,11 @@ fn embedded_node_io_uses_its_capacity_when_the_host_runtime_is_full() {
 mod shuttle_checks {
     use std::{future::Future, task::Poll};
 
-    use error_stack::Report;
     use meticulous::ResultExt as _;
     use nervix_model_harness::shuttle::check_random_and_pct;
     use nervix_primitives::sync::StdArc;
 
     use super::*;
-    use crate::ExecutionError;
 
     #[test]
     fn shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter() {
@@ -1777,17 +1664,20 @@ mod shuttle_checks {
 
     fn assert_every_permit_returned(executor: &Executor) {
         let snapshot = executor.snapshot();
-        for (class, workers) in snapshot.worker_classes() {
-            let class = class.as_str();
+        for (semaphore, permits) in snapshot.semaphores() {
+            let semaphore = semaphore.as_str();
+            assert_eq!(permits.running, 0, "{semaphore} must get every permit back");
             assert_eq!(
-                workers.running, 0,
-                "{class} must return every worker permit"
-            );
-            assert_eq!(
-                workers.waiting, 0,
-                "{class} must count no job as waiting once a worker took each one or it gave up"
+                permits.waiting, 0,
+                "{semaphore} must count no job as waiting once each took a permit or gave up"
             );
         }
+        let lane = executor.ordered_consensus_io().snapshot();
+        assert_eq!(lane.running, 0, "the consensus lane must return its worker");
+        assert_eq!(
+            lane.waiting, 0,
+            "the consensus lane must count no job as waiting once its worker took each one"
+        );
         for (class, budget) in [
             ("management", snapshot.management_memory),
             ("commands", snapshot.commands_memory),
@@ -1918,530 +1808,11 @@ mod shuttle_checks {
         check_random_and_pct(saturated_class_invariant);
     }
 
-    fn occupied_bulk_execution_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-            let (release, released) = nervix_primitives::sync::oneshot::channel();
-            let bulk_reservation = executor
-                .try_reserve(MemoryClass::Bulk, 1024)
-                .assured("the untouched bulk class starts with room");
-            let bulk_executor = executor.clone();
-            let bulk = nervix_primitives::task::spawn(async move {
-                bulk_executor
-                    .run_cpu(
-                        CpuClass::Bulk,
-                        bulk_reservation,
-                        move |_charge, _cancellation| {
-                            started
-                                .send(())
-                                .assured("the test awaits the occupied bulk worker");
-                            released
-                                .blocking_recv()
-                                .assured("the test releases the bulk worker before it exits");
-                        },
-                    )
-                    .await
-                    .assured("the admitted bulk job runs");
-            });
-            has_started
-                .await
-                .assured("the bulk job reports after taking its worker permit");
-
-            let snapshot = executor.snapshot();
-            assert_eq!(snapshot.bulk_cpu.running, 1);
-            assert_eq!(snapshot.bulk_cpu.waiting, 0);
-            assert_live_reservations_fit(&executor);
-
-            let control_reservation = executor
-                .try_reserve(MemoryClass::Management, 1024)
-                .assured("the bulk job cannot consume management memory");
-            let value = executor
-                .run_cpu(CpuClass::Control, control_reservation, |_, _| 7_u32)
-                .await
-                .assured("the occupied bulk class cannot consume the control worker");
-            assert_eq!(value, 7);
-            assert_eq!(executor.snapshot().bulk_cpu.running, 1);
-            assert_live_reservations_fit(&executor);
-
-            release
-                .send(())
-                .assured("the bulk job remains blocked until control work finishes");
-            bulk.await
-                .assured("the occupied bulk job exits after its release");
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    #[test]
-    fn shuttle_occupied_bulk_execution_leaves_control_execution_untouched() {
-        check_random_and_pct(occupied_bulk_execution_invariant);
-    }
-
     #[test]
     fn shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched() {
         check_random_and_pct(|| {
             shuttle::future::block_on(super::connector_blocking_isolation());
         });
-    }
-
-    fn waiting_job_drop_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-            let (release, released) = nervix_primitives::sync::oneshot::channel();
-            let occupying_bytes = 1024;
-            let occupying = executor
-                .try_reserve(MemoryClass::Relay, occupying_bytes)
-                .assured("the untouched relay class starts with room");
-            let occupied = executor.clone();
-            let running = nervix_primitives::task::spawn(async move {
-                occupied
-                    .run_cpu(crate::CpuClass::Data, occupying, move |_charge, _| {
-                        started
-                            .send(())
-                            .assured("the test awaits the occupying data job");
-                        released
-                            .blocking_recv()
-                            .assured("the test releases the occupying job before it exits");
-                    })
-                    .await
-                    .assured("the occupying data job runs");
-            });
-            has_started
-                .await
-                .assured("the occupying job reports after taking its worker permit");
-
-            let waiting_bytes = 4096;
-            let waiting_charge = executor
-                .try_reserve(MemoryClass::Relay, waiting_bytes)
-                .assured("the relay class has room for the waiting job");
-            let (admitted, is_admitted) = nervix_primitives::sync::oneshot::channel();
-            let waiting = executor.clone();
-            let cancelled = nervix_primitives::task::spawn(async move {
-                announce_after_first_pending(
-                    waiting.run_cpu(CpuClass::Data, waiting_charge, |_, _| ()),
-                    admitted,
-                )
-                .await
-            });
-            is_admitted
-                .await
-                .assured("the waiting job reports once it waits for the busy worker");
-
-            let waiting_snapshot = executor.snapshot();
-            assert_eq!(waiting_snapshot.data_cpu.running, 1);
-            assert_eq!(waiting_snapshot.data_cpu.waiting, 1);
-            assert_eq!(
-                waiting_snapshot.relay_memory.reserved_bytes,
-                occupying_bytes + waiting_bytes
-            );
-            assert_live_reservations_fit(&executor);
-
-            cancelled.abort();
-            let cancelled_result = cancelled.await;
-            assert!(
-                cancelled_result.is_err(),
-                "the waiting job must be cancelled before it can take the occupied worker"
-            );
-
-            let cancelled_snapshot = executor.snapshot();
-            assert_eq!(cancelled_snapshot.data_cpu.running, 1);
-            assert_eq!(cancelled_snapshot.data_cpu.waiting, 0);
-            assert_eq!(
-                cancelled_snapshot.relay_memory.reserved_bytes,
-                occupying_bytes
-            );
-            assert_live_reservations_fit(&executor);
-
-            release
-                .send(())
-                .assured("the occupying job remains blocked while the waiting job is dropped");
-            running
-                .await
-                .assured("the occupying job exits after its release");
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    #[test]
-    fn shuttle_a_dropped_waiting_job_releases_its_reservation_and_exact_entry() {
-        check_random_and_pct(waiting_job_drop_invariant);
-    }
-
-    fn running_job_cancellation_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-            let (continue_job, may_continue) = nervix_primitives::sync::oneshot::channel();
-            let (exited, has_exited) = nervix_primitives::sync::oneshot::channel();
-            let reservation = executor
-                .try_reserve(MemoryClass::Relay, 8192)
-                .assured("the untouched relay class starts with room");
-            let running = executor.clone();
-            let waiting_snapshot = executor.clone();
-            let task = nervix_primitives::task::spawn(async move {
-                running
-                    .run_cpu(CpuClass::Data, reservation, move |_charge, cancellation| {
-                        started
-                            .send(())
-                            .assured("the test awaits the running job before cancelling it");
-                        may_continue
-                            .blocking_recv()
-                            .assured("the test lets the running job inspect cancellation");
-                        assert!(
-                            cancellation.check().is_err(),
-                            "the running job must observe cancellation after its waiter is dropped"
-                        );
-                        exited
-                            .send(waiting_snapshot.snapshot().relay_memory.reserved_bytes)
-                            .assured("the test waits for the job's charged exit point");
-                    })
-                    .await
-                    .assured("the running job itself exits normally after observing cancellation");
-            });
-            has_started
-                .await
-                .assured("the job reports after taking its worker permit");
-
-            let running_snapshot = executor.snapshot();
-            assert_eq!(running_snapshot.data_cpu.running, 1);
-            assert_eq!(running_snapshot.data_cpu.waiting, 0);
-            assert_eq!(running_snapshot.relay_memory.reserved_bytes, 8192);
-            assert_live_reservations_fit(&executor);
-
-            task.abort();
-            let cancelled_result = task.await;
-            assert!(
-                cancelled_result.is_err(),
-                "dropping the running job's waiter must cancel that waiter"
-            );
-            let cancelled_snapshot = executor.snapshot();
-            assert_eq!(cancelled_snapshot.data_cpu.running, 1);
-            assert_eq!(cancelled_snapshot.data_cpu.waiting, 0);
-            assert_eq!(cancelled_snapshot.relay_memory.reserved_bytes, 8192);
-
-            continue_job
-                .send(())
-                .assured("the running job remains alive after its waiter is cancelled");
-            let charged_at_exit = has_exited
-                .await
-                .assured("the running job reports the charge it sees at exit");
-            assert_eq!(
-                charged_at_exit, 8192,
-                "a running job keeps its charge until it actually exits"
-            );
-
-            let capacity = executor.snapshot().relay_memory.capacity_bytes;
-            let every_memory_permit = executor
-                .reserve(MemoryClass::Relay, capacity)
-                .await
-                .assured("the cancelled job eventually returns its whole reservation");
-            executor
-                .run_cpu(CpuClass::Data, every_memory_permit, |_, _| ())
-                .await
-                .assured("the cancelled job eventually returns its worker permit");
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    #[test]
-    fn shuttle_running_job_observes_cancellation_and_keeps_its_charge_until_exit() {
-        check_random_and_pct(running_job_cancellation_invariant);
-    }
-
-    fn busy_worker_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-            let (release, released) = nervix_primitives::sync::oneshot::channel();
-            let occupying = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the untouched relay class starts with room");
-            let occupied = executor.clone();
-            let running = nervix_primitives::task::spawn(async move {
-                occupied
-                    .run_cpu(crate::CpuClass::Data, occupying, move |_charge, _| {
-                        started
-                            .send(())
-                            .assured("the test awaits the occupying data job");
-                        released
-                            .blocking_recv()
-                            .assured("the test releases the occupying job before it exits");
-                    })
-                    .await
-                    .assured("the occupying data job runs");
-            });
-            has_started
-                .await
-                .assured("the occupying job reports after taking its worker permit");
-
-            let first_charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the relay class has room for the first waiting job");
-            let (admitted, is_admitted) = nervix_primitives::sync::oneshot::channel();
-            let waiting = executor.clone();
-            let first = nervix_primitives::task::spawn(async move {
-                announce_after_first_pending(
-                    waiting.run_cpu(CpuClass::Data, first_charge, |_, _| ()),
-                    admitted,
-                )
-                .await
-            });
-            is_admitted
-                .await
-                .assured("the first job reports once it waits for the busy worker");
-
-            let busy_snapshot = executor.snapshot();
-            assert_eq!(busy_snapshot.data_cpu.running, 1);
-            assert_eq!(busy_snapshot.data_cpu.waiting, 1);
-            assert_live_reservations_fit(&executor);
-
-            let next_charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("memory admission stays independent of busy workers");
-            let (next_registered, is_next_registered) = nervix_primitives::sync::oneshot::channel();
-            let next_executor = executor.clone();
-            let next = nervix_primitives::task::spawn(async move {
-                announce_after_first_pending(
-                    next_executor.run_cpu(CpuClass::Data, next_charge, |_, _| ()),
-                    next_registered,
-                )
-                .await
-            });
-            is_next_registered
-                .await
-                .assured("the next job reports once it waits behind the first");
-
-            let held_snapshot = executor.snapshot();
-            assert_eq!(held_snapshot.data_cpu.running, 1);
-            assert_eq!(
-                held_snapshot.data_cpu.waiting, 2,
-                "every job that finds the worker busy waits, however many already do"
-            );
-            assert_live_reservations_fit(&executor);
-
-            release
-                .send(())
-                .assured("the occupying job remains blocked until the next job waits");
-            running
-                .await
-                .assured("the occupying job exits after its release");
-            first
-                .await
-                .assured("the first waiting job is joined")
-                .assured("the first waiting job runs once the worker frees");
-            next.await
-                .assured("the next job is joined")
-                .assured("the next job runs once the worker takes it");
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    /// Busy workers are backpressure: a job that finds every worker busy waits for one instead of
-    /// being refused, however many jobs already wait, and runs once a worker takes it.
-    #[test]
-    fn shuttle_a_job_that_finds_every_worker_busy_waits_until_one_frees() {
-        check_random_and_pct(busy_worker_invariant);
-    }
-
-    /// The only data worker, held by a job until the check lets that job exit.
-    struct BusyDataWorker {
-        release: nervix_primitives::sync::oneshot::Sender<()>,
-        running: nervix_primitives::task::JoinHandle<()>,
-    }
-
-    impl BusyDataWorker {
-        async fn fill(executor: &Executor) -> Self {
-            let (started, has_started) = nervix_primitives::sync::oneshot::channel();
-            let (release, released) = nervix_primitives::sync::oneshot::channel();
-            let occupying = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the untouched relay class starts with room");
-            let occupied = executor.clone();
-            let running = nervix_primitives::task::spawn(async move {
-                occupied
-                    .run_cpu(crate::CpuClass::Data, occupying, move |_charge, _| {
-                        started
-                            .send(())
-                            .assured("the check awaits the occupying data job");
-                        released
-                            .blocking_recv()
-                            .assured("the check releases the occupying job before it exits");
-                    })
-                    .await
-                    .assured("the occupying data job runs");
-            });
-            has_started
-                .await
-                .assured("the occupying job reports after taking its worker permit");
-            Self { release, running }
-        }
-
-        /// Let the worker's job exit, so the worker takes the waiting jobs in the order they asked,
-        /// and wait for that job.
-        async fn release(self) {
-            self.release
-                .send(())
-                .assured("the occupying job stays blocked until the check releases it");
-            self.running
-                .await
-                .assured("the occupying job exits after its release");
-        }
-    }
-
-    /// A job waiting for the busy worker, and the report its first poll sends once it waits.
-    struct WaitingJob {
-        registered: nervix_primitives::sync::oneshot::Receiver<()>,
-        task: nervix_primitives::task::JoinHandle<Result<(), Report<ExecutionError>>>,
-    }
-
-    impl WaitingJob {
-        /// Spawn a data job that waits for the worker and records `label` in `order` when it runs.
-        fn spawn(
-            executor: &Executor,
-            order: &StdArc<nervix_primitives::sync::blocking::Mutex<Vec<&'static str>>>,
-            label: &'static str,
-        ) -> Self {
-            let charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the relay class has room for a waiting job");
-            let (registered, is_registered) = nervix_primitives::sync::oneshot::channel();
-            let waiter = executor.clone();
-            let job_order = StdArc::clone(order);
-            let task = nervix_primitives::task::spawn(async move {
-                announce_after_first_pending(
-                    waiter.run_cpu(CpuClass::Data, charge, move |_, _| {
-                        job_order.lock().push(label)
-                    }),
-                    registered,
-                )
-                .await
-            });
-            Self {
-                registered: is_registered,
-                task,
-            }
-        }
-    }
-
-    fn waiting_admission_order_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let order = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
-            let busy = BusyDataWorker::fill(&executor).await;
-
-            let WaitingJob {
-                registered,
-                task: waiting,
-            } = WaitingJob::spawn(&executor, &order, "waiting");
-            registered
-                .await
-                .assured("the waiting job reports once it waits for the busy worker");
-            let held = executor.snapshot();
-            assert_eq!(
-                held.data_cpu.waiting, 1,
-                "the job waits for the busy worker"
-            );
-            assert_eq!(held.relay_memory.reserved_bytes, 2 * 1024);
-
-            // A later job asks after the waiting one, racing the release that frees the worker.
-            let late_charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the relay class has room for the late job");
-            let late_executor = executor.clone();
-            let late_order = StdArc::clone(&order);
-            let late = nervix_primitives::task::spawn(async move {
-                late_executor
-                    .run_cpu(CpuClass::Data, late_charge, move |_, _| {
-                        late_order.lock().push("late");
-                    })
-                    .await
-            });
-            busy.release().await;
-            waiting
-                .await
-                .assured("the waiting job is joined")
-                .assured("the waiting job runs once the worker frees");
-            late.await
-                .assured("the late job is joined")
-                .assured("the late job waits for the worker too and runs");
-
-            let order = order.lock().clone();
-            assert_eq!(
-                order.first(),
-                Some(&"waiting"),
-                "the freed worker takes the job that waited for it first: {order:?}"
-            );
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    /// A job waiting for the busy worker takes it once it frees, ahead of a job that asks after it,
-    /// and runs first.
-    #[test]
-    fn shuttle_a_waiting_job_takes_the_freed_worker_ahead_of_a_later_job() {
-        check_random_and_pct(waiting_admission_order_invariant);
-    }
-
-    fn dropped_waiting_admission_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let order = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
-            let busy = BusyDataWorker::fill(&executor).await;
-
-            let WaitingJob {
-                registered,
-                task: dropped,
-            } = WaitingJob::spawn(&executor, &order, "dropped");
-            registered
-                .await
-                .assured("the first waiting job reports once it waits for the busy worker");
-            let WaitingJob {
-                registered: successor_registered,
-                task: successor,
-            } = WaitingJob::spawn(&executor, &order, "successor");
-            successor_registered
-                .await
-                .assured("the second waiting job reports once it waits for the busy worker");
-            assert_eq!(executor.snapshot().relay_memory.reserved_bytes, 3 * 1024);
-            assert_eq!(
-                executor.snapshot().data_cpu.waiting,
-                2,
-                "both jobs that found the worker busy count as waiting"
-            );
-
-            dropped.abort();
-            assert!(
-                dropped.await.is_err(),
-                "dropping a waiting job ends it before a worker takes it"
-            );
-            let abandoned = executor.snapshot();
-            assert_eq!(
-                abandoned.relay_memory.reserved_bytes,
-                2 * 1024,
-                "a waiting job that is dropped returns its charge"
-            );
-            assert_eq!(
-                abandoned.data_cpu.waiting, 1,
-                "a dropped wait stops counting while the job after it still waits"
-            );
-
-            busy.release().await;
-            successor
-                .await
-                .assured("the second waiting job is joined")
-                .assured("the turn the dropped job gave up goes to the job after it");
-            assert_eq!(*order.lock(), vec!["successor"]);
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    /// A waiting job that its caller drops gives up its turn and returns its charge, and the worker
-    /// freed next takes the job waiting after it.
-    #[test]
-    fn shuttle_a_dropped_waiting_job_gives_its_turn_to_the_job_after_it() {
-        check_random_and_pct(dropped_waiting_admission_invariant);
     }
 
     fn growing_job_holds_nothing_while_waiting_invariant() {
@@ -2466,8 +1837,8 @@ mod shuttle_checks {
             let growing = executor.clone();
             let job = nervix_primitives::task::spawn(async move {
                 growing
-                    .run_cpu_growing(
-                        CpuClass::Bulk,
+                    .run_growing(
+                        crate::CpuForm::Behind(CpuSemaphore::Control),
                         MemoryClass::Bulk,
                         first_charge,
                         vec![7_u8; 64 * 1024],
@@ -2520,126 +1891,6 @@ mod shuttle_checks {
         });
     }
 
-    fn reported_wait_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let busy = BusyDataWorker::fill(&executor).await;
-            let waits = crate::CapacityWaits::new();
-            let reporting = executor.reporting_waits_to(&waits);
-
-            // The owner watches from a task of its own, so its watch races the submission that
-            // begins the wait.
-            let (began, has_begun) = nervix_primitives::sync::oneshot::channel();
-            let watched = waits.clone();
-            let watcher = nervix_primitives::task::spawn(async move {
-                watched.began().await;
-                began
-                    .send(())
-                    .assured("the check awaits the owner seeing the wait begin");
-                watched.ended().await;
-            });
-            let charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the relay class has room for the waiting job");
-            let submitted = nervix_primitives::task::spawn(async move {
-                reporting
-                    .run_cpu(CpuClass::Data, charge, |_, _| "ran")
-                    .await
-            });
-            has_begun
-                .await
-                .assured("the owner sees its job begin waiting while the worker is busy");
-            assert!(
-                waits.is_waiting(),
-                "the wait lasts until the worker takes the job"
-            );
-
-            // The freed worker races the owner's watch for the end of the wait.
-            busy.release().await;
-            let ran = submitted
-                .await
-                .assured("the waiting job is joined")
-                .assured("a waiting job runs once the worker takes it");
-            assert_eq!(ran, "ran");
-            watcher
-                .await
-                .assured("the owner sees the wait end once the freed worker takes its job");
-            assert!(!waits.is_waiting());
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    /// An owner watching its work through `CapacityWaits` sees its job begin waiting for a worker of
-    /// a busy class and sees the wait end once a worker takes it, whichever of its watch and the
-    /// job's wait comes first.
-    #[test]
-    fn shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_worker() {
-        check_random_and_pct(reported_wait_invariant);
-    }
-
-    fn withdrawn_carrying_job_racing_its_worker_invariant() {
-        shuttle::future::block_on(async {
-            let executor = small_executor();
-            let order = StdArc::new(nervix_primitives::sync::blocking::Mutex::new(Vec::new()));
-            let busy = BusyDataWorker::fill(&executor).await;
-            let charge = executor
-                .try_reserve(MemoryClass::Relay, 1024)
-                .assured("the relay class has room for the carrying job");
-            let mut home: Option<&'static str> = None;
-            {
-                let job_order = StdArc::clone(&order);
-                let mut carrying = Box::pin(executor.run_cpu_carrying(
-                    CpuClass::Data,
-                    charge,
-                    "session",
-                    &mut home,
-                    move |state, _charge, _| {
-                        job_order.lock().push("carried");
-                        (state, ())
-                    },
-                ));
-                assert!(
-                    std::future::poll_fn(|cx| Poll::Ready(carrying.as_mut().poll(cx)))
-                        .await
-                        .is_pending(),
-                    "the carrying job waits for the busy worker"
-                );
-                // The freed worker races the caller withdrawing the waiting job.
-                let release = nervix_primitives::task::spawn(busy.release());
-                nervix_primitives::task::yield_now().await;
-                drop(carrying);
-                release
-                    .await
-                    .assured("the occupying job exits after its release");
-            }
-            while {
-                let data = executor.snapshot().data_cpu;
-                data.running != 0 || data.waiting != 0
-            } {
-                nervix_primitives::task::consume_budget().await;
-                nervix_primitives::task::yield_now().await;
-            }
-            let ran = order.lock().contains(&"carried");
-            assert!(
-                ran != home.is_some(),
-                "the withdrawn job either ran, taking its state with it, or handed the state \
-                 back, never both and never neither: ran {ran}, home {home:?}"
-            );
-            assert_every_permit_returned(&executor);
-        });
-    }
-
-    /// A caller withdrawing a carrying job races the worker that frees to take it: either the
-    /// worker took the job first and it runs, or the withdrawal took the job back first and its
-    /// state is the caller's again. Every charge and worker returns either way.
-    #[test]
-    fn shuttle_a_withdrawn_carrying_job_racing_its_worker_runs_or_hands_its_state_back() {
-        check_random_and_pct(withdrawn_carrying_job_racing_its_worker_invariant);
-    }
-
-    /// A growing job that runs short gives its charge back before it waits for the larger one, so
-    /// a charge queued behind it is granted the room it held: it never waits for room while holding
-    /// any.
     #[test]
     fn shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing() {
         check_random_and_pct(growing_job_holds_nothing_while_waiting_invariant);
@@ -2722,17 +1973,16 @@ mod shuttle_checks {
         check_random_and_pct(|| {
             shuttle::future::block_on(async {
                 let executor = small_executor();
+                let lane = executor.ordered_consensus_io();
                 let mut submissions = Vec::new();
                 for value in 0..3 {
                     nervix_primitives::task::consume_budget().await;
-                    let submitted = executor.clone();
+                    let submitted = lane.clone();
                     let charge = executor
                         .try_reserve(MemoryClass::Management, 1)
                         .assured("three bytes fit in the management budget");
                     submissions.push(nervix_primitives::task::spawn(async move {
-                        submitted
-                            .run_cpu(CpuClass::Control, charge, move |_, _| value)
-                            .await
+                        submitted.run(charge, move |_, _| value).await
                     }));
                 }
                 for (value, submission) in submissions.into_iter().enumerate() {
@@ -2745,7 +1995,7 @@ mod shuttle_checks {
                         value
                     );
                 }
-                assert_eq!(executor.snapshot().control_cpu.completed, 3);
+                assert_eq!(lane.snapshot().completed, 3);
                 assert_every_permit_returned(&executor);
             });
         });

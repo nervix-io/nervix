@@ -4,9 +4,8 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The earliest rejected record of each partition no commit has passed yet, and the
-//!   consumer context that starts each such partition at that record whenever the group assigns
-//!   it, so a reassignment never resumes it from a committed offset past an unacknowledged record
-//!   or from where `START AT` places a partition without one.
+//!   consumer context that starts each such partition at that record when the group assigns it.
+//!   The context also retains a rebalance event until a connector worker applies it.
 //! - **Depends on.** `rust-rdkafka`'s client and consumer contexts, its assignment calls and
 //!   topic partition lists, and the boundary's thread-blocking lock.
 //! - **Must not know.** The host, domain-owned offsets, how a commit reaches its coordinator, or
@@ -20,22 +19,62 @@
     )
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, ops::Deref};
 
 use nervix_connector::DomainOffsetPosition;
 use nervix_models::ConnectorKind;
 use nervix_primitives::sync::blocking::Mutex;
 use rdkafka::{
     ClientContext,
-    consumer::{BaseConsumer, Consumer as _, ConsumerContext, RebalanceProtocol, StreamConsumer},
-    error::{KafkaError, RDKafkaErrorCode},
+    config::ClientConfig,
+    consumer::{BaseConsumer, Consumer, ConsumerContext, RebalanceProtocol, StreamConsumer},
+    error::{KafkaError, KafkaResult, RDKafkaErrorCode},
     topic_partition_list::{Offset, TopicPartitionList},
     types::RDKafkaRespErr,
 };
 use tracing::warn;
 
 /// The consumer of every Kafka ingestor and partition inspector.
-pub(super) type KafkaConsumer = StreamConsumer<KafkaConsumerContext>;
+pub(super) struct KafkaConsumer(StreamConsumer<KafkaConsumerContext>);
+
+impl KafkaConsumer {
+    pub(super) fn new(config: &ClientConfig) -> KafkaResult<Self> {
+        config
+            .create_with_context(KafkaConsumerContext::default())
+            .map(Self)
+    }
+
+    pub(super) fn finish_rebalance(&self) {
+        if let Some(mut event) = self.context().take_rebalance() {
+            self.context()
+                .apply_rebalance(&self.0, event.reason, &mut event.partitions);
+        }
+    }
+}
+
+impl Deref for KafkaConsumer {
+    type Target = StreamConsumer<KafkaConsumerContext>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for KafkaConsumer {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "marks the consumer as retiring once on its worker before native close"
+        )
+    )]
+    fn drop(&mut self) {
+        // The retirement worker owns this consumer exclusively. Respond to an event a cancelled
+        // read already took before the native destructor polls for the group's final revocation.
+        self.finish_rebalance();
+        self.context().group.lock().retiring = true;
+    }
+}
 
 /// One partition of a topic an ingestor rejected records of.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -131,29 +170,39 @@ impl RejectionFloors {
     }
 }
 
+struct KafkaRebalance {
+    reason: RDKafkaRespErr,
+    partitions: TopicPartitionList,
+}
+
+#[derive(Default)]
+struct KafkaGroupState {
+    floors: RejectionFloors,
+    rebalance: Option<KafkaRebalance>,
+    retiring: bool,
+}
+
 /// The context of every Kafka ingestor and partition inspector consumer.
 ///
 /// Logging, errors and statistics keep rust-rdkafka's default handling. A rebalance assigns and
 /// revokes partitions as rust-rdkafka's default handling does, after it started every assigned
-/// partition that has a floor at that floor. librdkafka runs the rebalance while the ingestor
-/// polls for its next batch or services an allowance hold. An admitted allowance poll finishes
-/// before the ingestor settles a batch or changes lifecycle state, so the floor is never
-/// contended by these operations.
+/// partition that has a floor at that floor. A driver poll delivers at most one rebalance and
+/// yields. The caller applies that event on a connector worker before it polls again. Only the
+/// retired consumer's native destructor applies callbacks inline, already on its retirement worker.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "an ingestor records its rejected partitions once per rejection, confirms them \
-                  once per acknowledged batch while a rejection is outstanding, and its consumer \
-                  stages them once per rebalance",
-        key = "one Kafka consumer's rejected partitions",
-        bound = "one floor per partition of the ingestor's topic; no guard is held across an \
-                 await or a driver call that waits on the broker"
+        reason = "the consumer holds a rebalance across the poll and the connector job, and \
+                  stages the rejected partitions once per assignment",
+        key = "one Kafka consumer's group state",
+        bound = "one floor per topic partition and one native rebalance; no guard is held across \
+                 an await or native assignment"
     )
 )]
 #[derive(Default)]
 pub(super) struct KafkaConsumerContext {
-    floors: Mutex<RejectionFloors>,
+    group: Mutex<KafkaGroupState>,
 }
 
 impl KafkaConsumerContext {
@@ -161,15 +210,15 @@ impl KafkaConsumerContext {
     /// the ingestor rewinds the partitions it is still assigned, so a partition the group assigns
     /// from then on starts at its floor.
     pub(super) fn record_rejection(&self, starts: &[DomainOffsetPosition]) {
-        self.floors.lock().record(starts);
+        self.group.lock().floors.record(starts);
     }
 
     /// Forgets the floors that `committed`, the next offsets a commit stored, passed, and returns
     /// whether any rejection is still outstanding.
     pub(super) fn confirm_commit(&self, committed: &[DomainOffsetPosition]) -> bool {
-        let mut floors = self.floors.lock();
-        floors.confirm(committed);
-        !floors.is_empty()
+        let mut group = self.group.lock();
+        group.floors.confirm(committed);
+        !group.floors.is_empty()
     }
 
     /// Starts every partition of `assignment` that has a floor at its floor, as
@@ -179,27 +228,53 @@ impl KafkaConsumerContext {
         assignment: &mut TopicPartitionList,
         protocol: &RebalanceProtocol,
     ) -> Result<(), KafkaError> {
-        self.floors.lock().stage(assignment, protocol)
+        self.group.lock().floors.stage(assignment, protocol)
     }
 
     /// The partitions whose rejections no commit has passed yet.
     #[cfg(test)]
     pub(super) fn floors(&self) -> RejectionFloors {
-        self.floors.lock().clone()
+        self.group.lock().floors.clone()
     }
-}
 
-impl ClientContext for KafkaConsumerContext {}
+    pub(super) fn has_pending_rebalance(&self) -> bool {
+        self.group.lock().rebalance.is_some()
+    }
 
-impl ConsumerContext for KafkaConsumerContext {
-    fn rebalance(
+    fn retain_rebalance(&self, reason: RDKafkaRespErr, partitions: &TopicPartitionList) -> bool {
+        let mut group = self.group.lock();
+        if group.retiring {
+            return false;
+        }
+        assert!(
+            group.rebalance.is_none(),
+            "a Kafka poll must finish the previous rebalance"
+        );
+        group.rebalance = Some(KafkaRebalance {
+            reason,
+            partitions: partitions.clone(),
+        });
+        true
+    }
+
+    fn take_rebalance(&self) -> Option<KafkaRebalance> {
+        self.group.lock().rebalance.take()
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the connector job's stream consumer and the retirement \
+                                   callback's base consumer both apply the native rebalance \
+                                   under a connector permit")
+    )]
+    fn apply_rebalance(
         &self,
-        base_consumer: &BaseConsumer<Self>,
+        consumer: &impl Consumer<Self>,
         err: RDKafkaRespErr,
         tpl: &mut TopicPartitionList,
     ) {
         let connector = ConnectorKind::Kafka;
-        let protocol = base_consumer.rebalance_protocol();
+        let protocol = consumer.rebalance_protocol();
         match err {
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS => {
                 if let Err(error) = self.stage_assignment(tpl, &protocol) {
@@ -210,8 +285,8 @@ impl ConsumerContext for KafkaConsumerContext {
                     );
                 }
                 let assigned = match protocol {
-                    RebalanceProtocol::Cooperative => base_consumer.incremental_assign(tpl),
-                    RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.assign(tpl),
+                    RebalanceProtocol::Cooperative => consumer.incremental_assign(tpl),
+                    RebalanceProtocol::Eager | RebalanceProtocol::None => consumer.assign(tpl),
                 };
                 if let Err(error) = assigned {
                     warn!(error = %error, "failed to take up a {connector} consumer group assignment");
@@ -219,8 +294,8 @@ impl ConsumerContext for KafkaConsumerContext {
             }
             RDKafkaRespErr::RD_KAFKA_RESP_ERR__REVOKE_PARTITIONS => {
                 let revoked = match protocol {
-                    RebalanceProtocol::Cooperative => base_consumer.incremental_unassign(tpl),
-                    RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.unassign(),
+                    RebalanceProtocol::Cooperative => consumer.incremental_unassign(tpl),
+                    RebalanceProtocol::Eager | RebalanceProtocol::None => consumer.unassign(),
                 };
                 if let Err(error) = revoked {
                     warn!(error = %error, "failed to give up a revoked {connector} assignment");
@@ -232,13 +307,28 @@ impl ConsumerContext for KafkaConsumerContext {
                     "{connector} consumer group rebalance failed; the consumer gives up its assignment"
                 );
                 let revoked = match protocol {
-                    RebalanceProtocol::Cooperative => base_consumer.incremental_unassign(tpl),
-                    RebalanceProtocol::Eager | RebalanceProtocol::None => base_consumer.unassign(),
+                    RebalanceProtocol::Cooperative => consumer.incremental_unassign(tpl),
+                    RebalanceProtocol::Eager | RebalanceProtocol::None => consumer.unassign(),
                 };
                 if let Err(error) = revoked {
                     warn!(error = %error, "failed to give up a {connector} assignment after a failed rebalance");
                 }
             }
+        }
+    }
+}
+
+impl ClientContext for KafkaConsumerContext {}
+
+impl ConsumerContext for KafkaConsumerContext {
+    fn rebalance(
+        &self,
+        consumer: &BaseConsumer<Self>,
+        reason: RDKafkaRespErr,
+        partitions: &mut TopicPartitionList,
+    ) {
+        if !self.retain_rebalance(reason, partitions) {
+            self.apply_rebalance(consumer, reason, partitions);
         }
     }
 }

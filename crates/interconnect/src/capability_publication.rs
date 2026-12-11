@@ -109,6 +109,11 @@ mod tests {
                             nervix_arbitrary::Domain::Vocabulary,
                         )
                         .node_membership_capabilities(),
+                        cpu_permits: nervix_models::CpuPermitCapabilities {
+                            data_path: std::num::NonZeroU64::MIN,
+                            password: std::num::NonZeroU64::MIN,
+                            control: std::num::NonZeroU64::MIN,
+                        },
                         listeners: nervix_arbitrary::Arbitrary::new(
                             &[],
                             nervix_arbitrary::Domain::Vocabulary,

@@ -6,7 +6,7 @@
 //!   data-path semaphore, and the delivery, quiesce decisions, stop, transport service and work
 //!   accounting of a payload that waits.
 //! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
-//!   fixture that installs the domain, the scripted connector of each entity, and a single-worker
+//!   fixture that installs the domain, the scripted connector of each entity, and a single-permit
 //!   executor.
 //! - **Must not know.** Broker drivers or the ingestor loops that call the host.
 
@@ -59,7 +59,7 @@ const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
 };
 
 /// A running domain whose endpoint ingestor `event_source` unfolds every payload behind the
-/// data-path semaphore of a single-worker executor, and a subscriber to the relay `events` it
+/// data-path semaphore of a single-permit executor, and a subscriber to the relay `events` it
 /// feeds.
 pub(super) struct UnfoldingDomain {
     pub(super) runtime: Runtime,

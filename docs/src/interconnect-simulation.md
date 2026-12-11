@@ -55,12 +55,12 @@ them substitutes for another.
 
 | Path | Kind | Owns |
 | --- | --- | --- |
-| `crates/primitives/src/net.rs`, `time.rs` and `task.rs` | Product seam | The primitive boundary's selection for the Turmoil build: Turmoil's sockets and the simulated `lookup_host` in `net`, Tokio's timers and instants in `time`, which follow each host's clock, and `task::spawn_cpu`, which drains an admitted CPU worker as a scheduler task, yielding between bounded job callbacks. Production takes Tokio's sockets and drains the worker on the blocking pool |
+| `crates/primitives/src/net.rs`, `time.rs` and `task.rs` | Product seam | Turmoil's sockets and simulated `lookup_host`, Tokio's timers and instants that follow each host's clock, and task dispatch that keeps admitted work on its host. In production the same boundary uses Tokio's sockets and blocking pool |
 | `crates/dns` and `crates/interconnect/src/peer_resolver.rs` | Product seam | The node resolver uses Hickory in production and the simulated host's DNS table in Turmoil. The same resolver answers peer and native client lookups |
 | `crates/interconnect/src/authentication.rs` | Product seam | `TransportClock`, the one UTC clock each TLS bundle judges certificates by. Whole nodes take the selected host clock. Transport fixtures can supply a skewed clock |
 | `src/application/listener_io.rs` | Product seam | The selected wall clock for the `Date` header of simulated HTTP and gRPC responses |
 | `crates/interconnect/src/entropy.rs` | Product seam | `TransportEntropy`, the source of the process epoch and relay grant identifiers. `TransportEntropy::operating_system` in production, `TransportEntropy::from_source` for a controlled environment |
-| `crates/execution/src/workers.rs` and `crates/execution/src/blocking.rs` | Product owner | Admission, charges and cancellation of CPU and consensus work. The selected worker yields between bounded callbacks in Turmoil |
+| `crates/execution/src/cpu_semaphore.rs` and `workers.rs` | Product owner | Admission, charges and cancellation for jobs behind CPU semaphores and for the consensus store's ordered lane. Their dispatch lives in `crates/execution/src/blocking.rs`. Under Turmoil it uses `task::spawn_cpu` for each admitted semaphore job and for the consensus lane, which yields between callbacks |
 | `crates/primitives/src/lib.rs` | Product seam | The compile error when two execution modes are selected together |
 | `crates/interconnect/tests/simulation/runner.rs` | Harness | Run configuration, the scheduler thread and its real-time bound, host supervision, first-panic capture, seeded entropy, and the semantic trace. The library's own simulation tests include it as `simulation_runner` |
 | `crates/interconnect/tests/simulation/utc.rs` | Harness | A clock provider for transport certificate tests that need to shift a host's UTC |
@@ -73,12 +73,12 @@ them substitutes for another.
 | `crates/interconnect/tests/simulation/isolation.rs` | Harness | The three-host stalled-peer scenario and the capacity bounds it checks |
 | `crates/interconnect/tests/simulation/materialized.rs` | Harness | Typed branch descriptions and 3 MiB Arrow payloads in 64 KiB bulk chunks across a partition, repair and serving transport replacement |
 | `crates/interconnect/tests/simulation/progress.rs` | Harness | Application progress reports and revision queries between a reporter and a leader across a partition, a held reply and repair |
-| `crates/interconnect/tests/simulation/node_loss.rs` | Harness | Members that answer health probes and judges that probe their recorded runs, rule on each and record and withdraw verdicts while they lead, across silent gossip, partitions, leader changes and a whole-cluster restart |
+| `crates/interconnect/tests/simulation/node_loss.rs` | Harness | Members that answer health probes and judges that probe their recorded runs, rule on each and record and withdraw verdicts while they lead, across silent gossip, a member busy with cooperative data work, partitions, leader changes and a whole-cluster restart |
 | `crates/interconnect/tests/simulation/process_target.rs` | Harness | Exact-process requests before and after the receiver transport restarts under the same authenticated node name |
 | `crates/interconnect/src/authentication/simulation_tests.rs` | Harness | Certificate validity, expiry drain, handshake deadlines, and trace replay under the simulated clock |
 | `crates/interconnect/src/wire.rs`, module `simulation_checks` | Harness | Seeded rkyv round trips through the execution owner |
 | `crates/execution/src/workers.rs`, module `simulation_checks` | Harness | Waiting jobs, admission order, and charge ownership of the Turmoil CPU strategy |
-| `crates/execution/src/workers.rs`, `HeldWorker` | Harness | The test-only owner hold that keeps a class's worker active without parking a thread, so every execution check that fills a class also completes on the simulated scheduler |
+| `crates/execution/src/workers.rs`, `HeldWorker` | Harness | The test-only owner hold that keeps the consensus lane's worker active without parking a thread, so every execution check that fills the lane also completes on the simulated scheduler |
 | `crates/primitives/src/tests/simulated_host.rs` | Harness | The boundary's own check that sockets, name lookup, timers, and admitted CPU jobs belong to the simulated host whose task uses them |
 | `justfile` and the `turmoil` job in `.github/workflows/check.yaml` | Tooling | The recipes, budgets, validation, and CI artifact |
 
@@ -168,10 +168,11 @@ The transport encodes and decodes through `nervix-execution`, which submits ever
 through the boundary's `task::spawn_cpu`. In the Turmoil build that runs the job as a Tokio task on
 the host's scheduler instead of on the blocking pool, so the job body is one scheduling step of the
 simulation. The executor is the mechanism's only caller: the boundary check rejects it anywhere
-else, so no caller runs CPU work on the scheduler without admission. Per-class workers, the jobs
+else, so no caller runs CPU work on the scheduler without admission. Semaphore permits, the jobs
 waiting for them, memory charges and cooperative cancellation follow the same policy as production.
-A waiting caller that leaves gives up its turn and its charge; a running job keeps its worker and
-charge until it exits, even when its caller leaves.
+A waiting caller that leaves gives up its turn and its charge; a running job keeps its permit and
+charge until it exits, even when its caller leaves. A job small enough to run inline runs in its
+caller's poll, as in production.
 
 Turmoil can vary the order of tasks around a job. Races inside a callback need Shuttle or real
 threads. Whole-node tests also dispatch admitted synchronous storage jobs in a host task. The
@@ -184,12 +185,11 @@ on, and the suite would spend its whole budget on that test. The unit tests of `
 run in this build as the `execution` invocation of `just test-turmoil`, apart from the ordinary
 drain regressions of `workers::dispatch_checks` and
 `tests::a_growing_job_that_ran_short_gives_back_its_charge_waits_and_runs_again`, whose job under
-test pauses inside its own first attempt until a charge queues behind it. A check that needs a
-class's worker occupied, such as the capacity-wait checks and the busy CPU worker check, therefore
-holds it with the pool's test-only owner hold, `HeldWorker`, which marks the worker active without
-parking a thread and gives it back through the same transition as a job that ends. A synchronous
-node storage operation can stall the simulated step while its filesystem operation finishes. The
-runner bounds such a stall in real time.
+test pauses inside its own first attempt until a charge queues behind it. A test that needs an
+occupied CPU semaphore can hold its permit, and a test that needs an occupied consensus lane can
+take the lane's `HeldWorker`. The hold marks the worker active and returns it through the same
+transition as a finished job. A synchronous storage operation can stall the simulated step while
+its filesystem operation finishes. The runner bounds that stall in real time.
 
 ### Time
 
@@ -604,7 +604,7 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | --- | --- | --- | --- | --- |
 | peer resolution | `peer_resolution_uses_simulated_dns` | 41 | 1 s / 200 / 3 s | A peer endpoint resolves to its simulated address through Turmoil DNS |
 | host isolation | `simulated_hosts_keep_their_own_names_sockets_and_clocks` | 43, 7053 | 15 s / 20,000 / 60 s | Once both report that they listen, two hosts listening on one port are each reached at their own address, a name no host holds fails as not existing without time passing, and a ten-second wait completes only on the simulated clock |
-| bounded CPU worker | `bounded_cpu_job_runs_on_the_simulated_scheduler` | 1–12 | 1 s / 200 / 3 s | Every CPU and memory class runs its job on the scheduler thread, and every queue and reservation returns to zero |
+| bounded CPU job | `bounded_cpu_job_runs_on_the_simulated_scheduler` | 1–12 | 1 s / 200 / 3 s | A CPU job admitted behind each CPU semaphore and under each memory class runs on the scheduler thread, and every waiting count and reservation returns to zero |
 | typed Arrow exchange | `transport::production_transport_exchanges_typed_arrow_batch_and_state_frames_over_simulated_tcp` | 49 | 30 s / 50,000 / 90 s | After a listener rebind, production TLS, HTTP/2, typed envelopes, and Arrow IPC carry a typed request, a relay payload and generation-qualified state frames |
 | materialized state owner replacement | `transport::materialized::materialized_branch_state_transfers_reconnect_to_the_replacement_owner` | 51, 53 | 180 s / 200,000 / 120 s | Two branch placements describe and stream a 3 MiB Arrow payload at revision 1, then a partition after the first received frame interrupts another fetch. The partition drops what the first owner still had in flight under the bulk receive window, and the simulated TCP never resends it, so the bulk connection stays half-open after repair; like the description request, a revision-2 fetch that meets the replaced owner's reset on it is retried on a fresh connection. After repair and serving transport replacement, both branches transfer at revision 2. The client verifies exact length and digest at both revisions. This exercises the transport and typed checkpoint envelope; server installation, disk durability and whole-cluster recovery are covered separately. |
 | collected window state owner replacement | `transport::materialized::collected_window_sequences_survive_partition_and_owner_replacement` | 61 | 180 s / 200,000 / 120 s | The same partition, repair and transport-owner replacement path carries `WindowProcessor` placements for two branches at two generations. Each multi-chunk Arrow payload contains a complete scalar list and a nested list of two-element arguments; decoding must preserve every value, type, position and branch/generation distinction. Exact length and digest also match. This is checkpoint transport evidence; the public window recovery scenarios exercise native collection, replica promotion and installation. |
@@ -636,9 +636,10 @@ seeds twice each, in fresh processes; the sweep replaces the seeds without weake
 | a waiting stop whose owner is lost | `transport::stop::a_waiting_stop_whose_owner_is_lost_goes_on_with_the_next_owner` | 155, 157 | 85 s / 100,000 / 90 s | Three hosts: the stop's first owner, its next owner and the node that holds the work in motion. The first owner finds a publish on the wire and is partitioned from both others, so its round ends unanswered. The next owner drains under a coordination identity of its own and finds the same work; once its operator enforces the stop, the node reports pending while its teardown runs and then exactly what it cut. This exercises the production stop request shapes across the loss of their coordinator; the committed decision a `CANCEL` or `ENFORCE` makes is covered by the consensus owner tests, the registered Shuttle check and the public leader-change scenario. |
 | a drop with a node partitioned across it | `transport::entity_drop::a_drop_report_reaches_a_node_partitioned_across_the_drop_after_repair` | 171, 173 | 85 s / 100,000 / 90 s | Three hosts: the drop's coordinator, a prompt node and a late one. The prompt node reports what it discarded at once. The drop report request across a partition of the late node ends unanswered within the ceiling its coordinator names for the collection; after repair the late node answers pending until it applies the drop, then reports exactly what it discarded. This exercises the production drop report request shape, its coordination identity and the collection's ceiling over the transport; what a node destroys and releases is covered by its owner tests, the registered Shuttle check and the public scenarios, a node down during the drop included. |
 | a node that gossip never reaches | `transport::node_loss::a_node_that_answers_probes_while_gossip_never_reaches_it_is_never_lost` | 601, 603 | 240 s / 400,000 / 120 s | A leader and a node whose gossip exchanges all go unanswered, so no member list ever names the node. For three times the node unavailability timeout the leader's probes find the node's recorded run answering and rule nothing, over the connection the unanswered gossip shares with them |
+| a member whose async workers run cooperative data work | `transport::node_loss::a_node_whose_async_workers_run_cooperative_data_work_is_never_lost` | 641, 643 | 240 s / 400,000 / 120 s | The silent-gossip case with the node's async runtime running cooperative CPU work from its start to the end of the run: in every simulated tick it hashes 16 KiB in units of 1,024 words with a yield after each. For three times the node unavailability timeout the load does more units every round while the leader's probes find the node's run answering and rule nothing |
 | an interconnect partition of a member | `transport::node_loss::a_partitioned_node_is_lost_after_the_interval_and_found_again_after_repair` | 611, 613 | 240 s / 400,000 / 120 s | A partition of the leader from a node that answered records the node's run lost no sooner than the node unavailability timeout after the cut; after repair the same run's answer withdraws the verdict |
 | a leader change while a verdict stands | `transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out` | 621, 623 | 240 s / 400,000 / 120 s | Only the first leader loses the node. A successor whose own probes reach it withdraws the verdict; partitioned in turn, it records its own no sooner than the interval after its own cut; leadership back at the first leader, whose probes still fail, keeps that verdict unchanged; repair withdraws it |
-| a whole-cluster restart | `transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval` | 631, 633 | 240 s / 400,000 / 120 s | The leader and two nodes stop and the leader returns first, as a transport that has probed nobody: it records nothing while its own probes have failed for less than the interval. A node that returns within it answers as a run its record does not name yet and is never lost, and only the node that stays down is recorded lost, no sooner than the interval after the leader started. These four cases exercise the production probe, its history, its standing and its ruling over the transport. A register every host reads at once stands in for the replicated verdicts; their commands and fences, and what placement does with them, are covered by their owners' tests and the public scenarios. |
+| a whole-cluster restart | `transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval` | 631, 633 | 240 s / 400,000 / 120 s | The leader and two nodes stop and the leader returns first, as a transport that has probed nobody: it records nothing while its own probes have failed for less than the interval. A node that returns within it answers as a run its record does not name yet and is never lost, and only the node that stays down is recorded lost, no sooner than the interval after the leader started. These five cases exercise the production probe, its history, its standing and its ruling over the transport. A register every host reads at once stands in for the replicated verdicts; their commands and fences, and what placement does with them, are covered by their owners' tests and the public scenarios. |
 | process-bound request across transport replacement | `transport::process_target::a_process_bound_request_cannot_reach_a_replacement_transport` | 137, 139 | 30 s / 50,000 / 90 s | An exact-process request succeeds; the receiver restarts its transport at the same address with a distinct authenticated process epoch; a request retaining the preceding epoch fails before its handler, and a request naming the replacement succeeds. The connection lease supplies the epoch fence without adding fields to each request payload. |
 | connection replacement while its predecessor drains | `transport::connection_replacement::a_replacement_carries_new_exchanges_while_its_predecessor_drains` | 141, 143 | 30 s / 50,000 / 90 s | A management connection holds a discovery exchange while the dialing node replaces its pool. The replacement answers a liveness request before the discovery exchange is released. The predecessor returns the original answer and both transports release their connections on shutdown. |
 
@@ -712,7 +713,11 @@ exactly once.
 The backup cases send the production typed capture, inventory, and bulk fetch messages. A request
 that claims another process epoch is rejected before the capture or stream handler runs. The
 partition case bounds a fetch from an owner that does not answer by the backup's ceiling, leaves the staged section available
-when the link is partitioned, repairs the link, and reads the verified section. The restart case
+when the link is partitioned, repairs the link, and reads the verified section. The partition drops
+what the owner still had in flight on the bulk connection, and the simulated TCP never resends it,
+so that connection can stay half-open after the repair while liveness recovers on the management
+pool; the first fetch after the repair may be the write that finds it ended, and only then, with
+the bulk connection's end recorded, does the client open the fetch again on a fresh connection. The restart case
 ends an owner process after its first stream chunk;
 the incomplete stream fails, and the rebound owner has no stage from that process. The inventory
 case partitions the coordinator's link to the capture owner, and later holds it, while the
@@ -730,15 +735,16 @@ never answers, leaves resource streams unread, and sends a relay batch the hub h
 admitting. The healthy peer keeps exchanging shared management work, liveness, typed Arrow commands,
 whole resource streams, and admitted relay batches with the hub throughout. Every observation of a
 host checks its pool connections per peer, leased streams per connection, admissions per direction
-and subquota, and memory budgets against their configured bounds, and the jobs each worker class
-runs against its workers.
+and subquota, and memory budgets against their configured bounds, and the jobs each CPU semaphore
+runs against its permits.
 
 Key transitions assert exact values. The stalled peer holds all 32 shared management streams of its
 connection while liveness, cancellation, and discovery still use the reserved streams, and one more
 shared operation waits for a stream until its caller's own deadline. A burst of eleven shared bulk
 requests encodes one at a time, because each leases the peer's one shared bulk stream before it
-encodes: the other ten wait for that stream holding no copy, and control work is admitted in the
-same pass. Unread 2 MiB resource streams stop at one
+encodes: the other ten wait for that stream holding no copy, and a liveness request goes ahead in
+the same pass. These requests and their answers are small, so each is encoded and decoded in the
+poll that handles it, taking no data-path permit, and every one is answered. Unread 2 MiB resource streams stop at one
 bulk receive window each, which the stalled peer backs with one `bulk_window` reservation per
 stream. They keep their admission and the chunk their window refused for as long as the stalled
 peer lives, thirty simulated seconds included, and once it reads them they complete and return every
@@ -774,6 +780,15 @@ may conclude from its own probes over a faulty network, and when. A verdict neve
 the node unavailability timeout after the fault that silences the run, whichever judge records it and
 however recently that judge started, and no verdict survives the run's answer to the judge that
 leads.
+
+A member whose async workers are busy with cooperative data work keeps answering: its probe
+handler, transport and connections run between the units of that work, so the leader's probes find
+its run answering and no verdict comes. Turmoil charges CPU work no simulated time and advances a
+host's paused clock only once its runtime is idle, so the load runs one batch of units in each
+simulated tick and then waits for the next; within a batch the node's other tasks run only at the
+yields that end its units. How long a unit takes on real hardware, and whether a slow unit could
+delay a probe beyond its deadline, is outside the simulation and bounded by the cooperative unit
+sizes `nervix-execution` declares.
 
 ### Join Refusal And Rolling Timing Changes
 

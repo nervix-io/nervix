@@ -24,7 +24,7 @@ use nervix_backup::{
     MATERIALIZED_COLUMNS_BYTES, MATERIALIZED_IDENTITIES_BYTES, MaterializedIdentitiesRecord,
     MaterializedRelayDescriptor, SectionPath,
 };
-use nervix_execution::{ChargedBytes, CpuClass, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, CpuForm, CpuSemaphore, Executor, MemoryClass};
 use nervix_models::{
     BranchKeyFingerprint, ModelKind, NodeRef, PlacedNode, RemoteRuntimeRecordMetadata, Unit,
 };
@@ -241,45 +241,50 @@ async fn prepare_materialized_checkpoint(
         let descriptor_count = descriptor.record_count;
         let declarations = declarations.clone();
         let decoded = executor
-            .run_cpu(CpuClass::Bulk, charge, move |charge, cancellation| {
-                cancellation
-                    .check()
-                    .change_context(MaterializedRestoreError::Cancelled)?;
-                let record = MaterializedIdentitiesRecord::decode(section.as_str(), &identities)
-                    .change_context(MaterializedRestoreError::Identities)?;
-                let mut native_identities = Vec::with_capacity(record.identities.len());
-                for (index, identity) in record.identities.into_iter().enumerate() {
+            .run(
+                CpuForm::Behind(CpuSemaphore::Control),
+                charge,
+                move |charge, cancellation| {
                     cancellation
                         .check()
                         .change_context(MaterializedRestoreError::Cancelled)?;
-                    if !branches.insert(identity.branch.clone())
-                        || (!identity.branch.is_parametrized() && descriptor_count != 1)
-                    {
-                        return Err(Report::new(MaterializedRestoreError::Identities));
+                    let record =
+                        MaterializedIdentitiesRecord::decode(section.as_str(), &identities)
+                            .change_context(MaterializedRestoreError::Identities)?;
+                    let mut native_identities = Vec::with_capacity(record.identities.len());
+                    for (index, identity) in record.identities.into_iter().enumerate() {
+                        cancellation
+                            .check()
+                            .change_context(MaterializedRestoreError::Cancelled)?;
+                        if !branches.insert(identity.branch.clone())
+                            || (!identity.branch.is_parametrized() && descriptor_count != 1)
+                        {
+                            return Err(Report::new(MaterializedRestoreError::Identities));
+                        }
+                        let record_number = index.checked_add(1).assured(
+                            "an identity's index is below the length of the list that holds it",
+                        );
+                        declarations
+                            .admit(&identity.branch)
+                            .change_context_lazy(|| MaterializedRestoreError::BranchKey {
+                                section: section.clone(),
+                                record: record_number,
+                            })?;
+                        native_identities.push((
+                            identity
+                                .branch
+                                .map_fields(nervix_backup::StateField::into_remote),
+                            identity.watermarks,
+                        ));
                     }
-                    let record_number = index.checked_add(1).assured(
-                        "an identity's index is below the length of the list that holds it",
-                    );
-                    declarations
-                        .admit(&identity.branch)
-                        .change_context_lazy(|| MaterializedRestoreError::BranchKey {
-                            section: section.clone(),
-                            record: record_number,
-                        })?;
-                    native_identities.push((
-                        identity
-                            .branch
-                            .map_fields(nervix_backup::StateField::into_remote),
-                        identity.watermarks,
-                    ));
-                }
-                let bytes = materialized_identity_section(native_identities)
-                    .change_context(MaterializedRestoreError::Encoding)?;
-                Ok::<_, Report<MaterializedRestoreError>>((
-                    ChargedBytes::from_owned(bytes, charge),
-                    branches,
-                ))
-            })
+                    let bytes = materialized_identity_section(native_identities)
+                        .change_context(MaterializedRestoreError::Encoding)?;
+                    Ok::<_, Report<MaterializedRestoreError>>((
+                        ChargedBytes::from_owned(bytes, charge),
+                        branches,
+                    ))
+                },
+            )
             .await
             .change_context(MaterializedRestoreError::Admission)??;
         branches = decoded.1;
@@ -547,52 +552,56 @@ async fn inherited_row_owners(
             let path = group.identities.path.clone();
             let unit = source.descriptor.unit;
             owners = executor
-                .run_cpu(CpuClass::Bulk, reservation, move |charge, cancellation| {
-                    let record = MaterializedIdentitiesRecord::decode(path.as_str(), &bytes)
-                        .change_context(MaterializedRestoreError::Identities)?;
-                    for (index, identity) in record.identities.into_iter().enumerate() {
-                        cancellation
-                            .check()
-                            .change_context(MaterializedRestoreError::Cancelled)?;
-                        let key = declarations
-                            .admit(&identity.branch)
-                            .change_context_lazy(|| MaterializedRestoreError::BranchKey {
-                                section: path.clone(),
-                                record: index.checked_add(1).verified(
-                                    "a bounded identity record index leaves room for its \
-                                     one-based number",
-                                ),
-                            })?
-                            .ok_or_else(|| Report::new(MaterializedRestoreError::Identities))?;
-                        let fingerprint = key.fingerprint();
-                        let origin = key.inherited_origin();
-                        let rank = super::partitions::holder_rank(
-                            node.placed(),
-                            unit,
-                            &fingerprint,
-                            origin,
-                        );
-                        match owners.holders.get_mut(&fingerprint) {
-                            Some(present) if present.rank > rank => {}
-                            Some(present) if present.rank == rank => {
-                                present.ambiguous |= present.unit != unit;
-                            }
-                            _ => {
-                                owners.holders.insert(
-                                    fingerprint,
-                                    super::partitions::RestoredKeyHolder {
-                                        unit,
-                                        origin,
-                                        rank,
-                                        ambiguous: false,
-                                    },
-                                );
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    reservation,
+                    move |charge, cancellation| {
+                        let record = MaterializedIdentitiesRecord::decode(path.as_str(), &bytes)
+                            .change_context(MaterializedRestoreError::Identities)?;
+                        for (index, identity) in record.identities.into_iter().enumerate() {
+                            cancellation
+                                .check()
+                                .change_context(MaterializedRestoreError::Cancelled)?;
+                            let key = declarations
+                                .admit(&identity.branch)
+                                .change_context_lazy(|| MaterializedRestoreError::BranchKey {
+                                    section: path.clone(),
+                                    record: index.checked_add(1).verified(
+                                        "a bounded identity record index leaves room for its \
+                                         one-based number",
+                                    ),
+                                })?
+                                .ok_or_else(|| Report::new(MaterializedRestoreError::Identities))?;
+                            let fingerprint = key.fingerprint();
+                            let origin = key.inherited_origin();
+                            let rank = super::partitions::holder_rank(
+                                node.placed(),
+                                unit,
+                                &fingerprint,
+                                origin,
+                            );
+                            match owners.holders.get_mut(&fingerprint) {
+                                Some(present) if present.rank > rank => {}
+                                Some(present) if present.rank == rank => {
+                                    present.ambiguous |= present.unit != unit;
+                                }
+                                _ => {
+                                    owners.holders.insert(
+                                        fingerprint,
+                                        super::partitions::RestoredKeyHolder {
+                                            unit,
+                                            origin,
+                                            rank,
+                                            ambiguous: false,
+                                        },
+                                    );
+                                }
                             }
                         }
-                    }
-                    owners._reservations.push(charge);
-                    Ok::<_, Report<MaterializedRestoreError>>(owners)
-                })
+                        owners._reservations.push(charge);
+                        Ok::<_, Report<MaterializedRestoreError>>(owners)
+                    },
+                )
                 .await
                 .change_context(MaterializedRestoreError::Admission)??;
         }
@@ -742,20 +751,24 @@ async fn prepare_regrouped_materialized_checkpoint(
                 seen,
             };
             let scanned = executor
-                .run_cpu(CpuClass::Bulk, charge, move |_charge, cancellation| {
-                    scan.select(
-                        &identities,
-                        &section,
-                        RestoredRowSelection {
-                            declarations: &declarations,
-                            node: node.placed(),
-                            unit,
-                            archived_unit,
-                            owners: owners.as_deref(),
-                        },
-                        cancellation,
-                    )
-                })
+                .run(
+                    CpuForm::Behind(CpuSemaphore::Control),
+                    charge,
+                    move |_charge, cancellation| {
+                        scan.select(
+                            &identities,
+                            &section,
+                            RestoredRowSelection {
+                                declarations: &declarations,
+                                node: node.placed(),
+                                unit,
+                                archived_unit,
+                                owners: owners.as_deref(),
+                            },
+                            cancellation,
+                        )
+                    },
+                )
                 .await
                 .change_context(MaterializedRestoreError::Admission)??;
             kept = scanned.kept;

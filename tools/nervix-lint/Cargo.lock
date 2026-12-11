@@ -641,6 +641,15 @@ name = "nervix-approx-into"
 version = "0.1.0-dev"
 
 [[package]]
+name = "nervix-kani-evidence"
+version = "0.1.0"
+dependencies = [
+ "bolero",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "nervix-lint-driver"
 version = "0.1.0"
 dependencies = [

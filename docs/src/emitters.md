@@ -128,7 +128,8 @@ That means:
 - the emitter consumes from all branches of every source relay
 - each optional source `WHERE` is evaluated only for that relay
 - the current branch remains available internally for compatible materialized-state lookup
-- `branch.field` is unavailable to successful emitter expressions
+- connector envelope and ordering expressions can read `branch.<field>` where the connector
+  declares that scope, such as [Kafka keys](#kafka) and [SQS FIFO groups](#sqs)
 - branch identity collapses only after successful external publication
 
 A node-wide materialized-state dependency and a relay the error arms send to must be
@@ -1846,7 +1847,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `INVALID_MSG`: record rejection<br>`INVALID_MSG_SIZE`: record rejection<br>`MSG_SIZE_TOO_LARGE`: record rejection<br>`INVALID_TIMESTAMP`: record rejection<br>`INVALID_RECORD`: record rejection<br>`SASL_AUTHENTICATION_FAILED`: misconfigured<br>`_AUTHENTICATION`: misconfigured<br>`UNSUPPORTED_SASL_MECHANISM`: misconfigured<br>`ILLEGAL_SASL_STATE`: misconfigured<br>`TOPIC_AUTHORIZATION_FAILED`: misconfigured<br>`GROUP_AUTHORIZATION_FAILED`: misconfigured<br>`CLUSTER_AUTHORIZATION_FAILED`: misconfigured<br>`TRANSACTIONAL_ID_AUTHORIZATION_FAILED`: misconfigured<br>`DELEGATION_TOKEN_AUTHORIZATION_FAILED`: misconfigured<br>`UNKNOWN_TOPIC_OR_PART`: misconfigured<br>`UNKNOWN_TOPIC_ID`: misconfigured<br>`_UNKNOWN_TOPIC`: misconfigured<br>`_UNKNOWN_PARTITION`: misconfigured |
 | Buffers | native topic metadata response for verification or PARTITION FROM BRANCH, at most receive.message.max.bytes (default 100000000): set by receive.message.max.bytes; when full, fails the publish for the host to retry<br>records the producer queues under ACK: queue.buffering.max.kbytes (default 1048576 KiB) and queue.buffering.max.messages (default 100000): set by queue.buffering.max.kbytes; when full, holds back what fills it<br>records the producer queues under NO ACK: queue.buffering.max.kbytes (default 1048576 KiB) and queue.buffering.max.messages (default 100000): set by queue.buffering.max.kbytes; when full, fails the publish for the host to retry<br>records awaiting confirmation under ACK: set by ACK PARALLEL MAX; when full, holds back what fills it |
-| Network waits | commands memory and a connector worker before topic verification or PARTITION FROM BRANCH metadata (node backpressure): unbounded<br>the Kafka metadata call for topic verification or PARTITION FROM BRANCH: driver default, socket.timeout.ms (60 s by default, maximum 300 s)<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
+| Network waits | connector admission and local TLS file reads during client creation: unbounded<br>librdkafka threads initializing during client creation: driver default, 60 s for the driver's threads to start<br>commands memory and a connector worker before topic verification or PARTITION FROM BRANCH metadata (node backpressure): unbounded<br>the Kafka metadata call for topic verification or PARTITION FROM BRANCH: driver default, socket.timeout.ms (60 s by default, maximum 300 s)<br>a produce request: driver default, request.timeout.ms, 30 s<br>delivery under NO ACK: driver default, delivery.timeout.ms, 300 s<br>delivery under ACK: `ACK TIMEOUT`<br>a failed publish under ACK, for the reports of the records its purge gave up: `ACK TIMEOUT`<br>destroying a producer, for its polling thread and the reports of the records its purge failed: driver default, 100 ms poll, then a 500 ms flush |
 | Driver limits | Kafka clients accept one name per property and refuse Nervix-owned keys. The emitter checks the topic with the producer's allow.auto.create.topics setting before publishing; librdkafka defaults it to true. MODE ACK sets delivery.timeout.ms from ACK TIMEOUT.<br>librdkafka uses reconnect.backoff.ms (100 ms) and reconnect.backoff.max.ms (10 s) to schedule its own broker reconnects. The host's retry policy paces its next call.<br>librdkafka can resend a failed produce request up to retries times, until the record's delivery.timeout.ms passes. Under ACK the emitter's RETRY POLICY can then retry unresolved records. Under NO ACK a record librdkafka gives up is lost. With idempotence off, a resend after a lost answer can store the same record twice. With more than one request in flight, a resend can also put one key's records out of order under NO ACK and ACK PARALLEL. enable.idempotence=true lets the broker discard resent copies from the same producer and preserves their order. max.in.flight.requests.per.connection=1 preserves order alone.<br>librdkafka ends an idempotent producer for good once it can no longer keep its promise, such as when the broker lost records it had confirmed or does not let the client write idempotently. The emitter opens another producer at its next attempt. Idempotence holds within one producer: under ACK a record the ended one sent without an answer can be stored twice; under NO ACK the records it queued are lost, and the first record through the next one waits for the broker's answer.<br>message.max.bytes 1000000<br>A record whose payload exceeds the whole queue.buffering.max.kbytes is rejected through the emitter's error arms.<br>A producer whose last handle is gone is destroyed by one connector control job, which waits for a place rather than being refused; no Nervix key changes rust-rdkafka's 100 ms poll or 500 ms flush, and librdkafka then joins its threads, a broker thread still resolving a name included. |
 | Stalled-peer checks | None: no client deadline key bounds a wait. |
 
@@ -1987,7 +1988,7 @@ a record counts until its delivery report arrives, the producer always reports e
 `delivery.report.only.error` is reserved for Nervix and refused in the client's `CONFIG` at CREATE.
 The producer flushes on its own thread, so an emitter whose server does not answer holds up no
 other emitter's last records, and no ingestor. Once the emitter is done with the producer, the node
-destroys it on its connector control workers, never on the task that served the emitter. The
+destroys it in a blocking call behind its connector semaphore, never on the task that served the emitter. The
 destruction purges what the producer still holds and waits up to half a
 second for librdkafka to report it, so a record the flush could not send by its deadline is lost
 then. A node that cannot reserve the job that will destroy the producer when the emitter starts
@@ -2003,7 +2004,7 @@ lists the exact driver codes for each declared outcome.
 | What happened | What Nervix does |
 | --- | --- |
 | Kafka rejected one record, for example with `MSG_SIZE_TOO_LARGE` or `INVALID_TIMESTAMP` | When the emitter receives that rejection, only that record follows its error arms. The broker's code name appears in `error.external_code`. Other records keep their own delivery outcomes. |
-| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
+| The topic or partition is missing, the login is refused, or Kafka denies access | `DESCRIBE EMITTER` reports `misconfigured` and names a confirmed missing topic, also one deleted while the emitter writes to it. The emitter can send its waiting records after the operator provisions the topic or corrects the client or its permissions. Use [`ALTER CLIENT`](plexus-overview.md#altering-client-settings) to change individual client settings. |
 | Another driver failure occurred, for example the broker disconnected | The failure is transient. The host uses the emitter's `RETRY POLICY` for its next attempt at unresolved work. |
 
 In `MODE ACK`, the emitter waits for Kafka's delivery report and can act on a broker rejection of
@@ -3165,6 +3166,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | PROPERTIES keys and exact types | Not offered: This entity declares no typed PROPERTIES block; any encoded record fields belong to its payload or VALUES mapping. |
 | External code (`error.external_code`) | Not offered: A syslog collector answers no record, so nothing refuses one with a code. |
 | ON LOST IN FLIGHT | Required in `MODE NO ACK` over a client whose `protocol` is `tcp` or `tls`, refused elsewhere; the transfer unit is the frames of the current batch written on the broken connection, a partly written frame included; actions `RESEND`, `ASSUME DELIVERED`, `FAIL`. |
+| External outcomes | none: the peer answers nothing; every failed send or receive is transient, no answer rejects a record or reports a misconfiguration, and no external entity is verified |
 | Buffers | The connector holds no buffer between its transport and the host. |
 | Network waits | connection: name resolution, address attempts and TLS: `connect_timeout_ms`; 30s when omitted<br>writing and flushing a frame: `timeout_ms`; unbounded when omitted |
 | Driver limits | None declared. |
@@ -3583,7 +3585,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the Export response under http/protobuf, read whole after decompression: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an OTLP/HTTP Export response, read as it arrives, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3633,7 +3635,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the Export response under http/protobuf, read whole after decompression: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an OTLP/HTTP Export response, read as it arrives, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3684,7 +3686,7 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | External code (`error.external_code`) | OTLP transport status code: the three-digit HTTP status under the http/protobuf protocol, or the decimal gRPC status code under grpc; for example `400` |
 | ON LOST IN FLIGHT | Not taken: its statements write no `ON LOST IN FLIGHT`. |
 | External outcomes | `400`: record rejection<br>`413`: record rejection<br>`401`: misconfigured<br>`403`: misconfigured<br>`404`: misconfigured<br>`429`: transient<br>`3`: record rejection<br>`16`: misconfigured<br>`7`: misconfigured<br>`5`: misconfigured<br>`12`: misconfigured<br>`1`: transient<br>`4`: transient<br>`8`: transient<br>`10`: transient<br>`11`: transient<br>`14`: transient<br>`15`: transient |
-| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>the Export response under http/protobuf, read whole after decompression: unbounded<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
+| Buffers | one Export request while it is sent: its converted records and their protobuf encoding, at most BATCH MAX SIZE encoded bytes: set by BATCH MAX SIZE; when full, holds back what fills it<br>response data HTTP/2 flow control admits before the client reads it: http2_stream_window_bytes of each response, within http2_connection_window_bytes of its connection: set by http2_stream_window_bytes; when full, holds back what fills it<br>an OTLP/HTTP Export response, read as it arrives, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them<br>a decoded OTLP/gRPC Export response, including after decompression: at most 4194304 bytes; when exceeded, reports the export's records as unavailable without resending them |
 | Network waits | an export: name resolution, connection, TLS and the response: `timeout_ms`; required |
 | Driver limits | gRPC responses above 4 MiB fail the export without a collector status or automatic resend. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
@@ -3855,7 +3857,7 @@ many records the request contains.
 | Receiver answer or connection result | What happens to the records |
 | --- | --- |
 | Connection failure, timeout, lost response, HTTP `429` or `5xx`, or gRPC `CANCELLED`, `DEADLINE_EXCEEDED`, `RESOURCE_EXHAUSTED`, `ABORTED`, `OUT_OF_RANGE`, `UNAVAILABLE` or `DATA_LOSS` | Nervix retries the request with backpressure. HTTP `Retry-After` and gRPC `RetryInfo` can extend the declared retry delay up to its `MAX`. |
-| The collector accepted a gRPC Export request but its response exceeds Nervix's 4 MiB receive limit, including after decompression | Nervix cannot tell whether the collector saved the records. It reports each record as `unavailable` from `publish`, without a collector status code, and does not send that request again. Later requests can still be sent. |
+| The collector accepted an Export request, over gRPC or HTTP, but its response exceeds Nervix's 4 MiB receive limit, including after decompression | Nervix cannot tell whether the collector saved the records. It stops reading the response, reports each record as `unavailable` from `publish`, without a collector status code, and does not send that request again. Later requests can still be sent. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, one record | The record follows the error arms as a `refused` error of the `publish` operation. `error.external_code` holds the status. |
 | HTTP `400` or gRPC `INVALID_ARGUMENT`, several records | Nervix sends each record again on its own, immediately and ahead of later requests. Each request keeps the original resource, scope and observed timestamp. The receiver's answer to each separate request determines what happens to that record. |
 | HTTP `413 Payload Too Large`, one record | Nervix rejects the record as `destination_limit` with `error.external_code` set to `413`. |
@@ -4004,14 +4006,19 @@ an unreachable answer fails before any rows can be sent. The emitter keeps them 
 retries on its `RETRY POLICY`. A pooled connection stays in use when its host's answer changes, and
 the next connection resolves again.
 
-ClickHouse requires the [batching clause](#batching). A flush is written as inserts of at most
-`MAX MESSAGES` rows. The binary body, including the column names and types on each insert, fits
-within `MAX SIZE` bytes. Each successful insert is an acknowledgment.
-[Database writes](#database-writes) describes how the emitter divides a flush.
-The ClickHouse driver compresses each insert body with LZ4, in ClickHouse's compressed-block format,
-and `decompress=1` tells the server to decompress it. Compression is the driver's default: Nervix
-neither configures it nor offers a key to change it, and `MAX SIZE` measures the body before it is
-compressed.
+ClickHouse requires the [batching clause](#batching). Nervix writes each insert as
+`INSERT INTO <table> (<columns>) FORMAT RowBinaryWithNamesAndTypes`. The body starts with the names
+and ClickHouse types of the mapped columns in `VALUES` order, followed by one binary row per record.
+ClickHouse checks the header against the table. Each insert carries at most `MAX MESSAGES` rows,
+and `MAX SIZE` counts the complete body, including the header. Each successful insert acknowledges
+its rows.
+[Database writes](#database-writes) describes how the emitter divides a flush. If an insert with
+just one row still exceeds `MAX SIZE`, Nervix rejects that row before sending it. The diagnostic
+names the measured size, for example `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body of one row
+measures 1219 bytes, above MAX SIZE 600B`.
+The ClickHouse driver compresses each insert body with its fixed LZ4 default, in ClickHouse's
+compressed-block format. `decompress=1` tells the server to decompress it. `MAX SIZE` measures the
+body before compression.
 
 Every ClickHouse table emitter must write [`ON LOST IN FLIGHT`](#lost-in-flight) after its retry
 policy. If the HTTP client starts uploading an insert and then the connection breaks or
@@ -4026,21 +4033,15 @@ action applies to every row in that insert, because Nervix cannot tell which one
 The action leaves earlier answered inserts and later unsent rows alone. Change it with
 `ALTER CLICKHOUSE TABLE EMITTER <name> SET ON LOST IN FLIGHT <action>`.
 
-Nervix writes the mapped columns in the order they appear in `VALUES`. Each insert starts with
-the column names and their ClickHouse types, which the server checks against the table.
 `TABLE` names preserve their case and contain one part (`'Orders'`) or two nonempty dot-separated
 parts (`'sales.Orders'`). Nervix quotes each part separately when sending the insert. The emitter
 refuses a third part or an empty part when it validates the statement.
 
-| Plexus mapped type | ClickHouse representation |
-| --- | --- |
-| `BOOL` | `Bool` |
-| `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64` | Native signed and unsigned integers, including the full range of `UInt64` |
-| `F32`, `F64` | `Float32` and `Float64`, including NaN and both infinities |
-| `STRING`, `BYTES` | `String`, with the original UTF-8 or raw bytes, respectively |
-| `DATETIME` | `DateTime64` at the column's declared precision |
-| `DURATION`, alone or as a list element | Refused when the emitter is created or altered |
-| `ARRAY<T>` and `VEC<T>` | Native arrays that use the same rules for each element, at every depth |
+The [ClickHouse capability reference](connector-capabilities.md#clickhouse-table-emit) lists the
+native encodings under **VALUES held at the top level** and **VALUES held in a list**. For example,
+`U64` can use the full `UInt64` range, and `BYTES` can store a zero byte in a ClickHouse `String`
+column. `ARRAY<T>` and `VEC<T>` use native ClickHouse arrays and apply the element rules at every
+depth. The emitter refuses `DURATION`, including as a list element, when it is created or altered.
 
 Use a ClickHouse `Nullable` type where the destination should store nulls, including
 `Array(Nullable(String))` for an array with optional strings. The emitter checks that each value
@@ -4049,33 +4050,30 @@ column, and a timestamp with nanosecond digits must fit the destination's declar
 The row follows the emitter's validation error arms, with the affected field identified.
 
 To write text such as `"41"` into a `UInt32` column, convert the value in the Plexus mapping with
-an expression such as `input.code AS U32`. Sending the text directly raises a validation error.
+an expression such as `input.code AS U32`. Sending the text directly raises a validation error
+such as `CLICKHOUSE TABLE VALUES column 'code': requires an explicit conversion from Utf8 to
+UInt32`, whose affected field is `clickhouse.code`; the message never quotes the value.
 The emitter refuses inferred Arrow types outside the supported domain before it starts. Those
 include null-only, decimal, structured and dictionary values, large strings and binaries,
 timestamps of other units, and lists of refused element types. Each `VALUES` target column name
 appears once. ClickHouse declares only `MODE ACK`; `ON CONFLICT`, per-record header writes, and an
 envelope are unavailable.
 
-ClickHouse answers a failed insert with an exception whose name its response text carries in
-parentheses, such as `(CANNOT_PARSE_NUMBER)`, and the emitter reads what the answer means from the
-exception table its entity declares, which the [capability
-reference](./connector-capabilities.md) lists as its external outcomes. Where the message quotes
-the refused row, the exception ClickHouse names last decides. A value ClickHouse cannot parse as
-its column's type (`CANNOT_PARSE_TEXT`, `CANNOT_PARSE_NUMBER`, `CANNOT_PARSE_DATETIME`,
-`CANNOT_PARSE_INPUT_ASSERTION_FAILED` and the other `CANNOT_PARSE_*` exceptions of a row's value),
-`CANNOT_INSERT_NULL_IN_ORDINARY_COLUMN`, `TOO_LARGE_STRING_SIZE` and `VIOLATED_CONSTRAINT` refuse
-the row, and so does an answer containing `413 Payload Too Large` or `413 Request Entity Too Large`,
-as a proxy in front of ClickHouse answers an oversized body; the emitter names that refusal
-`PAYLOAD_TOO_LARGE`. A refused row is `refused` with the exception's name as `error.external_code`,
-and a row of a request refused as too large is `destination_limit` with no code, since that answer
-names no ClickHouse exception. A setup only the operator can repair is a misconfiguration:
-`AUTHENTICATION_FAILED`, `REQUIRED_PASSWORD` (which ClickHouse answers a wrong password of its
-`default` user with), `ACCESS_DENIED`, `READONLY`, `UNKNOWN_DATABASE`, `UNKNOWN_TABLE` and
-`NO_SUCH_COLUMN_IN_TABLE`. The emitter keeps the insert's rows, shows `misconfigured:` with the
-exception in `DESCRIBE` and retries from `BACKOFF`, increasing to its retry policy's `MAX`. Other ClickHouse answers
-are transient. The insert's rows stay unresolved and the emitter retries them on its
-`RETRY POLICY`. The lost-in-flight action applies when the upload started and the connection
-broke or timed out without an answer.
+For a failed insert, the emitter searches the response for entries in the **External outcomes** row
+of the [ClickHouse capability reference](connector-capabilities.md#clickhouse-table-emit). The
+match that appears last in the response decides the outcome. ClickHouse puts its exception name
+in parentheses after the message, which can quote a row containing text that matches another entry.
+
+| Response | What the emitter does |
+| --- | --- |
+| A declared record refusal such as `(VIOLATED_CONSTRAINT)` | Retries a multi-row insert one row at a time. A row refused with an exception on its own follows the error arms as `refused`, with the exception name in `error.external_code` and a message such as `CLICKHOUSE rejected record with VIOLATED_CONSTRAINT`. |
+| `413 Payload Too Large` or `413 Request Entity Too Large` | Uses the same one-row isolation. A row whose separate insert is still too large follows the error arms as `destination_limit`. Its message is `CLICKHOUSE rejected record with PAYLOAD_TOO_LARGE` and `error.external_code` is null. |
+| A declared misconfiguration such as `(ACCESS_DENIED)` | Keeps the rows pending and shows the exception in `DESCRIBE EMITTER`, for example `misconfigured: CLICKHOUSE insert request failed with ACCESS_DENIED`. Retries start at `BACKOFF` and grow to the retry policy's `MAX`. |
+| A declared transient exception such as `(TYPE_MISMATCH)`, or a response that matches no entry | Keeps the rows pending and retries them according to `RETRY POLICY`. |
+
+ClickHouse can answer `REQUIRED_PASSWORD` for a wrong password on its `default` user. If the
+connection breaks or times out after upload begins and before an answer arrives, the emitter
+applies [`ON LOST IN FLIGHT`](#lost-in-flight).
 
 The insert names every mapped column, so ClickHouse refuses a missing `VALUES` column with
 `NO_SUCH_COLUMN_IN_TABLE`. Before its first insert, the emitter reads the table's column types with
@@ -4449,7 +4447,7 @@ a duplicate key or a `NULL` in a `NOT NULL` column, a packet above `max_allowed_
 `ENUM` or `SET` value the column does not allow (1265), a value its column cannot hold (1366) and a
 violated `CHECK` constraint (3819). The emitter writes the rows of such an insert again one at a
 time, and a row MySQL still refuses on its own follows the error arms, named by its error number
-and SQLSTATE only, such as `MySQL rejected record with SQLSTATE 23000 and code 1062`, because the
+and SQLSTATE only, such as `MYSQL rejected record with SQLSTATE 23000 and code 1062`, because the
 server's message can quote a value.
 A setup MySQL refuses is a misconfiguration: a refused login (1045), a locked account (3118), an
 expired password (1862), a database the user may not use (1044) or that does not exist (1049), a
@@ -4463,8 +4461,8 @@ through `enable_cleartext_plugin` or `secure_auth`. MySQL also asks for such a m
 refusing an account that does not exist: it picks one of its own methods for each account name, so
 that a login does not reveal which accounts exist. The emitter keeps the rows, `DESCRIBE EMITTER`
 shows it as misconfigured, such as
-`misconfigured: MySQL refused the connection with error 1045 (28000)`,
-`misconfigured: MySQL asked the client to log in with 'sha256_password', which it cannot use` or
+`misconfigured: MYSQL refused the connection with error 1045 (28000)`,
+`misconfigured: MYSQL asked the client to log in with 'sha256_password', which it cannot use` or
 `misconfigured: table 'orders' does not exist`, and it retries from `BACKOFF` up to its `RETRY POLICY` `MAX`
 until the operator repairs the setup; its `GIVE UP AFTER` still applies. A login the client could
 not complete carries no `error.external_code`. A lost or refused

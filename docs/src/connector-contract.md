@@ -1118,7 +1118,8 @@ itself, such as writing or reading a local file, goes through the node's bounded
 emitter host supplies it as `EmitterHost::executor`, the ingestor host as `IngestorHost::executor`,
 and the host of a pooled client or a partition inspector as `PooledClientHost::executor` or
 `PartitionInspectorHost::executor`, the same node-owned handle. The connector chooses whether its
-work runs in a CPU class or on the runtime's blocking threads, and the memory it charges; the
+work runs inline, cooperatively, behind a CPU semaphore or on the runtime's blocking threads, and the
+memory it charges; the
 executor admits that work beside the rest of the node's, and a refusal is the connector's own typed
 failure. The Iceberg emitter appends to and reads its Arrow IPC staging files as blocking work, on
 the runtime's shared blocking threads. A staging write waits for its admission to the bulk memory
@@ -1736,10 +1737,22 @@ and refuses a push consumer and one whose acknowledgement policy is not explicit
 instance's verification, so it performs no separate one: a stream or consumer JetStream does not
 have is `EntityVerificationError::Missing` naming it, a lookup the server refuses is `Refused`, a
 lookup that learns neither is `Unavailable`, and a consumer of the wrong kind or policy is the
-setup's too. Each but `Unavailable` makes the resume a misconfiguration. One pull request
-at a time asks for at most the host's window, and at most the consumer's `MaxRequestBatch`, and
-waits without expiry or for the consumer's `MaxRequestExpires`, so the deliveries it holds ahead of
-the host stay within one window. Each delivery is settled individually: acknowledging sends `+ACK`
+setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NATS STREAM client's
+required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
+is smaller, the connector reports both values and waits for a configuration that can run.
+
+One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
+and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
+inbox holds the requested deliveries and the completion notices from the current and preceding
+requests. JetStream counts the original subject, acknowledgement subject, headers and payload.
+An exact fit ends the request at once. When the next delivery exceeds the remaining bytes,
+the connector requests one delivery alone. The driver applies the same subscription size limit
+and discards an oversized delivery incrementally. The connector sends `+TERM` for it and hands
+the host its permanent error after JetStream confirms the settlement. The host counts the
+oversized delivery and applies the ingestor's error policy. A delivery that fits the limit
+follows the ordinary intake path.
+
+Each ordinary delivery is settled individually: acknowledging sends `+ACK`
 and rejecting sends `-NAK` to the delivery's own subject as a request, and each returns once the
 server answered, within the client's request timeout. Suspending or closing releases the pull.
 The driver enqueues the drain command. The connection task queues an unsubscribe frame and checks for
@@ -2563,7 +2576,7 @@ its native poll. The connector counts from the last poll it observed, one that h
 record or its own maintenance poll, never from the moment a read ended: a read that waits out its
 batch deadline or ends at a failure records no poll, so it does not postpone maintenance. A hold
 that ends before maintenance is due takes no control job, so a short hold never pauses fetching.
-On the connector control workers, it pauses the current assignment and polls the driver once. The
+In a blocking call behind the connector semaphore, it pauses the current assignment and polls the driver once. The
 stream wakes again for group events or at its native half-interval cadence.
 It yields after handling a rebalance callback, so the connector can pause newly assigned
 partitions before the next poll. The driver can discard prefetched copies as it pauses
@@ -2573,6 +2586,23 @@ releases those pauses after any in-flight control poll finishes and leaves an in
 topology's partition pauses in force. Settlement and teardown also wait for an in-flight
 control poll. Domain-offset ingestors use explicit assignments and have no consumer-group
 membership to maintain.
+
+Kafka reads also service group changes while they are free to take records. When the group gives
+the consumer a set of partitions or takes them back, the driver yields the poll and the consumer
+keeps that one notice. A connector worker applies it before the ingestor polls for another record.
+The same worker applies a notice delivered during a held poll before the hold pauses its new
+assignment. The driver waits for its group thread to finish each assignment or revocation, with no
+timer of its own. If a read stops waiting, the notice stays with the consumer until a worker starts
+it. Once started, the worker keeps the consumer's control turn through the native reply. The next
+read, settlement or lifecycle operation waits for that turn. Retirement answers any notice the
+read already took before the native destructor handles the group's final revocation.
+
+Kafka opens consumers, partition inspectors and both initial and replacement producers on
+connector workers. The client waits for a connector permit before it can read its local TLS files
+and start its native threads. librdkafka gives its threads 60 seconds to initialize. Permit admission
+and local file reads have no timer. Creation takes the retirement charge before the client exists.
+If its caller stops waiting after creation started, a resulting client still retires on a connector
+worker. An emitter waits for that retirement before opening another producer.
 
 A clause with `OF` is paid once the read returned: the host measures every payload of the read
 once, before decoding, and admits each in order, dispatching what it admitted before it holds a
@@ -3192,9 +3222,17 @@ unavailable partition does not hold the others back.
 The Kafka emitter keeps the producer its first resume created for as long as it takes records.
 librdkafka reconnects to its brokers on its own. After a broker restart, a lost connection or a
 failed publish, the emitter reuses the producer and its identity, such as its idempotent producer
-ID. Before publishing starts or resumes, verification asks for the topic's metadata with
-automatic creation disabled. A missing topic or a refused login becomes a configuration
-diagnostic. The host's retry policy paces the next attempt.
+ID. Before publishing starts or resumes, verification asks for the topic's metadata under the
+producer's `allow.auto.create.topics` setting. A missing topic or a refused login becomes a
+configuration diagnostic. A refused login reaches the emitter on the producer's event queue, not
+as the answer to the lookup it interrupts: a refusal whose code the authentication section of the
+Kafka outcome table declares explains that lookup, and no list beside the table picks those codes.
+A write whose delivery report or refused record says the topic does not exist keeps the topic as
+`MissingExternalEntity` beneath its misconfigured failure, as
+[Verification of provisioned entities](#verification-of-provisioned-entities) requires. Any other
+answer stays as librdkafka gave it, even for a topic deleted under the write, which librdkafka can
+report as an unknown partition (`_UNKNOWN_PARTITION`); the verification before the next attempt
+then names the missing topic. The host's retry policy paces the next attempt.
 
 librdkafka can end an idempotent producer for good, with a fatal error it keeps for that producer.
 Every place it ends a producer in belongs to idempotence or to a transaction, which Nervix never
@@ -4002,7 +4040,7 @@ writes carried, and a write that follows starts the next file. Without `BATCH` e
 write is one staged batch, and its commit writes the rows with the 512 MiB Parquet rollover target.
 With `BATCH`, the typed
 start plan hands the row and byte limits to the connector. It projects selected rows onto the
-loaded table schema, counts the complete Parquet encoding on the bounded bulk CPU workers, and
+loaded table schema, counts the complete Parquet encoding behind the node's data-path semaphore, and
 uses the shared fallible row division to make staged Arrow IPC segments. A row whose own file is
 too large is refused alone through the emitter's error arms; each accepted segment is one staged
 batch, which becomes one data file in the catalog commit. The connector retains a carrier's one
@@ -4070,15 +4108,21 @@ retained request lives with the buffer. Its rows are never mapped or converted a
 identify the rejected members.
 
 An OTLP/gRPC export whose receiver never answered because of a timeout or lost connection is
-retried. Tonic gives those failures a local cause. A gRPC response above the declared 4 MiB receive
-bound, including after decompression, can follow an accepted export. OTLP requires that response
-limit to end the export without an automatic resend. The connector distinguishes the local size
-error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking those codes
-when the collector actually sends them in response headers or trailers. The host removes the
-unreadable request from its retryable store, keeps its member rows prepared while it reports one
-shared `unavailable` / `publish` error without an external code for each, and can resume that error
-delivery after an interrupted drain. Later prepared requests remain ready for another write.
-OTLP/HTTP still retries a connection failure, a timeout and a lost response. An answered status,
+retried. Tonic gives those failures a local cause. A response above the declared 4 MiB receive
+bound, including after decompression, can follow an accepted export over either transport. OTLP
+requires a client to limit that response and to end the export without an automatic resend when it
+passes the limit. Tonic enforces the bound on a gRPC response. The connector distinguishes that
+local size error from a real collector `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` status by marking
+those codes when the collector actually sends them in response headers or trailers. The connector
+reads an OTLP/HTTP response itself, as it arrives and as Reqwest decompresses it: a response that
+declares a longer body fails before any of it is read, and one that declares none, or grows once
+decompressed, fails at the first chunk that takes it past the bound, so the connector never holds
+more of a response than the bound. It counts what it holds of a response on the emitter's
+held-memory line until it decodes it. The host removes the unreadable request from its retryable
+store, keeps its member rows prepared while it reports one shared `unavailable` / `publish` error
+without an external code for each, and can resume that error delivery after an interrupted drain.
+Later prepared requests remain ready for another write. OTLP/HTTP still retries a connection
+failure, a timeout, a lost response and a response it could not read. An answered status,
 the decimal gRPC status code
 or the three-digit HTTP status, is classified in one place by the outcome the OTEL emitters declare
 for it in `OTEL_EXPORT_STATUS_CODES`, which the capability matrix renders as their `External
@@ -5073,7 +5117,12 @@ scheduled, so a capped hint reads shorter there.
   resolver with `tcp_keepalive_ms`, and the Hyper pool with `pool_idle_timeout_ms`, as
   [DNS for ClickHouse and SQS](#dns-for-clickhouse-and-sqs) describes. Where the client names TLS
   files, the shared `RustlsClientConfigProvider` builds its TLS from them and from the host's trust
-  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`. It
+  store. An entry it cannot use fails the start as `EmitterOpenError::InvalidConfiguration`, with
+  the entry's typed refusal beneath it: `ClientConfigError` for a required key it leaves out,
+  `ClientConfigSchemaError` for a value its declaration refuses, and `TlsClientConfigError` for a
+  TLS file it cannot read or parse, with the file's own `ClientConfigError` beneath where reading
+  it failed. That refusal's description, which names the key or the file and never what a file
+  holds, is how the start describes its failure to the host. It
   makes no lookup and no connection. The emitter keeps that client, whose Hyper pool holds the
   connections, for as long as it lives. It therefore has no transport to acquire, end or repair,
   and keeps the contract's defaults for `resume`, `suspend` and `close`. It verifies its table
@@ -5108,6 +5157,12 @@ scheduled, so a capped hint reads shorter there.
   which is transient. Either leaves that insert's rows and every later one unanswered for the host's
   retry policy, with a declared exception attached as the external code, and a failed lookup as the
   typed `DnsLookupError` beneath it. No report keeps ClickHouse's text, which can quote a row.
+  Every diagnostic, failure and rejection names the connector `CLICKHOUSE` and the emitter
+  `CLICKHOUSE TABLE` as their declarations display them, such as `CLICKHOUSE rejected record with
+  VIOLATED_CONSTRAINT`. A row over `MAX SIZE` is rejected naming the body it measured by the entity
+  and the format the body is written in, `CLICKHOUSE TABLE RowBinaryWithNamesAndTypes body`, and a
+  value its column cannot hold exactly is rejected naming its column beneath the lowercase
+  `clickhouse` namespace of the host's mapped-value diagnostics, such as `clickhouse.sample`.
 
   Reading the TLS files and the trust store still runs on the host's asynchronous task rather than
   on the [node's bounded executor](#blocking-work-and-the-nodes-executor).
@@ -5392,9 +5447,10 @@ An entity whose transport carries no answer at all declares `ExternalAnswers::No
 `EXTERNAL_ANSWERS`, and the capability matrix states that in the same `External outcomes` row.
 Such an entity has nothing to classify, so it declares no outcome and no external code, which its
 declaration checks when it compiles. Every failed send or receive is transient, no record is
-rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL` and `ZEROMQ PUSH` declare
-it: a ZeroMQ peer never answers a frame, and a socket address locates a peer, not a queue, topic or
-table that a lookup could confirm.
+rejected by its peer, and its connector verifies no entity. `ZEROMQ PULL`, `ZEROMQ PUSH`,
+`SYSLOG LISTENER` and `SYSLOG COLLECTOR` declare it. A ZeroMQ peer never answers a frame.
+A Syslog peer never answers a record over UDP, TCP or TLS. The socket address identifies a
+transport endpoint.
 
 An entity whose outside system answers, but whose every answer judges a whole operation, never a
 single record, declares `ExternalAnswers::WholeOperation`. Its declared outcomes classify the answers
@@ -5666,7 +5722,10 @@ it does not classify network or server failures as validation outcomes. HTTP res
 retains its UTF-8 and numeric parsing causes beneath the response-head failure.
 
 A MySQL mapped column that the emitter cannot bind fails the whole publish with its exact column
-and Arrow type retained beneath the publish context. It is not a per-record rejection. The task
+and Arrow type retained beneath the publish context. It is not a per-record rejection. A mapping
+one row of which needs more placeholders than one statement binds fails the write as
+`Misconfigured`, with the mapped column count as a typed cause beneath it, since no insert can
+carry the row. The task
 that keeps a MySQL pool at `POOL SIZE MIN` reports a pass that ends below it as
 `PoolMinimumError::NotRestored`, naming the minimum, above the failed checkout's `CheckOut` and the
 driver's error, before its next pass retries; a later writer's failure remains a separate

@@ -39,7 +39,7 @@ tests = [
   "authentication::simulation_tests::server_rustls_verification_reads_the_bundle_clock",
   "authentication::simulation_tests::skewed_clocks_accept_current_certificates",
   "authentication::simulation_tests::stalled_handshake_times_out_after_the_simulated_setup_deadline",
-  "wire::simulation_checks::seeded_wire_round_trips_use_the_execution_owner",
+  "wire::simulation_checks::seeded_wire_round_trips_of_a_small_answer_run_inline_and_return_their_charges",
 ]
 
 [[invocation]]
@@ -93,6 +93,7 @@ tests = [
   "transport::stop::a_stop_waits_for_a_node_that_answers_late_and_collects_its_report_after_repair",
   "transport::stop::a_waiting_stop_whose_owner_is_lost_goes_on_with_the_next_owner",
   "transport::node_loss::a_node_that_answers_probes_while_gossip_never_reaches_it_is_never_lost",
+  "transport::node_loss::a_node_whose_async_workers_run_cooperative_data_work_is_never_lost",
   "transport::node_loss::a_partitioned_node_is_lost_after_the_interval_and_found_again_after_repair",
   "transport::node_loss::a_new_leader_withdraws_a_verdict_its_probes_refute_and_keeps_one_they_bear_out",
   "transport::node_loss::a_restarted_cluster_loses_only_a_node_that_stays_silent_for_the_interval",

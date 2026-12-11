@@ -13,7 +13,7 @@
 )]
 
 use super::*;
-use crate::answer_admission_tests::{HeldCpuClass, eventually};
+use crate::answer_admission_tests::{HeldPermits, eventually};
 
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct CountingStream {
@@ -585,14 +585,92 @@ async fn a_handler_read_abandoned_while_its_frame_decodes_leaves_the_frame_to_th
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A stream whose handler answers each frame only once the test opens its gate, so a test can fill
-/// a class between a frame's decoding and its answer's encoding.
+/// Padding that makes a frame larger than a cooperative unit, so its encoding and its decoding run
+/// behind the data-path semaphore rather than inline.
+const LARGE_FRAME_PADDING_BYTES: u64 = 80 * 1024;
+
+const _: () = assert!(LARGE_FRAME_PADDING_BYTES > nervix_execution::INLINE_JOB_BYTES);
+
+fn large_frame_padding() -> Vec<u8> {
+    vec![
+        3;
+        usize::try_from(LARGE_FRAME_PADDING_BYTES)
+            .assured("eighty kibibytes fit every supported pointer width")
+    ]
+}
+
+/// A frame larger than a cooperative unit.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct LargeItem {
+    value: u64,
+    padding: Vec<u8>,
+}
+
+impl LargeItem {
+    fn new(value: u64) -> Self {
+        Self {
+            value,
+            padding: large_frame_padding(),
+        }
+    }
+}
+
+/// An answer larger than a cooperative unit.
+#[derive(Debug, Archive, Serialize, Deserialize, PartialEq, Eq)]
+struct LargeAnswer {
+    value: u64,
+    padding: Vec<u8>,
+}
+
+impl LargeAnswer {
+    fn new(value: u64) -> Self {
+        Self {
+            value,
+            padding: large_frame_padding(),
+        }
+    }
+}
+
+/// A stream whose frames are larger than a cooperative unit, each answered with its value.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct LargeFrameStream;
+
+impl InterconnectDuplexRequest for LargeFrameStream {
+    type Item = LargeItem;
+    type Response = CountingAnswer;
+
+    const NAME: &'static str = "test_large_frame_stream";
+    const CLASS: PoolClass = PoolClass::Replication;
+    const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
+}
+
+/// Answer each large frame with its value.
+fn register_large_frame_handler(transport: &Transport) {
+    transport
+        .register_duplex_handler::<LargeFrameStream, _, _>(|_context, _opening, items| async move {
+            let stream = futures_util::stream::unfold(items, |mut items| async move {
+                let charged = match items.next().await {
+                    Ok(Some(charged)) => charged,
+                    Ok(None) => return None,
+                    Err(error) => return Some((Err(error), items)),
+                };
+                let value = charged.item.value;
+                Some((Ok(CountingAnswer { value }), items))
+            });
+            Ok(DuplexResponses::new(stream))
+        })
+        .assured("the fresh test transport has no large frame handler");
+}
+
+/// A stream whose handler answers each frame, with an answer larger than a cooperative unit, only
+/// once the test opens its gate, so a test can hold every data-path permit between a frame's
+/// decoding and its answer's encoding or arrival.
 #[derive(Debug, Archive, Serialize, Deserialize)]
 struct GatedStream;
 
 impl InterconnectDuplexRequest for GatedStream {
     type Item = CountingItem;
-    type Response = CountingAnswer;
+    type Response = LargeAnswer;
 
     const NAME: &'static str = "test_gated_stream";
     const CLASS: PoolClass = PoolClass::Replication;
@@ -635,7 +713,7 @@ fn register_gated_handler(transport: &Transport) -> Gate {
                             return None;
                         }
                         gate.recv().await?;
-                        Some((Ok(CountingAnswer { value }), (items, decoded, gate)))
+                        Some((Ok(LargeAnswer::new(value)), (items, decoded, gate)))
                     },
                 );
                 Ok(DuplexResponses::new(stream))
@@ -667,11 +745,11 @@ async fn decoded_gated_frame(
     (sender, receiver)
 }
 
-/// An answer carries work its responder already did, so a responder whose class is full holds the
-/// answer's encoding back, with its own charge, instead of refusing it and failing the stream. The
-/// answer arrives once the class frees.
+/// An answer carries work its responder already did, so a responder whose every data-path permit is
+/// held holds a large answer's encoding back, with its own charge, instead of refusing it and
+/// failing the stream. The answer arrives once a permit frees.
 #[nervix_primitives::test]
-async fn an_answer_waits_for_a_place_on_its_responders_full_class_and_arrives_once_one_frees() {
+async fn a_large_answer_waits_for_a_data_path_permit_on_its_responder_and_arrives_once_one_frees() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -682,7 +760,7 @@ async fn an_answer_waits_for_a_place_on_its_responders_full_class_and_arrives_on
     let mut gate = register_gated_handler(&transport_b);
     let (_sender, mut receiver) = decoded_gated_frame(&transport_a, &node_b, &mut gate).await;
 
-    let held = HeldCpuClass::hold(&executor_b, CpuClass::Control).await;
+    let held = HeldPermits::hold(&executor_b, CpuSemaphore::DataPath).await;
     let reserved = executor_b.memory(MemoryClass::Commands).reserved_bytes;
     gate.answer
         .send(())
@@ -690,8 +768,11 @@ async fn an_answer_waits_for_a_place_on_its_responders_full_class_and_arrives_on
         .expect("the handler waits for its gate");
     eventually(
         &executor_b,
-        "the answer waiting with its charge",
-        |executor| executor.memory(MemoryClass::Commands).reserved_bytes > reserved,
+        "the answer's encoding waiting for a permit with its charge",
+        |executor| {
+            executor.snapshot().data_path.waiting == 1
+                && executor.memory(MemoryClass::Commands).reserved_bytes > reserved
+        },
     )
     .await;
 
@@ -701,17 +782,17 @@ async fn an_answer_waits_for_a_place_on_its_responders_full_class_and_arrives_on
         .expect("the answer arrives before the test deadline")
         .expect("the stream stays healthy while its answer waits")
         .expect("the frame is answered");
-    assert_eq!(answer, CountingAnswer { value: 7 });
+    assert_eq!(answer, LargeAnswer::new(7));
 
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// Once the initiator resets the stream no answer can reach it, so the reset ends an answer's wait
-/// for a place on its responder's full class: the waiting encoding is dropped with its charge, and
-/// the class refuses nothing.
+/// Once the initiator resets the stream no answer can reach it, so the reset ends a large answer's
+/// wait for a data-path permit on its responder: the waiting encoding is dropped with its charge,
+/// and nothing is refused.
 #[nervix_primitives::test]
-async fn an_initiators_reset_ends_an_answers_wait_for_a_place_on_its_responders_full_class() {
+async fn an_initiators_reset_ends_a_large_answers_wait_for_a_data_path_permit_on_its_responder() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -722,7 +803,7 @@ async fn an_initiators_reset_ends_an_answers_wait_for_a_place_on_its_responders_
     let mut gate = register_gated_handler(&transport_b);
     let (sender, receiver) = decoded_gated_frame(&transport_a, &node_b, &mut gate).await;
 
-    let held = HeldCpuClass::hold(&executor_b, CpuClass::Control).await;
+    let held = HeldPermits::hold(&executor_b, CpuSemaphore::DataPath).await;
     let reserved = executor_b.memory(MemoryClass::Commands).reserved_bytes;
     gate.answer
         .send(())
@@ -730,21 +811,24 @@ async fn an_initiators_reset_ends_an_answers_wait_for_a_place_on_its_responders_
         .expect("the handler waits for its gate");
     eventually(
         &executor_b,
-        "the answer waiting with its charge",
-        |executor| executor.memory(MemoryClass::Commands).reserved_bytes > reserved,
+        "the answer's encoding waiting for a permit with its charge",
+        |executor| {
+            executor.snapshot().data_path.waiting == 1
+                && executor.memory(MemoryClass::Commands).reserved_bytes > reserved
+        },
     )
     .await;
 
     drop(sender);
     drop(receiver);
     // The responder's frame reader handed its frames over with their bytes, so the reset returns
-    // the class to what it held before the answer, and no job waits for a place any more.
+    // the class to what it held before the answer, and no job waits for a permit any more.
     eventually(
         &executor_b,
         "the reset ending the answer's wait and returning its charge",
         |executor| {
             executor.memory(MemoryClass::Commands).reserved_bytes <= reserved
-                && executor.snapshot().cpu_class(CpuClass::Control).waiting == 0
+                && executor.snapshot().data_path.waiting == 0
         },
     )
     .await;
@@ -754,11 +838,62 @@ async fn an_initiators_reset_ends_an_answers_wait_for_a_place_on_its_responders_
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// An answer that reaches an initiator whose class is full waits for a place to be decoded,
-/// holding its charge, instead of failing the stream, and is received once the class frees.
-/// Dropping the receiver instead ends that wait and returns the charge.
+/// Once the initiator resets the stream nothing it sent needs taking in, so the reset ends a large
+/// frame's wait for a data-path permit on its responder: the waiting decoding is dropped with its
+/// charge, and nothing is refused.
 #[nervix_primitives::test]
-async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
+async fn an_initiators_reset_ends_a_large_frames_wait_for_a_data_path_permit_on_its_responder() {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        executor_b,
+        ..
+    } = connected_transports().await;
+    register_large_frame_handler(&transport_b);
+    let (mut sender, receiver) = transport_a
+        .open_duplex_stream(&node_b, LargeFrameStream)
+        .await
+        .expect("the large frame stream opens");
+
+    let held = HeldPermits::hold(&executor_b, CpuSemaphore::DataPath).await;
+    let reserved = executor_b.memory(MemoryClass::Commands).reserved_bytes;
+    sender
+        .send(LargeItem::new(5))
+        .await
+        .expect("the frame leaves the initiator");
+    eventually(
+        &executor_b,
+        "the frame's decoding waiting for a permit with its charge",
+        |executor| {
+            executor.snapshot().data_path.waiting == 1
+                && executor.memory(MemoryClass::Commands).reserved_bytes > reserved
+        },
+    )
+    .await;
+
+    drop(sender);
+    drop(receiver);
+    eventually(
+        &executor_b,
+        "the reset ending the frame's wait and returning its charge",
+        |executor| {
+            executor.memory(MemoryClass::Commands).reserved_bytes <= reserved
+                && executor.snapshot().data_path.waiting == 0
+        },
+    )
+    .await;
+
+    held.release().await;
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// A large answer that reaches an initiator whose every data-path permit is held waits for a permit
+/// to be decoded, holding its charge, instead of failing the stream, and is received once a permit
+/// frees. Dropping the receiver instead ends that wait and returns the charge.
+#[nervix_primitives::test]
+async fn a_large_answer_waits_for_a_data_path_permit_on_its_initiator() {
     for abandon in [false, true] {
         let ConnectedTransports {
             transport_a,
@@ -769,7 +904,7 @@ async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
         let executor_a = transport_a.inner.executor().clone();
         let mut gate = register_gated_handler(&transport_b);
         let (sender, mut receiver) = decoded_gated_frame(&transport_a, &node_b, &mut gate).await;
-        let held = HeldCpuClass::hold(&executor_a, CpuClass::Control).await;
+        let held = HeldPermits::hold(&executor_a, CpuSemaphore::DataPath).await;
         let reserved = executor_a.memory(MemoryClass::Commands).reserved_bytes;
         let receiving = nervix_primitives::task::spawn(async move {
             let answer = receiver.next().await;
@@ -779,12 +914,12 @@ async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
             .send(())
             .await
             .expect("the handler waits for its gate");
-        // The frame reader hands the answer over with its bytes, so the decoding waits for a place
+        // The frame reader hands the answer over with its bytes, so the decoding waits for a permit
         // holding only its own charge.
         eventually(
             &executor_a,
-            "the answer's decoding waiting for a place",
-            |executor| executor.snapshot().cpu_class(CpuClass::Control).waiting > 0,
+            "the answer's decoding waiting for a permit",
+            |executor| executor.snapshot().data_path.waiting > 0,
         )
         .await;
         if abandon {
@@ -795,7 +930,7 @@ async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
                 "the dropped receiver returning its decoding's charge",
                 |executor| {
                     executor.memory(MemoryClass::Commands).reserved_bytes <= reserved
-                        && executor.snapshot().cpu_class(CpuClass::Control).waiting == 0
+                        && executor.snapshot().data_path.waiting == 0
                 },
             )
             .await;
@@ -809,7 +944,7 @@ async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
             let answer = answer
                 .expect("the stream stays healthy while its answer waits")
                 .expect("the frame is answered");
-            assert_eq!(answer, CountingAnswer { value: 7 });
+            assert_eq!(answer, LargeAnswer::new(7));
             drop(sender);
         }
         transport_a.shutdown(crate::test_teardown_ceiling()).await;
@@ -817,11 +952,11 @@ async fn an_answer_waits_for_a_place_on_its_initiators_full_class() {
     }
 }
 
-/// A frame a stream's initiator submits waits for a place on its responder's full class instead
-/// of being refused and failing the stream, as a consumer stream's heartbeats and settlements and
-/// an append stream's batches do, and it is answered once the class frees.
+/// A large frame a stream's initiator submits waits for a data-path permit on its responder instead
+/// of being refused and failing the stream, as an append stream's batches do, and it is answered
+/// once a permit frees.
 #[nervix_primitives::test]
-async fn a_submitted_frame_waits_for_a_place_on_its_responders_full_class() {
+async fn a_large_submitted_frame_waits_for_a_data_path_permit_on_its_responder() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -829,16 +964,16 @@ async fn a_submitted_frame_waits_for_a_place_on_its_responders_full_class() {
         executor_b,
         ..
     } = connected_transports().await;
-    register_counting_handler(&transport_b);
+    register_large_frame_handler(&transport_b);
     let (mut sender, mut receiver) = transport_a
-        .open_duplex_stream(&node_b, CountingStream { start: 0 })
+        .open_duplex_stream(&node_b, LargeFrameStream)
         .await
-        .expect("the counting stream opens");
+        .expect("the large frame stream opens");
 
-    let held = HeldCpuClass::hold(&executor_b, CpuClass::Control).await;
+    let held = HeldPermits::hold(&executor_b, CpuSemaphore::DataPath).await;
     let reserved = executor_b.memory(MemoryClass::Commands).reserved_bytes;
     sender
-        .send(CountingItem { value: 5 })
+        .send(LargeItem::new(5))
         .await
         .expect("the frame leaves the initiator");
     eventually(
@@ -860,10 +995,10 @@ async fn a_submitted_frame_waits_for_a_place_on_its_responders_full_class() {
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// The initiator holds a frame's encoding back on its own full class instead of failing the send,
-/// and the frame leaves and is answered once the class frees.
+/// An initiator whose every data-path permit is held holds a large frame's encoding back instead
+/// of failing the send, and the frame leaves and is answered once a permit frees.
 #[nervix_primitives::test]
-async fn a_submitted_frame_waits_for_a_place_on_its_initiators_full_class() {
+async fn a_large_submitted_frame_waits_for_a_data_path_permit_on_its_initiator() {
     let ConnectedTransports {
         transport_a,
         transport_b,
@@ -871,22 +1006,25 @@ async fn a_submitted_frame_waits_for_a_place_on_its_initiators_full_class() {
         ..
     } = connected_transports().await;
     let executor_a = transport_a.inner.executor().clone();
-    register_counting_handler(&transport_b);
+    register_large_frame_handler(&transport_b);
     let (mut sender, mut receiver) = transport_a
-        .open_duplex_stream(&node_b, CountingStream { start: 0 })
+        .open_duplex_stream(&node_b, LargeFrameStream)
         .await
-        .expect("the counting stream opens");
+        .expect("the large frame stream opens");
 
-    let held = HeldCpuClass::hold(&executor_a, CpuClass::Control).await;
+    let held = HeldPermits::hold(&executor_a, CpuSemaphore::DataPath).await;
     let reserved = executor_a.memory(MemoryClass::Commands).reserved_bytes;
     let sending = nervix_primitives::task::spawn(async move {
-        let sent = sender.send(CountingItem { value: 6 }).await;
+        let sent = sender.send(LargeItem::new(6)).await;
         (sent, sender)
     });
     eventually(
         &executor_a,
-        "the frame's encoding waiting with its charge",
-        |executor| executor.memory(MemoryClass::Commands).reserved_bytes > reserved,
+        "the frame's encoding waiting for a permit with its charge",
+        |executor| {
+            executor.snapshot().data_path.waiting == 1
+                && executor.memory(MemoryClass::Commands).reserved_bytes > reserved
+        },
     )
     .await;
 
@@ -895,7 +1033,7 @@ async fn a_submitted_frame_waits_for_a_place_on_its_initiators_full_class() {
         .await
         .expect("the frame leaves before the test deadline")
         .expect("the sending task is joined");
-    sent.expect("the frame is encoded once the class frees");
+    sent.expect("the frame is encoded once a permit frees");
     let answer = timeout(Duration::from_secs(10), receiver.next())
         .await
         .expect("the answer arrives before the test deadline")

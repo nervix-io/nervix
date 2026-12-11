@@ -47,6 +47,11 @@ and optional collection policy, as the
 [processor](processors.md#shared-input-and-parametrization-contracts) and
 [emitter](emitters.md#statement-heads-and-external-names) synopses show.
 
+Declare keyed processing with `CREATE PARAMETRIZER`. An entry route applies the parametrizer and
+computes a branch key with `PARAMETRIZED BY … SET …`. Nodes that keep this key declare
+`PARAMETRIZED BY` with the same name. The model and its boundaries are described in
+[Parametrization](parametrization.md).
+
 Every creation form of a Model, a domain, a logical resource and a user accepts one optional
 trailing `LABELS { '<key>' = '<value>', ... }` clause. `SET LABELS ON <entity> { ... }` edits the
 labels of an existing entity and `SHOW LABELS ON <entity>` reads them, addressing the entity as
@@ -115,11 +120,13 @@ CREATE [IF NOT EXISTS] PROTOBUF CODEC <name>
 CREATE [IF NOT EXISTS] SYSLOG CODEC <name>
   TO SCHEMA <schema>;
 
-CREATE [IF NOT EXISTS] BRANCH <name> SCHEMA <schema> TTL <duration>
-  [PARTITIONS <n>]
-  [MAX BRANCHES <n> EVICT LRU];
+CREATE [IF NOT EXISTS] PARAMETRIZER <name> SCHEMA <schema> TTL <duration>
+  [PARTITIONS <n> | PARTITIONS INHERITED | PARTITIONS <n> INHERITED]
+  MAX BRANCHES <n> EVICT LRU;
 
-CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema> [CAPACITY <n>]
+CREATE [IF NOT EXISTS] RELAY <name> SCHEMA <schema>
+  (PARAMETRIZED BY <parametrizer> | UNPARAMETRIZED)
+  [CAPACITY <n>]
   [WITH MATERIALIZED STATE LAST BY TIMESTAMP];
 
 CREATE [IF NOT EXISTS] PLACEMENT <name>
@@ -576,7 +583,7 @@ the VM batch-size sweep (`crates/nervix-vm/benches/vm.rs`, criterion, one develo
 September 2026) relative to the 1,024-row value for each program shape: at 64 rows it is 12–60%
 of that value and climbs steeply; above 1,024 rows most shapes are flat within measurement noise,
 float arithmetic dips, and only the cheapest shape, nullable casts, keeps gaining, because batches
-above 1,024 rows execute on the node's data workers and their per-batch admission and hand-off
+above 1,024 rows execute behind the node's data-path semaphore and their per-batch admission and hand-off
 is no longer amortized by more work. Absolute rates are machine-specific; the shape is not.
 
 | program shape | 64 | 256 | 1,024 | 4,096 | 16,384 | 65,536 |

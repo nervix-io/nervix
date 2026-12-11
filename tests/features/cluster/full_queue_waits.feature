@@ -1,16 +1,18 @@
 @full_queue_waits
-Feature: Work no caller waits on waits for a place in a full worker class
-  A worker class whose workers are all busy refuses no job. Work the node or a peer already
-  accepted, which no caller waits to be answered about, waits for a place on its class's workers
-  like every other job: relay slices and subscription deliveries on the data workers, checkpoints,
-  state captures, partition moves and the compilation of a committed change on the bulk workers,
-  and checkpoint and resource files that wait for Bulk memory. Each scenario holds the capacity
-  the job needs, then releases it and sees the work complete once.
+Feature: Work no caller waits on waits for the capacity it needs
+  A CPU semaphore whose permits are all held, or a memory class without room, refuses no job. Work
+  the node or a peer already accepted, which no caller waits to be answered about, waits for the
+  capacity it needs like every other job: checkpoints, backups, partition moves and the files they
+  write wait for Bulk memory, state inspections and the compilation of a committed change wait for
+  a control permit, and small encodes run at once on the async workers while every data-path
+  permit is held.
+  Each scenario holds the capacity the job needs, then releases it and sees the work complete once.
 
   # A batch the receiving node's relay bound cannot take whole is sent again as slices, and every
-  # slice is encoded again on the sending node's data workers. Slicing exists only between nodes.
+  # slice is encoded again on the sending node. A slice is small, so its encode runs at once on the
+  # async worker and never waits for a data-path permit. Slicing exists only between nodes.
   @full_queue_relay_slicing
-  Scenario: A relay slice the sending node's data workers cannot take now waits for a place and arrives once
+  Scenario: A relay slice is encoded at once while every data-path permit of the sending node is held and arrives once
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And node-2 starts with interconnect-relay-batch-bytes = 2KiB
@@ -44,19 +46,18 @@ Feature: Work no caller waits on waits for a place in a full worker class
     Given relay payloads for domain "{{domain}}" are held before their grant requests
     When producer "input" submits 8 interleaved rows with 512-byte ids as batch "sliced"
     Then a relay payload for domain "{{domain}}" is waiting before its grant request
-    When data execution on node "node-1" is saturated
+    When data-path execution on node "node-1" is saturated
     And relay payload grant requests for domain "{{domain}}" are released
-    Then within "30s" a data job waits for a place on node "node-1"
-    And batch "sliced" remains pending for "200ms"
-    When data execution is released on every node
     Then consumer "output" receives 8 interleaved rows with 512-byte ids exactly once and acknowledges them
     And batch "sliced" completes
     And relay payloads to node "node-2" in domain "{{domain}}" respect "2KiB" with largest slice 2
+    When data-path execution is released on every node
 
-  # A relay's owner encodes a batch once, on its data workers, for every session on another node
-  # that subscribes to the relay. A remote subscriber exists only between nodes.
+  # A relay's owner encodes a batch once for every session on another node that subscribes to the
+  # relay. A small batch is encoded at once on the async worker and never waits for a data-path
+  # permit. A remote subscriber exists only between nodes.
   @full_queue_subscription_fanout
-  Scenario: A subscription delivery the relay owner's data workers cannot take now waits for a place and reaches a session on another node once
+  Scenario: A subscription delivery is encoded at once while every data-path permit of the relay owner is held and reaches a session on another node once
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a 3 node nervix cluster is started
@@ -90,14 +91,13 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"id":"held","value":1}
       """
     Then the relay owner fan-out pause for domain "{{domain}}" is reached
-    When data execution on node "node-1" is saturated
+    When data-path execution on node "node-1" is saturated
     And the relay owner fan-out pause for domain "{{domain}}" is released
-    Then within "30s" a data job waits for a place on node "node-1"
-    When data execution is released on every node
     Then within "30s" the relay subscription receives a payload
       """
       "id":"held"
       """
+    When data-path execution is released on every node
     When http payload is posted to node "node-1" with host "fanout-{{test_id}}.example.com" path "/readings"
       """
       {"id":"barrier","value":2}
@@ -107,11 +107,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
       "id":"barrier" | "value":2
       """
 
-  # A STOP seals the final checkpoint of every state owner on the bulk workers before it answers.
-  # With the periodic snapshot ten minutes away, that final checkpoint is the only state the
-  # domain's next START restores.
+  # A STOP seals the final checkpoint of every state owner before it answers, in Bulk memory. With
+  # the periodic snapshot ten minutes away, that final checkpoint is the only state the domain's
+  # next START restores.
   @full_queue_stop_checkpoint
-  Scenario Outline: A STOP waits for a bulk place to seal a window's final checkpoint on a <cluster_size> node cluster
+  Scenario Outline: A STOP waits for Bulk memory to seal a window's final checkpoint on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -154,14 +154,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       "samples":2,"total":30
       """
-    When bulk execution is saturated on every node
+    When bulk memory on every node keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then within "30s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
     And the background Plexus execution is still running after "1s"
-    When bulk execution is released on every node
+    When bulk memory on every node is released
     Then the background Plexus execution succeeds
     When these Plexus commands are executed on the leader node
       """
@@ -182,10 +182,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # A state inspection reads its page on the window's owner, whose bulk workers capture and encode
-  # it. With every bulk place on the owner taken, the inspection waits for one instead of answering
-  # that the owner is unavailable, and answers with the window's rows once the class frees.
-  Scenario Outline: A window state inspection waits for a bulk place on the window's owner and answers once it frees on a <cluster_size> node cluster
+  # A state inspection reads its page on the window's owner, which captures it behind the control
+  # semaphore. With every control permit on the owner held, the inspection waits for one instead of
+  # answering that the owner is unavailable, and answers with the window's rows once a permit frees.
+  Scenario Outline: A window state inspection waits for a control permit on the window's owner and answers once it frees on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -229,14 +229,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       "samples":2,"total":30
       """
-    When bulk execution on node "{{window_owner}}" is saturated
+    When control execution on node "{{window_owner}}" is saturated
     And these Plexus commands begin executing in the background
       """
       SHOW WINDOW PROCESSOR sliding_readings STATE FOR UNPARAMETRIZED FORMAT JSON;
       """
-    Then within "30s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "30s" a control job waits for a place on node "{{window_owner}}"
     And the background Plexus execution is still running after "1s"
-    When bulk execution is released on every node
+    When control execution is released on every node
     Then the background Plexus execution succeeds
     And the last command output contains
       """
@@ -252,10 +252,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # A backup captures each primary's state on the node that owns it and then fetches every captured
-  # section from that node. With every bulk place on the window's owner taken, the capture and the
-  # fetch wait for a place instead of failing the backup, which completes once the class frees.
-  Scenario Outline: A backup waits for bulk places on the window's owner and completes once they free on a <cluster_size> node cluster
+  # A backup captures each primary's state on the node that owns it, in Bulk memory, and then
+  # fetches every captured section from that node. With no room left in the window owner's Bulk
+  # memory, the capture waits for it instead of failing the backup, which completes once room
+  # frees.
+  Scenario Outline: A backup waits for Bulk memory on the window's owner and completes once it frees on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
@@ -300,11 +301,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
       "samples":2,"total":30
       """
     And the current leader node is saved as placeholder "leader"
-    When bulk execution on node "{{window_owner}}" is saturated
+    When bulk memory on node "{{window_owner}}" keeps only "1" bytes free
     And the CLI begins backing up "domain {{domain}} --timeout 2m --backup-wait-timeout 3m" from node "{{leader}}" into "held-bulk.nvxb" in the background
-    Then within "30s" a bulk job waits for a place on node "{{window_owner}}"
+    Then within "30s" a charge waits for bulk memory on node "{{window_owner}}"
     And the background CLI backup remains pending for "1s"
-    When bulk execution is released on every node
+    When bulk memory on node "{{window_owner}}" is released
     Then the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     When the CLI describes backup archive "held-bulk.nvxb" as text
@@ -385,10 +386,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # A planned move captures the unit's state on its source node, on the bulk workers, before the
+  # A planned move captures the unit's state on its source node, in Bulk memory, before the
   # destination installs it. A move needs a second node.
   @full_queue_handoff_capture
-  Scenario: A relay's move waits for a bulk place on its source to capture its materialized state and keeps every row
+  Scenario: A relay's move waits for Bulk memory on its source to capture its materialized state and keeps every row
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "10m"
     And a 3 node nervix cluster is started
@@ -427,14 +428,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"silver"}}
       """
-    When bulk execution on node "node-1" is saturated
+    When bulk memory on node "node-1" keeps only "1" bytes free
     And these Plexus commands begin executing in the background
       """
       RELOCATE RELAY profiles ONTO NODE node-2 IGNORE PREFERENCES;
       """
-    Then within "30s" a bulk job waits for a place on node "node-1"
+    Then within "30s" a charge waits for bulk memory on node "node-1"
     And the background Plexus execution is still running after "1s"
-    When bulk execution is released on every node
+    When bulk memory on every node is released
     Then the background Plexus execution succeeds
     And within "30s" node "node-2" eventually reports materialized state for relay "profiles" containing
       """
@@ -447,9 +448,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # Under four partitions beta lies in partition 1, and under eight in partition 5, whose unit
   # claims beta's profile from the unit that holds it as soon as the new count applies. The holder
-  # encodes the row it releases on the bulk workers, and the claimant decodes it on them.
+  # encodes the row it releases in Bulk memory, and the claimant decodes it there.
   @full_queue_partition_move
-  Scenario Outline: A moved key's materialized row waits for a bulk place at its <side> and moves once on a <cluster_size> node cluster
+  Scenario Outline: A moved key's materialized row waits for Bulk memory at its <side> and moves once on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -501,10 +502,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SUBSCRIPTION repartitioned_subscription TO enriched_events;
       """
     Then the <side> of a moved row of relay "profiles" reaches its pause
-    When bulk execution is saturated on every node
+    When bulk memory on every node keeps only "1" bytes free
     And the <side> of a moved row of relay "profiles" is released from its pause
-    Then within "30s" a bulk job waits for a place on some node
-    When bulk execution is released on every node
+    Then within "30s" a charge waits for bulk memory on some node
+    When bulk memory on every node is released
     And http payload is posted to node "node-1" with host "partition-move-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
@@ -523,9 +524,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # Beta moves from partition 1 to 5. Gamma stays in partition 1 and still uses the state
   # task that is releasing beta's row. Keep its materialized reader on the same node so the
-  # probe does not need a bulk worker to fetch the row across the network.
+  # probe does not need Bulk memory to fetch the row across the network.
   @full_queue_partition_release_sibling
-  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for a bulk worker on <cluster_size> nodes
+  Scenario Outline: A materialized relay still applies its other keys while a moved row waits for Bulk memory on <cluster_size> nodes
     Given the production sticky scheduler is configured
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -575,9 +576,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
       CREATE SUBSCRIPTION observations TO observed;
       """
     Then the holder of a moved row of relay "readings" reaches its pause
-    When bulk execution is saturated on every node
+    When bulk memory on every node keeps only "1" bytes free
     And the holder of a moved row of relay "readings" is released from its pause
-    Then within "30s" a bulk job waits for a place on node "node-1"
+    Then within "30s" a charge waits for bulk memory on node "node-1"
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/readings"
       """
       {"tenant":"gamma","value":73}
@@ -590,7 +591,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       "tenant":"gamma" | "value":73
       """
-    When bulk execution is released on every node
+    When bulk memory on every node is released
     Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
     When http payload is posted to node "node-1" with host "release-sibling-{{test_id}}.example.com" path "/probes"
       """
@@ -608,11 +609,11 @@ Feature: Work no caller waits on waits for a place in a full worker class
 
   # Growing the parametrizer moves beta from partition 1 to partition 5. The first record that reaches
   # partition 5 claims beta, and once beta's holder has released its window, the claiming unit
-  # reopens that window on its node's bulk workers. With every bulk place taken, the reopen waits
-  # for a place instead of being refused and the claim tried again, while the unit keeps beta's
+  # reopens that window in its node's Bulk memory. With no room left there, the reopen waits
+  # for room instead of being refused and the claim tried again, while the unit keeps beta's
   # record parked. The window then continues from the row beta's holder kept.
   @full_queue_window_claim
-  Scenario Outline: A moved window key's claimed branch waits for a bulk place and continues its window once on a <cluster_size> node cluster
+  Scenario Outline: A moved window key's claimed branch waits for Bulk memory and continues its window once on a <cluster_size> node cluster
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -670,10 +671,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       {"tenant":"beta","value":71}
       """
     Then within "60s" the partition install of window processor "pair_window" reaches its hold
-    When bulk execution is saturated on every node
+    When bulk memory on every node keeps only "1" bytes free
     And the held partition install of window processor "pair_window" is released
-    Then within "30s" a bulk job waits for a place on some node
-    When bulk execution is released on every node
+    Then within "30s" a charge waits for bulk memory on some node
+    When bulk memory on every node is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "samples":2 | "first_value":12 | "last_value":71
@@ -686,14 +687,14 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 3            |
 
   # A junction on node-3 reads the profile row of a materialized relay whose state node-2 owns, so it
-  # asks node-2 to describe and send the row, which node-2 seals for it on its bulk workers. With
-  # every bulk worker busy, the fetch waits for one instead of being refused, and only node-2's
+  # asks node-2 to describe and send the row, which node-2 seals for it in Bulk memory. With no
+  # room left there, the fetch waits for it instead of being refused, and only node-2's
   # liveness ends that wait: the class stays full for 40 s, and the event is held back rather than
   # dropped as an internal error. Once the class frees, the event is enriched and delivered once.
   # The periodic snapshot is ten minutes away: node-2 would answer the fetch from a generation its
-  # checkpoint writer had already sealed, with no bulk job left to wait.
+  # checkpoint writer had already sealed, with no seal left to wait.
   @full_queue_remote_materialized_fetch
-  Scenario: A junction's remote materialized fetch waits for a bulk place on the state's owner for as long as the owner lives and delivers its event once
+  Scenario: A junction's remote materialized fetch waits for Bulk memory on the state's owner for as long as the owner lives and delivers its event once
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -741,24 +742,25 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","tier":"bronze"}}
       """
-    When bulk execution is saturated on every node
+    When bulk memory on every node keeps only "1" bytes free
     And http payload is posted to node "node-1" with host "remote-fetch-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","seq":1}
       """
-    Then within "20s" a bulk job waits for a place on node "node-2"
+    Then within "20s" a charge waits for bulk memory on node "node-2"
     When physical time passes for "40s"
-    And bulk execution is released on every node
+    And bulk memory on every node is released
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "tenant":"beta" | "seq":1 | "tier":"bronze"
       """
     And the relay subscription does not receive a payload within "1s"
 
-  # A committed change compiles each user-defined function it adds on the bulk workers. The change
-  # is already decided, and a full bulk class holds the compilation back until a place frees.
+  # A committed change compiles each user-defined function it adds behind the control semaphore.
+  # The change is already decided, and a held control permit holds the compilation back until it
+  # frees.
   @full_queue_committed_compilation
-  Scenario Outline: A committed CREATE UDF waits for a bulk place to compile and its function runs once on a <cluster_size> node cluster
+  Scenario Outline: A committed CREATE UDF waits for a control permit to compile and its function runs once on a <cluster_size> node cluster
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -778,7 +780,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       START;
       """
     Then the current leader node is saved as placeholder "leader"
-    When bulk execution is saturated on every node
+    When control execution is saturated on every node
     And these Plexus commands begin executing in the background
       """
       CREATE UDF add_one WITH ROTO_0_13 ARGS (value I64) RETURNS I64
@@ -787,9 +789,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
         TO delivered SET id = input.id, value = udf::add_one(input.value)
         FLUSH IMMEDIATE;
       """
-    Then within "30s" a bulk job waits for a place on node "{{leader}}"
+    Then within "30s" a control job waits for a place on node "{{leader}}"
     And the background Plexus execution is still running after "1s"
-    When bulk execution is released on every node
+    When control execution is released on every node
     Then the background Plexus execution succeeds
     When http payload is posted to node "node-1" with host "compile-udf-{{test_id}}.example.com" path "/events"
       """
@@ -805,10 +807,10 @@ Feature: Work no caller waits on waits for a place in a full worker class
       | 1            |
       | 3            |
 
-  # A committed change also compiles each WASM module a processor it adds runs, on the bulk
-  # workers of every node that installs the processor.
+  # A committed change also compiles each WASM module a processor it adds runs, behind the control
+  # semaphore of every node that installs the processor.
   @full_queue_committed_compilation
-  Scenario Outline: A committed CREATE WASM PROCESSOR waits for a bulk place to compile its module and filters once on a <cluster_size> node cluster
+  Scenario Outline: A committed CREATE WASM PROCESSOR waits for a control permit to compile its module and filters once on a <cluster_size> node cluster
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And the leader node is configured with these Plexus commands
@@ -839,7 +841,7 @@ Feature: Work no caller waits on waits for a place in a full worker class
       START;
       """
     Then the current leader node is saved as placeholder "leader"
-    When bulk execution is saturated on every node
+    When control execution is saturated on every node
     And these Plexus commands begin executing in the background
       """
       CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
@@ -853,9 +855,9 @@ Feature: Work no caller waits on waits for a place in a full worker class
         SET value = value, tenant = tenant
         ON GLOBAL ERROR LOG;
       """
-    Then within "30s" a bulk job waits for a place on node "{{leader}}"
+    Then within "30s" a control job waits for a place on node "{{leader}}"
     And the background Plexus execution is still running after "1s"
-    When bulk execution is released on every node
+    When control execution is released on every node
     Then the background Plexus execution succeeds
     When http payload is posted to node "node-1" with host "compile-wasm-{{test_id}}.example.com" path "/metrics"
       """
@@ -869,6 +871,36 @@ Feature: Work no caller waits on waits for a place in a full worker class
       """
       key={"tenant":"alpha"} | "tenant":"alpha" | "value":2
       """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # A compile never waits behind operator code: with every data-path permit held, a statement that
+  # compiles a function still takes the control permit at once and completes.
+  @full_queue_committed_compilation
+  Scenario Outline: A CREATE UDF compiles at once while every data-path permit is held on a <cluster_size> node cluster
+    Given a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( id STRING, value I64 );
+      CREATE RELAY accepted SCHEMA event UNPARAMETRIZED;
+      CREATE RELAY delivered SCHEMA event UNPARAMETRIZED;
+      START;
+      """
+    When data-path execution is saturated on every node
+    And these Plexus commands begin executing in the background
+      """
+      CREATE UDF add_two WITH ROTO_0_13 ARGS (value I64) RETURNS I64
+        CODE $roto$ fn add_two(value: I64Column) -> I64Column { value.add_s(2) } $roto$;
+      CREATE JUNCTION transform FROM accepted UNPARAMETRIZED
+        TO delivered SET id = input.id, value = udf::add_two(input.value)
+        FLUSH IMMEDIATE;
+      """
+    Then within "30s" the background Plexus execution reaches a successful outcome
+    When data-path execution is released on every node
 
     Examples:
       | cluster_size |

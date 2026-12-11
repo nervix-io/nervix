@@ -11,6 +11,36 @@ sanitizer = "address"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "tools/nervix-lint/kani-evidence/src/__fuzz__/tests__bolero_lossless_evidence_representation/corpus"
+domain_version = 1
+features = []
+id = "kani-evidence-lossless"
+invariant = "Every field in the current typed Kani result survives JSON decoding and encoding, including varied names and full-width check counts."
+manifest = "tools/nervix-lint/Cargo.toml"
+max_input_bytes = 16
+package = "nervix-kani-evidence"
+random_iterations = 256
+source = "tools/nervix-lint/kani-evidence/src/lib.rs"
+test = "tests::bolero_lossless_evidence_representation"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "tools/nervix-lint/kani-evidence/src/__fuzz__/tests__bolero_malformed_evidence_is_rejected/corpus"
+domain_version = 1
+features = []
+id = "kani-evidence-malformed"
+invariant = "Deleting any required top-level field of a current Kani result is rejected by the typed decoder."
+manifest = "tools/nervix-lint/Cargo.toml"
+max_input_bytes = 1
+package = "nervix-kani-evidence"
+random_iterations = 256
+source = "tools/nervix-lint/kani-evidence/src/lib.rs"
+test = "tests::bolero_malformed_evidence_is_rejected"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/crypto/policy/src/__fuzz__/tests__bolero_tls_algorithm_selections_preserve_order_and_membership/corpus"
 domain_version = 2
 features = []
@@ -281,17 +311,17 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
-corpus = "tools/nervix-lint/ratchet/src/gate/__fuzz__/gate__graph__tests__bolero_generated_depth_trees_recover_every_edge_and_refuse_skipped_depths/corpus"
-domain_version = 1
+corpus = "tools/nervix-lint/ratchet/src/gate/__fuzz__/gate__graph__tests__bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths/corpus"
+domain_version = 2
 features = []
 id = "typed-gate-product-graph"
-invariant = "Bounded depth-prefixed release trees recover every package edge once and refuse malformed skipped depths."
+invariant = "Bounded depth-prefixed release trees recover every package edge once and the features each package keeps in every tree it appears in, and refuse malformed skipped depths."
 manifest = "tools/nervix-lint/Cargo.toml"
 max_input_bytes = 32
 package = "nervix-ratchet"
 random_iterations = 256
 source = "tools/nervix-lint/ratchet/src/gate/graph.rs"
-test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_refuse_skipped_depths"
+test = "gate::graph::tests::bolero_generated_depth_trees_recover_every_edge_and_feature_and_refuse_skipped_depths"
 test_target = "lib"
 
 
@@ -1709,10 +1739,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/held_memory__tests__bolero_held_memory_messages_round_trip/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "held-memory-wire"
-invariant = "A node's request for another node's held memory and every answer, with its full-width total and every line's holder and full-width bytes in the order the answering node listed them, survive the production typed-request payload encoder and decoder unchanged."
+invariant = "A node's request for another node's held memory and every answer, with its full-width total and the state holder and every other line's holder and full-width bytes in the order the answering node listed them, survive the production typed-request payload encoder and decoder unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2263,10 +2293,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 49
+domain_version = 50
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, diagnostics, metadata, typed label owners, drop and stop reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -3043,10 +3073,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/cluster_identity/__fuzz__/cluster_identity__tests__bolero_cluster_identity_record_preserves_all_keys_and_metadata/corpus"
-domain_version = 5
+domain_version = 6
 features = []
 id = "cluster-identity-record-rkyv"
-invariant = "Current identity records preserve every public and private key field, UUID, generation, lifecycle timestamp, operation UUID and exact prepared rotation request through validated rkyv and JSON round trips."
+invariant = "Current identity records preserve every ML-DSA-65 public and private key field, UUID, generation, lifecycle timestamp, operation UUID and exact prepared rotation request through validated rkyv and JSON round trips."
 manifest = "Cargo.toml"
 max_input_bytes = 128
 package = "nervix-consensus"
@@ -3073,7 +3103,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_consensus_state_records_recover_every_stored_value/corpus"
-domain_version = 127
+domain_version = 128
 features = []
 id = "consensus-state-records"
 invariant = "A generated replicated state holding records of every family, including each domain's Models with their parametrizer partition epochs and the record of each of its units, completed transaction drop publications and verdicts that a recorded run is lost, stored by the consensus state writer into a real keyspace, and a second revision stored as the changes from it each recover with complete equality of every record, index and metadata field."
@@ -3088,7 +3118,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__properties__bolero_corrupt_consensus_state_records_fail_typed_or_recover_canonically/corpus"
-domain_version = 127
+domain_version = 128
 features = []
 id = "consensus-state-corruption"
 invariant = "Flipped, truncated, extended, rekeyed, copied, unknown and missing consensus state records free every decoding allocation and either fail recovery with the typed invalid-state failure or recover a state stored under its own canonical keys whose readers' invariants hold and which recovers again unchanged."
@@ -3103,7 +3133,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_consensus_raft_records_round_trip_through_the_storage_codec/corpus"
-domain_version = 128
+domain_version = 129
 features = []
 id = "consensus-raft-records"
 invariant = "Votes, log positions, log entries of every consensus command, current state metadata, snapshot manifests and sections restore with complete equality through the storage codec, and every log and section key names exactly the position or section it was built for."
@@ -3118,7 +3148,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/storage/__fuzz__/storage__raft_properties__bolero_malformed_consensus_raft_records_fail_typed/corpus"
-domain_version = 109
+domain_version = 110
 features = []
 id = "consensus-raft-records-malformed"
 invariant = "Arbitrary bytes read as any Raft record, log key or section key free every decoding allocation and fail with the typed storage failure or name a value that stores back to the same record."
@@ -5533,10 +5563,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/cli/__fuzz__/application__cli__properties__bolero_node_settings_survive_their_command_line/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "node-settings-command-line"
-invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path and password permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides all CPU places, every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
+invariant = "Current node settings, complete positive listener bounds and optional capability requests of every group, including the node-wide connector blocking limit and the data-path, password and control permits, render as server options and read back without losing omission. Raft timings are ordered in whole milliseconds and explicit watermarks are paired and ordered. The derived blocking capability provides every semaphore permit, one consensus place and two ordinary I/O places beside the connector count. Generated node tags and human-readable duration and byte quantities read back as the same values."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-server"
@@ -6033,7 +6063,7 @@ corpus = "crates/connectors/kafka/src/topic/__fuzz__/topic__outcome_properties__
 domain_version = 1
 features = []
 id = "kafka-driver-outcomes"
-invariant = "A typed librdkafka code maps through its native name to the declared Kafka emitter and ingestor outcomes. Native failures do not claim a broker code, and undeclared replies remain transient."
+invariant = "A typed librdkafka code maps through its native name to the declared Kafka emitter and ingestor outcomes. Native failures do not claim a broker code, undeclared replies remain transient, and a code refuses the client's credentials exactly when the outcome table's authentication section declares it."
 manifest = "Cargo.toml"
 max_input_bytes = 32
 package = "nervix-connector-kafka"
@@ -6150,10 +6180,10 @@ test_target = "test:fields"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/state_inspection/__fuzz__/state_inspection__tests__bolero_state_inspection_envelope_round_trips/corpus"
-domain_version = 29
+domain_version = 30
 features = []
 id = "client-state-inspection"
-invariant = "Every field of the current bounded inspection envelope, including exact typed Row cells, owner origins, source fingerprints, counts, omitted rows, continuation and typed refusal, survives the production session codec unchanged."
+invariant = "Every field of the current bounded inspection envelope, including exact typed Row cells, owner origins, source fingerprints, counts including optional resident bytes, omitted rows, continuation and typed refusal, survives the production session codec unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-client-wire"
@@ -6180,10 +6210,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_materialized_inspection_page_messages_round_trip/corpus"
-domain_version = 29
+domain_version = 30
 features = []
 id = "interconnect-state-inspection"
-invariant = "Every field of the bounded native owner-page request and typed descriptor or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, the caller's remaining time, source identity, complete counts, body digest, the container's record count and every group's section lengths in order, and bounds."
+invariant = "Every field of the bounded native owner-page request and typed descriptor or refusal survives the production admitted rkyv codec unchanged, including selectors, positions, the caller's remaining time, source identity, complete counts including resident state memory, body digest, the container's record count and every group's section lengths in order, and bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -6195,10 +6225,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/state_inspection__tests__bolero_processor_inspection_page_messages_round_trip/corpus"
-domain_version = 28
+domain_version = 29
 features = []
 id = "interconnect-processor-state-inspection"
-invariant = "Every field of the bounded processor owner-page request and typed descriptor or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, the caller's remaining time, source identity, complete counts, row runs with typed branch keys, section fields and every body identity in order."
+invariant = "Every field of the bounded processor owner-page request and typed descriptor or refusal survives the production admitted rkyv codec bit for bit, including inference kinds and tensor-index sections, the inspected name, selectors, partition exclusions and complete catalogs, positions, the caller's remaining time, source identity, complete counts including resident state memory, row runs with typed branch keys, section fields and every body identity in order."
 manifest = "Cargo.toml"
 max_input_bytes = 1024
 package = "nervix-interconnect"
@@ -6240,10 +6270,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/application/__fuzz__/application__held_memory__tests__bolero_described_held_memory_reads_back_whole/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "described-held-memory"
-invariant = "The held memory line DESCRIBE CLUSTER and SHOW NODES print for a node reads back to the exact figures: the full-width total and every line's holder and bytes in order, or the whole one-line reason a node gave no figures."
+invariant = "The held memory line DESCRIBE CLUSTER and SHOW NODES print for a node reads back to the exact figures: the full-width total and every line's holder including state and bytes in order, or the whole one-line reason a node gave no figures."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -6333,7 +6363,7 @@ corpus = "crates/licensing-protocol/src/__fuzz__/representation_properties__bole
 domain_version = 7
 features = []
 id = "licensing-protocol-json-roundtrip"
-invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
+invariant = "Every current notification, signed decision status, operation, stream ticket, trust document, proof of life, decision and trust-bundle response, quota and capability transition, ML-DSA-65 public key, condition and problem detail preserves the complete typed value and canonical payload bytes, including Unicode, optional fields and unknown external values."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -6360,10 +6390,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/licensing-protocol/src/__fuzz__/trust_properties__bolero_jws_malformed/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "licensing-jws-malformed"
-invariant = "Bounded arbitrary framing refuses decisions and self-signed requests without a panic, every signature-bit mutation and every self-signed request payload mutation is refused, and the untouched originals verify to the complete decision and request."
+invariant = "Bounded arbitrary framing refuses decisions and self-signed requests without a panic. Malformed public keys and different algorithms are refused. Each selected ML-DSA-65 signature-byte change, shortening, and self-signed request payload mutation is refused. The unchanged originals verify to the complete decision and request."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-licensing-protocol"
@@ -6420,10 +6450,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/consensus/src/__fuzz__/node_records__tests__bolero_node_records_preserve_every_committed_value/corpus"
-domain_version = 36
+domain_version = 37
 features = []
 id = "node-records"
-invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
+invariant = "Every bounded current committed node record, its incarnation-bound capacity claim with unknown host measurements, the measured database volume and complete transport, DNS, database, consensus, engine, connector host, membership, CPU permit, runtime, shutdown, receive and listener bounds, every detected and undetected property outcome, and tags at their key, value and count bounds, preserves every value through the production canonical storage codec, as do its announcement requests and every publication outcome."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-consensus"

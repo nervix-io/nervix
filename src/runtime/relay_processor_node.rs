@@ -1294,7 +1294,11 @@ impl RelayProcessorNode {
                             }
                         };
                     }
-                    let row_ordering = Arc::new(row_ordering);
+                    batch.claim_once(&crate::runtime_schema::HeldArrowPool::of(
+                        branch.runtime.executor(),
+                    ));
+                    let held = super::state_memory::line(branch.runtime.executor());
+                    let row_ordering = Arc::new(ReordererOrdering::new(row_ordering, Some(&held)));
                     let domain_clock = branch.domain_clock.clone();
                     let flush_snapshot = match domain_clock.snapshot() {
                         Ok(snapshot) => snapshot,
@@ -1430,7 +1434,7 @@ impl RelayProcessorNode {
 
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
-                    let materialized_state = Arc::new(materialized_values);
+                    let materialized_state = state.side_inputs(materialized_values);
                     for message in messages {
                         nervix_primitives::task::consume_budget().await;
                         let incoming = CorrelatorPendingMessage::arriving(
@@ -1679,6 +1683,7 @@ impl RelayProcessorNode {
                     ack_map,
                     next_ack_token,
                     pending,
+                    result_roots,
                     state_reset,
                 } => {
                     pending.push(batch);
@@ -1696,6 +1701,7 @@ impl RelayProcessorNode {
                             limits: *limits,
                             rejected_state_policy: *rejected_state_policy,
                             replicated_state,
+                            result_roots,
                             execution_now,
                         },
                         compiled,
@@ -1873,6 +1879,7 @@ impl RelayProcessorNode {
                     instance,
                     replicated_state,
                     ack_map,
+                    result_roots,
                     state_reset,
                     ..
                 } => {
@@ -1884,7 +1891,7 @@ impl RelayProcessorNode {
                         return;
                     }
                     if output_routes.routes.is_empty() {
-                        for (_, context) in std::mem::take(ack_map) {
+                        for (_, context) in ack_map.drain() {
                             context.acks.no_ack(format!(
                                 "wasm processor '{}' has no output destinations",
                                 self.processor.as_str()
@@ -1957,6 +1964,7 @@ impl RelayProcessorNode {
                                             )
                                             .module,
                                         callback: WasmCallbackOutput::Timeout,
+                                        result_roots,
                                         execution_now: now,
                                     },
                                     outputs,
@@ -2054,6 +2062,7 @@ impl RelayProcessorNode {
                 instance,
                 replicated_state,
                 ack_map,
+                result_roots,
                 state_reset,
                 ..
             } = &mut self.operation
@@ -2125,6 +2134,7 @@ impl RelayProcessorNode {
                                 )
                                 .module,
                             callback: WasmCallbackOutput::QuiesceFlush,
+                            result_roots,
                             execution_now,
                         },
                         outputs,
