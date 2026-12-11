@@ -506,6 +506,8 @@ own contract.
 - Language-to-Model boundary, statement heads and body properties, kind-preserving alterations,
   addressing identities and new statement kinds.
   [Architecture Overview](docs/src/architecture.md#statement-heads-and-body-properties)
+- Parametrization vocabulary, topology and lifecycle, the points where a record gains or leaves a
+  branch key, and how these identities travel across layers. [Parametrization](docs/src/parametrization.md)
 - Connector crates, shared contract, planning, composition and host ingestor and emitter
   execution. [Connector Crates And The Connector Contract](docs/src/connector-contract.md)
 - Compatible-row packing, exact encoded-size boundaries and subdivision, retained payload
@@ -765,13 +767,21 @@ own contract.
 
 ### Branches
 
-- Unparametrized execution has no branch key. A branch key is non-empty and typed. Never encode
-  unparametrized execution with an empty string, empty map, zero-field schema, synthetic root branch
-  or reserved user identifier.
+- **Parametrization** splits records into keyed branches. A **parametrizer** is the named declaration
+  of its key schema, idle lifetime, partitions and live-branch limit. A **branch** is a key mapped
+  to the running subgraph for that key, with isolated execution and state. **Unparametrized** work
+  runs once outside any branch, with no branch key.
+- Use the *parametriz-* root for the declaration and the operation. Use *branch* for one path or its
+  key. Apply the rule to Models, statements, types, labels, messages, metrics, protocol names and
+  documentation. The terms "branch schema" and "branch fields" refer to the key. Prohibit using
+  "branch" for the declared entity, "branched", "unbranched" or "branching" for the procedure, and
+  qualifying a branch as "concrete" or an "instance".
+- A branch key is non-empty and typed. Never encode unparametrized execution with an empty string,
+  empty map, zero-field schema, synthetic root branch or reserved user identifier.
 - Ingestors parametrize their output route by route.
-- Reingestors are parametrization-boundary nodes. Each route becomes unparametrized or constructs a
-  key for a named parametrization distinct from every input relay's. Equal key schemas or values
-  still require the route to evaluate the destination's key assignments.
+- Reingestors are parametrization-boundary nodes. Each normal output route becomes unparametrized
+  or constructs a key for a parametrizer distinct from every input relay's. Equal key schemas or
+  values still require the route to evaluate the destination's key assignments.
 - Junctions, deduplicators, reorderers, window processors, inferencers, WASM processors, correlators
   and generators preserve the parametrization. Their parametrizer is declared node-wide, and every
   input and output uses that exact parametrizer.

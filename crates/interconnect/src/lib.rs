@@ -311,13 +311,19 @@ pub enum RelayAdmissionStatus {
     Retired,
     Unknown,
     Indeterminate,
+    /// The receiver ended the body stream before taking the batch. This position cannot admit it.
+    BodyInterrupted,
 }
 
 impl RelayAdmissionStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Admitted | Self::Rejected(_) | Self::Cancelled | Self::Retired
+            Self::Admitted
+                | Self::Rejected(_)
+                | Self::Cancelled
+                | Self::Retired
+                | Self::BodyInterrupted
         )
     }
 }
@@ -1147,6 +1153,54 @@ pub struct Transport {
 pub struct CoordinationIdentityAllocationError;
 
 impl Transport {
+    /// Arm one test transport to reset its next nonempty relay body after the receiver grants it.
+    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one test transport and domain",
+            bound = "one fault arm per test call, consumed by one matching relay body",
+            reason = "the test harness installs one bounded relay body reset"
+        )
+    )]
+    pub fn interrupt_next_relay_body_for_test(&self, domain: DomainName) {
+        *self.inner._relay_body_faults.interrupt_domain.lock() = Some(domain);
+    }
+
+    /// Number of relay body streams this test transport reset after a grant.
+    #[cfg(feature = "testing")]
+    pub fn interrupted_relay_bodies_for_test(&self) -> usize {
+        self.inner
+            ._relay_body_faults
+            .interruptions
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Arm one test transport to cancel its next relay grant before sending the body.
+    #[cfg(feature = "testing")]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            key = "one test transport and domain",
+            bound = "one fault arm per test call, consumed by one matching relay grant",
+            reason = "the test harness installs one bounded relay grant cancellation"
+        )
+    )]
+    pub fn cancel_next_relay_body_for_test(&self, domain: DomainName) {
+        *self.inner._relay_body_faults.cancel_domain.lock() = Some(domain);
+    }
+
+    /// Number of relay grants this test transport cancelled before sending their body.
+    #[cfg(feature = "testing")]
+    pub fn cancelled_relay_bodies_for_test(&self) -> usize {
+        self.inner
+            ._relay_body_faults
+            .cancellations
+            .load(nervix_primitives::sync::atomic::Ordering::Acquire)
+    }
+
     /// Listen on `listen_addr` as `identity`. Peers' advertised endpoints are resolved through
     /// `resolver`, which belongs to this node for as long as the transport runs.
     pub async fn bind(
@@ -1490,6 +1544,8 @@ pub enum TransportError {
     RelayIndeterminate,
     #[error("relay delivery was rejected before runtime admission: {0}")]
     RelayRejected(String),
+    #[error("relay body transfer ended before runtime admission")]
+    RelayBodyInterrupted,
     /// The dialed node answered this node's handshake with a refusal. The mismatch is seen from
     /// this node: its own value is the local one.
     #[error("node '{peer}' refused this node at join: {mismatch}")]
@@ -1606,6 +1662,7 @@ impl TransportError {
             | Self::RelayCancelled
             | Self::RelayIndeterminate
             | Self::RelayRejected(_)
+            | Self::RelayBodyInterrupted
             | Self::PeerProcessChanged { .. }
             | Self::StaleRoute { .. } => true,
             Self::RelayAckTiming

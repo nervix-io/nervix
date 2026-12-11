@@ -555,10 +555,10 @@ async fn a_resume_opens_another_producer_once_the_ended_one_is_destroyed() {
     busy.release().await;
     resume(&mut emitter).await;
 
-    let completed = before.completed + 3;
+    let completed = before.completed + 4;
     connector_workers_reach(
         &executor,
-        "both fixture operations and the producer's retirement have finished",
+        "both fixture operations, retirement and replacement have finished",
         |calls| calls.completed >= completed,
     )
     .await;
