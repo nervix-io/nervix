@@ -32,7 +32,6 @@ use std::{
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{Shell, generate};
 use error_stack::{Report as StackReport, ResultExt as _};
-use meticulous::ResultExt as _;
 use nervix_client_core::{
     AutocompleteOutcome, AutocompleteSuggestion, Client, ClientError as CoreClientError,
     CommandExecutionReference, ConnectDns, ConnectOptions, DomainClockAttachDisposition,
@@ -65,6 +64,7 @@ use reedline::{
 use thiserror::Error;
 
 mod backup;
+mod crypto_module;
 mod interrupt;
 mod operation_wait;
 mod restore;
@@ -505,19 +505,6 @@ impl GrpcCompleter {
     }
 }
 
-/// Print the AWS-LC module this executable runs as one JSON object, and fail when a FIPS build's
-/// module fails a check: its report then says it does not run in approved mode.
-fn report_crypto_module() -> Result<RunEnd, StackReport<ClientError>> {
-    let reading = nervix_crypto::provider::read_module();
-    let report = serde_json::to_string(&reading.report)
-        .assured("a module report holds only text and a flag, which JSON always encodes");
-    println!("{report}");
-    match reading.refusal {
-        Some(refusal) => Err(refusal.change_context(ClientError::CryptoModule)),
-        None => Ok(RunEnd::Completed),
-    }
-}
-
 #[nervix_primitives::main]
 async fn main() -> Result<RunEnd, StackReport<ClientError>> {
     let args = Args::parse();
@@ -527,7 +514,7 @@ async fn main() -> Result<RunEnd, StackReport<ClientError>> {
             print_completions(shell);
             return Ok(RunEnd::Completed);
         }
-        Some(Command::CryptoModule) => return report_crypto_module(),
+        Some(Command::CryptoModule) => return crypto_module::report(),
         Some(Command::Subscribe {
             name,
             relay,
@@ -1840,13 +1827,6 @@ mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
-
-    #[test]
-    fn the_module_report_needs_no_connection_option() {
-        let args = Args::try_parse_from(["nervix-cli", "crypto-module"])
-            .assured("the CLI accepts its module report command alone");
-        assert!(matches!(args.subcommand, Some(Command::CryptoModule)));
-    }
 
     #[test]
     fn connection_capabilities_are_parsed_and_forwarded() {
