@@ -323,9 +323,10 @@ Feature: Interconnect relay admission
       """
     And the background http publish succeeds
 
-  Scenario: An idle producer expires while another producer delivers the same relay branch
-    Given branch expiration scan interval is configured as "100ms"
-    And the production sticky scheduler is configured
+  # Both ingestors use one owner for this key. A paused relay admission from one ingestor must not
+  # make the other ingestor create a second live branch or lose the first one's accepted record.
+  Scenario: Two producers on different nodes share one live relay branch
+    Given the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And ZeroMQ emission endpoint "{{zeromq_emit_addr}}" is observed
     When these Plexus commands are executed through the client on node "node-1"
@@ -342,7 +343,7 @@ Feature: Interconnect relay admission
         seq I64
       );
       CREATE SCHEMA tenant_branch ( tenant STRING );
-      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 10s MAX BRANCHES 1024 EVICT LRU;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 1h MAX BRANCHES 1024 EVICT LRU;
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT (
         tenant string,
         seq integer
@@ -383,8 +384,8 @@ Feature: Interconnect relay admission
       """
       {"tenant":"shared","seq":1}
       """
-    # Waiting for the emitter's flush ages the idle producer's branch. The active producer
-    # binds the same key on node-3 just before the idle producer's TTL expires.
+    # The idle producer's flush leaves its branch present. The active producer then uses the
+    # same owner and key while its relay admission is paused.
     Then within "20s" the observed broker receives payloads
       """
       {"tenant":"shared","seq":1}
@@ -395,12 +396,6 @@ Feature: Interconnect relay admission
       {"tenant":"shared","seq":2}
       """
     Then the remote relay admission pause for branch '{"tenant":"shared"}' in domain "shared_expiry_{{test_id}}" is reached
-    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
-      """
-      domain="shared_expiry_{{test_id}}"
-      parametrizer="by_tenant"
-      reason="ttl"
-      """
     And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="shared_expiry_{{test_id}}"

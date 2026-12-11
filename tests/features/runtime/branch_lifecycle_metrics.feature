@@ -62,11 +62,11 @@ Feature: Branch lifecycle metrics
       """
       "user_id":42
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+    # The scheduled partition owner may be on a different node from this HTTP entry point.
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
-      physical_node_id="node-1"
       """
     When http payload is posted to host "http-{{test_id}}.example.com" path "/branch-metrics"
       """
@@ -76,18 +76,16 @@ Feature: Branch lifecycle metrics
       """
       "user_id":7
       """
-    And node "node-1" observability metric "nervix_branch_evictions_total" with labels eventually equals 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
-      physical_node_id="node-1"
       reason="lru"
       """
-    And node "node-1" observability metric "nervix_branches" with labels eventually equals 1
+    And cluster observability metric "nervix_branches" with labels eventually totals 1
       """
       domain="{{domain}}"
       parametrizer="by_metric_users"
-      physical_node_id="node-1"
       """
 
     Examples:

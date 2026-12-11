@@ -490,6 +490,14 @@ impl ParametrizerPartition {
             self.table.branches.insert(key.clone(), entry);
         }
         self.refresh_activity(key, at);
+        if let Some(holdings) = self.holdings.as_mut()
+            && holdings.needs_confirmation(&Some(key.clone()))
+        {
+            // Existing keys use activity reports instead of Place. Their current-epoch
+            // input also confirms an inherited key that stayed on this unit.
+            holdings.confirmed_here(&Some(key.clone()));
+            holdings.publish(0, 0);
+        }
         let publication = origin_changed.then(|| {
             self.table.version = self.registry.version();
             BranchTablePublication {
@@ -891,7 +899,15 @@ impl Runtime {
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<bool> {
-        let units = transition.current.units();
+        // A shrink keeps the previous count's extra units scheduled until their processor
+        // state has moved. Their owner views still name live incarnations before a new
+        // partition claims them; omitting those views would authorize an early removal.
+        let units = transition
+            .current
+            .units()
+            .into_iter()
+            .chain(transition.previous.units())
+            .collect::<BTreeSet<_>>();
         if units.is_empty() {
             return None;
         }
@@ -1234,15 +1250,18 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        let mut peer_set = revision
+        // Only nodes executing graph units can admit branch input. A stopped or drained
+        // replica need not acknowledge a new decision; if promoted, it fetches the full
+        // table before it admits input.
+        let peer_set = revision
             .nodes
             .values()
-            .flat_map(|node| node.units.values())
-            .flat_map(|unit| unit.assigned_nodes.iter().cloned())
+            .flat_map(|node| {
+                node.units
+                    .keys()
+                    .filter_map(|unit| node.unit_execution_node(*unit).cloned())
+            })
             .collect::<BTreeSet<_>>();
-        if let Some(dispatcher) = self.inner.remote_dispatcher.load_full() {
-            peer_set.extend(dispatcher.cluster.live_node_ids().await);
-        }
         let peers = peer_set
             .into_iter()
             .filter(|peer| peer != local_node_id)
@@ -1776,6 +1795,11 @@ impl Runtime {
                     ));
                     continue;
                 }
+                if owner.needs_resync {
+                    // The old holder keeps a moved key until the new owner's complete
+                    // table is visible to every running follower.
+                    continue;
+                }
                 // The table is persistent: clone one immutable view for this pass while the
                 // owner clears successful forgets in its current table.
                 for (key, entry) in owner.table.clone().branches.iter() {
@@ -2013,7 +2037,10 @@ impl Runtime {
             }
         }
         service.publish(&publication);
-        if let Err(error) = self.send_partition_publication(owner, publication).await {
+        if owner.needs_resync {
+            self.send_partition_table_snapshot(owner).await?;
+            owner.needs_resync = false;
+        } else if let Err(error) = self.send_partition_publication(owner, publication).await {
             owner.needs_resync = true;
             return Err(error);
         }
@@ -2380,7 +2407,9 @@ impl Runtime {
         }
         if let Some(publication) = publication {
             service.publish(&publication);
-            if let Err(error) = self.send_partition_publication(owner, publication).await {
+            if !owner.needs_resync
+                && let Err(error) = self.send_partition_publication(owner, publication).await
+            {
                 owner.needs_resync = true;
                 return Err(error);
             }
