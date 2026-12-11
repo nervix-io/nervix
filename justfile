@@ -3124,6 +3124,7 @@ test-coverage-binaries: tests-deps
         'nervix-connector*'
         nervix-consensus
         nervix-deadlock
+        nervix-dns
         nervix-execution
         nervix-interconnect
         nervix-model-harness
@@ -3174,6 +3175,7 @@ test-coverage-binaries: tests-deps
         --package 'nervix-connector*' \
         --package nervix-consensus \
         --package nervix-deadlock \
+        --package nervix-dns \
         --package nervix-execution \
         --package nervix-interconnect \
         --package nervix-model-harness \
