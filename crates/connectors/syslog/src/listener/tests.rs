@@ -569,6 +569,7 @@ async fn read_connection(
         StreamReadLimits {
             max_message_size: nonzero!(128usize),
             read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+            buffer_memory: None,
         },
         framing,
         None,
@@ -621,10 +622,13 @@ async fn a_connection_closes_on_the_first_malformed_frame() {
 #[nervix_primitives::test]
 async fn a_decoded_frame_waiting_for_intake_survives_suspension() {
     let (tx, mut rx) = mpsc::channel(1);
+    let host = nervix_connector_fake::FakeIngestorHost::on(Default::default()).host();
+    let executor = host.executor();
     let peer_addr = SocketAddr::from(([127, 0, 0, 1], 6514));
     tx.send(ReceivedSyslogFrame {
         payload: b"first".to_vec(),
         peer: SyslogPeer::Tcp(peer_addr),
+        _held: None,
     })
     .await
     .expect("the intake queue is open");
@@ -635,6 +639,7 @@ async fn a_decoded_frame_waiting_for_intake_survives_suspension() {
         StreamReadLimits {
             max_message_size: nonzero!(128usize),
             read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+            buffer_memory: host.held_buffer_line(),
         },
         None,
         None,
@@ -649,6 +654,11 @@ async fn a_decoded_frame_waiting_for_intake_survives_suspension() {
         Poll::Ready(())
     })
     .await;
+    let held_during_handoff = executor.held_memory().report().total_bytes;
+    assert!(
+        held_during_handoff > 6,
+        "the decoder and its queued copy both own storage"
+    );
     pause_tx.send_replace(true);
     assert_eq!(
         rx.recv()
@@ -662,13 +672,15 @@ async fn a_decoded_frame_waiting_for_intake_survives_suspension() {
         .await
         .expect("the connection resumes")
         .expect("the second frame is complete");
-    assert_eq!(
-        rx.recv()
-            .await
-            .expect("the decoded frame must survive")
-            .payload,
-        b"second"
-    );
+    let frame = rx
+        .recv()
+        .await
+        .assured("the decoded frame survives suspension");
+    assert_eq!(frame.payload, b"second");
+    assert_eq!(executor.held_memory().report().total_bytes, 6);
+    let message = frame.into_message();
+    assert_eq!(executor.held_memory().report().total_bytes, 0);
+    assert_eq!(message.payload(), b"second");
 }
 
 /// Receives the next frame the stream listener hands over, accepting connections meanwhile.
@@ -842,6 +854,7 @@ async fn a_failed_accept_keeps_an_established_connection_and_rebinds() {
         StreamReadLimits {
             max_message_size: nonzero!(128usize),
             read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+            buffer_memory: None,
         },
         None,
         None,
@@ -958,6 +971,7 @@ fn shuttle_a_decoded_frame_racing_suspension_is_handed_off_once() {
             tx.send(ReceivedSyslogFrame {
                 payload: b"first".to_vec(),
                 peer: SyslogPeer::Tcp(peer_addr),
+                _held: None,
             })
             .await
             .expect("the intake queue is open");
@@ -968,6 +982,7 @@ fn shuttle_a_decoded_frame_racing_suspension_is_handed_off_once() {
                 StreamReadLimits {
                     max_message_size: nonzero!(128usize),
                     read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+                    buffer_memory: None,
                 },
                 None,
                 None,
@@ -997,7 +1012,7 @@ fn shuttle_a_decoded_frame_racing_suspension_is_handed_off_once() {
                     RetainedIngestMetadataValue as Value,
                 };
                 let payload_bytes = frame.payload.len();
-                let message = SyslogListenerIngestorMessage::new(frame.payload, frame.peer);
+                let message = frame.into_message();
                 let retained = RetainedIngestMetadata::capture(&message);
                 drop(message);
                 assert_eq!(retained.payload_bytes(), payload_bytes);
@@ -1069,6 +1084,7 @@ impl IdleConnection {
             StreamReadLimits {
                 max_message_size: nonzero!(128usize),
                 read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+                buffer_memory: None,
             },
             None,
             Some(idle_deadline()),
@@ -1162,6 +1178,7 @@ async fn a_connection_without_an_idle_deadline_waits_for_its_sender() {
         StreamReadLimits {
             max_message_size: nonzero!(128usize),
             read_chunk_bytes: SyslogListenerSettings::default().read_chunk_bytes(),
+            buffer_memory: None,
         },
         None,
         None,
@@ -1273,6 +1290,7 @@ async fn an_oversized_datagram_is_dropped_and_the_next_one_received() {
     let mut listener = SyslogUdpListener {
         socket,
         datagram: vec![0_u8; 65_535],
+        _datagram_held: None,
     };
     let sender = UdpSocket::bind("127.0.0.1:0")
         .await

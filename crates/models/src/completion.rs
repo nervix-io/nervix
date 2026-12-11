@@ -92,12 +92,12 @@ pub enum RelayQuestion {
     /// `first` input, although validation accepts any timeout relay whose schema provides the
     /// side's fields.
     ProcessorInput { first: RelayName },
-    /// The output or error relay of a processor that keeps the branch of `source`, its first input
-    /// or a generator's materialized relay; a correlator's first right input, whose `source` is its
-    /// first left input because a correlator's branch covers both sides; and, where text completion
-    /// leaves the schema to validation, a correlator side's timeout relay beside that side's first
-    /// input: exactly that parametrization.
-    ProcessorBranch { source: RelayName },
+    /// The output or error relay of a processor that keeps the parametrization of `source`, its
+    /// first input or a generator's materialized relay; a correlator's first right input, whose
+    /// `source` is its first left input because a correlator's parametrization covers both sides;
+    /// and, where text completion leaves the schema to validation, a correlator side's timeout
+    /// relay beside that side's first input: exactly that parametrization.
+    ProcessorParametrization { source: RelayName },
     /// Materialized state a processor reads beside its `first` input: a relay with materialized
     /// state on exactly that input's parametrization.
     ProcessorState { first: RelayName },
@@ -108,12 +108,13 @@ pub enum RelayQuestion {
     EmitterState { inputs: Vec<RelayName> },
     /// An emitter's error relay: the one parametrization all its `inputs` share.
     EmitterError { inputs: Vec<RelayName> },
-    /// A relay on exactly `branch`, or an unparametrized one for `None`: the relay of an ingestor
-    /// route on a chosen branch, and an ingestor's error relay, which is never parametrized.
-    OnBranch(Option<ParametrizerName>),
-    /// A generator's materialized relay once the generator's branch is chosen: a relay with
-    /// materialized state on exactly `branch`, or an unparametrized one for `None`.
-    MaterializedOnBranch(Option<ParametrizerName>),
+    /// A relay on exactly that parametrizer, or an unparametrized one for `None`: the relay of an
+    /// ingestor route on a chosen parametrization, and an ingestor's error relay, which is never
+    /// parametrized.
+    OnParametrization(Option<ParametrizerName>),
+    /// A generator's materialized relay once the generator's parametrization is chosen: a relay
+    /// with materialized state on exactly that parametrizer, or an unparametrized one for `None`.
+    MaterializedOnParametrization(Option<ParametrizerName>),
     /// A generator's materialized relay where its statement names it, before the parametrization clause that
     /// the relay must then match: a relay with materialized state on any parametrization.
     GeneratorState,
@@ -130,7 +131,7 @@ impl RelayQuestion {
             Self::ProcessorInput { first } => RelayRule::ProcessorInput {
                 first: configured(first)?,
             },
-            Self::ProcessorBranch { source } => RelayRule::ProcessorBranch {
+            Self::ProcessorParametrization { source } => RelayRule::ProcessorParametrization {
                 source: configured(source)?,
             },
             Self::ProcessorState { first } => RelayRule::ProcessorState {
@@ -145,8 +146,10 @@ impl RelayQuestion {
             Self::EmitterError { inputs } => RelayRule::EmitterError {
                 inputs: configured_relays(inputs, &configured)?,
             },
-            Self::OnBranch(branch) => RelayRule::OnBranch(branch.as_ref()),
-            Self::MaterializedOnBranch(branch) => RelayRule::MaterializedOnBranch(branch.as_ref()),
+            Self::OnParametrization(branch) => RelayRule::OnParametrization(branch.as_ref()),
+            Self::MaterializedOnParametrization(branch) => {
+                RelayRule::MaterializedOnParametrization(branch.as_ref())
+            }
             Self::GeneratorState => RelayRule::GeneratorState,
         };
         Some(rule)
@@ -171,8 +174,8 @@ fn configured_relays<'a>(
 pub enum RelayRule<'a> {
     /// [`RelayQuestion::ProcessorInput`] beside the configured `first` input.
     ProcessorInput { first: &'a CreateRelay },
-    /// [`RelayQuestion::ProcessorBranch`] beside the configured `source`.
-    ProcessorBranch { source: &'a CreateRelay },
+    /// [`RelayQuestion::ProcessorParametrization`] beside the configured `source`.
+    ProcessorParametrization { source: &'a CreateRelay },
     /// [`RelayQuestion::ProcessorState`] beside the configured `first` input.
     ProcessorState { first: &'a CreateRelay },
     /// [`RelayQuestion::EmitterInput`] beside the configured `first` input.
@@ -181,10 +184,10 @@ pub enum RelayRule<'a> {
     EmitterState { inputs: Vec<&'a CreateRelay> },
     /// [`RelayQuestion::EmitterError`] beside every configured input.
     EmitterError { inputs: Vec<&'a CreateRelay> },
-    /// [`RelayQuestion::OnBranch`].
-    OnBranch(Option<&'a ParametrizerName>),
-    /// [`RelayQuestion::MaterializedOnBranch`].
-    MaterializedOnBranch(Option<&'a ParametrizerName>),
+    /// [`RelayQuestion::OnParametrization`].
+    OnParametrization(Option<&'a ParametrizerName>),
+    /// [`RelayQuestion::MaterializedOnParametrization`].
+    MaterializedOnParametrization(Option<&'a ParametrizerName>),
     /// [`RelayQuestion::GeneratorState`].
     GeneratorState,
 }
@@ -197,7 +200,9 @@ impl<'a> RelayRule<'a> {
                 first.schema == candidate.schema
                     && first.parametrization == candidate.parametrization
             }
-            Self::ProcessorBranch { source } => source.parametrization == candidate.parametrization,
+            Self::ProcessorParametrization { source } => {
+                source.parametrization == candidate.parametrization
+            }
             Self::ProcessorState { first } => {
                 candidate.materialized_state.is_some()
                     && first.parametrization == candidate.parametrization
@@ -210,8 +215,8 @@ impl<'a> RelayRule<'a> {
             Self::EmitterError { inputs } => {
                 Self::shared_parametrization(inputs) == Some(&candidate.parametrization)
             }
-            Self::OnBranch(branch) => candidate.parametrization.parametrizer() == *branch,
-            Self::MaterializedOnBranch(branch) => {
+            Self::OnParametrization(branch) => candidate.parametrization.parametrizer() == *branch,
+            Self::MaterializedOnParametrization(branch) => {
                 candidate.materialized_state.is_some()
                     && candidate.parametrization.parametrizer() == *branch
             }
@@ -226,9 +231,11 @@ impl<'a> RelayRule<'a> {
             Self::ProcessorInput { first }
             | Self::ProcessorState { first }
             | Self::EmitterInput { first } => vec![*first],
-            Self::ProcessorBranch { source } => vec![*source],
+            Self::ProcessorParametrization { source } => vec![*source],
             Self::EmitterState { inputs } | Self::EmitterError { inputs } => inputs.clone(),
-            Self::OnBranch(_) | Self::MaterializedOnBranch(_) | Self::GeneratorState => Vec::new(),
+            Self::OnParametrization(_)
+            | Self::MaterializedOnParametrization(_)
+            | Self::GeneratorState => Vec::new(),
         }
     }
 

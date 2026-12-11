@@ -613,8 +613,8 @@ admission is fenced.
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. The dedicated database owns exactly four current keyspaces:
-`raft_72a5cc4f60d6371b_logs`, `raft_72a5cc4f60d6371b_meta`, `raft_72a5cc4f60d6371b_state` and
-`raft_72a5cc4f60d6371b_snapshots`, named by the stored-shape marker `72a5cc4f60d6371b` ([Keyspace
+`raft_22f8f465ecc0c2a0_logs`, `raft_22f8f465ecc0c2a0_meta`, `raft_22f8f465ecc0c2a0_state` and
+`raft_22f8f465ecc0c2a0_snapshots`, named by the stored-shape marker `22f8f465ecc0c2a0` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -641,9 +641,9 @@ an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms ea
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
 selections hold,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
-whose signaling data exists only on its WebSockets variant, the branch partition count every
+whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
-committed Models record for every branch whose count changed. It identifies
+committed Models record for every parametrizer whose count changed. It identifies
 the current statement shape as well, which the statements a transaction keeps are stored in:
 `ALTER PARAMETRIZER` and `DESCRIBE INFERENCER` among those statements, a `SET LABELS` whose one edit
 sets and removes keys, an `ALTER INGESTOR` or `ALTER EMITTER` operation that
@@ -667,7 +667,7 @@ revision and effective targets of a completed drop step, the drop report and the
 command's stored result keeps, the endpoint pause response
 choice, domain, resource and user labels, placement node rules, the label edit an administrative label command records, the cluster identity reference, committed cluster
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
-partitioned branch is scheduled as one unit per partition.
+partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
 the `DURATION` type with the duration literals its Models hold,
 typed ingestor and emitter instancing, exact-unit placement-group members

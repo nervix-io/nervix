@@ -11,11 +11,13 @@ materialized_profile_read() {
     # Never let a failed attempt reuse an earlier successful observation.
     rm -f "${output}.json" "${output}.json.next" "${output}.inspection.json" "${output}.reader-error.txt"
     cli_host="${host}"
-    domain_cli_command "SHOW RELAY ${relay} MATERIALIZED STATE FORMAT JSON;" >"${output}.txt" 2>&1 || status=$?
+    domain_cli_command "SHOW RELAY ${relay} MATERIALIZED STATE FORMAT JSON;" "${output}.stderr" \
+        >"${output}.txt" || status=$?
     cli_host="${previous_host}"
     ((status == 0)) || return 1
-    # Compose's own progress lines precede the pretty JSON document. Keep both the full transcript
-    # and exact envelope so a reader refusal can be diagnosed independently of the product rows.
+    # The pretty JSON document comes from the CLI's stdout alone. Its stderr, which holds Compose's
+    # progress and the CLI's diagnostics in no fixed order with it, stays apart. Keep the transcripts
+    # and the exact envelope so a reader refusal can be diagnosed independently of the product rows.
     sed -n '/^{/,$p' "${output}.txt" >"${output}.inspection.json"
     if ! jq -s --arg relay "${relay}" -f "${script_dir}/materialized-profile.jq" \
         "${output}.inspection.json" >"${output}.json.next" 2>"${output}.reader-error.txt"; then

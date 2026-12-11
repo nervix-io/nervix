@@ -536,8 +536,8 @@ Feature: MQTT TOPIC declarations
     When these Plexus commands fail
       """
       CREATE MQTT CLIENT refused_client CONFIG {
-        'addr' = 'mqtt://127.0.0.1:1883', <config>
-      };
+        'addr' = 'mqtt://127.0.0.1:1883'<shared_settings>
+      } <ingestor_settings>;
       """
     Then the last command error contains
       """
@@ -545,18 +545,18 @@ Feature: MQTT TOPIC declarations
       """
 
     Examples:
-      | cluster_size | config                          | error                                                                                        |
-      | 1            | 'keep_alive_ms' = '1500'        | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | 'keep_alive_ms' = '1500'        | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | 'keep_alive_ms' = '65536000'    | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 3            | 'keep_alive_ms' = '65536000'    | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
-      | 1            | 'keep_alive_ms' = '0'           | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 3            | 'keep_alive_ms' = '0'           | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
-      | 1            | 'max_packet_size' = '0'         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 3            | 'max_packet_size' = '0'         | invalid client config key 'max_packet_size': expected positive integer                       |
-      | 1            | 'max_packet_size' = '268435461' | 'max_packet_size' must be at most 268435460                                                  |
-      | 3            | 'max_packet_size' = '268435461' | 'max_packet_size' must be at most 268435460                                                  |
-      | 1            | 'client_id' = ''                | 'client_id' must not be empty                                                                |
-      | 3            | 'client_id' = ''                | 'client_id' must not be empty                                                                |
-      | 1            | 'keepalive' = '30'              | unknown client config key 'keepalive'                                                        |
-      | 3            | 'keepalive' = '30'              | unknown client config key 'keepalive'                                                        |
+      | cluster_size | shared_settings                | ingestor_settings                            | error                                                                                        |
+      | 1            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , 'keep_alive_ms' = '1500'     |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 3            | , 'keep_alive_ms' = '65536000' |                                              | 'keep_alive_ms' must be whole seconds from 1 s through 65535 s                               |
+      | 1            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 3            | , 'keep_alive_ms' = '0'        |                                              | invalid client config key 'keep_alive_ms': expected positive, schedulable whole milliseconds |
+      | 1            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 3            |                                | INGESTOR { 'max_packet_size' = '0' }         | invalid client config key 'max_packet_size': expected positive integer                       |
+      | 1            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 3            |                                | INGESTOR { 'max_packet_size' = '268435461' } | 'max_packet_size' must be at most 268435460                                                  |
+      | 1            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
+      | 3            | , 'client_id' = ''             |                                              | 'client_id' must not be empty                                                                |
+      | 1            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |
+      | 3            | , 'keepalive' = '30'           |                                              | unknown client config key 'keepalive'                                                        |

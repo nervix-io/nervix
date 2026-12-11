@@ -1039,7 +1039,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::IngestParametrizedRelay
         | ChoiceTarget::BranchField
         | ChoiceTarget::ProcessorCompatibleInputRelay
-        | ChoiceTarget::ProcessorInputBranchRelay
+        | ChoiceTarget::ProcessorInputParametrizationRelay
         | ChoiceTarget::ProcessorMaterializedRelay
         | ChoiceTarget::GeneratorMaterializedRelay
         | ChoiceTarget::PlacementMember
@@ -1341,7 +1341,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::IngestParametrizedRelay
             | ChoiceTarget::BranchField
             | ChoiceTarget::ProcessorCompatibleInputRelay
-            | ChoiceTarget::ProcessorInputBranchRelay
+            | ChoiceTarget::ProcessorInputParametrizationRelay
             | ChoiceTarget::ProcessorMaterializedRelay
             | ChoiceTarget::GeneratorMaterializedRelay
             | ChoiceTarget::PlacementMember
@@ -2213,9 +2213,12 @@ mod tests {
                      SUSPEND DECODE USING lines TO events INHERIT ALL UNPARAMETRIZED FLUSH \
                      IMMEDIATE ON GENERAL ERROR LOG;";
         let err =
-            error_stack::Report::new(nervix_models::ClientConfigSchemaError::ReadByOtherSide {
-                key: "timeout_ms",
-                readers: nervix_models::ClientConfigReaders::Emitters,
+            error_stack::Report::new(nervix_models::ClientConfigSchemaError::MissingEntityKey {
+                key: "max_connections",
+                block: nervix_models::ClientConfigBlock::Ingestor,
+                entity: nervix_models::ClientConfigEntity::Ingestor(IngestorEntityKind::Syslog(
+                    SyslogIngestorEntity::Listener,
+                )),
             })
             .change_context(RegistryError::IngestorClientConfig {
                 domain: domain.clone(),
@@ -2228,7 +2231,8 @@ mod tests {
         assert_eq!(
             response.message,
             "SYSLOG LISTENER ingestor 'logs' in domain 'default' cannot use client 'forwarder': \
-             client config key 'timeout_ms' is read only by emitters"
+             missing client config key 'max_connections' in INGESTOR, required by SYSLOG LISTENER \
+             ingestor"
         );
         assert_eq!(response.diagnostics.len(), 1);
         assert_eq!(response.diagnostics[0].span, Some(42..51));

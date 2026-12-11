@@ -281,7 +281,7 @@ mod tests {
                 labels: Default::default(),
                 name: named("kafka"),
                 mount: None,
-                config: Vec::new(),
+                config: Default::default(),
             })
         };
         let mut plans = fixture.plans(

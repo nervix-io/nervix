@@ -967,7 +967,7 @@ mod tests {
                 .parametrization
                 .as_ref()
                 .and_then(nervix_models::RouteParametrization::parametrizer)
-                .map(|branch| branch.as_str()),
+                .map(|parametrizer| parametrizer.as_str()),
             Some("notification_params")
         );
         assert_eq!(parsed.timestamp_source, None);
@@ -1047,14 +1047,14 @@ mod tests {
                 .parametrization
                 .as_ref()
                 .and_then(nervix_models::RouteParametrization::parametrizer)
-                .map(|branch| branch.as_str()),
+                .map(|parametrizer| parametrizer.as_str()),
             Some("u_branch")
         );
         assert_eq!(
             parsed.output_routes.routes[0]
                 .parametrization
                 .as_ref()
-                .expect("branch must parse")
+                .expect("the parametrization must parse")
                 .assignments()
                 .len(),
             1
@@ -1072,7 +1072,7 @@ mod tests {
         "#;
 
         parse_create_ingestor_tokens(&to_tokens(input))
-            .expect_err("bare BY is not a branch selection mode");
+            .expect_err("bare BY is not a parametrization mode");
     }
 
     #[test]

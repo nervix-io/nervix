@@ -119,10 +119,12 @@ never has an unparametrized instance.
 The committed schedule gives each processor one owner and zero or more replicas. The owner runs
 every branch's instance and is the only node that checkpoints guest state. A replica holds durable
 copies of the owner's checkpoints. An ownership move for an active domain runs a guest at the
-destination to prove it can restore a checkpoint. A passive revision for a stopped domain carries
-the complete validated checkpoint inventory and preserves its guest saves without executing guest
-callbacks or reading domain time. The guest validates the save when `START` installs the running
-revision. A stopped clock is not a missing-checkpoint outcome and cannot justify a state reset.
+destination to prove it can restore a checkpoint, charged to the destination's state-read memory like
+every guest ([Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node)). A passive
+revision for a stopped domain carries the complete validated checkpoint inventory and preserves its
+guest saves without executing guest callbacks or reading domain time. The guest validates the save
+when `START` installs the running revision. A stopped clock is not a missing-checkpoint outcome
+and cannot justify a state reset.
 The control plane, the inspection, and the diagnostics and logs of a branch's guest name a branch
 by its fingerprint, a fixed-size digest of the canonical branch-key text, never by its field
 values.
@@ -167,7 +169,9 @@ The host creates an instance when a branch has none and work arrives for it: the
 input, the first input after a callback exhausted a limit or a checkpoint failed, a node restart, an
 ownership move, and a replaced lifetime. Creating one runs these operations in order:
 
-1. The host instantiates the module into a new branch store.
+1. The host instantiates the module into a new branch store. The guest's initial memory and table
+   are charged to the node's state-read memory, and the instantiation waits for room when there is
+   none; see [Guest Memory On A Node](./wasm-processor-guests.md#guest-memory-on-a-node).
 2. It calls `nervix_init` with the branch configuration.
 3. When the branch's committed checkpoint holds bytes, it calls `nervix_load_state` with them. A
    branch in a new lifetime has no checkpoint yet, so the instance starts from its initialized
@@ -824,7 +828,8 @@ committed checkpoint, calls `nervix_describe_state`, validates the sections like
 discards the instance. The render runs behind the node's data-path semaphore under the processor's
 `MAX FUEL`, `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's
 deadline, and charges the
-size of the checkpoint it restores to the node's state-read memory while it runs. It never touches the instance that
+size of the checkpoint it restores, with the scratch guest's memory and table, to the node's
+state-read memory while it runs. It never touches the instance that
 processes input, takes its execution lane, or advances a checkpoint. A render that fails or traps
 before the deadline reports its failure within that entry. It leaves the live instance, checkpoints
 and error policy alone. A page carries at most the node's `inspection-max-sections` guest sections.

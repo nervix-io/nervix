@@ -312,25 +312,25 @@ archive; see [Restore Streams](#restore-streams).
   parametrized relay target carries a domain followed by a parametrizer `Model` reference. Ingestor
   error relays use the unparametrized target. A branch-field lookup carries a domain followed by a
   parametrizer `Model` reference. Decoded and relay output fields
-  use the codec-field and relay-field targets above. Processor compatible-input, input-branch
-  output, and materialized-relay targets each carry a domain followed by the first input relay's
-  `Model` reference. The first requires the same named schema and branch, the second the same
-  branch, and the third a relay with materialized state in that branch. A junction's first input
-  uses the ingestor relay target for its selected branch; a reingestor's first input uses the
-  ordinary relay target. Reingestor routes that construct a different branch use the ingestor
-  relay and branch-field targets. A generator's materialized-relay target carries a domain alone
-  for an unparametrized generator, or a domain followed by its parametrizer `Model` reference, and returns
-  only relays with materialized state on exactly that parametrization; the generator's routes
-  then use the input-branch target with that relay as the first input. A placement-member
-  target carries a domain and returns exactly the runtime nodes a placement rule accepts as
-  `FROM` or `TO` members. An emitter-reference
-  target carries a domain and offers only the client connectors its entity declares; a client
-  consumer instead uses the schema target.
+  use the codec-field and relay-field targets above. Processor compatible-input,
+  input-parametrization output, and materialized-relay targets each carry a domain followed by the
+  first input relay's `Model` reference. The first requires the same named schema and
+  parametrization, the second the same parametrization, and the third a relay with materialized
+  state under that parametrization. A junction's first input uses the ingestor relay target for its
+  selected parametrization; a reingestor's first input uses the ordinary relay target. Reingestor
+  routes that construct a different parametrization use the ingestor relay and branch-field targets.
+  A generator's materialized-relay target carries a domain alone for an unparametrized generator, or
+  a domain followed by its parametrizer `Model` reference, and returns only relays with materialized
+  state on exactly that parametrization; the generator's routes then use the input-branch target
+  with that relay as the first input. A placement-member target carries a domain and returns exactly
+  the runtime nodes a placement rule accepts as `FROM` or `TO` members. An emitter-reference target
+  carries a domain and offers only the client connectors its entity declares; a client consumer
+  instead uses the schema target.
   The Iceberg catalog target uses its declared catalog-client option. An emitter encoding-codec
   target carries a domain and selects encoding-capable codecs; its schema may differ from the
   inputs because construction builds the output. A compatible-input target carries a domain
   followed by the first input relay and requires its exact named schema while allowing different
-  input branches. Emitter materialized-state
+  input parametrizations. Emitter materialized-state
   and error-relay targets carry a domain followed by every selected input relay, in input order;
   candidates must match every input's exact parametrization, and materialized candidates must
   declare materialized state. Schema-field targets carry a domain followed by the output schema.

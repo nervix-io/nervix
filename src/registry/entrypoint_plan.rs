@@ -154,7 +154,8 @@ pub(crate) enum EntrypointPlanError {
         relay: RelayName,
     },
     #[error(
-        "{kind:?} '{node}' route to '{relay}' declares a branch its relay is not parametrized by"
+        "{kind:?} '{node}' route to '{relay}' declares a parametrizer its relay is not \
+         parametrized by"
     )]
     RouteParametrizationMismatch {
         kind: ModelKind,
@@ -351,7 +352,8 @@ pub(crate) struct RouteBranchRetention {
 }
 
 impl RouteBranchRetention {
-    /// How `relay`, which is parametrized by `branch`, retains the branches of that declaration.
+    /// How `relay`, which is parametrized by `parametrizer`, retains the branches of that
+    /// declaration.
     fn of(relay: &PlannedRelay, parametrizer: &ParametrizerName) -> Self {
         let retention = relay
             .retention
@@ -746,10 +748,10 @@ mod tests {
 
     use super::*;
     use crate::registry::test_fixtures::{
-        branch_for_relay, branch_schema, client_model, codec, ingestor, ingestor_statement,
-        ingestor_with_params, named, parametrizer_name_for_relay, planned_entrypoints, reingestor,
-        relay, relay_parametrized_by_relay_branch, schema, unplaced_schedule, wire_schema,
-        with_inherit_all,
+        branch_schema, client_model, codec, ingestor, ingestor_statement, ingestor_with_params,
+        named, parametrizer_for_relay, parametrizer_name_for_relay, planned_entrypoints,
+        reingestor, relay, relay_parametrized_by_relay_parametrizer, schema, unplaced_schedule,
+        wire_schema, with_inherit_all,
     };
 
     #[test]
@@ -774,8 +776,8 @@ mod tests {
             client_model("broker"),
             relay("events", "payload"),
             branch_schema("value_key", &["value"]),
-            branch_for_relay("by_value", "value_key"),
-            relay_parametrized_by_relay_branch("by_value", "payload"),
+            parametrizer_for_relay("by_value", "value_key"),
+            relay_parametrized_by_relay_parametrizer("by_value", "payload"),
         ]
     }
 
@@ -807,7 +809,7 @@ mod tests {
     }
 
     #[test]
-    fn lowers_inherited_routes_and_decides_how_each_route_branches() {
+    fn lowers_inherited_routes_and_decides_how_each_route_parametrizes() {
         let mut models = domain_models();
         models.push(ingestor(
             "unparametrized_source",
@@ -822,7 +824,12 @@ mod tests {
             "broker",
             &["value"],
         ));
-        models.push(reingestor("rebranch", "events", "by_value", &["value"]));
+        models.push(reingestor(
+            "reparametrize",
+            "events",
+            "by_value",
+            &["value"],
+        ));
         let plans = planned_entrypoints(models).assured("the fixture schedule plans");
 
         assert_eq!(plans.routes().count(), 3);
@@ -857,10 +864,10 @@ mod tests {
             Some(&by_value_retention())
         );
 
-        let rebranch = plans
-            .reingestor(&named("rebranch"))
+        let reparametrize = plans
+            .reingestor(&named("reparametrize"))
             .assured("the reparametrization reingestor is planned");
-        let route = only_route(&rebranch.routes);
+        let route = only_route(&reparametrize.routes);
         assert!(matches!(
             route.parametrization,
             PlannedRouteParametrization::Constructed { .. }

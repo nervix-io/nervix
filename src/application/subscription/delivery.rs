@@ -465,7 +465,7 @@ mod tests {
                 optional: false,
                 sensitive: false,
             }],
-            branch: None,
+            parametrization: None,
         };
         let (_, encoder) = SubscriptionRowOpening::new(
             handle(),

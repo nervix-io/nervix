@@ -45,23 +45,23 @@ pub struct SubscriptionBranchSchema<'a> {
 /// Builds the metadata that makes later row frames independently decodable.
 pub fn subscription_row_schema(
     payload: &CreateSchema,
-    branch: Option<SubscriptionBranchSchema<'_>>,
+    parametrization: Option<SubscriptionBranchSchema<'_>>,
 ) -> Result<RowSchema, Report<SubscriptionRowEncodingError>> {
-    let branch = match branch {
-        Some(branch) => Some(subscription_row_branch(branch)?),
+    let parametrization = match parametrization {
+        Some(parametrization) => Some(subscription_row_parametrization(parametrization)?),
         None => None,
     };
     Ok(RowSchema {
         fields: payload.fields.clone(),
-        branch,
+        parametrization,
     })
 }
 
-fn subscription_row_branch(
-    branch: SubscriptionBranchSchema<'_>,
+fn subscription_row_parametrization(
+    branch_schema: SubscriptionBranchSchema<'_>,
 ) -> Result<RowParametrization, Report<SubscriptionRowEncodingError>> {
     let mut schema_fields = BTreeMap::new();
-    for field in branch.schema.fields {
+    for field in branch_schema.schema.fields {
         if schema_fields.insert(field.name.clone(), field).is_some() {
             return Err(Report::new(
                 SubscriptionRowEncodingError::DuplicateBranchSchemaField {
@@ -72,8 +72,8 @@ fn subscription_row_branch(
     }
 
     let mut selected = BTreeMap::new();
-    let mut fields = Vec::with_capacity(branch.fields.len());
-    for name in branch.fields {
+    let mut fields = Vec::with_capacity(branch_schema.fields.len());
+    for name in branch_schema.fields {
         if selected.insert(name.clone(), ()).is_some() {
             return Err(Report::new(
                 SubscriptionRowEncodingError::DuplicateBranchField {
@@ -84,18 +84,18 @@ fn subscription_row_branch(
         let Some(field) = schema_fields.get(name) else {
             return Err(Report::new(
                 SubscriptionRowEncodingError::MissingBranchSchemaField {
-                    parametrizer: branch.name.clone(),
+                    parametrizer: branch_schema.name.clone(),
                     field: name.clone(),
                 },
             ));
         };
         fields.push((*field).clone());
     }
-    match RowParametrization::new(branch.name.clone(), fields) {
-        Ok(branch) => Ok(branch),
+    match RowParametrization::new(branch_schema.name.clone(), fields) {
+        Ok(parametrization) => Ok(parametrization),
         Err(error) => Err(
             error.change_context(SubscriptionRowEncodingError::EmptyBranchFields {
-                parametrizer: branch.name.clone(),
+                parametrizer: branch_schema.name.clone(),
             }),
         ),
     }
@@ -267,8 +267,11 @@ impl SubscriptionRowEncoder {
                     .checked_add(1)
                     .assured("end remains at most the selected row count");
             }
-            let branch =
-                ValidatedBranchKey::new(self.schema.branch.as_ref(), key.as_ref(), first_row)?;
+            let branch = ValidatedBranchKey::new(
+                self.schema.parametrization.as_ref(),
+                key.as_ref(),
+                first_row,
+            )?;
             self.encode_one_branch(&columns, &branch, selection, position, end, &mut frames)?;
             position = end;
         }
@@ -630,7 +633,7 @@ pub mod benchmark {
                 .assured("the benchmark wrapper receives its exact Arrow schema");
 
             let tenant: FieldName = named("tenant");
-            let branch = RowParametrization::new(
+            let parametrization = RowParametrization::new(
                 named("by_tenant"),
                 vec![SchemaField {
                     name: tenant.clone(),
@@ -639,10 +642,10 @@ pub mod benchmark {
                     sensitive: false,
                 }],
             )
-            .assured("the benchmark branch has one field");
+            .assured("the benchmark parametrization has one field");
             let schema = RowSchema {
                 fields: payload_fields,
-                branch: Some(branch),
+                parametrization: Some(parametrization),
             };
             let acme = BranchKey::from_fields([(
                 tenant.clone(),
@@ -1650,7 +1653,7 @@ mod tests {
                 field("payload", ParseAsType::Bytes, false, false),
                 field("secret", ParseAsType::Bytes, false, true),
             ],
-            branch: None,
+            parametrization: None,
         };
         let (_, encoder) = open(row_schema.clone(), 8);
         let frames = encoder

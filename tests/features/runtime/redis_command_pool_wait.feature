@@ -30,7 +30,9 @@ Feature: Redis command-pool backpressure
         TO events INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE REDIS CLIENT destination POOL SIZE MIN 1 MAX 1 CONFIG {
-        'addr' = '{{redis_held_publish}}', 'connect_timeout_ms' = 2000, 'timeout_ms' = 60000
+        'addr' = '{{redis_held_publish}}', 'connect_timeout_ms' = 2000
+      } EMITTER {
+        'timeout_ms' = 60000
       };
       CREATE REDIS PUBSUB EMITTER first FROM events TO destination CHANNEL 'first'
         MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 1s
