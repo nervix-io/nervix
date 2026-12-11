@@ -1116,6 +1116,14 @@ impl RefusedFrame {
     /// The frame whose refusal stopped a consumer, among what the consumer still holds: the
     /// messages it took in before the refusal, then the refusal. Takes only what `held` already
     /// holds, up to the refusal, and never waits for more.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "polls, without waiting, the queue of a stopped consumer: the external \
+                      Pulsar driver's consumer, whose implementation belongs to the driver, or a \
+                      scripted stream in its tests"
+        )
+    )]
     async fn among<T>(
         held: &mut (impl Stream<Item = Result<T, PulsarError>> + Unpin),
     ) -> Option<Self> {
