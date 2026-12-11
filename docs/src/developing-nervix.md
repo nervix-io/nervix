@@ -463,16 +463,14 @@ are every check: the first checks formatting, the ordinary, Turmoil and Deloxide
 source, dependency and documentation validations, and the second lints the Shuttle and Loom modes and
 the compiler tooling and runs the typed ratchet once its own lints have finished. CI's `checks` job
 runs the two parts as the shards `checks (1 of 2)` and `checks (2 of 2)` on two Boat runners, and the
-second also runs the script tests with the ratchet tools it built. Each shard runs one recipe body
-at a time with one Cargo compiler job, `just validate-ci 1` with `CARGO_BUILD_JOBS` set to 1,
-because memory limits it rather than CPUs: each recipe's Cargo uses every CPU by default, and
-several server Clippy compilations at once pass the runner's 32 GB. In Check 41126961308, which
-compiled the server cold, one recipe per CPU overlapped enough of them that one was killed, and in
-Check 47123583015 four recipes at once did the same. One compiler leaves most of a shard's 16 CPUs
-idle. [How much runs at once](#how-much-runs-at-once) lists this and every other such value and
-how one changes. The typed ratchet's
-admission queue admits its server analyses as if nothing else ran: beside the lints, the kernel's
-out-of-memory killer ended the ratchet's Shuttle analysis of the server in Check 41066649586.
+second also runs the script tests with the ratchet tools it built. Each passes four jobs, because
+memory limits it rather than CPUs: each recipe's Cargo already uses
+every CPU, and in Check 41126961308, which compiled the server cold, one recipe per CPU overlapped
+enough Clippy compilations to pass the runner's 32 GB and one was killed. [How much runs at
+once](#how-much-runs-at-once) lists this and every other such value and how one changes. The
+typed ratchet's admission queue admits its server analyses as if nothing else ran: beside the
+lints, the kernel's out-of-memory killer ended the ratchet's Shuttle analysis of the server in
+Check 41066649586.
 `just test-ratchet-units` fails when the shards stop being every check or the gate stops running
 after the second shard's lints, as [the debt ratchet's CI contract](architecture-enforcement.md)
 describes.
@@ -590,8 +588,8 @@ the machine before each step starts, locally and in CI.
 
 | What runs at once | Where it is decided | Value today |
 | --- | --- | --- |
-| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `default_jobs` in the `justfile`, passed on by `run-with-jobs` | 4, or a recipe's `jobs` argument, `--jobs` or `JUST_JOBS`; the `checks` job passes 1, and `test-scenarios-coverage-build` fixes 6 |
-| Compiler processes of one Cargo invocation | `CARGO_BUILD_JOBS`, otherwise Cargo's default | Every CPU; 1 in the `checks` job, 8 in the `loom` job, and 1 while a Bolero shard prepares its server harnesses |
+| Recipe bodies, such as the lint lanes of the `[parallel]` groups | `default_jobs` in the `justfile`, passed on by `run-with-jobs` | 4, or a recipe's `jobs` argument, `--jobs` or `JUST_JOBS`; the `checks` job passes 4, and `test-scenarios-coverage-build` fixes 6 |
+| Compiler processes of one Cargo invocation | `CARGO_BUILD_JOBS`, otherwise Cargo's default | Every CPU; 8 in the `loom` job and 1 while a Bolero shard prepares its server harnesses |
 | Scenarios | `TestParallelism` in `crates/test-environment`: the CPUs it detects times `--concurrency-factor` | A factor of 1 locally; `NERVIX_TEST_CONCURRENCY_FACTOR` sets 3 in the `scenarios` job and 2 in `client-conformance`; focused recipes pass `--concurrency` 1, 2 or 4 |
 | Shuttle checks | `--jobs` of `scripts/shuttle_checks.py` | One per CPU the process may run on |
 | Typed ratchet configurations | `--jobs` or `NERVIX_TYPED_RATCHET_JOBS` | 4, beside the ratchet's own host memory queue |
