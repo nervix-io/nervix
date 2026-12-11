@@ -1000,10 +1000,10 @@ Below it, `transient error:` shows the failure the emitter is retrying, and `rec
 the destination asked for with that failure and the field it stated it in, such as
 `Retry-After 1h` or `gRPC RetryInfo 2s`, or `-`; the retry waits it only up to its `MAX`, so
 `reconnect backoff:` can read shorter. `misconfigured:` shows why the external setup prevents
-the operation. The emitter retries that failure at its policy's maximum. The status line that
-does not apply reads `-`. `give up in:` shows how long remains before the
-emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up the oldest unit it retries, in
-milliseconds, or `-` when no unit's clock runs.
+the operation. The first retry waits `BACKOFF`. Further failures grow the delay up to `MAX`, and
+success resets it to `BACKOFF`. The status line that does not apply reads `-`. `give up in:` shows
+how many milliseconds remain before the emitter's [`GIVE UP AFTER`](./emitters.md#giving-up) gives up
+the oldest unit it retries, or `-` when no unit's clock runs.
 
 `DESCRIBE INGESTOR` reports transient transport errors and setup refusals on the corresponding
 `transient error:` and `misconfigured:` lines. `reconnect backoff:` shows the length of the wait
