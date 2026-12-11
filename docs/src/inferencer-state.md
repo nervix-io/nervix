@@ -357,7 +357,7 @@ effects need an emitter whose writes are idempotent.
 
 | Signal | What it shows |
 | --- | --- |
-| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the branch policy and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
+| `DESCRIBE INFERENCER <name>` | The pinned resource version and file, the working memory, the execution mode, the `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, the static state bytes per branch, the parametrization and routes, and per unit its owner and replicas, the branches in its published state and their bytes, and publication, persistence and replica progress, rendered as text; any node serves it by asking the unit owners for their typed facts |
 | `SHOW INFERENCER <name> STATE` | Through the shared state inspection envelope: one `header` row per selected branch with its fingerprint, incarnation, publication and persisted revisions, tensor bytes, replica counts and persistence stage, then one section per `STATE` entry with its ports, shape and values |
 | Metrics | `nervix_inferencer_state_bytes`, `nervix_inferencer_snapshot_failures_total`, `nervix_inferencer_restored_branches_total` and `nervix_inferencer_reset_branches_total` per unit |
 | `SHOW CLUSTER STATUS` | A forced recovery's `state_recovery` outcome and the `inferencer` component it reset, with the cause |

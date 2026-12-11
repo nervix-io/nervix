@@ -1,12 +1,12 @@
-//! Where a restore stages one domain's archived per-key state when a branch's partitions divide
-//! its entities: in the unit the restored partition count places each key in.
+//! Where a restore stages one domain's archived per-key state when a parametrizer's partitions
+//! divide its entities: in the unit the restored partition count places each key in.
 //!
 //! Layer: control plane.
 //! - **Owns.** Recomputing, under the restored schedule, the unit of each archived per-key section
-//!   and branch lifecycle entry of an entity a branch's partitions divide; choosing which copy of a
-//!   key archived in two units the restore keeps; and the lifecycle each unit restores.
-//! - **Depends on.** The verified archive description, the restored schedule's units and branch
-//!   partitions, the runtime's typed branch key and the bounded executor.
+//!   and branch lifecycle entry of an entity a parametrizer's partitions divide; choosing which
+//!   copy of a key archived in two units the restore keeps; and the lifecycle each unit restores.
+//! - **Depends on.** The verified archive description, the restored schedule's units and
+//!   parametrizer partitions, the runtime's typed branch key and the bounded executor.
 //! - **Must not know.** Checkpoint encoding, staging, placement or publication.
 
 #![cfg_attr(
@@ -206,8 +206,8 @@ impl<'a> RestoredPartitions<'a> {
         Ok(Self { scheduled, placed })
     }
 
-    /// The restored node of `entity` when a branch's partitions divide it, so the units its state
-    /// was archived in give way to the units the restored count places its keys in.
+    /// The restored node of `entity` when a parametrizer's partitions divide it, so the units its
+    /// state was archived in give way to the units the restored count places its keys in.
     pub(in crate::application) fn divided(&self, entity: &NodeRef) -> Option<PlacedNode<'a>> {
         let node = self.scheduled.node(entity)?;
         node.node.partition_parametrizer()?;
@@ -247,7 +247,8 @@ impl<'a> RestoredPartitions<'a> {
     }
 }
 
-/// The branch lifecycle a restore installs for one unit of an entity a branch's partitions divide.
+/// The branch lifecycle a restore installs for one unit of an entity a parametrizer's partitions
+/// divide.
 #[derive(Debug, Clone)]
 pub(in crate::application) struct RegroupedLifecycle {
     pub(in crate::application) unit: Unit,
@@ -298,10 +299,11 @@ impl RegroupedLifecycle {
         Ok(Arc::new(artifact))
     }
 
-    /// Regroups `lifecycles`, every archived lifecycle of `node`, a node a branch's partitions
-    /// divide, by the unit the restored count places each entry's key in. A key archived in two
-    /// units keeps the entry of its own unit, or else the entry it was last active in. The work
-    /// runs as one admitted job off the async workers, bounded by the entries the archive holds.
+    /// Regroups `lifecycles`, every archived lifecycle of `node`, a node a parametrizer's
+    /// partitions divide, by the unit the restored count places each entry's key in. A key archived
+    /// in two units keeps the entry of its own unit, or else the entry it was last active in. The
+    /// work runs as one admitted job off the async workers, bounded by the entries the archive
+    /// holds.
     pub(in crate::application) async fn regroup(
         executor: &Executor,
         node: PlacedNode<'_>,
@@ -332,7 +334,7 @@ impl RegroupedLifecycle {
                                 entity: entity.clone(),
                             },
                         )?;
-                        // A branch's partitions divide only concrete keys.
+                        // A parametrizer's partitions divide only concrete keys.
                         let Some(key) = key else {
                             return Err(Report::new(RestoredPartitionError::LifecycleKey {
                                 entity: entity.clone(),
@@ -419,7 +421,7 @@ mod tests {
     use crate::runtime::single_worker_executor;
 
     fn parametrizer() -> ParametrizerName {
-        ParametrizerName::parse("by_tenant").assured("the test branch name is valid")
+        ParametrizerName::parse("by_tenant").assured("the test parametrizer name is valid")
     }
 
     fn relay_node(count: u16) -> NodeSchedule {

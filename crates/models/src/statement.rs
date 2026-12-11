@@ -1124,7 +1124,7 @@ pub struct DescribeLookup {
     pub name: LookupName,
 }
 
-/// `DESCRIBE PARAMETRIZER <branch>`: a branch's declaration, its partition epoch and, while keys placed
+/// `DESCRIBE PARAMETRIZER <name>`: a parametrizer's declaration, its partition epoch and, while keys placed
 /// under its previous partition count may lie outside their partition, how many still do.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
@@ -1514,7 +1514,7 @@ impl Model {
 
     /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
     /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// branch's partition count moves that state between the model's units.
+    /// parametrizer's partition count moves that state between the model's units.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_) | Self::WindowProcessor(_) | Self::WasmProcessor(_) => true,
@@ -2060,7 +2060,7 @@ impl PartitionSeed {
     }
 }
 
-/// `ALTER PARAMETRIZER <name> <operation>, …`: changes the declaration of an existing branch.
+/// `ALTER PARAMETRIZER <name> <operation>, …`: changes the declaration of an existing parametrizer.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -2073,22 +2073,22 @@ pub struct AlterParametrizer {
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum AlterParametrizerOperation {
-    /// `SET PARTITIONS n`: begins the branch's next partition epoch, on a running domain as on a
-    /// stopped one. Keys the previous count placed elsewhere move to their new partition when
+    /// `SET PARTITIONS n`: begins the parametrizer's next partition epoch, on a running domain as
+    /// on a stopped one. Keys the previous count placed elsewhere move to their new partition when
     /// their next record reaches it.
     SetPartitions { partitions: ParametrizerPartitions },
 }
 
 impl AlterParametrizer {
-    /// Whether this alteration changes the branch's partition count, which begins a new partition
-    /// epoch.
+    /// Whether this alteration changes the parametrizer's partition count, which begins a new
+    /// partition epoch.
     pub fn sets_partitions(&self) -> bool {
         self.operations
             .iter()
             .any(|operation| matches!(operation, AlterParametrizerOperation::SetPartitions { .. }))
     }
 
-    /// The partition count this alteration leaves the branch with, when it sets one: the last
+    /// The partition count this alteration leaves the parametrizer with, when it sets one: the last
     /// count it sets, since its operations apply in written order.
     pub fn requested_partitions(&self) -> Option<ParametrizerPartitions> {
         let mut requested = None;
@@ -2150,10 +2150,10 @@ impl std::fmt::Display for NodeParametrization {
     }
 }
 
-/// The branch contract after the registry has resolved every referenced model.
+/// The parametrization after the registry has resolved every referenced model.
 ///
 /// A parametrized declaration retains both identities and the complete key schema so execution does
-/// not have to reconstruct branch semantics from parallel fields or model lookups.
+/// not have to reconstruct the parametrization from parallel fields or model lookups.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

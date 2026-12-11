@@ -26,8 +26,10 @@ One live branch can hold the following at each graph node that belongs to the br
 - deduplication entries retained within `MAX TIME`;
 - open window state retained by `WIDTH` and advanced by `STEP`;
 - reorderer and correlator buffers retained within `MAX TIME`;
-- for WASM processors, an isolated store, the guest linear-memory pages dirtied by that branch and
-  one pointer per slot of its table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`;
+- for WASM processors, an isolated store, the guest's linear memory and one pointer per slot of its
+  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS` and charged to the node's `state_read`
+  pool for as long as the branch's guest lives
+  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
 - for inferencers, the branch's own ONNX session: the model's weights and the graph ONNX Runtime
   optimized from them, loaded on the branch's first admitted batch and held until the branch ends.
   An inferencer declared `WORKING MEMORY RETAINED` also keeps, per branch, up to the largest
@@ -160,8 +162,8 @@ sender so refused, and a sender whose own budget has no room to store the acknow
 rows it sends, hold their delivery back and wait as well; see
 [Held Deliveries](./interconnect.md#held-deliveries). The derived ceilings follow node memory; explicit settings retain the operator's exact bounds.
 Decoded materialized snapshots and the windows a node reopens use the independent `state_read` pool,
-which [holds at least the largest of them](sizing.md#what-memory-sizes); optional source retention
-uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
+which [holds at least the largest of them](sizing.md#what-memory-sizes), and so does the memory of
+every live WASM guest; optional source retention uses `state_read_cache`. Each defaults to the relay pool's capacity and has its own override. Retaining a complete generation
 transfers its admission to the cache before returning its active-read charges. A full cache
 leaves the current read uncached, without waiting for retention space. Both active and retained
 views leave live relay capacity available for evaluation, encoding and dispatch, and both pools
@@ -266,7 +268,7 @@ The claim does not itself resize executor pools or memory budgets.
   branches per partition. Four partitions at 500 branches each can hold 2000 live branches;
   they start empty. Use the declared maximum to plan placement and the live branch metric to see
   how much of that population is present.
-- Branch `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
+- Parametrizer `PARTITIONS <n>` trades relay-owner throughput against per-partition overhead. Each
   partition of a relay has its own owner, buffer, dispatch slots and metric series, and the
   scheduler spreads the partitions over the cluster, so a relay's records stop funnelling through
   one node. Every node keeps routing state for each partition of a relay it produces into or

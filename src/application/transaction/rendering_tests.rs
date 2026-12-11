@@ -9,8 +9,8 @@
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
-    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchKeyFingerprint,
-    CanonicalImpactSet, ClusterNodeName, ConcreteBranchCoverage, ConfigurationImpact,
+    AffectedTopology, AttributedGateBoundary, AttributedImpactNode, BranchCoverage,
+    BranchKeyFingerprint, CanonicalImpactSet, ClusterNodeName, ConfigurationImpact,
     ConfigurationTransition, DomainName, ExecutionStepImpactReport, ExecutionStepOutcome,
     ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects,
     ImpactGateBoundary, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
@@ -83,7 +83,7 @@ fn three_operation_report(completeness: ImpactReportCompleteness) -> Transaction
         [AttributedGateBoundary {
             boundary: ImpactGateBoundary {
                 relay: RelayName::parse("orders_in").assured("the fixture relay is accepted"),
-                branches: ConcreteBranchCoverage::All,
+                branches: BranchCoverage::All,
             },
             attribution: ImpactAttribution::single(operation(2)),
         }],
@@ -421,7 +421,7 @@ fn resource(name: &str) -> ResourceName {
 }
 
 fn parametrizer(name: &str) -> ParametrizerName {
-    ParametrizerName::parse(name).assured("the fixture branch name is an accepted literal")
+    ParametrizerName::parse(name).assured("the fixture parametrizer name is an accepted literal")
 }
 
 fn cluster_node(name: &str) -> ClusterNodeName {
@@ -445,7 +445,7 @@ fn every_kind_report() -> TransactionImpactReport {
     let enrich = node(ModelKind::Junction, "enrich");
     let guest = node(ModelKind::WasmProcessor, "guest");
     let bundle = resource("bundle");
-    let selected = ConcreteBranchCoverage::selected(
+    let selected = BranchCoverage::selected(
         parametrizer("tenant"),
         [
             BranchKeyFingerprint::new([1; 32]),
@@ -534,7 +534,7 @@ fn every_kind_report() -> TransactionImpactReport {
         ownership_moves: CanonicalImpactSet::new([OwnershipMoveImpact {
             node: ImpactNodeCoverage::execution(
                 enrich.clone(),
-                ConcreteBranchCoverage::AllOfParametrizer {
+                BranchCoverage::AllOfParametrizer {
                     parametrizer: parametrizer("tenant"),
                 },
             ),
@@ -544,10 +544,7 @@ fn every_kind_report() -> TransactionImpactReport {
             attribution: ImpactAttribution::single(operation(1)),
         }]),
         activations: CanonicalImpactSet::new([ActivationImpact {
-            node: ImpactNodeCoverage::execution(
-                dropped.clone(),
-                ConcreteBranchCoverage::Unparametrized,
-            ),
+            node: ImpactNodeCoverage::execution(dropped.clone(), BranchCoverage::Unparametrized),
             action: ActivationAction::Deactivate,
             attribution: ImpactAttribution::single(operation(1)),
         }]),

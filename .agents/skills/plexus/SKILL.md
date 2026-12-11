@@ -1,6 +1,6 @@
 ---
 name: plexus
-description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use when a user wants to configure domains, schemas, codecs, branches, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, or complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
+description: Design, author, explain, review, and troubleshoot Nervix configurations written in Plexus. Use when a user wants to configure domains, schemas, codecs, parametrizers, relays, resources, clients, ingestors, processors, emitters, placement policies, lookups, Roto UDFs, subscriptions, lifecycle commands, or complete Nervix streaming graphs. Produce current, valid Plexus and identify required external provisioning.
 license: FCL-1.0-ALv2
 ---
 
@@ -217,7 +217,7 @@ For emitter recovery and shutdown inspection, read
 for record outcomes, retry causes and waits, acquisition, pool waits, finish outcomes and the
 current failure gauge in `/metrics` and `DESCRIBE EMITTER`.
 The web console's visual Create forms also cover internal schemas, declared JSON/CBOR/AVRO wire
-schemas, branches, relays, codecs, signaling protocols, clients, VHOSTs, endpoints, hash maps,
+schemas, parametrizers, relays, codecs, signaling protocols, clients, VHOSTs, endpoints, hash maps,
 Roto UDFs, ingestors and emitters for every connector and entity pair, junctions, deduplicators,
 reorderers, window processors, correlators, reingestors, generators, inferencers, WASM processors,
 domain-wide, corridor and node placement rules, and session subscriptions; use the same web-console
@@ -264,11 +264,11 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
   `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
-  `PER TRANSPORT PARTITION`,
-  which deals the topic's partitions among one reader per branch partition. NATS, RabbitMQ, SQS,
-  MQTT and Redis have no transport partitions, so they take a count; read
-  [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would funnel
-  a partitioned branch back into one node, decide its `INSTANCES` (a count or `PER PARTITION`); read
+  `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
+  partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions, so they take a count;
+  read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing). When one emitter would
+  funnel a partitioned parametrizer back into one node, decide its `INSTANCES` (a count or
+  `PER PARTITION`); read
   [Emitters → Emitter instances](../../../docs/src/emitters.md#emitter-instances) for the per-key
   ordering it keeps, the entities that run one instance, and placement. Where a Kafka emitter under
   `MODE NO ACK` or `MODE ACK PARALLEL MAX <n>` must keep each key's order, check that its client's
@@ -312,19 +312,19 @@ For Kafka domain offsets, retain the documented native checkpoint quorum budget 
 retry boundary when explaining ingestor recovery.
 For intake parallelism, read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing).
 Check the entity's instancing capability, Pulsar subscription type, Kafka offset mode and constructing
-routes before setting a count or following branch partitions. Use `DESCRIBE INGESTOR` to verify
-the planned instance placement.
-To cap how fast an ingestor takes from its source, read
-[Ingestors → Rate Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT`
-clauses between `MODE` and `ON QUIESCE` only for an entity and mode its table says holds the source
-back, remember that each instance keeps its own allowance, and give an `OF` measure an exact,
-required `U64` over payload facts, metadata and headers.
-For payload sizes, client batch row counts or peer-address keys, read
-[Ingestors → Payload Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration
-in `Connector Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only
-`CLIENT PRODUCER` exposes required `payload.rows: U64`. Keep these original transport/batch facts
-when filtering or constructing rows. On HTTP, WebSocket and Syslog listeners, use
-`metadata.remote_ip` for an IP without a port, including IPv6.
+routes before setting a count or following parametrizer partitions. Use `DESCRIBE INGESTOR` to
+verify the planned instance placement.
+To cap how fast an ingestor takes from its source, read [Ingestors → Rate
+Limits](../../../docs/src/ingestors.md#rate-limits) first: write `RATE LIMIT` clauses between `MODE`
+and `ON QUIESCE` only for an entity and mode its table says holds the source back, remember that
+each instance keeps its own allowance, and give an `OF` measure an exact, required `U64` over
+payload facts, metadata and headers.
+For payload sizes, client batch row counts or peer-address keys, read [Ingestors → Payload
+Facts](../../../docs/src/ingestors.md#payload-facts) and the entity's declaration in `Connector
+Capabilities`. Every ingestor exposes required `payload.bytes: U64`; only `CLIENT PRODUCER` exposes
+required `payload.rows: U64`. Keep these original transport/batch facts when filtering or
+constructing rows. On HTTP, WebSocket and Syslog listeners, use `metadata.remote_ip` for an IP
+without a port, including IPv6.
 
 ## Assemble the graph
 
@@ -782,7 +782,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Never design a loop: no route, `SEND TO` error route, correlation timeout or `USING MATERIALIZED
   STATE` read may lead data back to a relay it already passed, so a node never writes into a relay
   it reads, and a retry or feedback path goes through an outside system. Nervix refuses such a
-  graph; see [Runtime Nodes](../../../docs/src/processors.md#shared-input-and-branch-contracts).
+  graph; see [Runtime
+  Nodes](../../../docs/src/processors.md#shared-input-and-parametrization-contracts).
 - Treat placement rules as path-gated overlays, not connectivity-independent groups. Use
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
@@ -792,7 +793,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for
   all declared partitions. The chapters own locality, materialized reads and whole-node relocation.
-- Treat every relay unit as scheduled work with one owner. A direct branch's `PARTITIONS n`
+- Treat every relay unit as scheduled work with one owner. A direct parametrizer's `PARTITIONS n`
   gives its relay one unit per partition. `CAPACITY` bounds each unit's owner buffer, while each
   producer node and remote consumer node contributes one fixed in-flight dispatch slot. Materialized
   state adds state replicas to that relay; it does not add a
@@ -1064,8 +1065,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   External table and collection names retain case. Keep client/schema/codec references as identifiers.
 - Put an explicit processor or emitter `ATTACHED | DETACHED` mode after the complete inputs and
   optional `COLLECT FOR`; on a correlator use the position after `RIGHT FROM`. Read `Processors`
-  → `Shared input and branch contracts` and `Emitters` → `Statement heads and external names`
-  for clause order and defaults.
+  → `Shared input and parametrization contracts` and `Emitters` → `Statement heads and external
+  names` for clause order and defaults.
 - Name the connector and entity in every ingestor head, such as `CREATE KAFKA TOPIC INGESTOR`,
   `CREATE HTTP ENDPOINT INGESTOR`, or `CREATE SYSLOG LISTENER INGESTOR`, and write the body after
   `FROM` without a connector keyword. Reference a client of the head's connector, and pair
@@ -1107,7 +1108,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare all three required WASM limits immediately after `FILE`, in order: `MAX FUEL
   <positive_u64> MAX MEMORY <positive_byte_size> MAX TABLE ELEMENTS <u64>`. Fuel is reset per
   logical guest operation; memory caps each branch guest's Wasmtime linear memory, and table
-  elements cap its table's slots.
+  elements cap its table's slots. Every live guest's memory and table also count against its
+  node's state-read memory, where a guest waits for room; see
+  [Guest Memory On A Node](../../../docs/src/wasm-processor-guests.md#guest-memory-on-a-node).
   If you are checking a guest module for upload, use the required exports listed in
   [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#contract-summary).
 - Write the optional `ON REJECTED STATE PRESERVE|RESET` between the last `TO` clause and

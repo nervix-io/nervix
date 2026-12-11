@@ -29,7 +29,9 @@ use std::collections::BTreeSet;
 
 use arrow_schema::DataType;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, CpuSemaphore, MemoryClass};
+use nervix_execution::{
+    AdmissionError, Cancellation, CpuSemaphore, ExecutionError, Executor, MemoryClass,
+};
 use nervix_models::{
     WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmStateEntryKey,
@@ -259,6 +261,8 @@ struct WasmRenderFailure {
 /// Everything one scratch render takes onto the blocking thread a data-path permit admits it to.
 struct WasmRenderJob {
     compiled: Arc<CompiledWasmProcessor>,
+    /// The render's allowance, which the scratch guest's memory is drawn from without waiting.
+    executor: Executor,
     limits: nervix_models::WasmProcessorLimits,
     init: nervix_wasm::WasmBranchInit,
     execution_now: Timestamp,
@@ -268,7 +272,87 @@ struct WasmRenderJob {
     deadline: Instant,
 }
 
+/// The state-read memory one scratch render is admitted with: the committed checkpoint it copies
+/// into its guest, and the share of the class it starts with, which also holds the guest's memory.
+struct WasmRenderShare {
+    restored_bytes: u64,
+    first_share: u64,
+}
+
+impl WasmRenderShare {
+    /// The share a render of a `compiled` guest that restores a checkpoint of `restored_bytes`
+    /// starts with. It holds the checkpoint the render keeps, the module's initial memory and
+    /// table, and the checkpoint again in the guest's own memory, which receives it whole through
+    /// its buffer before it restores it.
+    fn of(compiled: &CompiledWasmProcessor, restored_bytes: u64) -> Self {
+        let checkpoint_twice = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
+            restored_bytes.saturating_add(restored_bytes)
+        );
+        let first_share = nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
+            checkpoint_twice.saturating_add(compiled.initial_guest_bytes())
+        );
+        Self {
+            restored_bytes,
+            first_share,
+        }
+    }
+}
+
 impl WasmRenderJob {
+    /// Runs the render `job` makes behind the node's data-path semaphore, within an allowance of
+    /// `executor`'s state-read memory that holds the checkpoint and the scratch guest's memory.
+    ///
+    /// The allowance is admitted while the render holds nothing, before it takes its permit, so a
+    /// permit never idles while a guest waits for room. A guest that grows past the share is refused
+    /// at once inside it; the render then gives everything back and runs again within the share it
+    /// found missing, so the share only grows, up to the whole class.
+    async fn run_within_allowance(
+        executor: &Executor,
+        share: WasmRenderShare,
+        mut job: impl FnMut(Executor) -> Self,
+        admission_failure: impl Fn(Report<AdmissionError>) -> WasmRenderFailure,
+        execution_failure: impl Fn(Report<ExecutionError>) -> WasmRenderFailure,
+    ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
+        let WasmRenderShare {
+            restored_bytes,
+            first_share,
+        } = share;
+        let mut share = first_share;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A full class holds the render back until room frees; the inspection that asked for
+            // it bounds the wait by its own deadline.
+            let allowance = executor
+                .reserve_allowance(MemoryClass::StateRead, share)
+                .await
+                .map_err(&admission_failure)?;
+            let reservation = allowance
+                .reserve(MemoryClass::StateRead, restored_bytes)
+                .await
+                .map_err(&admission_failure)?;
+            let attempt = job(allowance.clone());
+            let rendered = allowance
+                .run_behind(
+                    CpuSemaphore::DataPath,
+                    reservation,
+                    move |_reservation, cancellation| attempt.run(cancellation),
+                )
+                .await;
+            if let Some(needed) = allowance.allowance_shortfall(MemoryClass::StateRead) {
+                share = needed;
+                continue;
+            }
+            return match rendered {
+                Ok(result) => result,
+                Err(error) => Err(execution_failure(error)),
+            };
+        }
+    }
+
     /// Runs the render on this blocking thread, which a data-path permit admitted, with a
     /// scheduler of its own that drives the guest's calls, until it finishes or the read's budget
     /// ends it.
@@ -333,7 +417,7 @@ impl WasmRenderJob {
         }
         let instantiation = self
             .compiled
-            .instantiate_branch(self.limits, self.init, context, None)
+            .instantiate_branch(&self.executor, self.limits, self.init, context, None)
             .await;
         let mut guest = match instantiation {
             Ok(guest) => guest,
@@ -651,47 +735,39 @@ impl Runtime {
         let restored_bytes = u64::try_from(source.committed.bytes().len())
             .assured("a checkpoint held in memory has a length that fits u64")
             .max(1);
-        let executor = self.executor();
-        // A full class holds the render back until room frees; the inspection that asked for it
-        // bounds the wait by its own deadline.
-        let reservation = match executor
-            .reserve(MemoryClass::StateRead, restored_bytes)
-            .await
-        {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                return Err(instantiation_failure(module.render_failure(
-                    error.change_context(WasmStateDescriptionError::Execution),
-                    WasmGuestOperation::Instantiation,
-                    restored_revision,
-                )));
-            }
+        let admission_failure = |error: Report<AdmissionError>| {
+            instantiation_failure(module.render_failure(
+                error.change_context(WasmStateDescriptionError::Execution),
+                WasmGuestOperation::Instantiation,
+                restored_revision,
+            ))
         };
-        let job = WasmRenderJob {
-            compiled,
+        let execution_failure = |error: Report<ExecutionError>| {
+            instantiation_failure(module.render_failure(
+                error.change_context(WasmStateDescriptionError::Execution),
+                WasmGuestOperation::Instantiation,
+                restored_revision,
+            ))
+        };
+        let job = |allowance: Executor| WasmRenderJob {
+            compiled: Arc::clone(&compiled),
+            executor: allowance,
             limits: plan.limits,
-            init,
+            init: init.clone(),
             execution_now,
             committed: source.committed.clone(),
             module: module.clone(),
             revision: source.revision(),
             deadline,
         };
-        let rendered = executor
-            .run_behind(
-                CpuSemaphore::DataPath,
-                reservation,
-                move |_reservation, cancellation| job.run(cancellation),
-            )
-            .await;
-        match rendered {
-            Ok(result) => result,
-            Err(error) => Err(instantiation_failure(module.render_failure(
-                error.change_context(WasmStateDescriptionError::Execution),
-                WasmGuestOperation::Instantiation,
-                restored_revision,
-            ))),
-        }
+        WasmRenderJob::run_within_allowance(
+            self.executor(),
+            WasmRenderShare::of(&compiled, restored_bytes),
+            job,
+            admission_failure,
+            execution_failure,
+        )
+        .await
     }
 }
 
@@ -704,6 +780,7 @@ mod tests {
     use arrow_array::{ArrayRef, Int32Array, RecordBatch, StringArray, UInt32Array};
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{Field, Schema};
+    use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
     use nervix_wasm::{
         WasmBranchInit, WasmProcessorField, WasmProcessorSchema, WasmProcessorType, WasmRuntime,
         WasmRuntimeConfig, WasmStateSection,
@@ -1070,20 +1147,63 @@ mod tests {
         budget: Duration,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let executor = nervix_execution::Executor::default();
+        let attempts = AtomicU64::new(0);
+        render_counting_attempts(&executor, wat, committed, budget, &attempts).await
+    }
+
+    /// Renders as [`render`] does, through `executor`, and counts in `attempts` how often the render
+    /// ran within its allowance.
+    async fn render_counting_attempts(
+        executor: &nervix_execution::Executor,
+        wat: String,
+        committed: Option<(u64, Vec<u8>)>,
+        budget: Duration,
+        attempts: &AtomicU64,
+    ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
             .assured("the default WASM runtime configures");
         let compiled = runtime
-            .compile_processor(&executor, wat)
+            .compile_processor(executor, wat)
             .await
             .assured("the fixture module compiles");
+        let compiled = Arc::new(compiled);
         let mut state = WasmGuestState::saved_at(0, Vec::new());
         let mut revision = None;
         if let Some((saved_revision, bytes)) = committed {
             state = WasmGuestState::saved_at(saved_revision, bytes);
             revision = Some(saved_revision);
         }
-        let job = WasmRenderJob {
-            compiled: Arc::new(compiled),
+        let state = StdArc::new(state);
+        let restored_bytes = u64::try_from(state.bytes().len())
+            .assured("a fixture checkpoint's length fits u64")
+            .max(1);
+        let share = WasmRenderShare::of(&compiled, restored_bytes);
+        let deadline = Instant::now() + budget;
+        let job = |allowance: nervix_execution::Executor| {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            render_job(&compiled, allowance, &state, revision, deadline)
+        };
+        WasmRenderJob::run_within_allowance(
+            executor,
+            share,
+            job,
+            |error| panic!("the fixture render's memory must be admitted: {error:#}"),
+            |error| panic!("the fixture render's permit must be granted: {error:#}"),
+        )
+        .await
+    }
+
+    /// One attempt of a fixture render of `compiled`'s guest within `allowance`.
+    fn render_job(
+        compiled: &Arc<CompiledWasmProcessor>,
+        allowance: nervix_execution::Executor,
+        state: &StdArc<WasmGuestState>,
+        revision: Option<u64>,
+        deadline: Instant,
+    ) -> WasmRenderJob {
+        WasmRenderJob {
+            compiled: Arc::clone(compiled),
+            executor: allowance,
             limits: nervix_models::WasmProcessorLimits {
                 max_fuel: NonZeroU64::new(1 << 50).assured("a literal fuel limit is nonzero"),
                 max_memory_bytes: NonZeroU64::new(64 << 20)
@@ -1101,22 +1221,11 @@ mod tests {
                 output_schemas: Vec::new(),
             },
             execution_now: Timestamp::from_unix_nanos(0),
-            committed: StdArc::new(state),
+            committed: StdArc::clone(state),
             module: counting_module(),
             revision,
-            deadline: Instant::now() + budget,
-        };
-        let reservation = executor
-            .try_reserve(MemoryClass::StateRead, 1)
-            .assured("an idle executor admits one byte of state reads");
-        executor
-            .run_behind(
-                CpuSemaphore::DataPath,
-                reservation,
-                move |_reservation, cancellation| job.run(cancellation),
-            )
-            .await
-            .assured("the data-path semaphore admits the render")
+            deadline,
+        }
     }
 
     /// The sections of a render that must succeed.
@@ -1154,6 +1263,35 @@ mod tests {
             )
             .await,
         )
+    }
+
+    /// The first share of a render holds the checkpoint and the guest's initial page, so a guest
+    /// that grows while it describes itself outgrows it: the render gives everything back, runs
+    /// again within the share it found missing, and leaves nothing charged once it ends.
+    #[nervix_primitives::test]
+    async fn a_render_whose_guest_outgrows_its_share_runs_again_within_a_larger_one() {
+        let executor = nervix_execution::Executor::default();
+        let attempts = AtomicU64::new(0);
+        let growing = guest(
+            "i32.const 0",
+            "i32.const 0",
+            Some("(drop (memory.grow (i32.const 4))) i32.const 0"),
+            &[],
+        );
+
+        let rendered = render_counting_attempts(&executor, growing, None, BUDGET, &attempts).await;
+
+        assert!(described(rendered).is_empty());
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            2,
+            "the render ran once short and once within the share it found missing"
+        );
+        assert_eq!(
+            executor.memory(MemoryClass::StateRead).reserved_bytes,
+            0,
+            "the scratch guest and its share are gone with the render"
+        );
     }
 
     #[nervix_primitives::test]

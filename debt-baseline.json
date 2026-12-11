@@ -9,7 +9,7 @@
     "nervix_interconnect::runtime_state::BranchCheckpointPage::removed",
     "nervix_interconnect::state_inspection::MaterializedPartitionFilter::excluded",
     "nervix_interconnect::state_inspection::ReadProcessorStatePage::partition_exclusions",
-    "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys",
+    "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Direct::0",
     "nervix_models::state_inspection_catalog::StateInspectionKeyCatalog::Inherited::0",
     "nervix_models::state_inspection_catalog::{impl#0}::insert::positions",
@@ -31,7 +31,7 @@
     "nervix_server::application::restore::partitions::{impl#2}::regroup::selected",
     "nervix_server::metrics::MetricSeries::branch_counters",
     "nervix_server::metrics::MetricSeries::branch_histograms",
-    "nervix_server::metrics::MetricSeries::branch_instance_references",
+    "nervix_server::metrics::MetricSeries::branch_references",
     "nervix_server::metrics::{impl#30}::dataflow_statistics_by_branch::branches",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::needed",
     "nervix_server::runtime::backup_state::{impl#8}::capture_backup_state::published",
@@ -52,8 +52,8 @@
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::active",
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::queued",
     "nervix_server::runtime::branch_runtime::IngestorRouteTask::pending",
-    "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys",
-    "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys",
+    "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
+    "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys",
     "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::{impl#6}::new::instances",
@@ -73,7 +73,7 @@
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries",
     "nervix_server::runtime::materialized_state::{impl#2}::bind::branches",
     "nervix_server::runtime::materialized_state::{impl#2}::restored::entries",
-    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances",
+    "nervix_server::runtime::materialized_state::{impl#3}::restored_branches::instances",
     "nervix_server::runtime::materialized_state::{impl#4}::rebind_key::entries",
     "nervix_server::runtime::materialized_state::{impl#4}::remove_key::entries",
     "nervix_server::runtime::materialized_state::{impl#4}::update_last_by_timestamp::entries",
@@ -156,5 +156,12 @@
     "nervix_server::runtime::state_replication::{impl#2}::expected_ownership_handoff_placements::expected",
     "nervix_server::runtime::wasm_guest_state_reset::PendingGuestWasmStateResets::requests",
     "nervix_server::runtime::wasm_state_recovery::RaisedWasmStateRecoveries::raised"
-  ]
+  ],
+  "branch_inversion_renames": {
+    "nervix_models::quiesce::impact::ConcreteBranchCoverage::Selected::keys": "nervix_models::quiesce::impact::BranchCoverage::Selected::keys",
+    "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
+    "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
+    "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
+    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#3}::restored_branches::instances"
+  }
 }
