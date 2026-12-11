@@ -16,12 +16,13 @@ use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest, EntityGatePurpose, PrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
-    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CreateRelay, CreateSchema,
+    DomainNodeRef, DomainStatus, GateOperation, MaterializedRelayState, ModelKind, ModelName,
+    MoveId, MoveKind, MovePhase, MoveStep, NodeRef, NodeRun, NodeSchedule, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, ParseAsType, RecordedMove, RecordedMoves, RelayName, RelayParametrization,
     ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SettingDefinition as _, Timestamp,
+    SettingDefinition as _, Timestamp, UnitMove,
 };
 use nervix_primitives::{
     sync::{
@@ -51,13 +52,13 @@ struct EmptyRelayHandoffFixture {
     entity: NodeRef,
     base_schedule: ScheduledDomain,
     target_schedule: ScheduledDomain,
-    base_schedule_fingerprint: [u8; 32],
-    target_schedule_fingerprint: [u8; 32],
-    operation_id: String,
+    move_id: MoveId,
 }
 
 impl EmptyRelayHandoffFixture {
-    fn new(operation_id: &str) -> Self {
+    /// A move of an empty relay from `node-1` to `node-2`, identified by `move_id`.
+    fn new(move_id: u128) -> Self {
+        let move_id = MoveId::from_u128(move_id);
         let domain = domain("default");
         let source = named::<ClusterNodeName>("node-1");
         let destination = named::<ClusterNodeName>("node-2");
@@ -92,7 +93,7 @@ impl EmptyRelayHandoffFixture {
         );
         let mut moved = relay.placed_on(Some(destination.clone()), vec![destination.clone()]);
         moved.placement.single_unit_mut().ownership_transition = Some(OwnershipTransition {
-            id: operation_id.to_string(),
+            id: move_id.transition_id(),
             source: source.clone(),
             destination: destination.clone(),
             state_recovery: OwnershipStateRecoveryOutcome::Complete,
@@ -100,8 +101,6 @@ impl EmptyRelayHandoffFixture {
         });
         let target_schedule =
             ScheduledDomain::new(domain.clone(), vec![schema_node, moved], Vec::new());
-        let base_schedule_fingerprint = single_unit_base(&base_schedule, &entity);
-        let target_schedule_fingerprint = single_unit_target(&target_schedule, &entity);
         Self {
             domain,
             source,
@@ -109,10 +108,50 @@ impl EmptyRelayHandoffFixture {
             entity,
             base_schedule,
             target_schedule,
-            base_schedule_fingerprint,
-            target_schedule_fingerprint,
-            operation_id: operation_id.to_string(),
+            move_id,
         }
+    }
+
+    /// The step the executor of this fixture's move sends while `leader` leads in `term`.
+    fn step(&self, leader: &str, term: u64) -> MoveStep {
+        MoveStep {
+            id: self.move_id,
+            leader: named(leader),
+            term,
+            recorded_at: 1,
+        }
+    }
+
+    /// The moves a node applied while the record holds this fixture's move in `phase`.
+    fn recorded(
+        &self,
+        phase: MovePhase,
+        source_incarnation: ClusterNodeIncarnation,
+        destination_incarnation: ClusterNodeIncarnation,
+    ) -> RecordedMoves {
+        let mut recorded = RecordedMoves::default();
+        recorded.insert(
+            &self.domain,
+            &NodeUnitRef::new(self.entity.clone(), nervix_models::Unit::SINGLE),
+            &RecordedMove {
+                unit_move: UnitMove {
+                    id: self.move_id,
+                    kind: MoveKind::Planned,
+                    source: NodeRun {
+                        node: self.source.clone(),
+                        incarnation: source_incarnation,
+                    },
+                    destination: Some(NodeRun {
+                        node: self.destination.clone(),
+                        incarnation: destination_incarnation,
+                    }),
+                    planned_against: None,
+                    origin: None,
+                },
+                phase,
+            },
+        );
+        recorded
     }
 
     async fn rebuild_destination(&self, runtime: &Runtime, schedule: ScheduledDomain) {
@@ -125,12 +164,13 @@ impl EmptyRelayHandoffFixture {
             .expect("handoff test schedule should build on the destination");
     }
 
-    /// Engages the moved relay's ownership-handoff gate for `coordination` and waits until it is
-    /// drained, as the coordinator does on every participant before it prepares the move.
-    async fn engage_gate(&self, runtime: &Runtime, coordination: &CoordinationIdentity) {
+    /// Engages the moved relay's ownership-handoff gate for the move's `step` and waits until it
+    /// is drained, as the move's executor does on every participant before it prepares the move.
+    async fn engage_gate(&self, runtime: &Runtime, step: &MoveStep) {
+        let held_for = GateOperation::Move(step.clone());
         runtime
             .engage_entity_gate_operation(
-                coordination,
+                &held_for,
                 &self.domain,
                 &[],
                 &nervix_models::EntityGateTargets::Entities(
@@ -147,7 +187,7 @@ impl EmptyRelayHandoffFixture {
         assert!(
             runtime
                 .entity_gate_operation_drain_status(
-                    coordination,
+                    &held_for,
                     &self.domain,
                     &[],
                     &nervix_models::EntityGateTargets::Entities(
@@ -163,15 +203,14 @@ impl EmptyRelayHandoffFixture {
     async fn prepare(
         &self,
         runtime: &Runtime,
-        coordination: CoordinationIdentity,
+        step: MoveStep,
         source_incarnation: ClusterNodeIncarnation,
         destination_incarnation: ClusterNodeIncarnation,
     ) {
-        self.engage_gate(runtime, &coordination).await;
+        self.engage_gate(runtime, &step).await;
         runtime
             .prepare_ownership_handoff_state(PrepareOwnershipHandoffStateRequest {
-                coordination,
-                operation_id: self.operation_id.clone(),
+                step,
                 source: self.source.clone(),
                 destination: self.destination.clone(),
                 source_incarnation,
@@ -179,8 +218,6 @@ impl EmptyRelayHandoffFixture {
                 domain: self.domain.clone(),
                 unit: nervix_models::Unit::SINGLE,
                 entity: self.entity.clone(),
-                base_schedule_fingerprint: self.base_schedule_fingerprint,
-                target_schedule_fingerprint: self.target_schedule_fingerprint,
                 input: nervix_interconnect::OwnershipHandoffInput::Unit(Vec::new()),
             })
             .await
@@ -199,273 +236,11 @@ fn held(
         .expect("the prepared copy should be written")
 }
 
-#[nervix_primitives::test]
-async fn restarted_destination_reclaims_an_uncommitted_handoff_preparation() {
-    let dir = tempdir().expect("temporary runtime state directory should open");
-    let abandoned = EmptyRelayHandoffFixture::new("abandoned-operation");
-    let source_incarnation = ClusterNodeIncarnation::new(31);
-    {
-        let db = Database::builder(dir.path())
-            .open()
-            .expect("database should open");
-        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-            .expect("runtime should open persisted state");
-        let destination_incarnation =
-            attach_loopback_cluster(&runtime, &abandoned.destination).await;
-        abandoned
-            .rebuild_destination(&runtime, abandoned.base_schedule.clone())
-            .await;
-        abandoned
-            .prepare(
-                &runtime,
-                CoordinationIdentity::new(named("coordinator-a"), 11, 1),
-                source_incarnation,
-                destination_incarnation,
-            )
-            .await;
-    }
-
-    let db = Database::builder(dir.path())
-        .open()
-        .expect("database should reopen after destination restart");
-    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-        .expect("restarted runtime should restore persisted state");
-    let replacement = EmptyRelayHandoffFixture::new("replacement-operation");
-    let destination_incarnation = attach_loopback_cluster(&runtime, &replacement.destination).await;
-    replacement
-        .rebuild_destination(&runtime, replacement.base_schedule.clone())
-        .await;
-    let coordination = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
-    replacement
-        .prepare(
-            &runtime,
-            coordination.clone(),
-            source_incarnation,
-            destination_incarnation,
-        )
-        .await;
-
-    let prepared = runtime
-        .inner
-        .prepared_runtime_state_handoffs
-        .get(&DomainNodeUnitRef::single(
-            replacement.entity.in_domain(&replacement.domain),
-        ))
-        .expect("replacement preparation should be cached");
-    assert_eq!(prepared.coordination, coordination);
-    assert_eq!(prepared.operation_id, replacement.operation_id);
-    let persisted = runtime
-        .inner
-        .state_store
-        .as_ref()
-        .expect("runtime should own a state store")
-        .handoff_preparations()
-        .expect("preparations should remain readable");
-    assert_eq!(persisted.len(), 1);
-    assert_eq!(persisted[0].operation_id, replacement.operation_id);
-}
-
-#[nervix_primitives::test]
-async fn surviving_authority_reconciles_a_dead_coordinators_preparation() {
-    let fixture = EmptyRelayHandoffFixture::new("abandoned-operation");
-    let runtime = Runtime::new();
-    let source_incarnation = ClusterNodeIncarnation::new(31);
-    let destination_incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
-    fixture
-        .rebuild_destination(&runtime, fixture.base_schedule.clone())
-        .await;
-    let abandoned_coordination = CoordinationIdentity::new(named("coordinator-a"), 11, 1);
-    fixture
-        .prepare(
-            &runtime,
-            abandoned_coordination.clone(),
-            source_incarnation,
-            destination_incarnation,
-        )
-        .await;
-    runtime
-        .release_entity_gate_operation(&abandoned_coordination, &fixture.domain)
-        .await
-        .expect("the abandoned gate should release");
-    assert!(
-        runtime
-            .inner
-            .prepared_runtime_state_handoffs
-            .contains_key(&DomainNodeUnitRef::single(
-                fixture.entity.in_domain(&fixture.domain)
-            )),
-        "gate release alone is not durable preparation cleanup"
-    );
-
-    let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
-    let schedule = ClusterSchedule::from_iter([fixture.base_schedule.clone()]);
-    let revision_plan = PlannedClusterRevision::between(None, &schedule)
-        .assured("the handoff fixture has a complete cluster revision");
-    assert_eq!(
-        runtime
-            .reconcile_prepared_ownership_handoffs(&surviving_authority, &revision_plan)
-            .expect("the surviving authority should reconcile the abandoned operation"),
-        1
-    );
-    assert_eq!(
-        runtime
-            .reconcile_prepared_ownership_handoffs(&surviving_authority, &revision_plan)
-            .expect("duplicate reconciliation should be idempotent"),
-        0
-    );
-
-    let replacement = EmptyRelayHandoffFixture::new("replacement-operation");
-    let replacement_coordination = CoordinationIdentity::new(named("coordinator-b"), 12, 2);
-    replacement
-        .prepare(
-            &runtime,
-            replacement_coordination.clone(),
-            source_incarnation,
-            destination_incarnation,
-        )
-        .await;
-    runtime
-        .discard_prepared_ownership_handoff_state(
-            &abandoned_coordination,
-            &fixture.operation_id,
-            &fixture.domain,
-            &fixture.entity,
-            nervix_models::Unit::SINGLE,
-        )
-        .expect("a reordered stale discard should remain idempotent");
-    let prepared = runtime
-        .inner
-        .prepared_runtime_state_handoffs
-        .get(&DomainNodeUnitRef::single(
-            fixture.entity.in_domain(&fixture.domain),
-        ))
-        .expect("the replacement preparation should remain cached");
-    assert_eq!(prepared.coordination, replacement_coordination);
-    assert_eq!(prepared.operation_id, replacement.operation_id);
-}
-
-#[nervix_primitives::test]
-async fn committed_preparation_survives_coordinator_failure_and_destination_restart() {
-    let fixture = EmptyRelayHandoffFixture::new("committed-operation");
-    let dir = tempdir().expect("temporary runtime state directory should open");
-    let coordination = CoordinationIdentity::new(named("coordinator-a"), 11, 1);
-    let source_incarnation = ClusterNodeIncarnation::new(31);
-    let prepared_destination_incarnation = {
-        let db = Database::builder(dir.path())
-            .open()
-            .expect("database should open");
-        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-            .expect("runtime should open persisted state");
-        let destination_incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
-        fixture
-            .rebuild_destination(&runtime, fixture.base_schedule.clone())
-            .await;
-        fixture
-            .prepare(
-                &runtime,
-                coordination.clone(),
-                source_incarnation,
-                destination_incarnation,
-            )
-            .await;
-        destination_incarnation
-    };
-
-    let db = Database::builder(dir.path())
-        .open()
-        .expect("database should reopen after destination restart");
-    let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-        .expect("restarted runtime should restore persisted state");
-    let restarted_destination_incarnation =
-        attach_loopback_cluster(&runtime, &fixture.destination).await;
-    assert_ne!(
-        restarted_destination_incarnation,
-        prepared_destination_incarnation
-    );
-    let committed_schedule = ClusterSchedule::from_iter([fixture.target_schedule.clone()]);
-    let committed_revision = PlannedClusterRevision::between(None, &committed_schedule)
-        .assured("the committed handoff fixture has a complete cluster revision");
-    let surviving_authority = CoordinationIdentity::new(named("coordinator-b"), 12, 1);
-    assert_eq!(
-        runtime
-            .reconcile_prepared_ownership_handoffs(&surviving_authority, &committed_revision)
-            .expect("committed preparation should survive reconciliation"),
-        0
-    );
-    assert!(runtime.inner.prepared_runtime_state_handoffs.contains_key(
-        &DomainNodeUnitRef::single(fixture.entity.in_domain(&fixture.domain))
-    ));
-
-    let mut domain_state = unpaced_domain_state(fixture.domain.as_str());
-    domain_state.status = DomainStatus::Stopped;
-    runtime.sync_domains(&BTreeMap::from([(fixture.domain.clone(), domain_state)]));
-    runtime
-        .rebuild_domain_from_schedule(
-            &fixture.destination,
-            &fixture.domain,
-            Some(fixture.target_schedule.clone()),
-            false,
-        )
-        .await
-        .expect("the committed restored preparation should activate");
-    assert!(!runtime.inner.prepared_runtime_state_handoffs.contains_key(
-        &DomainNodeUnitRef::single(fixture.entity.in_domain(&fixture.domain))
-    ));
-    runtime
-        .wait_for_ownership_handoff_activation(&ActivateOwnershipHandoffStateRequest {
-            coordination: coordination.clone(),
-            operation_id: fixture.operation_id.clone(),
-            source: fixture.source.clone(),
-            destination: fixture.destination.clone(),
-            source_incarnation,
-            destination_incarnation: prepared_destination_incarnation,
-            domain: fixture.domain.clone(),
-            unit: nervix_models::Unit::SINGLE,
-            entity: fixture.entity.clone(),
-            base_schedule_fingerprint: fixture.base_schedule_fingerprint,
-            target_schedule_fingerprint: fixture.target_schedule_fingerprint,
-            activation_budget: Duration::from_secs(1),
-        })
-        .await
-        .expect("duplicate activation should be idempotent");
-    assert_eq!(
-        runtime
-            .reconcile_prepared_ownership_handoffs(&surviving_authority, &committed_revision)
-            .expect("reconciliation reordered after activation should be idempotent"),
-        0
-    );
-    let activated = runtime
-        .inner
-        .activated_runtime_state_handoffs
-        .get(&DomainNodeUnitRef::single(
-            fixture.entity.in_domain(&fixture.domain),
-        ))
-        .expect("committed handoff should be activated after restart");
-    assert_eq!(activated.coordination, coordination);
-    assert_eq!(activated.operation_id, fixture.operation_id);
-    let persisted = runtime
-        .inner
-        .state_store
-        .as_ref()
-        .expect("runtime should own a state store")
-        .handoff_activation(
-            &coordination,
-            &fixture.operation_id,
-            &fixture.domain,
-            fixture.entity.kind,
-            &fixture.entity.identifier,
-            nervix_models::Unit::SINGLE,
-        )
-        .expect("activation should remain readable")
-        .expect("activation should be durable");
-    assert_eq!(persisted.destination, fixture.destination);
-}
-
 #[path = "handoff_activation_tests.rs"]
 mod handoff_activation_tests;
 
-#[path = "handoff_reconciliation_tests.rs"]
-mod handoff_reconciliation_tests;
+#[path = "handoff_record_tests.rs"]
+mod handoff_record_tests;
 
 #[nervix_primitives::test]
 async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inventory() {
@@ -804,7 +579,9 @@ async fn forced_recovery_completion_survives_runtime_restart_and_schedule_rebuil
 
 #[nervix_primitives::test]
 async fn forced_recovery_reopens_a_stateless_relay_after_destination_restart() {
-    let fixture = EmptyRelayHandoffFixture::new("recover-stateless-relay");
+    let fixture = EmptyRelayHandoffFixture::new(1);
+    // The forced recovery is named by the identity of the transition it recovers.
+    let operation_id = fixture.move_id.transition_id();
     let mut schedule = fixture.target_schedule.clone();
     schedule
         .placement
@@ -825,7 +602,7 @@ async fn forced_recovery_reopens_a_stateless_relay_after_destination_restart() {
         let incarnation = attach_loopback_cluster(&runtime, &fixture.destination).await;
         let entity = fixture.entity.in_domain(&fixture.domain);
         let recovery = ForcedRuntimeStateRecoveryTransition {
-            operation_id: &fixture.operation_id,
+            operation_id: &operation_id,
             source: &fixture.source,
             destination: &fixture.destination,
             destination_incarnation: incarnation,

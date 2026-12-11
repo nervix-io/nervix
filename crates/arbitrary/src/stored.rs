@@ -14,16 +14,17 @@ use nervix_models::{
     CommandExecutionReference, DiscardedWork, DiscardedWorkKind, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName, DomainPace,
     DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause, DomainStopEnding,
-    DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model, ModelName, NodeRef,
+    DomainStopReport, DomainStopping, DropReport, EndedMove, EndedMoveUnit, LicensingStopReason,
+    Model, ModelName, MoveConclusion, MoveId, MoveKind, MovePhase, MoveWrite, NodeRef, NodeRun,
     NodeSchedule, NodeStopReport, NodeUnitRef, OperatorStopRequest, OwnershipStateComponent,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
-    OwnershipTransition, PlacementGroup, RecordGeneration, RequestedResourceVersion,
+    OwnershipTransition, PlacementGroup, RecordGeneration, RecordedMove, RequestedResourceVersion,
     ResolvedParametrization, ResourceId, ResourceNodeState, ResourceNodeStatus, ResourceReplicaKey,
     ResourceUpload, ResourceUploadIdentity, ResourceUploadKey, ResourceUploadState,
     ResourceVersion, RestoreStateAuthority, ScheduledDomain, SchemaFingerprint, StopCutKind,
-    StopCuts, StopEnding, StopReport, StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
-    WasmStateResetReason, WasmStateResetScope,
+    StopCuts, StopEnding, StopReport, StopRequestId, Timestamp, UnitMove, WaitLimit,
+    WasmSavedStateRejection, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
+    WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 
 use crate::Arbitrary;
@@ -1386,6 +1387,85 @@ impl Arbitrary<'_> {
         RecordGeneration::new(
             std::num::NonZeroU64::new(number).verified("the range above starts at one"),
         )
+    }
+
+    /// The identity of one recorded move, from all 128 bits of a UUID.
+    pub fn move_id(&mut self) -> MoveId {
+        let high = u128::from(self.entropy.any_u64());
+        let low = u128::from(self.entropy.any_u64());
+        MoveId::from_u128((high << 64) | low)
+    }
+
+    /// One run of a named cluster node.
+    pub fn node_run(&mut self) -> NodeRun {
+        NodeRun {
+            node: self.rule_name::<ClusterNodeName>(),
+            incarnation: self.incarnation(),
+        }
+    }
+
+    /// One unit's part in a recorded move: every optional part present or absent, and the command
+    /// that asked for it named or not.
+    pub fn unit_move(&mut self) -> UnitMove {
+        let id = self.move_id();
+        let source = self.node_run();
+        let destination = self.entropy.flag().then(|| self.node_run());
+        let planned_against = self.entropy.flag().then(|| self.record_generation());
+        let origin = self.entropy.flag().then(|| self.execution_reference());
+        UnitMove {
+            id,
+            kind: MoveKind::Planned,
+            source,
+            destination,
+            planned_against,
+            origin,
+        }
+    }
+
+    /// What a unit's record holds of a move, in either phase.
+    pub fn recorded_move(&mut self) -> RecordedMove {
+        let unit_move = self.unit_move();
+        let phase = self
+            .entropy
+            .pick([MovePhase::Preparing, MovePhase::Switched]);
+        RecordedMove { unit_move, phase }
+    }
+
+    /// One change's write of the move a unit's record holds: a begin, a switch or an end.
+    pub fn move_write(&mut self) -> MoveWrite {
+        match self.entropy.byte() % 3 {
+            0 => MoveWrite::Begin(Box::new(self.unit_move())),
+            1 => MoveWrite::Switch(Box::new(self.unit_move())),
+            _ => MoveWrite::End {
+                id: self.move_id(),
+                from: self
+                    .entropy
+                    .pick([MovePhase::Preparing, MovePhase::Switched]),
+            },
+        }
+    }
+
+    /// What the end of a move records for the command that asked for it.
+    pub fn ended_move(&mut self) -> EndedMove {
+        let id = self.move_id();
+        let conclusion = self
+            .entropy
+            .pick([MoveConclusion::Switched, MoveConclusion::NotSwitched]);
+        let units = self.records(|arbitrary| EndedMoveUnit {
+            unit: NodeUnitRef::new(
+                NodeRef::new(arbitrary.model_kind(), arbitrary.name::<ModelName>()),
+                arbitrary.unit(),
+            ),
+            node: arbitrary
+                .entropy
+                .flag()
+                .then(|| arbitrary.rule_name::<ClusterNodeName>()),
+        });
+        EndedMove {
+            id,
+            conclusion,
+            units,
+        }
     }
 
     pub fn partition_topology(&mut self) -> nervix_models::PartitionTopology {

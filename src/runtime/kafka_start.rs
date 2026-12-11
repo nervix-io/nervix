@@ -1108,10 +1108,13 @@ mod shuttle_checks {
                 let read = originator.read().clone();
                 let freeze = freeze.clone();
                 async move {
-                    freeze.insert(CoordinationIdentity::new(
-                        ClusterNodeName::parse("coordinator").assured("a fixed valid coordinator"),
-                        1,
-                        1,
+                    freeze.insert(nervix_models::GateOperation::Coordination(
+                        CoordinationIdentity::new(
+                            ClusterNodeName::parse("coordinator")
+                                .assured("a fixed valid coordinator"),
+                            1,
+                            1,
+                        ),
                     ));
                     let _capture = read.start_coordination().capture_guard().await;
                     read.latest_snapshot()

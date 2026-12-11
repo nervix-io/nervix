@@ -339,7 +339,7 @@ impl Runtime {
         if !units.is_empty()
             && units.into_iter().all(|unit| {
                 self.entity_gate_operation_owns_unit(
-                    coordination,
+                    &GateOperation::Coordination(coordination.clone()),
                     domain,
                     &NodeUnitRef::new(entity.clone(), unit),
                     EntityGatePurpose::WasmStateReset(scope),

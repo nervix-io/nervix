@@ -61,6 +61,10 @@ pub enum RuntimeError {
     /// The committed schedule revision could not be planned against the one applied before it.
     #[error("failed to plan the committed schedule revision")]
     PlanScheduleRevision,
+    /// What moves that are no longer recorded left on this node could not be discarded once it
+    /// applied runtime revision `revision`.
+    #[error("failed to discard what ended moves left once runtime revision {revision} applied")]
+    DiscardEndedMoves { revision: u64 },
     /// This node could not apply the admitted runtime revision. Its failure is beneath.
     #[error("node '{node}' failed to apply runtime revision {revision}")]
     ApplyRevision {

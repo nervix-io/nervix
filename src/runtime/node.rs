@@ -129,7 +129,7 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<DomainNodeUnitRef, Arc<NodeQuiesceCounters>, RandomState>,
     /// Also held by the entity gate's deadline task, alongside `ingestors`.
     pub(in crate::runtime) entity_gate_holds:
-        Arc<DashMap<CoordinationIdentity, Arc<EntityGateOperation>, RandomState>>,
+        Arc<DashMap<GateOperation, Arc<EntityGateOperation>, RandomState>>,
     /// Also held by the entity gate deadline task so a failed handoff resumes state timers when
     /// its lease expires.
     pub(in crate::runtime) frozen_ownership_handoff_entities:
@@ -224,6 +224,9 @@ pub(in crate::runtime) struct RuntimeInner {
         DashMap<DomainNodeUnitRef, PreparedRuntimeStateHandoff, RandomState>,
     pub(in crate::runtime) activated_runtime_state_handoffs:
         DashMap<DomainNodeUnitRef, ActivatedRuntimeStateHandoff, RandomState>,
+    /// The moves the committed state this node applies last records, which decide what each
+    /// prepared copy, activation and unit switched here becomes.
+    pub(in crate::runtime) recorded_moves: ArcSwap<RecordedMoves>,
     pub(in crate::runtime) prepared_forced_runtime_state_recoveries:
         DashMap<DomainNodeUnitRef, PreparedForcedRuntimeStateRecovery, RandomState>,
     /// The newest rejected round by leader term and coordinator sequence. The automatic scheduler

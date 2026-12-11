@@ -106,6 +106,7 @@ mod state_inspection_settings;
 mod statement;
 mod timestamp;
 mod udf;
+mod unit_move;
 mod unit_placement;
 mod wasm_state_generation;
 mod wasm_state_inspection;
@@ -531,6 +532,10 @@ pub use statement::{
 };
 pub use timestamp::{AtomicTimestamp, Timestamp, TimestampError};
 pub use udf::{CreateUdf, UdfArgument, UdfLanguage, UdfReturn};
+pub use unit_move::{
+    EndedMove, EndedMoveUnit, GateOperation, MoveConclusion, MoveId, MoveKind, MovePhase,
+    MoveRecord, MoveStep, MoveWrite, NodeRun, RecordedMove, RecordedMoves, UnitMove,
+};
 pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateComponent, OwnershipStateRecoveryOutcome,
     OwnershipStateReset, OwnershipStateResetCause, OwnershipTransition, RecordGeneration,

@@ -42,7 +42,7 @@ use tracing::{debug, info};
 
 use super::{
     AppError,
-    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
+    entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     session_service::SessionServiceImpl,
 };
 use crate::runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation};
@@ -456,6 +456,7 @@ impl SessionServiceImpl {
                     relays: &plan.relays,
                     targets: &nervix_models::EntityGateTargets::Entities(vec![plan.entity.clone()]),
                     purpose,
+                    holder: GateHolder::Coordinator,
                     participants: EntityGateParticipants::EveryAvailableNode,
                 },
                 deadline,
@@ -1088,7 +1089,7 @@ impl SessionServiceImpl {
                     self.inner
                         .runtime
                         .prepare_wasm_state_reset(
-                            &gate.coordination,
+                            gate.coordination(),
                             &gate.domain,
                             processor,
                             preparation,
@@ -1102,7 +1103,7 @@ impl SessionServiceImpl {
                     self.inner
                         .runtime
                         .verify_wasm_state_reset_gate(
-                            &gate.coordination,
+                            gate.coordination(),
                             &gate.domain,
                             processor,
                             scope,
@@ -1120,7 +1121,7 @@ impl SessionServiceImpl {
                     .inner
                     .runtime
                     .abort_wasm_state_reset(
-                        &gate.coordination,
+                        gate.coordination(),
                         &gate.domain,
                         processor,
                         request.clone(),
@@ -1166,7 +1167,7 @@ impl SessionServiceImpl {
             .request(
                 node,
                 RemoteWasmStateResetRuntimeRequest {
-                    coordination: gate.coordination.clone(),
+                    coordination: gate.coordination().clone(),
                     domain: gate.domain.clone(),
                     processor: processor.clone(),
                     request: request.clone(),

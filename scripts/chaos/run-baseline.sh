@@ -80,8 +80,11 @@ Options:
   --max-pending N        Maximum public interconnect pending operations (default: ${max_pending}).
   --min-throughput-pct N Minimum recovered output rate as percent of healthy baseline
                          for three consecutive intervals (default: ${min_throughput_pct}).
-  --seed N               mixed-instability seed that selects the action plan, 0..2147483646
-                         (default: drawn and recorded).
+  --seed N               mixed-instability seed that selects the action plan, and
+                         relocate-leader-loss seed that selects where each move's leader kill
+                         lands, 0..2147483646 (default: drawn and recorded).
+                         relocate-leader-loss plays CHAOS_RELOCATE_LEADER_LOSS_ROUNDS rounds,
+                         1..20 (default: 6).
   --duration D           mixed-instability planned fault timeline, as seconds or with an s, m or h
                          suffix, 60s..4h (default: 30m).
   --policy POLICY        mixed-instability quorum policy: preserve-quorum or temporary-quorum-loss
@@ -120,6 +123,9 @@ declare -A scenario_verdict_symptoms=(
         stop-reported-cut silent-cut'
     [alteration-handover]='duplicate-records missing-records changed-records unexpected-records
         negative-acknowledgements emitter-failures error-events alteration-refused domain-rebuilt'
+    [relocate-leader-loss]='duplicate-records missing-records changed-records unexpected-records
+        negative-acknowledgements emitter-failures error-events window-records-mismatch
+        relocation-answer-mismatch relocation-unanswered'
     [key-failures]='duplicate-records missing-records changed-records unexpected-records
         failed-records-delivered unreported-failures unexpected-message-errors
         negative-acknowledgements emitter-failures error-events'
@@ -195,6 +201,11 @@ verifier_record=""
 records_option_set=false
 timeout_option_set=false
 mixed_option_set=false
+seed_option_set=false
+# A relocate-leader-loss run plays this many rounds, each a move whose leader is killed at the point
+# its seed draws; CHAOS_RELOCATE_LEADER_LOSS_ROUNDS chooses another count for a local run.
+relocate_leader_loss_rounds=6
+relocate_leader_loss_seed=""
 limit_option_set=false
 # The symptoms --expect-failure names: a run of an image that still has the defect passes as its
 # expected failure only when the scenario's verdict fails with every one of them.
@@ -247,6 +258,9 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == window-result ]]; then
                 record_count=180
                 overall_timeout=600
+            elif [[ "${scenario}" == relocate-leader-loss ]]; then
+                record_count=1000
+                overall_timeout=2400
             elif [[ "${scenario}" == window-terminal ]]; then
                 record_count=180
                 overall_timeout=1800
@@ -297,7 +311,7 @@ while [[ "$#" -gt 0 ]]; do
         --seed | --duration | --policy | --coverage | --plan)
             [[ "$#" -ge 2 ]] || setup_error "$1 requires a value"
             case "$1" in
-                --seed) mixed_seed="$2" ;;
+                --seed) mixed_seed="$2"; seed_option_set=true ;;
                 --duration) mixed_duration="$2" ;;
                 --policy) mixed_policy="$2" ;;
                 --coverage) mixed_coverage="$2" ;;
@@ -518,7 +532,7 @@ if [[ "${scenario}" == binding-endpoints && -z "${binding_image_ref}" ]]; then
 fi
 case "${scenario}" in
     baseline | rolling-restart | leader-crash | follower-crash | ingestor-owner-crash | ingestor-instances-owner-crash | emitter-owner-crash | pause-resume | partition-recovery | degraded-links | backup | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | graceful-stop | alteration-handover | key-failures) ;;
-    correlator-comparison | window-result | window-terminal) ;;
+    correlator-comparison | window-result | window-terminal | relocate-leader-loss) ;;
     capability-roll | parameter-return | parameter-live | prerequisite-refusal) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -569,7 +583,7 @@ case "${stateful_partitions}" in
 esac
 case "${scenario}" in
     stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures) recovery_scenario=true ;;
-    correlator-comparison | window-result | window-terminal) recovery_scenario=true ;;
+    correlator-comparison | window-result | window-terminal | relocate-leader-loss) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
     recovery_scenario=true
@@ -690,8 +704,29 @@ fi
 if [[ "${scenario}" != degraded-links && "${scenario}" != mixed-instability && "${limit_option_set}" == true ]]; then
     setup_error '--max-memory-bytes, --max-recovery-backlog and --max-pending apply only to degraded-links and mixed-instability'
 fi
-if [[ "${scenario}" != mixed-instability && "${mixed_option_set}" == true ]]; then
-    setup_error '--seed, --duration, --policy, --coverage and --plan apply only to mixed-instability'
+if [[ "${scenario}" == relocate-leader-loss ]]; then
+    [[ -z "${mixed_duration}${mixed_policy}${mixed_coverage}${mixed_plan_file}" ]] \
+        || setup_error '--duration, --policy, --coverage and --plan apply only to mixed-instability'
+elif [[ "${scenario}" != mixed-instability && "${mixed_option_set}" == true ]]; then
+    setup_error '--seed applies only to mixed-instability and relocate-leader-loss, and --duration, --policy, --coverage and --plan apply only to mixed-instability'
+fi
+# A relocate-leader-loss run draws where each round's leader kill lands from its seed, drawn and
+# recorded when not given, so the run can be repeated; a local run may choose its round count.
+if [[ "${scenario}" == relocate-leader-loss ]]; then
+    relocate_leader_loss_rounds="${CHAOS_RELOCATE_LEADER_LOSS_ROUNDS:-${relocate_leader_loss_rounds}}"
+    if [[ ! "${relocate_leader_loss_rounds}" =~ ^[0-9]{1,2}$ ]] || ((10#${relocate_leader_loss_rounds} < 1 || 10#${relocate_leader_loss_rounds} > 20)); then
+        setup_error "CHAOS_RELOCATE_LEADER_LOSS_ROUNDS must be an integer from 1 through 20, not ${relocate_leader_loss_rounds}"
+    fi
+    relocate_leader_loss_rounds=$((10#${relocate_leader_loss_rounds}))
+    if [[ "${seed_option_set}" == true ]]; then
+        relocate_leader_loss_seed="${mixed_seed}"
+    else
+        relocate_leader_loss_seed=$(((RANDOM << 15 | RANDOM) % 2147483647))
+    fi
+    if [[ ! "${relocate_leader_loss_seed}" =~ ^[0-9]{1,10}$ ]] || ((10#${relocate_leader_loss_seed} > 2147483646)); then
+        setup_error '--seed must be an integer from 0 through 2147483646'
+    fi
+    relocate_leader_loss_seed=$((10#${relocate_leader_loss_seed}))
 fi
 if [[ "${scenario}" == mixed-instability ]]; then
     [[ "${outage_option_set}" != true ]] \
@@ -871,6 +906,13 @@ if [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
     export CHAOS_RAFT_HEARTBEAT_INTERVAL=1500ms
     export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=15s
 fi
+if [[ "${scenario}" == relocate-leader-loss ]]; then
+    # Each round holds back by one second everything the move's destination sends the leader, until
+    # the leader's kill lands. A health probe waits a tenth of this timeout for its answer, so the
+    # delayed answers arrive in time: the destination never looks lost, and no forced recovery of its
+    # units takes the place of the move the round judges.
+    export CHAOS_NODE_UNAVAILABILITY_TIMEOUT=30s
+fi
 # The continuous load produces one fixture record per interval.
 case "${scenario}" in
     baseline)
@@ -882,6 +924,10 @@ case "${scenario}" in
     partition-recovery)
         # One record every two seconds keeps the bounded fixture flowing through all four cases.
         load_interval_ms=2000
+        ;;
+    relocate-leader-loss)
+        # One record every three seconds keeps the bounded fixture flowing past the default bound.
+        load_interval_ms=3000
         ;;
     pause-resume | stale-follower | former-owner-restart | cluster-restart | stateful | endpoints | binding-endpoints | lifetimes | domain-time | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | capability-roll | parameter-return | parameter-live | prerequisite-refusal)
         # One record a second keeps the bounded fixture flowing through the slowest case.
@@ -1160,7 +1206,8 @@ elif [[ "${scenario}" == graceful-stop || "${scenario}" == parameter-live ]]; th
     compose_args+=(--profile events)
 elif [[ "${scenario}" == domain-time ]]; then
     compose_args+=(--profile paced)
-elif [[ "${scenario}" == alteration-handover || "${scenario}" == key-failures || "${scenario}" == correlator-comparison ]]; then
+elif [[ "${scenario}" == alteration-handover || "${scenario}" == key-failures || "${scenario}" == correlator-comparison \
+    || "${scenario}" == relocate-leader-loss ]]; then
     compose_args+=(--profile events)
 fi
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1730,6 +1777,20 @@ finish() {
             if ((${#expected_failure_symptoms[@]} > 0)); then
                 reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
             fi
+        elif [[ "${scenario}" == relocate-leader-loss ]]; then
+            # The seed draws where each round's kill lands, and the round count is the run's own.
+            # An expected failure is part of its reproduction.
+            reproducer="$(printf 'just chaos run %q --image %q --records %q --seed %q' \
+                "${scenario}" "${reproducer_image}" "${record_count}" "${relocate_leader_loss_seed}")"
+            if ((relocate_leader_loss_rounds != 6)); then
+                reproducer="$(printf 'CHAOS_RELOCATE_LEADER_LOSS_ROUNDS=%q %s' "${relocate_leader_loss_rounds}" "${reproducer}")"
+            fi
+            if [[ "${outage_option_set}" == true ]]; then
+                reproducer+="$(printf ' --outage-seconds %q' "${outage_seconds}")"
+            fi
+            if ((${#expected_failure_symptoms[@]} > 0)); then
+                reproducer+="$(printf ' --expect-failure %q' "$(IFS=,; printf '%s' "${expected_failure_symptoms[*]}")")"
+            fi
         elif [[ "${scenario}" == degraded-links ]]; then
             reproducer="$(printf 'just chaos run %q --image %q --records %q --profile %q --load-interval-ms %q --baseline-seconds %q --degrade-seconds %q --drain-seconds %q --max-backlog %q --max-recovery-backlog %q --max-memory-bytes %q --max-pending %q --min-throughput-pct %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}" "${degradation_profile}" "${load_interval_ms}" "${baseline_seconds}" "${degrade_seconds}" "${drain_seconds}" "${max_backlog}" "${max_recovery_backlog}" "${max_memory_bytes}" "${max_pending}" "${min_throughput_pct}")"
@@ -1902,7 +1963,7 @@ finish() {
             done
             local case_directory
             for case_directory in stale former-owner restart stateful endpoints lifetimes domain-time mixed graceful-stop \
-                alteration-handover key-failures correlator-comparison window-result window-terminal capability-roll parameter-return \
+                alteration-handover key-failures correlator-comparison window-result window-terminal relocate-leader-loss capability-roll parameter-return \
                 parameter-live prerequisite-refusal; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
                 while IFS= read -r evidence_path; do
@@ -2412,7 +2473,8 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop \
+    || "${scenario}" == relocate-leader-loss ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -2488,7 +2550,7 @@ if [[ "${uses_pumba}" == true ]]; then
         "${pumba_image_id}" --version >"${artifact_dir}/pumba-version.txt"
     pumba_preflight=(stop --time 720 impossible-chaos-preflight-target)
     if [[ "${scenario}" == *-crash || "${scenario}" == former-owner-restart || "${scenario}" == cluster-restart \
-        || "${fault}" == *-crash || "${fault}" == cluster-restart ]]; then
+        || "${scenario}" == relocate-leader-loss || "${fault}" == *-crash || "${fault}" == cluster-restart ]]; then
         pumba_preflight=(kill --signal SIGKILL impossible-chaos-preflight-target)
     elif [[ "${scenario}" == pause-resume || "${fault}" == *-pause ]]; then
         pumba_preflight=(pause --duration 1s impossible-chaos-preflight-target)
@@ -2543,6 +2605,14 @@ if [[ "${scenario}" == partition-recovery ]]; then
     # shellcheck disable=SC2016
     update_manifest '.partition = {case: $case, minimum_window_seconds: ($seconds | tonumber)}' \
         --arg case "${partition_case}" --arg seconds "${partition_seconds}"
+fi
+if [[ "${scenario}" == relocate-leader-loss ]]; then
+    # The seed and round count fix every round's kill point, so the run records them before it starts.
+    # The dollars in this jq filter are jq variables, not shell expansion.
+    # shellcheck disable=SC2016
+    update_manifest '.relocate_leader_loss = {seed: $seed, rounds: $rounds, seed_given: $given}' \
+        --argjson seed "${relocate_leader_loss_seed}" --argjson rounds "${relocate_leader_loss_rounds}" \
+        --argjson given "${seed_option_set}"
 fi
 if [[ "${scenario}" == stale-follower ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
@@ -2688,6 +2758,8 @@ elif [[ "${scenario}" == graceful-stop ]]; then
     scenario_topics=(chaos_stop_acked_input chaos_stop_unacked_input chaos_stop_output)
 elif [[ "${scenario}" == alteration-handover ]]; then
     scenario_topics=(chaos_alter_acked_input chaos_alter_unacked_input chaos_alter_output)
+elif [[ "${scenario}" == relocate-leader-loss ]]; then
+    scenario_topics=(chaos_move_acked_input chaos_move_unacked_input chaos_move_output chaos_move_windows)
 elif [[ "${scenario}" == key-failures ]]; then
     scenario_topics=(chaos_keys_acked_input chaos_keys_unacked_input chaos_keys_output)
 elif [[ "${scenario}" == correlator-comparison ]]; then
@@ -3068,6 +3140,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=alteration-handover-scenario.sh
         source "${script_dir}/alteration-handover-scenario.sh"
         run_alteration_handover
+    elif [[ "${scenario}" == relocate-leader-loss ]]; then
+        # shellcheck source=relocate-leader-loss-scenario.sh
+        source "${script_dir}/relocate-leader-loss-scenario.sh"
+        run_relocate_leader_loss
     elif [[ "${scenario}" == key-failures ]]; then
         # shellcheck source=key-failures-scenario.sh
         source "${script_dir}/key-failures-scenario.sh"
@@ -3194,7 +3270,9 @@ ledger_args=()
 # The graceful stop, alteration handover, key failures, correlator comparison and window result
 # scenarios use their own domains, so their separate baseline paths keep a strict ledger. The
 # node-settings scenarios crash no node. Their graceful stops or parameter changes retain
-# every accepted payload, so their ledger is strict too.
+# every accepted payload, so their ledger is strict too. The relocate-leader-loss scenario also uses
+# its own domain, but it kills the leader under the baseline path in every round, so that path keeps
+# the replay allowance of the node-killing scenarios.
 if [[ "${scenario}" == *-crash || "${scenario}" == pause-resume || "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${backup_graph}" == true || "${recovery_scenario}" == true ]] \
     && [[ "${scenario}" != graceful-stop && "${scenario}" != alteration-handover && "${scenario}" != key-failures \
         && "${scenario}" != correlator-comparison && "${scenario}" != window-result && "${node_settings_scenario}" != true ]]; then

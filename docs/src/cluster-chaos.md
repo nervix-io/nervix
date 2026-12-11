@@ -84,9 +84,10 @@ Bolero obligation, and none of those discharges a suite.
 | `label-probe.sh` | The [label probe](#the-label-probe) of the restart, recovery and follower-partition scenarios: its owners, edits, reads through every node and verdict |
 | `node-faults.sh`, `network-faults.sh`, `link-degradation.sh`, `link-ping-helper.sh`, `link-rate-helper.sh` | The fault primitives: process faults through Pumba and Docker, and one netem effect on a container's egress toward chosen addresses; partition plans, rules, effect matrices, preflight and healing; link degradation and its ICMP and transfer probes |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
-| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, outward TLS, node-settings and diagnostic evidence |
+| `relocate-leader-loss-plan.jq`, `verify-relocate-leader-loss-windows.jq` | The [relocate-leader-loss](#relocate-leader-loss) kill plan its seed draws, and its verdict of the window results |
+| `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, relocate-leader-loss, outward TLS, node-settings and diagnostic evidence |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
-| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
+| `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, over one window or over the lifetimes of each node's series, the error-event observers that run inside containers of the image and the restart of a killed node's observer, the expected failure of a red run, and the expected pairs of a correlation |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
 | `continuous-load.sh`, `observe-nodes.sh`, `observe-clock.sh` | The paced producer, the listener observer and the domain-clock observer, each running inside a container |
 | `connector-metrics.sh`, `connector_metrics.py` | The held input boundary and maintained-parser evidence checks for fresh connector counters and progress after an owner crash |
@@ -382,7 +383,7 @@ inspection where a verdict depends on them:
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `--fault owner-pause` and `--fault voter-pause`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments |
+| Node unavailability timeout | 10 seconds | 15 seconds for the same pause deployments; 30 seconds for `relocate-leader-loss`, whose one-second delay of the destination's answers then stays inside the probe timeout, a tenth of it |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful` and `lifetimes`; one replica for `restore-fault` and `restore-volume` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
@@ -447,7 +448,7 @@ take.
 | `--run-id ID` | Every scenario | 1 to 96 letters, digits, dots, underscores or hyphens, starting with a letter or digit. Generated when omitted. A run ID whose directory already exists is refused |
 | `--verifier-self-check RECORD` | Every scenario | The record of the verifier self-check a suite executed, which the run adopts instead of executing `tests/self-test.sh`. A record that did not pass on this worker, during this boot, for exactly the run's chaos scripts is refused as a setup error before the run creates anything. A suite passes it to every run; a standalone run omits it |
 | `--keep` | Every scenario | Keeps the run's resources after diagnostics and prints their cleanup command |
-| `--outage-seconds N` | The crash scenarios, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault` and the crash faults of `restore-fault` | 5 to 120. Default 8; in `stateful`, 45 for `owner-pause` and `owner-partition`; in `endpoints` and `lifetimes`, 45 for `owner-partition`; 30 for `voter-pause` and `voter-partition`. The `owner-partition` fault of `backup-fault` holds a fixed 35-second isolation. In `restore-fault --fault reclamation-owner-crash` the killed owner stays down at least until the other target reclaims its staging |
+| `--outage-seconds N` | The crash scenarios, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, the crash faults of `restore-fault` and each leader kill of `relocate-leader-loss` | 5 to 120. Default 8; in `stateful`, 45 for `owner-pause` and `owner-partition`; in `endpoints` and `lifetimes`, 45 for `owner-partition`; 30 for `voter-pause` and `voter-partition`. The `owner-partition` fault of `backup-fault` holds a fixed 35-second isolation. In `restore-fault --fault reclamation-owner-crash` the killed owner stays down at least until the other target reclaims its staging |
 | `--case CASE`, `--partition-seconds N` | `partition-recovery` | `all`, `follower`, `asymmetric`, `leader` or `quorum-loss`, default `all`; 20 to 600, default 45 |
 | `--isolation-seconds N` | `former-owner-restart` | 20 to 600, default 45 |
 | `--fault FAULT` | `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, `restore-fault` | See those scenarios. One node supports `none` and `cluster-restart`. Default `none`; `backup-fault` requires `owner-crash`, `leader-crash`, `owner-partition` or `rolling-restart`, and `restore-fault` requires `leader-crash`, `leader-partition`, `owner-crash` or `reclamation-owner-crash` |
@@ -458,7 +459,8 @@ take.
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result` and `window-terminal` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--seed N` | `relocate-leader-loss` | 0 to 2,147,483,646, drawn and recorded when omitted; selects where each round's leader kill lands. See [Relocate Leader Loss](#relocate-leader-loss) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `alteration-handover`, `key-failures`, `correlator-comparison`, `window-result`, `window-terminal` and `relocate-leader-loss` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 The focused checks run parts of the runner on their own:
 
@@ -485,6 +487,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-lifetimes-verifiers` | The option rules of `lifetimes`, and its [verdicts](#lifetimes) against synthetic ledgers: records enriched with their branch's profile, with an ignored lower or equal timestamp's version, or before a replacement applied; a lost parked record; repeats with and without a fault, before and past the milestone; generated rows of a state never held or going back; malformed and lost windows; a rotation that evicted nothing; an expiring branch that never expired or kept its first profile; a lost late record; and buffered records that were not held or waited for their flush interval |
 | `just test-chaos-endpoint-verifiers` | The option rules of `endpoints`, and its [route and WebSocket verdicts](#endpoints) against synthetic ledgers: accepted records that reach both domains, or a withdrawn domain's route; a lost, repeated, altered or unsent record; a record never accepted or abandoned; a client that stopped early; a bound route that answered 404; a retained connection that was refused with 1013, closed otherwise or not probed; a delivered probe; and a lost, repeated or altered frame |
 | `just test-chaos-correctness-harness` | The [correctness harness](#correctness-reproductions) against stand-ins and synthetic evidence: the rules of `--expect-failure`; a burst's record and accepted ledger, including a producer that delivered part of it; negative-outcome counters that stayed, rose through ended waits, failed trees or unsent records, went back, are missing, or cannot be read; message-error counters that rose, went back or cannot be read, and only of the named node; the strict verdict on an exact delivery, on replay duplicates, a lost, changed or unexpected record, rising counters, an error event inside the window, an expected error event counted apart from them, a quiet window an observer did not follow throughout, and sources that share an event ID; its expected failures reported once and never delivered, delivered, reported short or over, beside another error event or a lost record, not accepted, or without their counters; and every outcome of an expected failure |
+| `just test-chaos-relocate-leader-loss` | The option rules of [relocate-leader-loss](#relocate-leader-loss), its seed and its round count; its fixture generator, graph and kill plan; its schedule reading, its settle check, its wait for every record of the earlier rounds and its placement off the leader against stand-ins for the cluster; its window verdict on exact pairs, a lost held row, records taken twice or again, a repeated pair, an unknown record and a pair across two branches; and its round verdict on matched moves and failures, `relocated 0 of N` while the units moved, success while they stayed or split, failure while they moved, another node named, an outcome left unknown and a timeout, and evidence it cannot judge. Also the shared harness its kills need: negative-outcome counters summed over the lifetimes of each node's series, across a restart a single window cannot judge, through rises before and after the kill, a counter that went back within a lifetime, counters no node holds at the end and another domain; observer gaps a declared kill of their own node explains, and gaps of another node, outside the kill or of a node no kill held down that it does not; an error event inside a kill, a named control-plane notice beside a runtime one with the same words; and the restart of a killed node's observer, its kept segment and its collected transcript |
 | `just test-chaos-key-failures` | The option rules of [key-failures](#key-failures), its fixture generator, and its strict verdict with expected failures on the fixed deduplicator and on one that gives every failing record the same empty key |
 | `just test-chaos-graceful-stop` | The option rules of [graceful-stop](#graceful-stop), its fixture generator, and the verdict of its `STOP` answer on a plain answer, one saying nothing was cut, a silent cut, a reported cut, an enforced stop and a refused one |
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
@@ -990,6 +993,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `alteration-handover` | 1 or 3 | None; an alteration replaces a deduplicator holding 6,000 branches while a burst is in motion, after `DOMAIN_DRAIN_TIMEOUT` is lowered to 1.5 s | 1 s, and two burst loads per source | 1,000, 1,800 s |
 | `key-failures` | 3 | None; a deduplicator whose key cannot be computed for every third record of the source without acknowledgements | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
+| `relocate-leader-loss` | 3 | A SIGKILL of the leader at a seeded point of each of six moves of a deduplicator and a window processor between two followers | 3 s, and one burst load per source and round | 1,000, 2,400 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
@@ -3153,6 +3157,153 @@ timing, the settle observations, both counter snapshots, the observers' transcri
 test-chaos-alteration-handover` runs the scenario's option checks, its fixture generator and its
 verdict without Docker.
 
+### Relocate Leader Loss
+
+```bash
+just chaos run relocate-leader-loss --image nervix:debian
+just chaos run relocate-leader-loss --image <image of the base revision> --nodes 3 \
+    --expect-failure relocation-answer-mismatch
+```
+
+This scenario is the chaos reproduction of [Desired Placement
+02](https://app.clickup.com/t/86bd72dbk): every planned move of a unit is recorded when it begins,
+when the unit switches to its new node and when the move ends, one executor on the leader runs it,
+a new leader continues it, and no unit starts on its new node without its state. A deduplicator
+and a window processor move from one follower to the other, round after round, while records of two
+sources are in motion, and the runner kills the leader that executes each move at a point its seed
+draws. A [strict verdict](#the-strict-verdict) judges what became of every record, every pair the
+window made of them and every move's answer.
+
+**The graph.** `fixtures/relocate-leader-loss.plexus` runs in its own domain, `chaos_move`. A Kafka
+ingestor that acknowledges, in `MODE ACK SEQUENTIAL`, and one in `MODE NO ACK` each read their own
+topic into one parametrized relay. The deduplicator `chaos_move_dedup`, keyed on the event ID and
+parametrized by the record's branch name, feeds a Kafka emitter with an idempotent producer and the
+window processor `chaos_move_window`. The window pairs each branch's records two by two, `WIDTH 2
+MESSAGES STEP 2 MESSAGES`, and a second emitter writes each pair as one result, which names the
+pair's first record as its content and its second as its event ID. The window is `DETACHED`, and a
+window confirms each row as it admits it, attached or not, so the first row of a pair the window
+holds lives only in its saved state, which every move must carry. The parametrizer allows 64
+branches, and the run uses two.
+
+**Nothing on the leader.** A leader that is killed fails over every unit it runs, which is at least
+once by contract and beyond what a strict verdict can judge. No unit of any domain therefore runs on
+the leader when it is killed: each round first relocates whatever runs on the current leader onto a
+follower, without a fault, the baseline's units and the error-event observers' quiet relay included,
+and confirms just before the kill that the node it kills still leads. The baseline path keeps its
+own traffic in its own domain. Its ledger keeps the replay allowance of the scenarios that kill
+nodes.
+
+**The sequence.**
+
+1. One [error-event observer](#error-events) attaches per node. The graph is installed and started,
+   and every entity of `chaos_move` is relocated onto one follower through that follower's CLI.
+   Every node's [negative-outcome counters](#negative-acknowledgements) are read.
+2. Each of six rounds:
+   1. Within 240 seconds the cluster settles: every node answers with one agreed leader, term and
+      applied log, every node is a live voter, the scenario's and the baseline's domains run, no
+      unit's state is still being recovered and no move is recorded for a unit. A unit whose state
+      recovery failed does not hold the round back; the round records it. The leader is the node
+      the round kills. The follower that runs the deduplicator is the move's source, and the other
+      follower its destination. Within the same 240 seconds every record of the earlier rounds has
+      reached the output topic, with the window result of every pair, and both sources have
+      committed through their topics' ends, so the relocations of the next step move relays and
+      emitters with no record in flight: a relay that moves while a delivery to it is still on its
+      way is not what this scenario judges.
+   2. Whatever runs on the leader, and a deduplicator or window processor off the source, is
+      relocated onto the source through the source's CLI, one `RELOCATE` per domain, each of which
+      must succeed, and its units must report their new owners within 120 seconds.
+   3. Every node's counters are read, which ends the lifetime of the leader's counters.
+   4. A Pumba netem injector delays everything the destination sends the leader by one second. The
+      move's switch commits with the leader and the source alone, while its answer waits for three
+      answers of the destination: that it applied the switch, that it activated the copy and that it
+      released its hold. The switch and the answer therefore lie about three seconds apart, wider
+      than the second a kill takes to land. The leader runs no unit, so no record waits on the delay.
+      The delay lasts only until the kill lands. The run deploys a 30-second unavailability timeout,
+      whose probe timeout, a tenth of it, leaves the delayed answers in time, so the leader's probes
+      never judge the destination lost and fail its units over, which a loaded host can otherwise
+      bring about before the kill lands.
+   5. After a Pumba dry run that selects exactly the leader, and a read through the source that it
+      still leads, one [burst](#burst-loads) of 1,000 records per source is produced, on two
+      alternating branches and with sequences that follow the round before, the source without
+      acknowledgements last. `RELOCATE DEDUPLICATOR chaos_move_dedup, WINDOW PROCESSOR
+      chaos_move_window ONTO NODE <destination> FOLLOW PREFERENCES;` follows at once through the
+      destination's CLI, in the background, and the output's end offset is read as it is requested.
+   6. Pumba kills the leader at the round's kill point. The delay is lifted at once, with the
+      destination's interface verified back to its default state, and `--outage-seconds` later, 8
+      by default, the same container starts again. Once its listeners answer, every node's counters
+      are read, which begins the restarted node's next lifetime, and its error-event observer is
+      restarted.
+   7. The `RELOCATE` gets one terminal answer within 300 seconds. The CLI sends the same execution
+      reference to the next leader after its session to the killed one is lost; a CLI that still
+      leaves the outcome unknown prints that reference, and the statement is sent again under it,
+      which returns the outcome the cluster recorded, up to five attempts in all. The answer, its
+      exit status, its attempts and their timing are kept.
+   8. Within 240 seconds the cluster settles again, the node lifecycle events since the kill must be
+      the leader's own kill, exit and start, and the round records where the deduplicator and the
+      window processor run. A cluster that does not settle is a finding, and the rounds end.
+3. Within 300 seconds both sources must have confirmed every position they read and both outputs
+   must stand still for three observations five seconds apart. The counters are read a last time,
+   the observers' transcripts are collected, and every node's log since the scenario began is kept.
+
+**Kill points.** `relocate-leader-loss-plan.jq` draws each round's kill point from the run's seed
+with the Park-Miller minimal standard generator, so the same seed and round count always give the
+same plan:
+
+| Point | When the runner kills the leader |
+| --- | --- |
+| `switched` | It reads the schedule through the source until the deduplicator or the window processor runs on the destination: the move's schedule commit switched a unit, and its answer is still to come. It then kills at once |
+| `delay` | 0 to 400 ms after the request, as the plan draws it |
+
+A round draws `switched` two times in three, and at least half of a run's rounds are. `--seed N`,
+0 to 2,147,483,646, selects the plan; without it the run draws a seed. The manifest records the
+seed, the round count and the plan under `relocate_leader_loss`, and a failed run's reproducer
+repeats them. Pumba starts a container to kill, so a kill lands about a second after the runner
+decided it; each round records where its kill actually landed: the point it reached (`switched`,
+`delay`, `answered-before-switch` when the move answered before its switch was seen, or
+`switch-not-observed`), the moment of the Docker kill event relative to the request, and whether
+the move had not answered yet. On the base revision, a kill between the move's schedule commit and
+its answer leaves the next leader to run the command again from a schedule that has already moved
+its units, which answers `relocated 0 of 2` while the units moved.
+
+`CHAOS_RELOCATE_LEADER_LOSS_ROUNDS`, 1 to 20, chooses another round count for a local run, such as
+`CHAOS_RELOCATE_LEADER_LOSS_ROUNDS=2 just chaos run relocate-leader-loss --image nervix:debian`; any
+other value is refused as a setup error.
+
+**The verdict.** `verify-relocate-leader-loss.sh` keeps every symptom of the strict verdict over
+both sources and adds three:
+
+| Symptom | When |
+| --- | --- |
+| `window-records-mismatch` | The window results do not name every record the sources accepted exactly once, in pairs of the branch they name that never repeat, or name a record no source accepted: a row the window held and a move lost, or one it held twice |
+| `relocation-answer-mismatch` | A round's answer contradicts where its units ended. It matches when both units ended on the destination and it answered `relocated N of N`, N above zero, onto the destination, or when both stayed on the source and it answered a failure. `relocated 0 of N` while they moved, a success while they stayed or ended apart, and a failure while they moved do not |
+| `relocation-unanswered` | A round's `RELOCATE` gave no terminal answer within its bound: the CLI timed out or left the outcome unknown |
+
+The strict verdict judges the counters over the lifetimes of each node's series, because a killed
+process starts its counters again: a lifetime runs from the start of the window, or from the restart
+of the node, to just before its kill, or to the end of the window, and a lifetime of the leader also
+ends where a scenario ingestor moved off it, since a node withdraws the series of an ingestor that
+leaves it. Each node's observer gap inside its own declared kill, from the kill until its new
+observer attached, is explained; any other gap still leaves the window unjudged, and an error event
+inside a kill still counts. A leader loss of this graph is expected to produce no error event: the
+scenario names the control-plane notices a leader loss produces by design, each by its text
+beginning with `[events] control plane `, so that none can excuse a data-plane error, and it names
+none today.
+
+A pass establishes something only when a kill met a move that had not answered: a run whose verdict
+passed while every round's `RELOCATE` answered before its kill fails as an injection failure.
+
+**Evidence.** `relocate-leader-loss/` holds the kill plan, every round's directory, with its settled
+status reads, placement relocations, counter snapshots, the reply delay's injector and interface
+rules, kill evidence, polls of the switch, every answer attempt and the final schedule, and `rounds.ndjson`, one record per round: its leader, source
+and destination, its kill point and where the kill landed, its answer and the owners before and
+after. Beside them are the lifetimes of each node's counters in `lifetimes.ndjson`, the declared
+kills in `events-kills.ndjson`, the settle observations, the observers' transcripts with the
+segments of the observers each restart replaced, the node logs, `delivery.json` and
+`verdict.json`. `results/relocate-leader-loss-progress.json` summarizes them, and
+`results/symptoms.json` names the symptoms an expected failure matches. `just
+test-chaos-relocate-leader-loss` runs the scenario's option checks, fixture generator, kill plan,
+schedule reading, placement and verdicts, and the shared harness its kills need, without Docker.
+
 ### Key Failures
 
 ```bash
@@ -3399,10 +3550,18 @@ that contains it is expected, and every other one still counts. Three more sympt
 | `unreported-failures` | The message-error counters rose by less than the number of expected failures |
 | `unexpected-message-errors` | The message-error counters rose by more than the number of expected failures |
 
+A reproduction that kills nodes gives the counters as the lifetimes of each node's series,
+`--negative-outcome-lifetime NODE FIRST LAST`, instead of one before and after pair, and declares
+every node it killed with `--declared-kill HOST START_NS END_NS`, from the kill until that node's
+observer attached again; see [Negative Acknowledgements](#negative-acknowledgements) and [Error
+Events](#error-events).
+
 Evidence the verifier cannot judge exits 2 and establishes nothing: sources that share an event ID,
-an empty accepted ledger, a counter that went back or is missing after the run, an expected failure
-its source did not accept or that comes without its message-error counters, and a window an
-observer did not follow throughout while no unexpected error event was seen.
+an empty accepted ledger, a counter that went back or is missing after the run, or that went back
+within one lifetime of a node's series, an expected failure its source did not accept or that comes
+without its message-error counters, a declared kill that ends before it starts, and a window an
+observer did not follow throughout, apart from what a declared kill of its own node explains, while
+no unexpected error event was seen.
 
 ### Expected Pairs
 
@@ -3436,6 +3595,17 @@ be present after the run and none to have increased. The counters are process-lo
 holds only across a window in which no node restarts; a counter that went back shows a restart, and
 the comparison then cannot judge.
 
+A reproduction that kills nodes snapshots every node on its own instead, right before each kill and
+right after the node is back, and `negative-outcomes.sh compare-lifetimes` judges the lifetimes of
+each node's series: `--lifetime NODE FIRST LAST`, two snapshots of that node, from the start of the
+window or the node's restart to just before its kill or the end of the window. A lifetime also ends
+where an ingestor moves off its node, which withdraws the ingestor's series there; emitter counters
+stay for the life of the process. A counter's increase is the sum of its increases within every
+lifetime, so a restarted process starting again from zero is never read as a counter going back,
+while a counter that goes back within one lifetime still cannot be judged. Every counter must be
+present on some node at the end of its node's last lifetime, and none may have increased. The
+result has the shape of `compare`'s, with each lifetime's own increases beside it.
+
 ### Message Errors
 
 `message-errors.sh snapshot` reads `nervix_message_errors_total` of a domain's named graph nodes,
@@ -3461,6 +3631,16 @@ its end, without its follow ending or its CLI reporting notices it lost. The tra
 scenario's directory as `events-<host>.log`, with the window in `events-window.json`. The observers
 are the Compose service `events-observer` under the profile `events`, which a scenario that uses
 them enables in `run-baseline.sh`.
+
+A node the scenario kills ends its observer's follow with it. Once the node serves again,
+`events_observer_restart` replaces that observer: it ends the old container, keeps everything it
+printed as the next segment of the node's transcript, `events-<host>.segment-<n>.log`, starts a new
+observer and waits until it attaches. It records the node's declared kill in `events-kills.ndjson`,
+from the Docker kill event until the new observer attached, and the scenario passes each one to the
+strict verdict, which explains a gap of that node's transcript inside it and no other.
+`events_observer_collect` writes each node's segments first, in order, and the current observer's
+transcript after them. A notice a leader loss produces by design is expected only by name, with the
+`[events] control plane ` text it begins with, so that it can never excuse a data-plane error.
 
 ### Expected Failures
 
@@ -3812,6 +3992,7 @@ The `smoke` suite runs in seven shards:
 | 1 | `baseline-3` | `baseline --nodes 3` | 4 |
 | 1 | `leader-crash-3` | `leader-crash --nodes 3` | 7 |
 | 1 | `partition-follower` | `partition-recovery --case follower` | 9 |
+| 1 | `relocate-leader-loss` | `relocate-leader-loss` | 30 |
 | 2 | `endpoints-1` | `endpoints --nodes 1` | 10 |
 | 2 | `endpoints-3-owner-crash` | `endpoints --nodes 3 --fault owner-crash` | 12 |
 | 3 | `lifetimes-3-owner-crash` | `lifetimes --nodes 3 --fault owner-crash` | 25 |
@@ -3829,6 +4010,12 @@ The `smoke` suite runs in seven shards:
 | 7 | `parameter-return` | `parameter-return` | 9 |
 | 7 | `parameter-live` | `parameter-live` | 7 |
 | 7 | `prerequisite-refusal` | `prerequisite-refusal` | 10 |
+
+`relocate-leader-loss`, the chaos reproduction of [Desired Placement
+02](https://app.clickup.com/t/86bd72dbk), joins shard 1 with an estimated 30 minutes: six rounds,
+each a placement, two bursts, a move, a leader kill with its eight-second outage and restart, and
+two settlements, followed by the settlement of both sources. Its note says the budget awaits its
+first CI measurement, which replaces it with two and a half times the measured duration.
 
 Shard 7 is the rolling-change qualification of [node settings](#node-setting-changes). Its budgets
 are estimates made before the first CI run, scaled from the measured `rolling-restart-3` and
@@ -3867,7 +4054,7 @@ shards:
 | 13 | `lifetimes-1` 20; `lifetimes-1-cluster-restart` 22; `lifetimes-3` 22 |
 | 14 | `lifetimes-3-owner-crash`, `lifetimes-3-owner-partition`, `lifetimes-3-cluster-restart` 25 each |
 | 15 | `stateful-partitions-3-owner-crash` 25; `inspection-partitions-3-owner-crash` 30; `alteration-handover` 12 |
-| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10 |
+| 16 | `binding-endpoints-1` 10; `binding-endpoints-3-owner-stop`, `binding-endpoints-3-owner-crash`, `binding-endpoints-1-cluster-restart` 12 each; `key-failures` 10; `relocate-leader-loss` 30 |
 | 17 | `ingestor-metrics-owner-crash`, `emitter-metrics-owner-crash` 10 each; `graceful-stop` 12; `correlator-comparison` 12; `inspection-3-owner-crash` 30 |
 | 18 | `capability-roll` 10; `parameter-return` 9; `parameter-live` 7; `prerequisite-refusal` 10 |
 
@@ -3896,6 +4083,10 @@ A few soak entries need explanation:
   image of the base revision took under ten, more than five of them the wait for sources that never
   settle there, so the budget holds either image. The first runs on the CI worker against the image
   of the fix measure it again.
+- **`relocate-leader-loss`.** The chaos reproduction of [Desired Placement
+  02](https://app.clickup.com/t/86bd72dbk), so a move that a leader loss leaves half done, or
+  answers wrongly, cannot return unnoticed. It joins shard 16 with the 30 minutes its smoke entry
+  estimates, until the first runs on the CI worker measure it.
 - **Shard 18.** The [node-settings](#node-setting-changes) entries of smoke shard 7, with the same
   estimated budgets, so the soak still runs every delivered scenario.
 

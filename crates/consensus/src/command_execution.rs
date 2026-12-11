@@ -470,6 +470,10 @@ pub enum CommandExecutionState {
         admitted_at: Timestamp,
         effect: Box<CommandExecutionEffect>,
         domain_mutations: BTreeMap<DomainName, DomainMutationLease>,
+        /// What every recorded move this command asked for left it when the move ended, in the
+        /// order they ended, so the command answers with the moves it made whichever leader ended
+        /// them.
+        ended_moves: Vec<nervix_models::EndedMove>,
     },
     Finished {
         request: Box<CommandExecutionRequestIdentity>,
@@ -533,6 +537,7 @@ impl CommandExecution {
                 admitted_at,
                 effect: Box::new(effect),
                 domain_mutations: BTreeMap::new(),
+                ended_moves: Vec::new(),
             },
         }
     }
@@ -635,6 +640,24 @@ impl CommandExecution {
             return;
         };
         domain_mutations.remove(domain);
+    }
+
+    /// What the recorded moves this command asked for left it when they ended, while it applies.
+    pub fn ended_moves(&self) -> &[nervix_models::EndedMove] {
+        match &self.state {
+            CommandExecutionState::Applying { ended_moves, .. } => ended_moves,
+            CommandExecutionState::Finished { .. } | CommandExecutionState::Expired => &[],
+        }
+    }
+
+    /// Records what move `ended` left this command, once, while the command applies.
+    pub(crate) fn record_ended_move(&mut self, ended: nervix_models::EndedMove) {
+        let CommandExecutionState::Applying { ended_moves, .. } = &mut self.state else {
+            return;
+        };
+        if ended_moves.iter().all(|recorded| recorded.id != ended.id) {
+            ended_moves.push(ended);
+        }
     }
 
     pub fn transaction_request(&self) -> Option<&CommandExecutionTransactionRequest> {
@@ -1167,6 +1190,36 @@ impl CommandExecutionRecords {
 
     pub(crate) fn get(&self, reference: &CommandExecutionReference) -> Option<&CommandExecution> {
         self.entries.get(reference)
+    }
+
+    /// What the recorded moves the command executing under `reference` asked for left it when they
+    /// ended, while that command applies.
+    pub(crate) fn ended_moves(
+        &self,
+        reference: &CommandExecutionReference,
+    ) -> Vec<nervix_models::EndedMove> {
+        match self.entries.get(reference) {
+            Some(execution) => execution.ended_moves().to_vec(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Records what move `ended` left the command executing under `reference`, while it applies.
+    /// A command that finished or expired takes nothing more.
+    pub(crate) fn record_ended_move(
+        &mut self,
+        reference: &CommandExecutionReference,
+        ended: nervix_models::EndedMove,
+    ) {
+        let Some(execution) = self.entries.get(reference) else {
+            return;
+        };
+        if !execution.is_applying() {
+            return;
+        }
+        let mut execution = execution.clone();
+        execution.record_ended_move(ended);
+        self.replace(execution);
     }
 
     /// Transaction identities that applying transaction requests still need for exact recovery.

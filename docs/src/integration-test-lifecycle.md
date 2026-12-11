@@ -2545,9 +2545,9 @@ leader's lease went unconfirmed, is run again under its execution reference by t
 records it, and the client learns that later run's outcome. A loaded runner can cause either at any
 moment, so a scenario that asserts how a disruption made such a command fail, such as a relocation
 whose destination restarted, asserts only what every run can answer. It gives a later run a refusal
-of its own, as a cordon of the destination that a later plan refuses, or accepts the later run's
-answer, as `relocated 0 of 1` for a move the first run had already committed, and keeps every
-assertion about what moved. Where a cordon would change what the first run decides, as for a commit
+of its own, as a cordon of the destination that a later plan refuses, or expects the answer every run
+gives, as a relocation that answers `relocated 1 of 1` from the move the first run recorded, whichever
+run answers, and keeps every assertion about what moved. Where a cordon would change what the first run decides, as for a commit
 its planning inputs refuse, the scenario holds the outcome with `command finalization on node …
 pauses before its outcome is recorded` and cordons only once the first run has decided; it holds
 the outcome the same way until a restarted node's new run is recorded, so that a later run finds

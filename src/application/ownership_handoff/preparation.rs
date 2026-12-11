@@ -5,8 +5,8 @@
 //! - **Owns.** The capture of every moved unit's state on its source node, the frozen cut of every
 //!   old unit a regrouped reader reads, and the preparation of every move on its destination and
 //!   replicas, all at the same time within one preparation deadline.
-//! - **Depends on.** The interconnect to drive each capture and preparation, and the planned
-//!   handoff's request identity and attempt bookkeeping in the parent module.
+//! - **Depends on.** The interconnect to drive each capture and preparation, and the step of the
+//!   recorded move and the attempt bookkeeping in the parent module.
 //! - **Must not know.** Which schedule change asked for the move, or how the parent confirms,
 //!   commits, activates and finishes the handoff.
 
@@ -68,13 +68,12 @@ impl SessionServiceImpl {
     /// of its sixteen moves, each reading all twelve old units, in turn.
     ///
     /// A capture only reads, so the first failed capture ends the step at once. A preparation
-    /// persists on its recipients, so every attempt is recorded before any preparation starts, and
-    /// after a failure the preparations already started finish, or reach the deadline, before the
-    /// caller discards the attempts.
+    /// persists on its recipients, and after a failure the preparations already started finish, or
+    /// reach the deadline, before the caller ends the move, whose end discards every copy.
     pub(super) async fn prepare_planned_ownership_moves(
         &self,
         scope: &PlannedHandoffRequestScope<'_>,
-        preparations: &mut ClusterOwnershipHandoffPreparations,
+        attempts: &mut BTreeMap<NodeUnitRef, AttemptedOwnershipHandoffMove>,
         moves: &[PlannedOwnershipMove],
     ) -> Result<(), Report<DomainAlterError>> {
         let frozen_sources = self
@@ -126,8 +125,13 @@ impl SessionServiceImpl {
                 }
             };
             let moved = captured_move.moved;
-            let fingerprints = scope.fingerprints.of_unit(&moved.entity, moved.unit);
-            preparations.record_attempt(moved, input_checkpoint_count, fingerprints.target);
+            attempts.insert(
+                NodeUnitRef::new(moved.entity.clone(), moved.unit),
+                AttemptedOwnershipHandoffMove {
+                    moved: moved.clone(),
+                    input_checkpoint_count,
+                },
+            );
         }
         let mut preparing = FuturesUnordered::new();
         for CapturedPlannedMove { moved, input } in captured {
@@ -234,7 +238,7 @@ impl SessionServiceImpl {
                         ingestor = source.entity.identifier.as_str(),
                         unit = ?source.unit,
                         node = %source.former_owner,
-                        coordination = %scope.coordination,
+                        move_step = %scope.step,
                         checkpoint_count = checkpoints.len(),
                         "captured frozen checkpoints for regrouped ingestor source"
                     );
@@ -357,10 +361,8 @@ impl SessionServiceImpl {
         source_incarnation: ClusterNodeIncarnation,
         selection: nervix_interconnect::OwnershipHandoffSelection,
     ) -> OwnershipHandoffResult<Vec<nervix_interconnect::OwnershipHandoffCheckpoint>> {
-        let coordination = scope.coordination;
-        let operation_id = scope.operation_id;
+        let step = scope.step;
         let domain = scope.domain;
-        let base_schedule_fingerprint = scope.fingerprints.of_unit(&moved.entity, moved.unit).base;
         Self::verify_ownership_handoff_node_incarnation(
             &self.available_node_incarnations().await,
             &moved.former_owner,
@@ -392,11 +394,10 @@ impl SessionServiceImpl {
                 .inner
                 .runtime
                 .capture_selected_ownership_handoff_state(
-                    coordination,
+                    step,
                     domain,
                     &moved.entity,
                     moved.unit,
-                    base_schedule_fingerprint,
                     selection,
                 )
                 .await;
@@ -407,14 +408,12 @@ impl SessionServiceImpl {
             .request(
                 &moved.former_owner,
                 RemoteCaptureOwnershipHandoffStateRequest {
-                    coordination: coordination.clone(),
-                    operation_id: operation_id.to_string(),
+                    step: step.clone(),
                     source: moved.former_owner.clone(),
                     source_incarnation,
                     domain: domain.clone(),
                     unit: moved.unit,
                     entity: moved.entity.clone(),
-                    base_schedule_fingerprint,
                     selection,
                 },
             )

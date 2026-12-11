@@ -23,9 +23,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, MemoryClass, Reservation};
 pub(crate) use nervix_interconnect::{RuntimeState, RuntimeStateKind, StateSchema};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity,
-    DomainName, DomainNodeRef, InferencerModelFingerprint, ModelKind, ModelName, NodeRef,
-    NodeUnitRef, SchemaFingerprint, Unit, WasmStateGeneration, WasmStateGenerations,
+    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef,
+    InferencerModelFingerprint, ModelKind, ModelName, MoveId, NodeRef, NodeUnitRef,
+    SchemaFingerprint, Unit, WasmStateGeneration, WasmStateGenerations,
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption, Guard},
@@ -843,6 +843,11 @@ pub(crate) enum RuntimePersistenceError {
     HandoffPreparationMismatch,
     #[error("prepared forced ownership recovery state is unavailable")]
     MissingForcedRecoveryPreparation,
+    /// A recorded move switched a unit to this node, which holds no copy of the unit's state and
+    /// never activated one, so it does not run the unit until the move's executor records what
+    /// became of its state.
+    #[error("no copy of the state its recorded move switched to this node is held here")]
+    MissingOwnershipHandoffCopy,
     #[error(
         "prepared forced ownership recovery state does not match the active process and schedule"
     )]
@@ -1306,8 +1311,7 @@ impl ForcedRuntimeStateRecoveryIdentity {
 
 #[derive(Debug)]
 pub(in crate::runtime) struct PersistedRuntimeStateHandoffPreparation {
-    pub(in crate::runtime) coordination: CoordinationIdentity,
-    pub(in crate::runtime) operation_id: String,
+    pub(in crate::runtime) move_id: MoveId,
     pub(in crate::runtime) source: ClusterNodeName,
     pub(in crate::runtime) destination: ClusterNodeName,
     pub(in crate::runtime) source_incarnation: ClusterNodeIncarnation,
@@ -1316,8 +1320,6 @@ pub(in crate::runtime) struct PersistedRuntimeStateHandoffPreparation {
     pub(in crate::runtime) kind: ModelKind,
     pub(in crate::runtime) identifier: ModelName,
     pub(in crate::runtime) unit: Unit,
-    pub(in crate::runtime) base_schedule_fingerprint: [u8; 32],
-    pub(in crate::runtime) target_schedule_fingerprint: [u8; 32],
     namespace: StateNamespace,
     pub(in crate::runtime) checkpoints: Vec<(
         nervix_interconnect::StatePlacementEnvelope,
@@ -1327,16 +1329,13 @@ pub(in crate::runtime) struct PersistedRuntimeStateHandoffPreparation {
 
 #[derive(Debug, Clone, Copy)]
 pub(in crate::runtime) struct RuntimeStateHandoffTransition<'a> {
-    pub(in crate::runtime) coordination: &'a CoordinationIdentity,
-    pub(in crate::runtime) operation_id: &'a str,
+    pub(in crate::runtime) move_id: MoveId,
     pub(in crate::runtime) source: &'a ClusterNodeName,
     pub(in crate::runtime) destination: &'a ClusterNodeName,
     pub(in crate::runtime) source_incarnation: ClusterNodeIncarnation,
     pub(in crate::runtime) destination_incarnation: ClusterNodeIncarnation,
     pub(in crate::runtime) entity: &'a DomainNodeRef,
     pub(in crate::runtime) unit: Unit,
-    pub(in crate::runtime) base_schedule_fingerprint: [u8; 32],
-    pub(in crate::runtime) target_schedule_fingerprint: [u8; 32],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1593,8 +1592,7 @@ impl RuntimeStateStore {
         checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let key = Self::handoff_preparation_key(
-            transition.coordination,
-            transition.operation_id,
+            transition.move_id,
             &transition.entity.domain,
             transition.entity.kind(),
             transition.entity.identifier(),
@@ -1629,16 +1627,14 @@ impl RuntimeStateStore {
         checkpoints: &[(RuntimeStatePlacement, HeldCopy)],
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let replaced_key = Self::handoff_preparation_key(
-            replaced.coordination,
-            replaced.operation_id,
+            replaced.move_id,
             &replaced.entity.domain,
             replaced.entity.kind(),
             replaced.entity.identifier(),
             replaced.unit,
         );
         let replacement_key = Self::handoff_preparation_key(
-            replacement.coordination,
-            replacement.operation_id,
+            replacement.move_id,
             &replacement.entity.domain,
             replacement.entity.kind(),
             replacement.entity.identifier(),
@@ -1896,21 +1892,13 @@ impl RuntimeStateStore {
 
     pub(in crate::runtime) fn discard_handoff_preparation(
         &self,
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
+        move_id: MoveId,
         domain: &DomainName,
         kind: ModelKind,
         identifier: &ModelName,
         unit: Unit,
     ) -> Result<(), Report<RuntimePersistenceError>> {
-        let key = Self::handoff_preparation_key(
-            coordination,
-            operation_id,
-            domain,
-            kind,
-            identifier,
-            unit,
-        );
+        let key = Self::handoff_preparation_key(move_id, domain, kind, identifier, unit);
         let previous = self
             .handoff_preparations
             .get(&key)
@@ -1948,22 +1936,14 @@ impl RuntimeStateStore {
 
     pub(in crate::runtime) fn handoff_activation(
         &self,
-        coordination: &CoordinationIdentity,
-        operation_id: &str,
+        move_id: MoveId,
         domain: &DomainName,
         kind: ModelKind,
         identifier: &ModelName,
         unit: Unit,
     ) -> Result<Option<PersistedRuntimeStateHandoffPreparation>, Report<RuntimePersistenceError>>
     {
-        let key = Self::handoff_preparation_key(
-            coordination,
-            operation_id,
-            domain,
-            kind,
-            identifier,
-            unit,
-        );
+        let key = Self::handoff_preparation_key(move_id, domain, kind, identifier, unit);
         let Some(raw) = self.handoff_activations.get(key).map_err(|cause| {
             Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
         })?
@@ -1972,6 +1952,42 @@ impl RuntimeStateStore {
         };
         let preparation = Self::decode_handoff_preparation(raw.as_ref())?;
         Ok(Some(preparation))
+    }
+
+    /// Forgets that this node activated the copy move `move_id` prepared for `unit`, once the move
+    /// is no longer recorded: nothing asks for that activation after the move's end.
+    pub(in crate::runtime) fn forget_handoff_activation(
+        &self,
+        move_id: MoveId,
+        domain: &DomainName,
+        kind: ModelKind,
+        identifier: &ModelName,
+        unit: Unit,
+    ) -> Result<(), Report<RuntimePersistenceError>> {
+        let key = Self::handoff_preparation_key(move_id, domain, kind, identifier, unit);
+        self.handoff_activations.remove(key).map_err(|cause| {
+            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+        })?;
+        self.db.persist(PersistMode::SyncAll).map_err(|cause| {
+            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+        })?;
+        Ok(())
+    }
+
+    /// Every copy this node activated whose activation the store still records, which lasts until
+    /// the node applies the end of the copy's move.
+    pub(in crate::runtime) fn handoff_activations(
+        &self,
+    ) -> Result<Vec<PersistedRuntimeStateHandoffPreparation>, Report<RuntimePersistenceError>> {
+        self.handoff_activations
+            .iter()
+            .map(|item| {
+                let value = item.value().map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                })?;
+                Self::decode_handoff_preparation(value.as_ref())
+            })
+            .collect()
     }
 
     #[cfg_attr(
@@ -1988,8 +2004,7 @@ impl RuntimeStateStore {
     ) -> Result<(), Report<RuntimePersistenceError>> {
         let _installation = self.replica_installs.lock();
         let preparation_key = Self::handoff_preparation_key(
-            transition.coordination,
-            transition.operation_id,
+            transition.move_id,
             &transition.entity.domain,
             transition.entity.kind(),
             transition.entity.identifier(),

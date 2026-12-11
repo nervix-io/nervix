@@ -89,7 +89,6 @@ use nervix_interconnect::{
     DescribeMetricsResponse as RemoteDescribeMetricsResponse,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
-    DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
     DomainClockProgressRequest as RemoteDomainClockProgressRequest,
     DomainDrainStatusRequest as RemoteDomainDrainStatusRequest,
     DomainDrainStatusResponse as RemoteDomainDrainStatusResponse,
@@ -99,7 +98,7 @@ use nervix_interconnect::{
     EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
     EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
     Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
-    OwnershipHandoffFailure, PeerResolver,
+    PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
     StreamHandlerError, StreamingResponse,
@@ -197,6 +196,7 @@ mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
+mod recorded_move;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
@@ -1030,7 +1030,6 @@ impl Application {
         let service = SessionServiceImpl {
             inner: Arc::new(SessionServiceInner {
                 raft_timings,
-                gossip_interval: settings.membership.gossip_interval(),
                 operational: settings.operational,
                 session_limits: nervix_client_wire::SessionLimits::from(
                     settings.operational.session.bounds(),
@@ -1086,6 +1085,7 @@ impl Application {
                         .transaction_recovery_concurrency(),
                 ),
                 ownership_handoff_operations: nervix_primitives::sync::Mutex::new(()),
+                move_runs: Default::default(),
                 resource_upload_executions: Default::default(),
                 resource_replication_executions: DashMap::with_hasher(RandomState::new()),
                 retained_backups: Default::default(),
@@ -1983,7 +1983,7 @@ impl Application {
                 let service = entity_drain_service.clone();
                 async move {
                     let result = service.local_entity_drain_status(
-                        &request.coordination,
+                        &request.operation,
                         &request.domain,
                         &request.relays,
                         &request.targets,
@@ -2012,7 +2012,7 @@ impl Application {
                     RemoteEntityGateReleaseResponse {
                         result: service
                             .release_local_entity_gate(
-                                &request.coordination,
+                                &request.operation,
                                 &request.domain,
                                 request.settled_at,
                             )
@@ -2165,6 +2165,13 @@ impl Application {
                                 request.source_incarnation,
                                 "source",
                             )?;
+                            service
+                                .require_recorded_move_step(
+                                    &request.step,
+                                    &request.domain,
+                                    Some(&request.entity),
+                                )
+                                .await?;
                             let scheduled = service
                                 .prepare_owner_control_request(
                                     &request.domain,
@@ -2188,11 +2195,10 @@ impl Application {
                                 .inner
                                 .runtime
                                 .capture_selected_ownership_handoff_state(
-                                    &request.coordination,
+                                    &request.step,
                                     &request.domain,
                                     &request.entity,
                                     request.unit,
-                                    request.base_schedule_fingerprint,
                                     request.selection,
                                 )
                                 .await
@@ -2259,52 +2265,21 @@ impl Application {
                 move |_context, request| {
                     let service = activate_handoff_service.clone();
                     async move {
-                        let result = service
+                        service
                             .activate_local_ownership_handoff_state(&request)
-                            .await;
-                        match result {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(OwnershipHandoffError::remote_rejection(&error)),
-                        }
+                            .await
                     }
                 },
             )
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let discard_handoff_service = service.clone();
-        interconnect
-            .register_handler::<RemoteDiscardOwnershipHandoffStateRequest, _, _>(
-                move |_context, request| {
-                    let service = discard_handoff_service.clone();
-                    async move {
-                        let result = service
-                            .inner
-                            .runtime
-                            .discard_prepared_ownership_handoff_state(
-                                &request.coordination,
-                                &request.operation_id,
-                                &request.domain,
-                                &request.entity,
-                                request.unit,
-                            );
-                        match result {
-                            Ok(()) => Ok(()),
-                            Err(error) => Err(OwnershipHandoffFailure::rejected(error.to_string())),
-                        }
-                    }
-                },
-            )
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        service
-            .register_ownership_handoff_reconciliation_handler(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        let ownership_handoff_reconciliation_service = service.clone();
+        let move_executor_service = service.clone();
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            ownership_handoff_reconciliation_service
-                .run_ownership_handoff_preparation_reconciliation()
-                .await;
+            move_executor_service.run_recorded_move_executor().await;
+        }));
+        let move_hold_service = service.clone();
+        background_tasks.push(nervix_primitives::task::spawn(async move {
+            move_hold_service.run_recorded_move_hold_ends().await;
         }));
 
         let transaction_service = service.clone();

@@ -14,10 +14,13 @@
     )
 )]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nervix_consensus::{GossipState, Observer};
-use nervix_models::{ClusterNodeName, ScheduledUnit};
+use nervix_models::{
+    ClusterNodeName, DomainName, MoveId, MoveKind, MovePhase, NodeUnitRef, RecordedMoves,
+    ScheduledUnit,
+};
 
 use super::node_rule_observation::NodeRuleAnnotations;
 use crate::cluster;
@@ -54,8 +57,10 @@ pub(in crate::application) async fn render_cluster_status(
     }
     lines.push(String::new());
     lines.push("[schedule]".to_string());
+    let recorded = consensus.recorded_moves();
     lines.extend(render_cluster_schedule_lines(
         &consensus.current_schedule().await,
+        &UnitMoves::of(&recorded.moves),
         node_rules,
     ));
     lines.push(String::new());
@@ -121,8 +126,55 @@ fn render_membership_warnings(
     lines
 }
 
+/// The recorded move each unit takes part in, by domain and unit.
+#[derive(Debug, Default)]
+struct UnitMoves(BTreeMap<DomainName, BTreeMap<NodeUnitRef, UnitMoveFields>>);
+
+/// What a unit's line shows of the recorded move it takes part in.
+#[derive(Debug, Clone, Copy)]
+struct UnitMoveFields {
+    id: MoveId,
+    kind: MoveKind,
+    phase: MovePhase,
+}
+
+impl UnitMoves {
+    fn of(recorded: &RecordedMoves) -> Self {
+        let mut moves = Self::default();
+        for (id, record) in recorded.iter() {
+            let domain = moves.0.entry(record.domain.clone()).or_default();
+            for (unit, unit_move) in &record.units {
+                domain.insert(
+                    unit.clone(),
+                    UnitMoveFields {
+                        id: *id,
+                        kind: unit_move.kind,
+                        phase: record.phase,
+                    },
+                );
+            }
+        }
+        moves
+    }
+
+    /// The fields of the move `unit` of `domain` takes part in, or nothing when it takes part in
+    /// none.
+    fn fields(&self, domain: &DomainName, unit: &NodeUnitRef) -> String {
+        let Some(fields) = self.0.get(domain).and_then(|units| units.get(unit)) else {
+            return String::new();
+        };
+        format!(
+            " move={} move_kind={} move_phase={}",
+            fields.id,
+            fields.kind.as_ref(),
+            fields.phase.as_ref()
+        )
+    }
+}
+
 fn render_cluster_schedule_lines(
     schedule: &nervix_models::ClusterSchedule,
+    moves: &UnitMoves,
     node_rules: &NodeRuleAnnotations,
 ) -> Vec<String> {
     if schedule.domains.is_empty() {
@@ -155,18 +207,17 @@ fn render_cluster_schedule_lines(
                     Some(owner) => owner.as_str(),
                     None => "-",
                 };
+                let unit_ref = NodeUnitRef::new(node.identity(), *unit);
                 lines.push(format!(
-                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}",
+                    "- domain={} kind={} name={}{} owner={owner} replicas={}{}{}{}",
                     domain.as_str(),
                     node.kind().as_str(),
                     node.identifier.as_str(),
                     unit.status_field(),
                     format_schedule_status_replicas(placement),
                     format_ownership_transition(placement),
-                    node_rules.fields(
-                        domain,
-                        &nervix_models::NodeUnitRef::new(node.identity(), *unit)
-                    )
+                    moves.fields(domain, &unit_ref),
+                    node_rules.fields(domain, &unit_ref)
                 ));
             }
         }

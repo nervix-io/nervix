@@ -1197,7 +1197,17 @@ impl Arbitrary<'_> {
             1 => ModelsWrite::Replace(Box::new(published.schedule)),
             _ => ModelsWrite::Clear,
         };
-        DomainWrites { models, units }
+        let mut moves = BTreeMap::new();
+        for unit in units.keys() {
+            if self.entropy.flag() {
+                moves.insert(unit.clone(), self.move_write());
+            }
+        }
+        DomainWrites {
+            models,
+            units,
+            moves,
+        }
     }
 
     /// Up to three operations of `operations` that changed nothing, ascending and named once.
@@ -1359,11 +1369,12 @@ mod tests {
         DomainName, DomainWrites, ExecutionStepImpactReport, ExecutionStepOutcome,
         ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEdgeKind, ImpactEffects,
         ImpactNodeCoverage, ImpactReportCompleteness, ImpactTopology, ModelChangeAspect, ModelKind,
-        ModelsWrite, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
-        QuiesceSubgraph, QuiescenceOutcome, RebuildReason, RequestedResourceVersion,
-        ResourceCatalogAction, StatePurge, TransactionCommitPlan, TransactionCommitStepKind,
-        TransactionEntityGatePlan, TransactionImpactReport, TransactionModelTransition,
-        TransactionOperation, TransactionOperationNumber, TransactionOperationRange, UnitWrite,
+        ModelsWrite, MoveWrite, NodeRef, OperationImpactReason, OperationImpactReport,
+        PauseRequirement, QuiesceSubgraph, QuiescenceOutcome, RebuildReason,
+        RequestedResourceVersion, ResourceCatalogAction, StatePurge, TransactionCommitPlan,
+        TransactionCommitStepKind, TransactionEntityGatePlan, TransactionImpactReport,
+        TransactionModelTransition, TransactionOperation, TransactionOperationNumber,
+        TransactionOperationRange, UnitWrite,
     };
     use rkyv::{
         Archive, Deserialize,
@@ -1387,7 +1398,7 @@ mod tests {
     const BYTES: usize = 8192;
 
     /// Every variant, family and shape the generators promise to reach, as [`Walk`] names them.
-    const EXPECTED: [&str; 101] = [
+    const EXPECTED: [&str; 104] = [
         "TransactionImpactReport::empty",
         "TransactionOperationRange::single",
         "TransactionOperationRange::several",
@@ -1486,6 +1497,9 @@ mod tests {
         "DomainSchedule::placement_groups",
         "UnitWrite::Place",
         "UnitWrite::Remove",
+        "MoveWrite::Begin",
+        "MoveWrite::Switch",
+        "MoveWrite::End",
         "ChangeDependencies::units",
         "ChangeDependencies::runs",
         "TransactionCommitStepKind::ResetWasmState::units",
@@ -2105,6 +2119,14 @@ mod tests {
         /// A change replaces the Models of `domain` alone, places units of execution nodes on
         /// distinct cluster nodes with any primary among them, and groups only units it places.
         fn writes(&mut self, writes: &DomainWrites, domain: &DomainName) {
+            for (unit, write) in &writes.moves {
+                assert!(EXECUTION_KINDS.contains(&unit.node.kind), "{unit:?}");
+                self.see(match write {
+                    MoveWrite::Begin(_) => "MoveWrite::Begin",
+                    MoveWrite::Switch(_) => "MoveWrite::Switch",
+                    MoveWrite::End { .. } => "MoveWrite::End",
+                });
+            }
             for (unit, write) in &writes.units {
                 assert!(EXECUTION_KINDS.contains(&unit.node.kind), "{unit:?}");
                 let UnitWrite::Place(placed) = write else {

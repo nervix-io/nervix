@@ -1332,7 +1332,7 @@ Feature: Graceful shutdown
     And every node reports that its last shutdown did not disrupt the cluster
 
   @shutdown_unactivated_handoff @deloxide_stress
-  Scenario: A node whose relocated ingestor never activated on its restarted destination releases its storage when it stops
+  Scenario: A relocated ingestor whose destination restarted before activating resumes there from its kept copy, and its former owner releases its storage when it stops
     Given Kafka is running
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
@@ -1388,9 +1388,13 @@ Feature: Graceful shutdown
     And every other node's gossip eventually lists a run of node "node-2" that is not terminating
     And within "60s" node "node-1" eventually describes the current run of node "node-2" as recorded
     When the ownership handoff activation pause for domain "{{domain}}" is released
-    # A leader that cannot record the coordinator's outcome runs the relocation again, and that
-    # later run finds the ingestor already on node-2's new run.
-    Then the background Plexus execution either fails with "ownership state activation did not complete" or succeeds with "relocated 0 of 1 execution unit(s) onto node 'node-2'"
+    # The destination kept its prepared copy across its restart, so applying the recorded switch
+    # activates the ingestor there, and the relocation answers that the ingestor moved.
+    Then the background Plexus execution succeeds
+    And the last command output contains
+      """
+      relocated 1 of 1 execution unit(s) onto node 'node-2'
+      """
     When node "node-1" is stopped
     And node "node-1" is started
     And these Plexus commands are executed through the client on node "node-1"

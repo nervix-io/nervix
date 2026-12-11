@@ -812,21 +812,23 @@ additional flush. A request whose interconnect stream broke is retried with the 
 scope within the preparation deadline, so one lost connection to any participant does not fail the
 unit while preparation time remains.
 
-Every step of the handoff carries one coordination identity, composed of the coordinating node, its
-process incarnation, and a sequence. The receiver verifies that identity against the authenticated
-connection before the request is handled, so a different node cannot use it and a restarted
-coordinator process cannot replay it. Engagement binds the identity to one domain, relay set,
-affected-entity set, and purpose; a retry succeeds only for the same identity and the complete
-scope.
+Every step of the handoff names its recorded move, the leadership that runs it and the revision
+that recorded it. The receiver verifies that the step's leader is the node that authenticated the
+connection before the request is handled, so a different node cannot send it, and answers only once
+it applied the move's record and only from a leadership it does not know to be over. Engagement
+binds the move's step to one domain, relay set, affected-entity set, and purpose; a retry succeeds
+only for the same step and the complete scope.
 
 No deadline ends the hold of a planned move once its participant drained, as [The Hold Of A
 Planned Move](control-plane.md#the-hold-of-a-planned-move) defines. A hold a terminating leader
-engaged on its peers can therefore outlive that leader's process. The leader that follows it, or the
-process that resumes its leadership after a quick restart, ends it: each peer lets its part of the
-move go as soon as it runs what is committed of it.
+engaged on its peers can therefore outlive that leader's process. The executor of the leader that
+follows it, or of the process that resumes its leadership after a quick restart, finishes or ends
+the move, and each peer lets its part of the move go as soon as it applied the move's end and runs
+what is committed of it.
 
-When activation fails after the schedule is committed, the hold stays until every participant has
-applied the move rather than opening before the destination is ready.
+When activation fails after the move switched, the move stays switched and its hold stays until
+every participant has applied its end, which the move's executor writes once the destination
+activated it, rather than opening before the destination is ready.
 
 The hold a node keeps on itself ends with that node instead. Its lease is volatile state of the
 node's runtime, and runtime teardown ends every lease the node holds once the node's domain tasks
@@ -844,31 +846,24 @@ and guest checkpoint inventory in its passive revision. Ownership preparation pe
 callbacks and does not read the stopped domain clock. `START` restores those saves under the active
 clock generation; stopped time does not authorize discarding valid checkpoints or resetting state.
 
-A preparation written durably at a destination outlives the process that wrote it. The coordinator
-records every destination as an attempted participant before it sends the side-effecting request, so
-a timeout, a cancellation, or a lost response after the destination persisted the request remains
-explicit cleanup work rather than an unknown.
-
-The current leader reconciles durable preparations after a leadership or live-incarnation change. It
-first commits a consensus barrier and sends its log position with the reconciliation request; each
-participant applies through that position before consulting its own committed schedule. A
-preparation survives when its exact transition is the committed owner change, regardless of which
-processes have since restarted. An uncommitted preparation survives while the original coordinator
-process still leads and the base schedule is still committed with the source owning the entity,
-because that coordinator can still commit the move; a participant's restart or the end of the hold
-does not end it, and the coordinator discards the preparations of a move it does not commit. Every
-other preparation is discarded durably. Discard is exact and idempotent over the operation
-identity, so a delayed discard for one operation cannot remove a replacement prepared by another.
+A preparation written durably at a destination outlives the process that wrote it, and it lives
+exactly as long as its move is recorded. A timeout, a cancellation or a lost response after the
+destination persisted the request therefore leaves no unknown: the move that prepared it is still
+recorded, and its end, which the requester or the executor of whoever leads writes, discards the copy
+on every node that applies it. A copy survives a participant's restart, the end of a hold and a
+leader change for as long as its move is recorded, and the switch of its move activates it, whichever
+processes have since restarted. Discard is exact and idempotent over the move, so a delayed discard
+for one move cannot remove a copy another move prepared.
 
 A destination that restarts before every participant confirmed its preparation invalidates the
 handoff: the operation fails with `destination node '<node_id>' changed process incarnation during
-ownership handoff`, the schedule is unchanged, and a later relocation onto that node succeeds
-normally. A destination that restarts after it confirmed its preparation keeps that copy while the
-move can still commit. When its new run is recorded before the commit, the commit is refused
-because it was planned against the earlier record, and nothing moves. Otherwise the move commits,
-the destination activates the copy it kept, and the operation still reports that it could not
-confirm the activation, because the coordinator's activation request names the destination's
-earlier run.
+ownership handoff`, the move ends without switching, the schedule is unchanged, and a later
+relocation onto that node succeeds normally. A destination that restarts after it confirmed its
+preparation keeps that copy while the move is recorded. When its new run is recorded before the
+switch, the switch is refused because it was planned against the earlier record, the move ends
+without switching, and nothing moves. Otherwise the move switches, the destination activates the
+copy it kept, and the activation step, which names the move and the runs its copy was prepared
+between, finds that activation, so the move ends and its command answers with the move it made.
 
 ### When The Former Owner Is Gone
 
@@ -976,7 +971,7 @@ drain only itself, and no user credential takes part. A follower started without
 [Docker deployments](./installation-docker.md), therefore drains through the leader like any other.
 A node that receives the request without leading changes nothing and says so. A leader that loses
 leadership before it completes the drain also answers as not leading, including when a participant
-fences its coordination identity during a handoff. It logs the interrupted drain report before
+refuses its step of a recorded move during a handoff. It logs the interrupted drain report before
 answering. The stopping node asks the leader it observes next within what remains of its shutdown
 timeout. Already committed moves remain committed; the next leader reads the current schedule and
 moves only the work still owned by the stopping node. A failed drain from a node that still leads

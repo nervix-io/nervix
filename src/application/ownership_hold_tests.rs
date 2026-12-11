@@ -1,12 +1,13 @@
-//! Tests of when a node ends its hold of a planned move.
+//! Tests of when a node ends its hold of a recorded move.
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Coverage of which coordinator may keep a hold here, of a release that waits for its
-//!   settled revision and for the committed placement, of the reconciliation that ends the holds of
-//!   former coordinators, and of a dropped coordinator that settles its proposed move first.
-//! - **Depends on.** The hold's control plane, the entity gate of a running domain and the server
-//!   test fixture.
+//! - **Owns.** Coverage of which leadership may keep a hold of a recorded move here, of a release
+//!   that waits for its settled revision and for the committed placement, of the move's record that
+//!   ends a hold whichever leader wrote the end, and of a dropped gate of a move that leaves its
+//!   holds to that record.
+//! - **Depends on.** The hold's control plane, consensus for the move's record, the entity gate of
+//!   a running domain and the server test fixture.
 //! - **Must not know.** Connector implementations or how a move's state travels.
 
 #![cfg_attr(
@@ -14,17 +15,16 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, path::PathBuf, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_wire::CommandRequest;
-use nervix_interconnect::{
-    EntityGatePurpose, EntityGateRequest, ReconcileOwnershipHandoffPreparationsRequest,
-    RemoteOperationFailure,
-};
+use nervix_consensus::LeaderTenure;
+use nervix_interconnect::{EntityGatePurpose, EntityGateRequest, RemoteOperationFailure};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, EntityGateTargets, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, ScheduledDomain, Unit,
+    ClusterNodeIncarnation, ClusterNodeName, CoordinationIdentity, DomainName, DomainWrites,
+    EntityGateTargets, GateOperation, ModelKind, ModelName, ModelsWrite, MoveId, MoveKind,
+    MovePhase, MoveStep, MoveWrite, NodeRef, NodeRun, NodeUnitRef, ScheduledDomain, Unit, UnitMove,
 };
 use nervix_primitives::{
     sync::Arc,
@@ -33,7 +33,7 @@ use nervix_primitives::{
 use nervix_recovery::Discarded as _;
 
 use super::super::{
-    entity_gate::{ClusterEntityGateScope, EntityGateParticipants, HoldSettlement},
+    entity_gate::{ClusterEntityGateScope, EntityGateParticipants, GateHolder},
     session_service::SessionServiceImpl,
     subscription::SessionSubscriptions,
     test_fixtures::{TestService, build_test_service, named, test_execution_reference},
@@ -94,47 +94,99 @@ impl HeldJunction {
         }
     }
 
-    /// The identity of a coordination this node's process issues now.
-    fn local_coordination(&self) -> CoordinationIdentity {
+    /// The leadership the fixture's node holds.
+    fn tenure(&self) -> LeaderTenure {
         self.service
             .inner
-            .interconnect
-            .next_coordination_identity()
-            .assured("the fixture's transport issues coordination identities")
+            .consensus
+            .current_leader_tenure()
+            .verified("the fixture's node leads")
     }
 
-    /// The identity an earlier process of this node issued.
-    fn former_coordination(&self, sequence: u64) -> CoordinationIdentity {
-        let current = self.local_coordination();
-        let former_epoch = current.process_epoch() ^ 1;
-        CoordinationIdentity::new(current.coordinator().clone(), former_epoch, sequence)
+    /// Records the begin of a move of the junction onto `destination`, and answers the step a
+    /// participant's hold of it is kept for.
+    async fn begin_move(&self, destination: &ClusterNodeName) -> MoveStep {
+        let EntityGateTargets::Units(units) = &self.targets else {
+            unreachable!("the fixture holds one unit");
+        };
+        let tenure = self.tenure();
+        let id = MoveId::from_u128(uuid::Uuid::now_v7().as_u128());
+        let run = |node: &ClusterNodeName| NodeRun {
+            node: node.clone(),
+            incarnation: ClusterNodeIncarnation::new(1),
+        };
+        let local = self.service.inner.consensus.local_node_id().clone();
+        let mut moves = BTreeMap::new();
+        for member in units {
+            let unit_move = UnitMove {
+                id,
+                kind: MoveKind::Planned,
+                source: run(&local),
+                destination: Some(run(destination)),
+                planned_against: None,
+                origin: None,
+            };
+            moves.insert(member.clone(), MoveWrite::Begin(Box::new(unit_move)));
+        }
+        let inputs = self
+            .service
+            .inner
+            .consensus
+            .domain_planning_inputs(&self.domain)
+            .await;
+        let begin = inputs.move_step_change(DomainWrites {
+            models: ModelsWrite::Keep,
+            units: BTreeMap::new(),
+            moves,
+        });
+        let recorded_at = self
+            .service
+            .inner
+            .consensus
+            .begin_recorded_move(&tenure, begin, None)
+            .await
+            .assured("the fixture's leader records the move");
+        MoveStep {
+            id,
+            leader: tenure.leader_id().clone(),
+            term: tenure.term(),
+            recorded_at,
+        }
     }
 
-    /// Engages the junction's hold for `coordination`, as a participant does.
-    async fn engage(&self, coordination: &CoordinationIdentity) {
+    /// Ends the move `step` names, which did not switch, as its executor does.
+    async fn end_move(&self, step: &MoveStep) {
+        self.service
+            .end_recorded_move(&self.tenure(), &self.domain, step.id, MovePhase::Preparing)
+            .await
+            .assured("the fixture's leader ends the move");
+    }
+
+    /// Engages the junction's hold for `held_for`, as a participant does.
+    async fn engage(&self, held_for: &GateOperation) {
         self.service
             .inner
             .runtime
             .engage_entity_gate_operation(
-                coordination,
+                held_for,
                 &self.domain,
                 &[],
                 &self.targets,
                 EntityGatePurpose::OwnershipHandoff,
                 EntityGateLease {
                     deadline: Instant::now() + SERVICE_STEP,
-                    reason: "a planned move",
+                    reason: "a recorded move",
                 },
             )
             .await
             .assured("the hold engages on this node");
     }
 
-    /// Reads the drain of the hold `coordination` keeps, which takes it up.
-    fn take_up(&self, coordination: &CoordinationIdentity) -> Result<(), RemoteOperationFailure> {
+    /// Reads the drain of the hold kept for `held_for`, which takes it up.
+    fn take_up(&self, held_for: &GateOperation) -> Result<(), RemoteOperationFailure> {
         self.service
             .local_entity_drain_status(
-                coordination,
+                held_for,
                 &self.domain,
                 &[],
                 &self.targets,
@@ -143,22 +195,31 @@ impl HeldJunction {
             .map(|_| ())
     }
 
-    fn is_held(&self, coordination: &CoordinationIdentity) -> bool {
+    fn is_held(&self, held_for: &GateOperation) -> bool {
         self.service
             .inner
             .runtime
-            .entity_gate_operation_is_held(coordination)
+            .entity_gate_operation_is_held(held_for)
     }
 
-    async fn wait_until_ended(&self, coordination: &CoordinationIdentity) {
+    async fn wait_until_ended(&self, held_for: &GateOperation) {
         timeout(SERVICE_STEP, async {
-            while self.is_held(coordination) {
+            while self.is_held(held_for) {
                 nervix_primitives::task::consume_budget().await;
                 sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .assured("a hold whose end is due ends");
+    }
+
+    /// Runs this node's ends of the holds of moves no longer recorded, until the fixture's service
+    /// stops.
+    fn end_holds_by_the_record(&self) {
+        let service = self.service.clone();
+        drop(nervix_primitives::task::spawn(async move {
+            service.run_recorded_move_hold_ends().await;
+        }));
     }
 
     /// Lets the waits that judge a hold look at it again several times.
@@ -217,12 +278,20 @@ impl HeldJunction {
 
     /// Records an entry that changes nothing, and answers its revision.
     async fn record_entry(&self) -> u64 {
+        let inputs = self
+            .service
+            .inner
+            .consensus
+            .domain_planning_inputs(&self.domain)
+            .await;
+        let committed = self.committed().await;
         self.service
             .inner
             .consensus
-            .establish_ownership_handoff_reconciliation(self.local_coordination())
+            .change_domain_schedule(inputs.placement_change(Some(&committed)), None)
             .await
-            .assured("the fixture's leader records a barrier")
+            .assured("the fixture's leader records an entry that changes nothing");
+        self.service.inner.consensus.current_revision().await
     }
 
     fn remove(self) {
@@ -232,6 +301,7 @@ impl HeldJunction {
             path,
             ..
         } = self;
+        service.inner.drain_support_shutdown.cancel();
         drop(service);
         drop(registry);
         std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
@@ -239,24 +309,24 @@ impl HeldJunction {
 }
 
 #[nervix_primitives::test]
-async fn a_release_under_which_nothing_was_proposed_ends_the_hold_at_once() {
+async fn a_release_without_a_revision_ends_the_hold_at_once() {
     let fixture = HeldJunction::build().await;
-    let coordination = fixture.local_coordination();
-    fixture.engage(&coordination).await;
-    fixture
-        .take_up(&coordination)
-        .assured("the leader reads the drain of its own hold");
     let elsewhere: ClusterNodeName = named("elsewhere");
+    let held_for = GateOperation::Move(fixture.begin_move(&elsewhere).await);
+    fixture.engage(&held_for).await;
+    fixture
+        .take_up(&held_for)
+        .assured("the leader reads the drain of its own hold");
     fixture.commit_move_to(&elsewhere).await;
 
     fixture
         .service
-        .release_local_entity_gate(&coordination, &fixture.domain, None)
+        .release_local_entity_gate(&held_for, &fixture.domain, None)
         .await
-        .assured("a coordinator that proposed nothing releases its hold");
+        .assured("a release that names no revision ends the hold");
 
     assert!(
-        !fixture.is_held(&coordination),
+        !fixture.is_held(&held_for),
         "a release that names no revision waits for nothing, whatever is committed meanwhile"
     );
     fixture.remove();
@@ -265,10 +335,11 @@ async fn a_release_under_which_nothing_was_proposed_ends_the_hold_at_once() {
 #[nervix_primitives::test]
 async fn a_settled_release_waits_until_this_node_has_applied_its_revision() {
     let fixture = HeldJunction::build().await;
-    let coordination = fixture.local_coordination();
-    fixture.engage(&coordination).await;
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let held_for = GateOperation::Move(fixture.begin_move(&elsewhere).await);
+    fixture.engage(&held_for).await;
     fixture
-        .take_up(&coordination)
+        .take_up(&held_for)
         .assured("the leader reads the drain of its own hold");
     let applied = fixture.service.inner.consensus.current_revision().await;
     let settled_at = applied
@@ -278,43 +349,43 @@ async fn a_settled_release_waits_until_this_node_has_applied_its_revision() {
     for _ in 0..2 {
         fixture
             .service
-            .release_local_entity_gate(&coordination, &fixture.domain, Some(settled_at))
+            .release_local_entity_gate(&held_for, &fixture.domain, Some(settled_at))
             .await
             .assured("the node takes the release, however often it is sent");
     }
     fixture.let_waits_look_again().await;
     assert!(
-        fixture.is_held(&coordination),
+        fixture.is_held(&held_for),
         "nothing settles the move before its revision is applied here"
     );
     fixture
-        .take_up(&coordination)
+        .take_up(&held_for)
         .expect_err("a hold whose end was asked for is not taken up again");
 
     assert!(fixture.record_entry().await >= settled_at);
-    fixture.wait_until_ended(&coordination).await;
+    fixture.wait_until_ended(&held_for).await;
     fixture.remove();
 }
 
 #[nervix_primitives::test]
 async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() {
     let fixture = HeldJunction::build().await;
-    let coordination = fixture.local_coordination();
-    fixture.engage(&coordination).await;
-    fixture
-        .take_up(&coordination)
-        .assured("the leader reads the drain of its own hold");
     let elsewhere: ClusterNodeName = named("elsewhere");
+    let held_for = GateOperation::Move(fixture.begin_move(&elsewhere).await);
+    fixture.engage(&held_for).await;
+    fixture
+        .take_up(&held_for)
+        .assured("the leader reads the drain of its own hold");
     let settled_at = fixture.commit_move_to(&elsewhere).await;
 
     fixture
         .service
-        .release_local_entity_gate(&coordination, &fixture.domain, Some(settled_at))
+        .release_local_entity_gate(&held_for, &fixture.domain, Some(settled_at))
         .await
         .assured("the node takes the release");
     fixture.let_waits_look_again().await;
     assert!(
-        fixture.is_held(&coordination),
+        fixture.is_held(&held_for),
         "the source stays held until this node runs the move its state was captured for"
     );
 
@@ -323,7 +394,7 @@ async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() 
         .apply_current_cluster_state()
         .await
         .assured("this node applies the committed move");
-    fixture.wait_until_ended(&coordination).await;
+    fixture.wait_until_ended(&held_for).await;
 
     let committed = fixture.committed().await;
     assert_eq!(
@@ -338,139 +409,135 @@ async fn a_settled_release_waits_until_this_node_runs_the_committed_placement() 
 }
 
 #[nervix_primitives::test]
-async fn a_settled_release_ends_the_hold_of_a_move_that_was_not_recorded_at_once() {
+async fn a_settled_release_ends_the_hold_at_once_when_this_node_runs_the_committed_placement() {
     let fixture = HeldJunction::build().await;
-    let coordination = fixture.local_coordination();
-    fixture.engage(&coordination).await;
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let held_for = GateOperation::Move(fixture.begin_move(&elsewhere).await);
+    fixture.engage(&held_for).await;
     fixture
-        .take_up(&coordination)
+        .take_up(&held_for)
         .assured("the leader reads the drain of its own hold");
     let settled_at = fixture.record_entry().await;
 
     fixture
         .service
-        .release_local_entity_gate(&coordination, &fixture.domain, Some(settled_at))
+        .release_local_entity_gate(&held_for, &fixture.domain, Some(settled_at))
         .await
         .assured("the node ends the hold");
 
     assert!(
-        !fixture.is_held(&coordination),
+        !fixture.is_held(&held_for),
         "this node already runs the committed placement, so nothing is left to wait for"
     );
     fixture.remove();
 }
 
 #[nervix_primitives::test]
-async fn a_reconciliation_ends_the_holds_of_every_other_coordinator_process() {
+async fn the_end_of_a_recorded_move_ends_its_hold_once_this_node_applies_it() {
     let fixture = HeldJunction::build().await;
-    let current = fixture.local_coordination();
-    let former = fixture.former_coordination(1);
-    let pending_former = fixture.former_coordination(2);
-    fixture.engage(&current).await;
-    fixture
-        .take_up(&current)
-        .assured("the leader reads the drain of its own hold");
-    fixture.engage(&former).await;
-
-    let authority = fixture.local_coordination();
-    let settled_at = fixture.record_entry().await;
-    fixture
-        .service
-        .reconcile_local_ownership_handoff_preparations(
-            &ReconcileOwnershipHandoffPreparationsRequest {
-                coordination: authority.clone(),
-                authoritative_revision: settled_at,
-            },
-        )
-        .await
-        .assured("the leader reconciles this node");
-    assert!(
-        !fixture.is_held(&former),
-        "no process but the leader's own has a move left to commit"
-    );
-    assert!(
-        fixture.is_held(&current),
-        "the leader's own process still coordinates its move"
-    );
-
-    // A former coordinator's move that is committed and not applied here yet stays held until it
-    // is, however the reconciliation reaches it.
-    fixture.engage(&pending_former).await;
+    fixture.end_holds_by_the_record();
     let elsewhere: ClusterNodeName = named("elsewhere");
-    let settled_at = fixture.commit_move_to(&elsewhere).await;
-    for _ in 0..2 {
-        fixture
-            .service
-            .reconcile_local_ownership_handoff_preparations(
-                &ReconcileOwnershipHandoffPreparationsRequest {
-                    coordination: authority.clone(),
-                    authoritative_revision: settled_at,
-                },
-            )
-            .await
-            .assured("the leader reconciles this node again");
-    }
-    fixture.let_waits_look_again().await;
-    assert!(fixture.is_held(&pending_former));
+    let step = fixture.begin_move(&elsewhere).await;
+    let held_for = GateOperation::Move(step.clone());
+    fixture.engage(&held_for).await;
     fixture
-        .service
-        .apply_current_cluster_state()
-        .await
-        .assured("this node applies the committed move");
-    fixture.wait_until_ended(&pending_former).await;
-    assert!(fixture.is_held(&current));
+        .take_up(&held_for)
+        .assured("the leader reads the drain of its own hold");
+    fixture.let_waits_look_again().await;
+    assert!(
+        fixture.is_held(&held_for),
+        "a hold of a move that is still recorded stays, however long the move takes"
+    );
+
+    // Whichever leader writes the end, every node lets its hold go once it applies it.
+    fixture.end_move(&step).await;
+    fixture.wait_until_ended(&held_for).await;
     fixture.remove();
 }
 
 #[nervix_primitives::test]
-async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
+async fn only_the_leading_leadership_engages_and_takes_up_the_hold_of_a_recorded_move() {
     let fixture = HeldJunction::build().await;
-    let stranger = CoordinationIdentity::new(named("elsewhere"), 1, 1);
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let step = fixture.begin_move(&elsewhere).await;
+    let earlier = MoveStep {
+        term: step
+            .term
+            .checked_sub(1)
+            .assured("the fixture leads in a term after the first"),
+        ..step.clone()
+    };
     let request = EntityGateRequest {
-        coordination: stranger.clone(),
+        operation: GateOperation::Move(earlier.clone()),
         domain: fixture.domain.clone(),
         relays: Vec::new(),
         targets: fixture.targets.clone(),
         purpose: EntityGatePurpose::OwnershipHandoff,
         deadline_millis: 60_000,
-        reason: "a planned move of a node that does not lead".to_string(),
+        reason: "a recorded move of a leadership that is over".to_string(),
     };
     let lease = || EntityGateLease {
         deadline: Instant::now() + SERVICE_STEP,
-        reason: "a planned move of a node that does not lead",
+        reason: "a recorded move of a leadership that is over",
     };
     let refused = fixture
         .service
         .engage_requested_entity_gate(&request, lease())
         .await
-        .expect_err("a node that does not lead coordinates no planned move");
+        .expect_err("a leadership that is over runs no recorded move");
     assert!(
         refused
             .to_string()
-            .contains("was not issued by the current cluster leader"),
+            .contains("was not sent by the leadership this node sees leading"),
         "{refused}"
     );
-    assert!(!fixture.is_held(&stranger));
+    assert!(!fixture.is_held(&GateOperation::Move(earlier.clone())));
 
     // A hold it engaged while it led ends at its deadline unless it takes it up, which it no
     // longer may.
-    fixture.engage(&stranger).await;
+    fixture.engage(&GateOperation::Move(earlier.clone())).await;
     let refused = fixture
-        .take_up(&stranger)
-        .expect_err("a node that does not lead takes no hold up");
+        .take_up(&GateOperation::Move(earlier))
+        .expect_err("a leadership that is over takes no hold up");
     assert!(
         refused
             .to_string()
-            .contains("was not issued by the current cluster leader"),
+            .contains("was not sent by the leadership this node sees leading"),
         "{refused}"
     );
 
-    // Another operation's hold is not a planned move's.
+    // The hold of an ownership handoff is kept for a recorded move, never for a coordinator's
+    // identity.
+    let refused = fixture
+        .service
+        .engage_requested_entity_gate(
+            &EntityGateRequest {
+                operation: GateOperation::Coordination(CoordinationIdentity::new(
+                    named("elsewhere"),
+                    1,
+                    1,
+                )),
+                ..request.clone()
+            },
+            lease(),
+        )
+        .await
+        .expect_err("an ownership handoff's hold is kept for a recorded move");
+    assert!(
+        refused.to_string().contains("is kept for a recorded move"),
+        "{refused}"
+    );
+
+    // Another operation's hold is not a recorded move's.
     fixture
         .service
         .engage_requested_entity_gate(
             &EntityGateRequest {
-                coordination: CoordinationIdentity::new(named("elsewhere"), 1, 2),
+                operation: GateOperation::Coordination(CoordinationIdentity::new(
+                    named("elsewhere"),
+                    1,
+                    2,
+                )),
                 purpose: EntityGatePurpose::ModelAlteration,
                 ..request
             },
@@ -482,16 +549,13 @@ async fn only_the_leader_engages_and_takes_up_the_hold_of_a_planned_move() {
 }
 
 #[nervix_primitives::test]
-async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_hold() {
+async fn a_dropped_gate_of_a_recorded_move_leaves_its_holds_to_the_moves_record() {
     let fixture = HeldJunction::build().await;
+    fixture.end_holds_by_the_record();
     let local: ClusterNodeName = fixture.service.inner.consensus.local_node_id().clone();
-    let tenure = fixture
-        .service
-        .inner
-        .consensus
-        .current_leader_tenure()
-        .verified("the fixture's node leads");
-    let mut gate = fixture
+    let elsewhere: ClusterNodeName = named("elsewhere");
+    let step = fixture.begin_move(&elsewhere).await;
+    let gate = fixture
         .service
         .engage_cluster_entity_gates(
             ClusterEntityGateScope {
@@ -499,6 +563,7 @@ async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_
                 relays: &[],
                 targets: &fixture.targets,
                 purpose: EntityGatePurpose::OwnershipHandoff,
+                holder: GateHolder::Move(&step),
                 participants: EntityGateParticipants::AvailableAmong(
                     &std::collections::BTreeSet::from([local]),
                 ),
@@ -507,82 +572,21 @@ async fn a_dropped_coordinator_settles_its_proposed_move_before_it_releases_the_
             None,
         )
         .await
-        .assured("the coordinator engages its own node");
-    let coordination = gate.coordination.clone();
+        .assured("the executor engages its own node");
+    let held_for = gate.held_for.clone();
     fixture
-        .take_up(&coordination)
-        .assured("the coordinator reads the drain of its hold");
-    // The schedule of the move is recorded, and this node has not applied it yet, as when the
-    // coordinating task is cancelled between its write and the answer.
-    gate.settle(HoldSettlement::Proposed(tenure));
-    let elsewhere: ClusterNodeName = named("elsewhere");
-    let committed_at = fixture.commit_move_to(&elsewhere).await;
+        .take_up(&held_for)
+        .assured("the executor reads the drain of its hold");
+    // The requester's task is cancelled while a write may still switch the move: it sends no
+    // release, and the hold stays for as long as the move is recorded.
     drop(gate);
-
-    timeout(SERVICE_STEP, async {
-        while fixture.service.inner.consensus.current_revision().await <= committed_at {
-            nervix_primitives::task::consume_budget().await;
-            sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .assured("the coordinator records a barrier after what it proposed");
     fixture.let_waits_look_again().await;
     assert!(
-        fixture.is_held(&coordination),
-        "a hold whose move was recorded stays until this node runs it"
+        fixture.is_held(&held_for),
+        "a hold whose move is still recorded is not released by a dropped gate"
     );
-    fixture
-        .service
-        .apply_current_cluster_state()
-        .await
-        .assured("this node applies the committed move");
-    fixture.wait_until_ended(&coordination).await;
-    fixture.remove();
-}
 
-#[nervix_primitives::test]
-async fn a_gate_whose_move_may_be_recorded_is_released_only_once_that_is_settled() {
-    let fixture = HeldJunction::build().await;
-    let local: ClusterNodeName = fixture.service.inner.consensus.local_node_id().clone();
-    let tenure = fixture
-        .service
-        .inner
-        .consensus
-        .current_leader_tenure()
-        .verified("the fixture's node leads");
-    let mut gate = fixture
-        .service
-        .engage_cluster_entity_gates(
-            ClusterEntityGateScope {
-                domain: &fixture.domain,
-                relays: &[],
-                targets: &fixture.targets,
-                purpose: EntityGatePurpose::OwnershipHandoff,
-                participants: EntityGateParticipants::AvailableAmong(
-                    &std::collections::BTreeSet::from([local]),
-                ),
-            },
-            Instant::now() + SERVICE_STEP,
-            None,
-        )
-        .await
-        .assured("the coordinator engages its own node");
-    let coordination = gate.coordination.clone();
-    fixture
-        .take_up(&coordination)
-        .assured("the coordinator reads the drain of its hold");
-    gate.settle(HoldSettlement::Proposed(tenure));
-    let before = fixture.service.inner.consensus.current_revision().await;
-
-    assert!(
-        !fixture.service.release_cluster_entity_gates(gate).await,
-        "a hold whose move may still be recorded is not released at once"
-    );
-    fixture.wait_until_ended(&coordination).await;
-    assert!(
-        fixture.service.inner.consensus.current_revision().await > before,
-        "the coordinator recorded a barrier after what it may have proposed"
-    );
+    fixture.end_move(&step).await;
+    fixture.wait_until_ended(&held_for).await;
     fixture.remove();
 }

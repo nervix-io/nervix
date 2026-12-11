@@ -35,6 +35,8 @@ Usage:
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run relocate-leader-loss --image IMAGE [--seed N] [--outage-seconds N]
+      [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run mixed-instability --image IMAGE [--seed N] [--duration 30m] [--policy POLICY]
       [--coverage LIST] [--plan FILE] [--max-memory-bytes N] [--max-recovery-backlog N] [--max-pending N]
@@ -60,6 +62,8 @@ Run `just chaos run correlator-comparison --help` for the symptoms an expected f
 Run `just chaos run mixed-instability --help` for seeded plans, quorum policies and coverage.
 Run `just chaos run graceful-stop --help` for the symptoms an expected failure can name.
 Run `just chaos run key-failures --help` for the symptoms an expected failure can name.
+Run `just chaos run relocate-leader-loss --help` for its seed, its rounds and the symptoms an expected
+failure can name.
 Run `just chaos suite --help` for the smoke and soak suites that CI runs.
 
 An image whose io.nervix.diagnostic.selection label declares a Deloxide selection runs every node as
@@ -183,6 +187,13 @@ correlator-comparison  Burst loads of orders from an acknowledged and an unackno
                        topologies: one-node (--nodes 1), three-node (--nodes 3, default)
 window-result  A failed window calculation beside a good result, with exact output ledgers
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
+relocate-leader-loss  A deduplicator and a window processor relocated between two followers,
+                      round after round, while bursts from an acknowledged and an unacknowledged
+                      Kafka source are in motion and the leader that executes each move is killed at
+                      a seeded point of it, judged strictly: every record exactly once, every record
+                      named once by the window results, no negative acknowledgement, no error event,
+                      and every RELOCATE answered once with an answer that matches where its units
+                      ended (three-node)
 window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka source into an
                  attached window through RELOCATE, DRAIN NODE, a graceful restart, a quiesced
                  backup and restore, and failing results, judged by an exact result ledger
@@ -235,7 +246,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal)
+            stateful | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | relocate-leader-loss)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal)

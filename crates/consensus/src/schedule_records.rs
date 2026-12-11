@@ -1,10 +1,11 @@
-//! The committed schedule of every domain: one record of its Models, one record per unit, and the
-//! MQTT session retirements a write of its Models left owed.
+//! The committed schedule of every domain: one record of its Models, one record per unit with the
+//! move it takes part in, and the MQTT session retirements a write of its Models left owed.
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The stored shape of the three record kinds, the one write that changes them together,
-//!   their generations, the payment of an owed retirement, and the recovery check that every unit
-//!   stands beside the Models that schedule its node.
+//!   their generations, the begin, switch and end of a recorded move, the payment of an owed
+//!   retirement, and the recovery check that every unit stands beside the Models that schedule its
+//!   node.
 //! - **Depends on.** The schedule vocabulary and the keyed consensus records.
 //! - **Must not know.** What a change read, who may make it, or how a node applies it.
 
@@ -16,14 +17,15 @@
     )
 )]
 
-use std::io;
+use std::{collections::BTreeMap, io};
 
 use error_stack::{Report, ResultExt as _};
 use fjall::Keyspace;
 use nervix_models::{
     ClusterSchedule, DomainName, DomainNodeUnitRef, DomainPlacement, DomainSchedule, DomainWrites,
-    ModelsWrite, NodeRef, NodeUnitRef, OwedSessionRetirements, RecordGeneration, ScheduledDomain,
-    ScheduledUnit, UnitRecord, UnitWrite,
+    ModelsWrite, MoveId, MovePhase, MoveWrite, NodeRef, NodeUnitRef, OwedSessionRetirements,
+    RecordGeneration, RecordedMove, RecordedMoves, ScheduledDomain, ScheduledUnit, UnitRecord,
+    UnitWrite,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -87,7 +89,7 @@ impl StoredUnder<DomainName> for ModelsRecord {
 }
 
 /// The stored key of a unit record names the unit, and its value holds nothing but where the unit
-/// is.
+/// is and the move it takes part in.
 impl StoredUnder<DomainNodeUnitRef> for UnitRecord {
     fn is_stored_under(&self, _: &DomainNodeUnitRef) -> bool {
         true
@@ -129,6 +131,78 @@ pub enum DomainWriteError {
         domain: DomainName,
         written: DomainName,
     },
+    #[error(
+        "the change of domain '{}' writes move '{id}' of a unit of {} '{}'{} that has no record",
+        .domain.as_str(),
+        .unit.node.kind.as_str(),
+        .unit.node.identifier.as_str(),
+        .unit.unit.status_field()
+    )]
+    MoveOfUnrecordedUnit {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        id: MoveId,
+    },
+    #[error(
+        "the change of domain '{}' begins a move of {} '{}'{}, which takes part in move \
+         '{recorded}' already",
+        .domain.as_str(),
+        .unit.node.kind.as_str(),
+        .unit.node.identifier.as_str(),
+        .unit.unit.status_field()
+    )]
+    MoveAlreadyRecorded {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        recorded: MoveId,
+    },
+    #[error(
+        "the change of domain '{}' switches {} '{}'{} in move '{id}', which the unit's record does \
+         not hold as preparing",
+        .domain.as_str(),
+        .unit.node.kind.as_str(),
+        .unit.node.identifier.as_str(),
+        .unit.unit.status_field()
+    )]
+    MoveNotPreparing {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        id: MoveId,
+    },
+    #[error(
+        "the change of domain '{}' switches {} '{}'{} in move '{id}' without placing it on the \
+         move's destination under the move's transition",
+        .domain.as_str(),
+        .unit.node.kind.as_str(),
+        .unit.node.identifier.as_str(),
+        .unit.unit.status_field()
+    )]
+    SwitchOffDestination {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        id: MoveId,
+    },
+    #[error(
+        "a step of a recorded move in domain '{}' writes Models, begins or switches a move, or \
+         places a unit other than to record what became of a switched move's state",
+        .domain.as_str()
+    )]
+    NotAMoveStep { domain: DomainName },
+    #[error(
+        "the change of domain '{}' ends move '{id}' of {} '{}'{}, whose record does not hold it \
+         {}",
+        .domain.as_str(),
+        .unit.node.kind.as_str(),
+        .unit.node.identifier.as_str(),
+        .unit.unit.status_field(),
+        .phase.as_ref()
+    )]
+    MoveNotRecorded {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        id: MoveId,
+        phase: MovePhase,
+    },
 }
 
 /// The committed schedule of every domain.
@@ -140,6 +214,17 @@ pub(crate) struct ScheduleRecords {
     /// The MQTT session retirements each domain's ingestor instances owe. A domain that owes none
     /// has no entry.
     session_retirements: Records<DomainName, OwedSessionRetirements>,
+    /// The units whose records hold each move, by the move. Derived from `units` as each unit's
+    /// record is put or removed, so that reading the recorded moves costs the units that move
+    /// rather than every unit; never stored on its own.
+    moves: Records<MoveId, MovingUnits>,
+}
+
+/// The units of one domain whose records hold one move, each with what its record holds of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MovingUnits {
+    domain: DomainName,
+    units: BTreeMap<NodeUnitRef, RecordedMove>,
 }
 
 impl ScheduleRecords {
@@ -179,6 +264,32 @@ impl ScheduleRecords {
             .get(domain)
             .into_iter()
             .flat_map(|units| units.iter())
+    }
+
+    /// Every move the units of every domain take part in.
+    pub(crate) fn recorded_moves(&self) -> RecordedMoves {
+        let mut moves = RecordedMoves::default();
+        for moving in self.moves.values() {
+            for (unit, recorded) in &moving.units {
+                moves.insert(&moving.domain, unit, recorded);
+            }
+        }
+        moves
+    }
+
+    /// Every move the units of every domain take part in, read from each unit's record rather than
+    /// from the index of moving units, which it must equal.
+    #[cfg(test)]
+    pub(crate) fn recorded_moves_of_every_unit(&self) -> RecordedMoves {
+        let mut moves = RecordedMoves::default();
+        for (domain, units) in self.units.iter() {
+            for (unit, record) in units.iter() {
+                if let Some(recorded) = &record.moving {
+                    moves.insert(domain, unit, recorded);
+                }
+            }
+        }
+        moves
     }
 
     /// The MQTT session retirements every domain's ingestor instances owe, by domain.
@@ -272,6 +383,9 @@ impl ScheduleRecords {
                 UnitWrite::Remove => written.remove_unit(domain, unit),
             }
         }
+        for (unit, write) in &writes.moves {
+            written.write_move(self, domain, unit, write)?;
+        }
         match &writes.models {
             // The Models still schedule the node of every unit this change leaves alone.
             ModelsWrite::Keep => {
@@ -315,16 +429,128 @@ impl ScheduleRecords {
         self.put_session_retirements(domain, owed);
     }
 
+    /// Places `unit` where `placed` says. The unit keeps the move it takes part in: only a write of
+    /// the move itself begins, switches or ends one.
     fn place_unit(&mut self, domain: &DomainName, unit: &NodeUnitRef, placed: &ScheduledUnit) {
-        let current = self.unit(domain, unit).map(|record| record.generation);
+        let (current, moving) = match self.unit(domain, unit) {
+            Some(record) => (Some(record.generation), record.moving.clone()),
+            None => (None, None),
+        };
         let record = UnitRecord {
             generation: RecordGeneration::after(current),
             actual: placed.clone(),
+            moving,
         };
         self.put_unit(domain, unit.clone(), record);
     }
 
+    /// Whether a unit of `domain` holds move `id` in `phase`.
+    fn holds_move(&self, domain: &DomainName, id: MoveId, phase: MovePhase) -> bool {
+        let Some(moving) = self.moves.get(&id) else {
+            return false;
+        };
+        moving.domain == *domain
+            && moving
+                .units
+                .values()
+                .any(|recorded| recorded.phase == phase)
+    }
+
+    /// Makes `write` of the move `unit` takes part in, to these records as the change's unit writes
+    /// left them. `preceding` holds the records before the change. The unit's generation versions
+    /// where the unit is, which plans read, so a move's write leaves it as the change's unit writes
+    /// left it: a begin or an end keeps it, and a switch takes the next one with the placement the
+    /// same change writes.
+    ///
+    /// A move begins on a unit that takes part in none. It switches only from `Preparing`, on a unit
+    /// the same change places on the move's destination under the move's transition: the unit held
+    /// the move before the change, or the change creates the unit, as a regrouped reader's switch
+    /// creates the units of its new layout, while another unit of the domain holds the move. It
+    /// ends only on a unit that holds it.
+    fn write_move(
+        &mut self,
+        preceding: &Self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        write: &MoveWrite,
+    ) -> Result<(), Report<DomainWriteError>> {
+        let Some(record) = self.unit(domain, unit) else {
+            return Err(Report::new(DomainWriteError::MoveOfUnrecordedUnit {
+                domain: domain.clone(),
+                unit: unit.clone(),
+                id: write.id(),
+            }));
+        };
+        let moving = match write {
+            MoveWrite::Begin(unit_move) => {
+                if let Some(recorded) = &record.moving {
+                    return Err(Report::new(DomainWriteError::MoveAlreadyRecorded {
+                        domain: domain.clone(),
+                        unit: unit.clone(),
+                        recorded: recorded.unit_move.id,
+                    }));
+                }
+                Some(RecordedMove {
+                    unit_move: (**unit_move).clone(),
+                    phase: MovePhase::Preparing,
+                })
+            }
+            MoveWrite::Switch(unit_move) => {
+                let preparing = match &record.moving {
+                    Some(recorded) => {
+                        recorded.unit_move.id == unit_move.id
+                            && recorded.phase == MovePhase::Preparing
+                    }
+                    None => {
+                        preceding.unit(domain, unit).is_none()
+                            && preceding.holds_move(domain, unit_move.id, MovePhase::Preparing)
+                    }
+                };
+                if !preparing {
+                    return Err(Report::new(DomainWriteError::MoveNotPreparing {
+                        domain: domain.clone(),
+                        unit: unit.clone(),
+                        id: unit_move.id,
+                    }));
+                }
+                if !unit_move.places_on_destination(&record.actual) {
+                    return Err(Report::new(DomainWriteError::SwitchOffDestination {
+                        domain: domain.clone(),
+                        unit: unit.clone(),
+                        id: unit_move.id,
+                    }));
+                }
+                Some(RecordedMove {
+                    unit_move: (**unit_move).clone(),
+                    phase: MovePhase::Switched,
+                })
+            }
+            MoveWrite::End { id, from } => match &record.moving {
+                Some(recorded) if recorded.unit_move.id == *id && recorded.phase == *from => None,
+                _ => {
+                    return Err(Report::new(DomainWriteError::MoveNotRecorded {
+                        domain: domain.clone(),
+                        unit: unit.clone(),
+                        id: *id,
+                        phase: *from,
+                    }));
+                }
+            },
+        };
+        let record = UnitRecord {
+            generation: record.generation,
+            actual: record.actual.clone(),
+            moving,
+        };
+        self.put_unit(domain, unit.clone(), record);
+        Ok(())
+    }
+
     fn put_unit(&mut self, domain: &DomainName, unit: NodeUnitRef, record: UnitRecord) {
+        self.forget_moving_unit(domain, &unit);
+        if let Some(recorded) = &record.moving {
+            self.index_moving_unit(domain, &unit, recorded);
+        }
         match self.units.get_mut(domain) {
             Some(units) => units.insert(unit, record),
             None => {
@@ -336,12 +562,57 @@ impl ScheduleRecords {
     }
 
     fn remove_unit(&mut self, domain: &DomainName, unit: &NodeUnitRef) {
+        self.forget_moving_unit(domain, unit);
         let Some(units) = self.units.get_mut(domain) else {
             return;
         };
         units.remove(unit);
         if units.len() == 0 {
             self.units.remove(domain);
+        }
+    }
+
+    /// Takes `unit` of `domain` out of the index of the move its record holds, when it holds one.
+    fn forget_moving_unit(&mut self, domain: &DomainName, unit: &NodeUnitRef) {
+        let Some(record) = self.unit(domain, unit) else {
+            return;
+        };
+        let Some(recorded) = &record.moving else {
+            return;
+        };
+        let id = recorded.unit_move.id;
+        let Some(moving) = self.moves.get_mut(&id) else {
+            return;
+        };
+        moving.units.remove(unit);
+        if moving.units.is_empty() {
+            self.moves.remove(&id);
+        }
+    }
+
+    /// Adds `unit` of `domain` to the index of the move `recorded` holds of.
+    fn index_moving_unit(
+        &mut self,
+        domain: &DomainName,
+        unit: &NodeUnitRef,
+        recorded: &RecordedMove,
+    ) {
+        let id = recorded.unit_move.id;
+        match self.moves.get_mut(&id) {
+            Some(moving) => {
+                moving.units.insert(unit.clone(), recorded.clone());
+            }
+            None => {
+                let mut units = BTreeMap::new();
+                units.insert(unit.clone(), recorded.clone());
+                self.moves.insert(
+                    id,
+                    MovingUnits {
+                        domain: domain.clone(),
+                        units,
+                    },
+                );
+            }
         }
     }
 
@@ -395,6 +666,7 @@ impl ScheduleRecords {
             models: Records::load(MODELS_TAG, sm)?,
             units: Records::default(),
             session_retirements: Records::load(SESSION_RETIREMENTS_TAG, sm)?,
+            moves: Records::default(),
         };
         let units: Records<DomainNodeUnitRef, UnitRecord> = Records::load(UNIT_TAG, sm)?;
         for (key, record) in units.iter() {

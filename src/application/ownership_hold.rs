@@ -1,19 +1,20 @@
-//! When this node ends its hold of a planned move.
+//! When this node ends its hold of a recorded move.
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Which coordinator may keep a hold of a planned move on this node, the end of one
-//!   its coordinator or that coordinator's successor settled, and the wait until this node runs
-//!   what is committed of the move.
+//! - **Owns.** Which leadership may take a hold of a recorded move on this node, the end of a hold
+//!   its move's executor released or its move's record no longer holds, and the wait until this
+//!   node runs what is committed of the move.
 //! - **Depends on.** The runtime's entity gate for the holds and what its executions run, consensus
-//!   for the committed schedule and the leadership, and the application progress that reports each
-//!   installation.
-//! - **Must not know.** How a move is planned, prepared, committed or activated.
+//!   for each move's record, the committed schedule and the leadership, and the application
+//!   progress that reports each installation.
+//! - **Must not know.** How a move is planned, prepared, switched or activated.
 //!
 //! A move's source gives its state away when it is captured, and its destination starts from that
-//! capture once the move is committed. Until this node runs what is committed, its hold is what
-//! keeps the source from running past the capture and the producers from reaching the source, so
-//! the hold lasts exactly that long: no deadline of its own ends it.
+//! capture once the move switched. Until this node runs what is committed, its hold is what keeps
+//! the source from running past the capture and the producers from reaching the source, so the hold
+//! lasts exactly that long: no deadline of its own ends it once a drain took it up, and the move's
+//! record ends it whichever leader wrote the move's end.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,34 +32,41 @@ use nervix_interconnect::{
     EntityGatePurpose, EntityGateRequest as RemoteEntityGateRequest, RemoteOperationFailure,
     RemoteOperationSubject,
 };
-use nervix_models::{ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef};
+use nervix_models::{ClusterNodeName, DomainName, GateOperation, NodeUnitRef};
 use nervix_primitives::time::sleep;
-use tracing::{info, warn};
+use tracing::{debug, warn};
 
 use super::session_service::SessionServiceImpl;
 use crate::runtime::{EntityGateLease, EntityGateOperationError, OwnershipHold};
 
 impl SessionServiceImpl {
-    /// Refuses `coordination` unless the node this node observes leading issued it: only the leader
-    /// coordinates planned moves.
-    pub(in crate::application) fn require_leading_coordinator(
+    /// Refuses `held_for` unless it is a step of a recorded move from the leadership this node sees
+    /// leading: only the executor of the leader runs a recorded move, and only it takes a hold of
+    /// one up.
+    pub(in crate::application) fn require_leading_move_holder(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
     ) -> Result<(), RemoteOperationFailure> {
-        let tenure = self.inner.consensus.current_leader_tenure();
-        if let Some(tenure) = tenure
-            && tenure.leader_id() == coordination.coordinator()
-        {
-            return Ok(());
+        let refused = |reason: String| {
+            Err(RemoteOperationFailure::failed(
+                RemoteOperationSubject::domain(domain),
+                reason,
+            ))
+        };
+        let GateOperation::Move(step) = held_for else {
+            return refused(format!(
+                "the hold of an ownership handoff is kept for a recorded move, not for {held_for}"
+            ));
+        };
+        match self.inner.consensus.current_leader_tenure() {
+            Some(tenure) if tenure.leader_id() == &step.leader && tenure.term() == step.term => {
+                Ok(())
+            }
+            _ => refused(format!(
+                "{step} was not sent by the leadership this node sees leading"
+            )),
         }
-        Err(RemoteOperationFailure::failed(
-            RemoteOperationSubject::domain(domain),
-            format!(
-                "coordination identity '{coordination}' was not issued by the current cluster \
-                 leader"
-            ),
-        ))
     }
 
     /// Engages the hold another node asks this one to keep.
@@ -68,12 +76,22 @@ impl SessionServiceImpl {
         lease: EntityGateLease<'_>,
     ) -> Result<(), RemoteOperationFailure> {
         if request.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.require_leading_coordinator(&request.coordination, &request.domain)?;
+            self.require_leading_move_holder(&request.operation, &request.domain)?;
+            if let GateOperation::Move(step) = &request.operation {
+                self.require_recorded_move_step(step, &request.domain, None)
+                    .await
+                    .map_err(|error| {
+                        RemoteOperationFailure::failed(
+                            RemoteOperationSubject::domain(&request.domain),
+                            format!("{error:#}"),
+                        )
+                    })?;
+            }
         }
         self.inner
             .runtime
             .engage_entity_gate_operation(
-                &request.coordination,
+                &request.operation,
                 &request.domain,
                 &request.relays,
                 &request.targets,
@@ -88,25 +106,25 @@ impl SessionServiceImpl {
             })
     }
 
-    /// Ends the hold this node keeps for `coordination`.
+    /// Ends the hold this node keeps for `held_for`.
     ///
-    /// Nothing was proposed under a hold without `settled_at`, so it ends at once. Any other one
-    /// ends once this node has applied that revision and runs the held units where the committed
-    /// schedule places them: at once when it already does, and otherwise in the background, where
-    /// this node keeps the release it took.
+    /// A hold released without `settled_at` ends at once. Any other one ends once this node has
+    /// applied that revision and runs the held units where the committed schedule places them: at
+    /// once when it already does, and otherwise in the background, where this node keeps the
+    /// release it took.
     pub(in crate::application) async fn release_local_entity_gate(
         &self,
-        coordination: &CoordinationIdentity,
+        held_for: &GateOperation,
         domain: &DomainName,
         settled_at: Option<u64>,
     ) -> Result<(), Report<EntityGateOperationError>> {
         let runtime = &self.inner.runtime;
         if let Some(settled_at) = settled_at
-            && let Some(hold) = runtime.ownership_hold(coordination)
+            && let Some(hold) = runtime.ownership_hold(held_for)
             && &hold.domain == domain
             && !self.ownership_hold_may_end(&hold, settled_at).await
         {
-            if runtime.begin_ownership_hold_end(coordination) {
+            if runtime.begin_ownership_hold_end(held_for) {
                 let service = self.clone();
                 self.inner.service_tasks.spawn(async move {
                     service
@@ -117,10 +135,9 @@ impl SessionServiceImpl {
             return Ok(());
         }
         #[cfg(feature = "testing")]
-        let had_settled_hold =
-            settled_at.is_some() && runtime.ownership_hold(coordination).is_some();
+        let had_settled_hold = settled_at.is_some() && runtime.ownership_hold(held_for).is_some();
         let result = runtime
-            .release_entity_gate_operation(coordination, domain)
+            .release_entity_gate_operation(held_for, domain)
             .await;
         #[cfg(feature = "testing")]
         if had_settled_hold && result.is_ok() {
@@ -133,37 +150,52 @@ impl SessionServiceImpl {
         result
     }
 
-    /// Ends the holds of planned moves that another process than `authority`'s coordinated.
-    ///
-    /// `authority` leads, and what its predecessors proposed is settled at `settled_at`, so no
-    /// coordinator but `authority`'s own process has a move left to commit. A coordinator process
-    /// that stopped can end its holds no other way.
-    pub(in crate::application) async fn end_ownership_holds_of_former_coordinators(
-        &self,
-        authority: &CoordinationIdentity,
-        settled_at: u64,
-    ) {
-        for hold in self.inner.runtime.ownership_holds() {
+    /// Ends every hold of a recorded move this node keeps once its applied record no longer holds
+    /// the move, whichever leader wrote the move's end, from the moment this node applies it.
+    /// A hold this node took before it applied the move's begin is left alone until it has.
+    pub(in crate::application) async fn run_recorded_move_hold_ends(&self) {
+        let mut applied = self.inner.consensus.subscribe_applied();
+        loop {
             nervix_primitives::task::consume_budget().await;
-            if hold.coordination.same_process_as(authority) {
-                continue;
-            }
-            info!(
-                domain = hold.domain.as_str(),
-                coordination = %hold.coordination,
-                %authority,
-                "ending the hold of a planned move whose coordinator no longer leads"
-            );
-            if let Err(error) = self
-                .release_local_entity_gate(&hold.coordination, &hold.domain, Some(settled_at))
-                .await
-            {
-                warn!(
+            // Marked seen before the record is read, so an end applied after the read wakes the
+            // wait below.
+            drop(applied.borrow_and_update());
+            let recorded = self.inner.consensus.recorded_moves();
+            for hold in self.inner.runtime.ownership_holds() {
+                nervix_primitives::task::consume_budget().await;
+                let GateOperation::Move(step) = &hold.held_for else {
+                    continue;
+                };
+                if recorded.revision < step.recorded_at || recorded.moves.contains(step.id) {
+                    continue;
+                }
+                debug!(
                     domain = hold.domain.as_str(),
-                    coordination = %hold.coordination,
-                    error = %format_args!("{error:#}"),
-                    "failed to end the hold of a planned move whose coordinator no longer leads"
+                    move_id = %step.id,
+                    "ending the hold of a move that is no longer recorded"
                 );
+                if let Err(error) = self
+                    .release_local_entity_gate(
+                        &hold.held_for,
+                        &hold.domain,
+                        Some(recorded.revision),
+                    )
+                    .await
+                {
+                    warn!(
+                        domain = hold.domain.as_str(),
+                        move_id = %step.id,
+                        error = %format_args!("{error:#}"),
+                        "failed to end the hold of a move that is no longer recorded"
+                    );
+                }
+            }
+            nervix_primitives::select! {
+                _ = self.inner.drain_support_shutdown.cancelled() => return,
+                changed = applied.changed() => changed.assured(
+                    "the consensus observer retains its applied-revision sender for the server \
+                     lifetime",
+                ),
             }
         }
     }
@@ -220,7 +252,7 @@ impl SessionServiceImpl {
         let result = self
             .inner
             .runtime
-            .release_entity_gate_operation(&hold.coordination, &hold.domain)
+            .release_entity_gate_operation(&hold.held_for, &hold.domain)
             .await;
         #[cfg(feature = "testing")]
         if result.is_ok() {
@@ -236,7 +268,7 @@ impl SessionServiceImpl {
         if let Err(error) = result {
             warn!(
                 domain = hold.domain.as_str(),
-                coordination = %hold.coordination,
+                held_for = %hold.held_for,
                 error = %format_args!("{error:#}"),
                 "failed to end the settled hold of a planned move"
             );

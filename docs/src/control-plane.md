@@ -814,7 +814,9 @@ recorded stay applied.
 ## Planned Ownership Handoffs And Failover
 
 Node drain, the ownership move of a graceful-shutdown drain, placement consolidation, and `RELOCATE`
-are planned ownership handoffs.
+are planned ownership handoffs. Each one is a recorded move:
+[The Record Of A Move](#the-record-of-a-move) states what the cluster records of it, who runs it and
+how a new leader continues it.
 The schedule names each moved execution by its logical node and `Unit`: one `Partition` unit per
 partition for a relay of a partitioned parametrizer, each moving on its own, and one `Single` unit
 for every other node. Capture, preparation, activation, freeze and forced-recovery records carry
@@ -859,9 +861,9 @@ each new unit. A destination reads all of a preparation's sources at the same ti
 the prepared moves proceeds the same way. One preparation deadline bounds all of it, so a handoff
 takes about as long as its slowest chain of requests, not the sum of every move's requests. A
 capture or a confirmation only reads, so the first one that fails ends the handoff at once. A
-preparation persists on its recipients, so every preparation is recorded before any starts, and
-after one fails the coordinator lets the others finish. It then discards every preparation it
-attempted and releases the hold.
+preparation persists on its recipients, so after one fails the coordinator lets the others finish.
+It then ends the move without switching it: each recipient discards the copy once it applies the
+end, and each participant's hold ends with it.
 
 Capture reads what each frozen branch publishes, not the last periodic snapshot. The freeze asks
 every branch of a moved processor to publish its live state, so a deduplicator's keys, a window's
@@ -890,16 +892,14 @@ writing the candidate schedule.
 The hold lasts for as long as the move needs it, and no deadline ends it once its participant
 drained. [The Hold Of A Planned Move](#the-hold-of-a-planned-move) defines who ends it and when.
 
-If activation fails after a schedule commit, because a participant cannot apply the committed
-revision or the destination does not confirm activation, the command answers with that failure,
-naming the node and its reason, and the moved unit stays held until every node has applied the
-move. The coordinator keeps the hold in the background, and once every participant has prepared the
-revision it activates the destination and releases the hold. The moved unit's records wait at its
-gate meanwhile, so none is routed to a node that does not run the unit, negatively acknowledged or
-sent again, and the participant that failed keeps its previous execution and retries on its
-reconciliation cadence. If the coordinator stops or stops leading, or a participant restarted so the
-handoff can never activate, each remaining participant ends its hold as soon as it runs the move. A
-node that stops ends the holds it keeps with its runtime, as
+If activation fails after the switch, because a participant cannot apply the committed revision or
+the destination does not confirm activation, the command answers with that failure, naming the node
+and its reason, and the move stays switched. The executor of the move takes it over: it activates
+the destination once the destination applies the switch, and then ends the move. The moved unit's
+records wait at its gate meanwhile, so none is routed to a node that does not run the unit,
+negatively acknowledged or sent again, and the participant that failed keeps its previous execution
+and retries on its reconciliation cadence. Each participant ends its hold once it applies the move's
+end and runs the move. A node that stops ends the holds it keeps with its runtime, as
 [Ownership Handoff During Shutdown](shutdown.md#ownership-handoff-during-shutdown) describes.
 
 Pending `REQUIRED WAIT` materialized records cannot finish a planned drain because the dependency is
@@ -917,12 +917,14 @@ placement change, or `DRAIN NODE` of the same domain are mutually exclusive.
 The leader refuses the relocation's schedule write when it lost its leadership or cannot confirm
 it. A leader whose lease lapsed cannot confirm it, and refuses a new write before appending it. Such
 a refusal does not fail the relocation. The relocation answers `OutcomeUnknown` with cause
-`LeadershipLost`, and its execution stays applying. It releases its hold at once when its lease had
-lapsed, which leaves the domain on its previous schedule, and otherwise once what became of the write
-is settled. The leader that resumes it, or a repetition under the same execution reference, plans the
-unit again from the schedule committed by then. Any other refusal of the write fails the relocation:
-the Models, one of the units it moves, or a node those units leave or take changed since planning, or
-a node its hold holds something on restarted. A cordon, a join, a restart or a new record of any other
+`LeadershipLost`, and its execution stays applying. Its move stays recorded until the executor of
+whoever leads ends it, which leaves the domain on its previous schedule, or finishes it when the
+write did switch it. The leader that resumes the relocation, or a repetition under the same execution
+reference, first waits until no move the relocation asked for is still recorded. It then answers
+with the units those moves switched, `relocated N of M`, whichever leader ended them, and plans the
+unit again only when none of them switched. Any other refusal of the write fails the relocation: the
+Models, one of the units it moves, or a node those units leave or take changed since planning, or a
+node its hold holds something on restarted. A cordon, a join, a restart or a new record of any other
 node refuses no relocation.
 
 `RELOCATE` is immediate, non-transaction content, like `CORDON`, `UNCORDON`, `DRAIN`, and
@@ -1091,33 +1093,22 @@ planned handoff keeps the generation. Generation transitions are published only 
 schedule, so they are serialized with every other mutation of the domain through the same lease or
 automatic-decision fence as the schedule itself.
 
-For a planned handoff, each prepare destination becomes a tracked participant before the
-side-effecting request is sent. A lost response and cancellation of the coordinating future are
-therefore cleaned up like acknowledged preparations. Cleanup retries an exact discard and never
-uses gate release as evidence that the durable preparation was removed.
+A destination keeps each copy it prepared, durably and keyed by the move, for as long as the move is
+recorded. A lost prepare response, the cancellation of the requester's task, a leader change and a
+participant's restart, which also ends the hold the participant kept, therefore leave nothing a
+sweep has to find: a copy whose move switched to the destination activates when the destination
+applies the switch, and a copy whose move ended without switching goes when the destination applies
+the end. A participant that restarts is recorded again under its new run, and a switch planned
+against its earlier record is refused once that record is committed. Replacement, discard and
+activation compare the complete transition of the move, its runs and the unit, so duplicate or
+reordered work is idempotent and cannot affect another move's copy.
 
-The surviving leader reconciles preparations after it orders all inherited schedule proposals with
-a committed consensus barrier. A destination preserves a preparation when its exact transition is
-the committed owner change, regardless of coordinator or participant restart, so normal schedule
-application can activate it. It also preserves uncommitted work from the same leader process while
-the domain's committed Models and the unit's record are still the base the move was planned against
-and still assign the moved unit to its source, because that leader can still commit the move. A participant's
-restart, which also ends the hold the participant kept, does not remove such a preparation: when the
-move commits, the destination activates the copy it kept, and the coordinator's own cleanup removes
-the preparations of a move it does not commit. A participant
-that restarts is recorded again under its new run, and a commit planned against its earlier record
-is refused once that record is committed. The destination durably removes every other
-preparation. Replacement, discard, activation, and reconciliation compare the complete operation
-identity, so duplicate or reordered work is idempotent and cannot affect another operation's
-preparation.
-
-A preparation that a destination reloads at startup names the earlier run of that node. An
-activation request that matches it names that earlier run too, and the destination refuses it before
-it activates anything. Only the preparation's committed transition activates it: the node's
-application of the committed schedule installs it as it installs every planned move, in the domain's
-first build at startup, or in place when the transition commits later. An activation request never
-rebuilds a destination's running domain; it waits until the node's schedule application has
-activated the move, so the domain's other entities keep running with what they hold.
+A copy that a destination reloads at startup names the earlier run of that node, and still
+activates: the switch of its move, a transition the move's identity names, installs it as it
+installs every recorded move, in the domain's first build at startup, or in place when the switch
+commits later. An activation step never rebuilds a destination's running domain; it waits until the
+node's schedule application has activated the move, so the domain's other entities keep running with
+what they hold.
 
 The entity-gate lease of an alteration, a partition-count change or a WASM state reset is
 deadline-bound. It releases its relay fences and ingestor holds at the configured entity-gate
@@ -1147,43 +1138,113 @@ every node synchronizes its registry cache from the committed schedule across le
 
 What it does not do is provide transactional semantics for the actual records flowing through the graph. Message batches and ACK state are data-plane hot-path state and are never persisted by the control plane.
 
+### The Record Of A Move
+
+Every planned move is a fact in the cluster's record, written in three steps:
+
+- **Begin.** The requester records the move in the record of every unit it moves or reads, under
+  the requester's own domain mutation and fenced by everything its plan read, so a begin is refused
+  once any of that changed. A unit takes part in one move at a time: a move recorded later for a unit
+  is refused until the earlier one ends, and its requester plans again then.
+- **Switch.** The units are placed on their destinations under the move's transition, and the move
+  is recorded switched. The requester's own write switches it: `RELOCATE`, `DRAIN NODE`, a stopping
+  node and `START` under their domain mutation, a model change or a transaction's `COMMIT` in the one
+  indivisible write of its Models, and the partition watcher in its topology update. Consensus
+  accepts the switch only while the move is recorded and preparing, and only under the leadership
+  that runs it, so a leadership that lost its leadership and leads again never switches a move it
+  planned before, whose source may have run on since.
+- **End.** The executor ends the move, and the record no longer holds it. An end decided while the
+  move prepared never ends one that switched meanwhile. The end records what the move moved, and
+  whether it switched, on the command that asked for it, while that command applies.
+
+What a unit's record holds of its move is the move's identity, a UUID that also names the ownership
+transition the switch writes; its kind, `planned`; its phase, `preparing` or `switched`; the runs of
+the source and the destination; the generation of the unit's record the move was planned against;
+and the command that asked for it. Units that move together, every unit one `RELOCATE` moves or a
+hard colocation group, share one move. Execution plans read only where the units are, never the move.
+`SHOW CLUSTER STATUS` shows `move=<id> move_kind=planned move_phase=preparing|switched` on the line of
+every unit that takes part in a move.
+
+One executor on the leader runs every recorded move. The requester that records a move runs its
+steps in its own task, and that run carries the move. Once the run ends without ending the move, as
+when the requester is cancelled or its write may still be recorded, or once the leadership changes,
+the executor takes the move over: it finishes a move that switched, activating each moved unit on
+its destination and then ending the move, and it ends a move that did not switch, so its source keeps
+its units. No command has to run for a move to continue. A takeover that fails, as one whose
+destination cannot run its units yet does, is tried again at the cluster's
+`OWNERSHIP_HANDOFF_POLL_INTERVAL`.
+
+Every step a node is asked to take for a move (the gate and its drain, capture, preparation,
+confirmation and activation) names the move, the leadership that runs it and the revision that
+recorded it. A node answers a step only once it has applied that revision and only while its applied
+record holds the move, and refuses a step from a leadership it knows to be over. Each node keeps what
+a move left on it by the record alone:
+
+- A destination keeps the copy it prepared while the move is recorded, across its own restarts and
+  the end of a hold, and activates it when it applies the move's switch. It discards the copy once
+  it applies a revision whose record no longer holds the move. An activation step activates
+  nothing: it asks whether the destination's application of the switch activated the copy, so the
+  destination answers it by the record and the copy it holds, whichever of its runs prepared the
+  copy. A destination that restarted after the switch answers once its new run applies the switch.
+- A former owner keeps the state it froze until its hold ends.
+- A hold of a move ends once its node applied the move's end and runs the held units where the
+  committed schedule places them.
+
+A destination that applies a switch while it holds no copy of a moved unit, and has not activated
+one, does not run the unit, and its answer to the activation step says that the copy is missing. The
+executor then records an explicit reset of every state component of the unit, which
+`SHOW CLUSTER STATUS` shows as `state_recovery=reset` with the components it reset and which the
+command's answer reports, and the destination starts the unit from that reset. A unit never starts
+without its state silently.
+
+A command that a new leader resumes waits until no move it asked for is still recorded, then answers
+with what those moves made, so it answers once whichever leader finished it: a `RELOCATE` answers
+`relocated N of M` with the units its moves switched, and a `DRAIN NODE` lists the units moved
+before the leader change beside the moves its run makes.
+
 ### The Hold Of A Planned Move
 
 A move's source gives its state away when it is captured, and its destination starts from that
-capture once the move is committed. The hold keeps the source from running past the capture and the
+capture once the move switched. The hold keeps the source from running past the capture and the
 producers from reaching the source, so it lasts for as long as the move needs it and no length of
 time ends it. Each participant's hold begins with the preparation deadline, so an engagement that
-reaches a participant after its coordinator gave the move up, or that never drains, ends by itself.
-The drain reading that finds the participant drained freezes its state for capture and takes the hold
-up, and from then on no deadline ends it. A participant lets only the node it sees leading engage or
-take up such a hold, because only the leader coordinates planned moves.
+reaches a participant after its move was given up, or that never drains, ends by itself. The drain
+reading that finds the participant drained freezes its state for capture and takes the hold up, and
+from then on no deadline ends it. A participant lets only the leadership it sees leading engage or
+take up such a hold, because only the executor of the leader runs recorded moves.
 
-A hold ends in one of two ways:
+A hold ends with its move's end:
 
-- **Its coordinator ends it.** A move whose schedule was not proposed, or was refused, releases its
-  hold at once. A committed move releases it once its participants have prepared the revision, and
-  the release names a revision at which the move is settled.
-- **The coordinator's successor ends it.** Whoever leads reconciles handoffs when it starts to lead
-  and whenever a member's run changes, after a consensus barrier that follows everything its
-  predecessors proposed. Every node then ends the holds that another process than the leader's own
-  coordinated, as if their coordinator had released them at that barrier. This covers a coordinator
-  that lost its leadership and one that stopped, also one whose node restarted quickly enough to
-  resume leading its own term.
+- **The move's record ends it.** Every node ends the hold of a move once it applied a revision
+  whose record no longer holds the move, whichever leader wrote the end. This covers an executor that
+  lost its leadership and one that stopped.
+- **The move's executor releases it.** Once the end it wrote is recorded, the run that ended the
+  move releases its holds, naming the revision of the end, which only asks each participant sooner
+  for what the record already decided.
 
-A participant ends a hold that is settled at a revision only once it has applied that revision and
-runs every held unit where the committed schedule places it. Until then its source stays frozen and
-its producers stay fenced, whoever ended the hold and however slowly the participant applies the
-move. A participant that is cut off from the cluster's majority learns of no end and keeps the moved
-part held until it reaches the majority again; its records wait meanwhile, and none is lost.
+A move that switched ends only once its destinations activated it and every destination prepared
+the revision that runs the moved units. A participant whose hold ends sends what it held to where
+the record places the unit, so the node that runs the unit must route by the switch first. A
+destination that keeps failing to prepare that revision keeps the move switched and every hold in
+place until it prepares it, and no record reaches a node that does not run its unit.
 
-The write that commits a planned move carries the leadership, its node and its term, under which the
-hold was taken, and consensus refuses it under any other. A coordinator that lost its leadership and
-leads again therefore never commits a move it planned before, whose source may have run on since. A
-refusal known to precede the log, or one the applied state decided, releases the hold at once. When
-the outcome of the write is unknown, because the leadership ended or the coordinating task was
-cancelled while the write was in flight, the hold stays until the outcome is settled: the coordinator
-records the same barrier after the write, or waits until it applied what a later leadership wrote,
-and only then releases the hold, naming that revision.
+Only the run that records a move writes its switch. A run that gives its move up before any write
+that switches it, and cannot record the move's end, as a stopping leader that lost its majority
+cannot, ends its own node's hold at once: the move can no longer switch, so its source keeps its
+units whatever the next leader records. Every other node's hold ends with the end the next leader
+records.
+
+A participant ends a hold only once it has applied the revision its end names and runs every held
+unit where the committed schedule places it. Until then its source stays frozen and its producers
+stay fenced, however slowly the participant applies the move. A participant that is cut off from the
+cluster's majority learns of no end and keeps the moved part held until it reaches the majority
+again; its records wait meanwhile, and none is lost.
+
+A refusal of the switch known to precede the log, or one the applied state decided, ends the move
+without switching it. When the outcome of the switch is unknown, because the leadership ended or the
+requester's task was cancelled while the write was in flight, the move stays recorded and its holds
+stay: the executor of whoever leads then reads from the record whether it switched, and finishes or
+ends it.
 
 ## Cluster Identity Bootstrap
 

@@ -25,28 +25,25 @@ use super::*;
 impl Runtime {
     pub(crate) async fn capture_selected_ownership_handoff_state(
         &self,
-        coordination: &CoordinationIdentity,
+        step: &MoveStep,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
-        base_schedule_fingerprint: [u8; 32],
         selection: nervix_interconnect::OwnershipHandoffSelection,
     ) -> OwnershipHandoffResult<Vec<nervix_interconnect::OwnershipHandoffCheckpoint>> {
         let member = NodeUnitRef::new(entity.clone(), unit);
         if !self.entity_gate_operation_owns_unit(
-            coordination,
+            &GateOperation::Move(step.clone()),
             domain,
             &member,
             EntityGatePurpose::OwnershipHandoff,
         ) {
             return Err(OwnershipHandoffError::participant(format!(
-                "coordination identity '{coordination}' does not hold the ownership gate for {} \
-                 '{}'",
+                "{step} does not hold the ownership gate for {} '{}'",
                 entity.kind.as_str(),
                 entity.identifier.as_str()
             )));
         }
-        self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         match selection {
             nervix_interconnect::OwnershipHandoffSelection::Unit => {
                 self.capture_frozen_ownership_handoff_state(domain, entity, unit)
