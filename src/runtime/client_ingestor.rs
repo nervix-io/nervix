@@ -784,6 +784,7 @@ impl Runtime {
         dependencies: IngestorDependencies,
     ) {
         let IngestorDependencies {
+            routing,
             handles,
             output_routes,
             filter_where,
@@ -810,12 +811,9 @@ impl Runtime {
                         runtime: self.clone(),
                         domain: domain.clone(),
                         ingestor: ingestor.name.clone(),
-                        policy: ingestor.general_error_policy.clone(),
+                        routing,
+                        metadata: output_routes.metadata.clone(),
                         counters,
-                        errors: self.inner.metrics.node_message_errors(
-                            domain,
-                            &NodeRef::new(ModelKind::Ingestor, ingestor.name.clone()),
-                        ),
                     },
                 ))
             }
@@ -1900,7 +1898,7 @@ impl AdmissionWorker {
             let stopped = matches!(allowance, BatchAllowance::Stopped);
             let result = match allowance {
                 BatchAllowance::Admitted => self.intake.admit(job).await,
-                BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection),
+                BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
                     detail: None,
@@ -2035,11 +2033,11 @@ impl AdmissionWorker {
         decided
     }
 
-    /// Consumes a batch no allowance can ever admit: reports it under the ingestor's general error
-    /// policy, counts it, and answers it `processing_failed` with cause `rejected` through an ACK
-    /// root that fails at once. Under a quiesce the batch is refused instead and charged nothing,
-    /// since its producer sends it again once admission reopens.
-    fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
+    /// Consumes a batch no allowance can ever admit: offers its error to the ingestor's own arms,
+    /// counts it, and answers it `processing_failed` with cause `rejected` through an ACK root
+    /// that fails at once. Under a quiesce the batch is refused instead and charged nothing, since
+    /// its producer sends it again once admission reopens.
+    async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
         let (root, completion) = match self
             .intake
             .quiesce
@@ -2057,7 +2055,18 @@ impl AdmissionWorker {
             .allowance
             .as_ref()
             .verified("only an execution with a RATE LIMIT allowance rejects a batch through it");
-        allowance.reject(rejection);
+        // The batch's answer is its rejection, so what the ingestor's arms send of it waits for
+        // nothing the producer waits for. A client batch has no transport payload or metadata.
+        allowance
+            .reject(
+                rejection,
+                RefusedPayload {
+                    bytes: None,
+                    metadata: None,
+                    acks: AckSet::empty(),
+                },
+            )
+            .await;
         root.no_ack(format!("rate limit rejection {rejection}"));
         AdmissionResult::Admitted {
             completion,

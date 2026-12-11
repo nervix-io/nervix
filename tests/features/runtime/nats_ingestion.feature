@@ -22,7 +22,7 @@ Feature: NATS ingestion
         FROM receive_client SUBJECT 'receive_limit_{{test_id}}'
         QUEUE GROUP 'reader_{{test_id}}' INSTANCES 1 MODE NO ACK
         ON QUIESCE DROP DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -109,8 +109,7 @@ Feature: NATS ingestion
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -170,8 +169,7 @@ Feature: NATS ingestion
         INHERIT ALL
         PARAMETRIZED BY by_nats_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -232,8 +230,7 @@ Feature: NATS ingestion
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -320,8 +317,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -387,7 +383,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'sized_{{test_id}}' CONSUMER 'nervix_{{test_id}}' MODE <mode>
           RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION events_subscription TO events;
       START;
       """
@@ -445,7 +441,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'limited_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "intake" on the leader node contains
@@ -493,8 +489,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "900s" NATS JetStream consumer "nervix_{{test_id}}" of stream "bulk_{{test_id}}" delivers each of its 100000 messages once and acknowledges them all
@@ -535,15 +530,13 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'redelivered_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
         ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -599,8 +592,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
@@ -642,8 +634,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "nats_orders" on the leader node contains
@@ -690,8 +681,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -758,8 +748,7 @@ Feature: NATS ingestion
         FROM nats_main STREAM 'release_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
           MODE ACK SEQUENTIAL ACK TIMEOUT 10s RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND DECODE USING notification_codec
-        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO notifications INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" NATS JetStream consumer "nervix_{{test_id}}" of stream "release_{{test_id}}" has a waiting pull request
@@ -813,8 +802,7 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
       """
@@ -901,15 +889,13 @@ Feature: NATS ingestion
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE NATS SUBJECT EMITTER nats_forward FROM notifications
         TO nats_main SUBJECT 'failover_out_{{test_id}}'
           MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s
         ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
           INHERIT ALL
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       START;
       DESCRIBE INGESTOR nats_orders;
       """

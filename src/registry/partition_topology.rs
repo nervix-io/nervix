@@ -18,11 +18,11 @@ use std::{
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    ClientConfigEntry, ClientName, ClientResourceMount, DomainName, DomainSchedule,
-    GeneralErrorPolicy, IngestorEntity, IngestorExternalPartitions, IngestorName,
-    InheritedPartitionLayout, KafkaIngestor, KafkaOffsetMode, KafkaTopicName, Model, ModelIndex,
-    ModelKind, NodeRef, ParametrizerName, ParametrizerPartitions, PartitionSourceFingerprint,
-    PartitionTopology, PulsarIngestor, PulsarTopicName, SourcePartitionObservation,
+    ClientConfigEntry, ClientName, ClientResourceMount, DomainName, DomainSchedule, IngestorEntity,
+    IngestorExternalPartitions, IngestorName, InheritedPartitionLayout, KafkaIngestor,
+    KafkaOffsetMode, KafkaTopicName, Model, ModelIndex, ModelKind, NodeRef, ParametrizerName,
+    ParametrizerPartitions, PartitionSourceFingerprint, PartitionTopology, PulsarIngestor,
+    PulsarTopicName, SourcePartitionObservation,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -106,7 +106,6 @@ pub(crate) struct PartitionSourceSpec {
     /// Whether the ingestor is a Pulsar reader declared `INSTANCES PER TRANSPORT PARTITION`, whose
     /// instances are dealt the topic's partition topics whatever parametrization it applies.
     pub(crate) deals_partition_topics: bool,
-    pub(crate) general_error_policy: GeneralErrorPolicy,
 }
 
 impl PartitionSourceSpec {
@@ -245,7 +244,6 @@ pub(crate) fn source_specs(
                 fingerprint,
                 parametrizers,
                 deals_partition_topics,
-                general_error_policy: ingestor.general_error_policy.clone(),
             },
         );
     }

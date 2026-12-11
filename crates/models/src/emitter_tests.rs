@@ -3,11 +3,11 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use crate::{
     AckMode, AlterEmitter, AlterEmitterError, AlterEmitterOperation, ClickHouseEmitter,
     ClickHouseTableEmitter, CreateEmitter, EmitterBatchContractError, EmitterBody, EmitterEntity,
-    ErrorArms, Expression, FlushPolicy, GeneralErrorPolicy, HttpEmitter, HttpRequestEmitter,
-    KafkaEmitter, KafkaTopicEmitter, Literal, MongoDbCollectionEmitter, MongoDbConflictAction,
-    MongoDbEmitter, MySqlConflictAction, MySqlEmitter, MySqlTableEmitter, PostgresConflictAction,
-    PostgresEmitter, PostgresTableEmitter, ProcessorInputs, RetryPolicy, SentryEmitter,
-    SentryEventEmitter, SqsEmitter, SqsQueueEmitter, ZeroMqEmitter, ZeroMqPushEmitter,
+    ErrorArms, Expression, FlushPolicy, HttpEmitter, HttpRequestEmitter, KafkaEmitter,
+    KafkaTopicEmitter, Literal, MongoDbCollectionEmitter, MongoDbConflictAction, MongoDbEmitter,
+    MySqlConflictAction, MySqlEmitter, MySqlTableEmitter, PostgresConflictAction, PostgresEmitter,
+    PostgresTableEmitter, ProcessorInputs, RetryPolicy, SentryEmitter, SentryEventEmitter,
+    SqsEmitter, SqsQueueEmitter, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 
 fn named<N>(raw: &str) -> N
@@ -63,7 +63,6 @@ fn emitter_alter_applies_operations_in_order_and_is_atomic() {
             max_batch_size: "1MiB".to_string(),
         },
         error_arms: ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: crate::RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -159,7 +158,6 @@ fn http_emitter_alter_replaces_body_explicitly_and_rejects_drop_encode() {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: crate::RouteConstruction::default(),
         materialized_state: Vec::new(),
@@ -274,7 +272,6 @@ fn batching_emitter(
         batch,
         flush_policy: FlushPolicy::Immediate,
         error_arms: ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
 
         mode: AckMode::Attached,
         construction: crate::RouteConstruction::default(),
@@ -573,7 +570,6 @@ fn emitter_alter_reports_name_and_commit_policy_errors() {
         batch: None,
         flush_policy: FlushPolicy::Immediate,
         error_arms: ErrorArms::NONE,
-        general_error_policy: GeneralErrorPolicy::Log,
         mode: AckMode::Attached,
         construction: crate::RouteConstruction::default(),
         materialized_state: Vec::new(),

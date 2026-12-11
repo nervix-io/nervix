@@ -240,11 +240,11 @@ pub fn may_acquire(operation: &str) -> bool {
 pub fn host_service(name: &str) -> bool {
     matches!(
         name,
-        "cancellation"
+        "batch_failures"
+            | "cancellation"
             | "dns"
             | "domain_offsets"
             | "executor"
-            | "general_errors"
             | "listener"
             | "metrics"
             | "pool"

@@ -34,8 +34,7 @@ Feature: Syslog encoding preservation
         TO syslog_events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
       CREATE KAFKA TOPIC EMITTER syslog_frames FROM syslog_events
         TO kafka_main TOPIC 'syslog_exact_{{test_id}}'
@@ -43,7 +42,7 @@ Feature: Syslog encoding preservation
           ENCODE USING syslog_codec
         INHERIT ALL
         <batch_clause>
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     And http payload is posted to host "http-{{test_id}}.example.com" path "/events"

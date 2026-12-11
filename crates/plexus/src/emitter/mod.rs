@@ -513,34 +513,27 @@ pub fn create_emitter_parser<'src>()
             .then(declared_creation())
             .then(flush_each())
             .then(error_arms())
-            .then(general_error_policy())
-            .map(
-                |(
-                    (((if_not_exists, declared), flush_policy), error_arms),
-                    general_error_policy,
-                )| {
-                    let parsed = declared.destination;
-                    CreateStatement::new(
-                        CreateEmitter {
-                            labels: Default::default(),
-                            instances: declared.instances,
-                            name: declared.name,
-                            from: declared.from,
-                            materialized_state: declared.materialized_state,
-                            connector: Box::new(parsed.destination),
-                            body: parsed.body,
-                            envelope: Box::new(parsed.envelope),
-                            batch: parsed.batch,
-                            construction: parsed.construction.unwrap_or_default(),
-                            mode: declared.mode,
-                            flush_policy,
-                            error_arms,
-                            general_error_policy,
-                        },
-                        if_not_exists,
-                    )
-                },
-            )
+            .map(|(((if_not_exists, declared), flush_policy), error_arms)| {
+                let parsed = declared.destination;
+                CreateStatement::new(
+                    CreateEmitter {
+                        labels: Default::default(),
+                        instances: declared.instances,
+                        name: declared.name,
+                        from: declared.from,
+                        materialized_state: declared.materialized_state,
+                        connector: Box::new(parsed.destination),
+                        body: parsed.body,
+                        envelope: Box::new(parsed.envelope),
+                        batch: parsed.batch,
+                        construction: parsed.construction.unwrap_or_default(),
+                        mode: declared.mode,
+                        flush_policy,
+                        error_arms,
+                    },
+                    if_not_exists,
+                )
+            })
             .boxed()
     })
 }
@@ -650,7 +643,7 @@ fn input_operations<'src>() -> Vec<Operation<'src>> {
 }
 
 /// The operations every emitter accepts on how it collects, attaches and flushes, and on what it
-/// does with the errors of its rows and its general errors.
+/// does with the errors of its rows.
 fn delivery_operations<'src>() -> Vec<Operation<'src>> {
     let set_collect = kw(Identifier::Set)
         .ignore_then(collect_for())
@@ -665,15 +658,12 @@ fn delivery_operations<'src>() -> Vec<Operation<'src>> {
         .map(|flush_policy| AlterEmitterOperation::SetFlush { flush_policy });
     let alter_error_arms = error_arms_alteration()
         .map(|alteration| AlterEmitterOperation::AlterErrorArms { alteration });
-    let set_general_error =
-        set_general_error_policy().map(|policy| AlterEmitterOperation::SetGeneralError { policy });
     vec![
         set_collect.boxed(),
         drop_collect.boxed(),
         set_attachment.boxed(),
         set_flush.boxed(),
         alter_error_arms.boxed(),
-        set_general_error.boxed(),
     ]
 }
 

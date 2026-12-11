@@ -105,7 +105,7 @@ public final class CommandReportTests {
                 "CREATE CLIENT PRODUCER INGESTOR readings_in_" + reorderer + " FROM SCHEMA reading_" + reorderer + " "
                     + "MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND "
                     + "TIMESTAMP NOW TO readings_" + reorderer + " INHERIT ALL UNPARAMETRIZED "
-                    + "FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                    + "FLUSH IMMEDIATE;",
                 "CREATE REORDERER " + reorderer + " FROM readings_" + reorderer + " BY input.id MAX TIME 1h "
                     + "UNPARAMETRIZED TO ordered_" + reorderer + " INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;")) {
             completed(owner, statement);

@@ -15,9 +15,7 @@
 
 use std::fs;
 
-use nervix_models::{
-    ClientConfigSchemaError, GeneralErrorPolicy, IngestorEntity, SyslogListenerIngestor,
-};
+use nervix_models::{ClientConfigSchemaError, IngestorEntity, SyslogListenerIngestor};
 
 use super::*;
 use crate::registry::{
@@ -66,7 +64,7 @@ fn syslog_listener(name: &str, client: &str) -> Model {
             codec: named("event_codec"),
         }),
         timestamp_source: None,
-        general_error_policy: GeneralErrorPolicy::Log,
+        error_arms: nervix_models::ErrorArms::NONE,
         filter_where: None,
     })
 }

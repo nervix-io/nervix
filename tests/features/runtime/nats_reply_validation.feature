@@ -16,7 +16,7 @@ Feature: NATS reply subject validation
       CREATE NATS SUBJECT EMITTER request_out FROM events
         TO nats_main SUBJECT 'requests'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
-        REPLY TO '<reply>' INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        REPLY TO '<reply>' INHERIT ALL FLUSH IMMEDIATE;
       """
 
     Examples:

@@ -18,11 +18,11 @@ use std::collections::BTreeMap;
 use nervix_models::{
     AckMode, ClusterNodeName, CodecWireFormat, CommandExecutionReference, CreateClientZeroMq,
     CreateCodec, CreateDeduplicator, CreateEmitter, CreateGenerator, CreateReingestor, CreateRelay,
-    CreateSchema, EmitterBody, EmitterEntity, ErrorArms, FlushPolicy, GeneralErrorPolicy,
-    MaterializedRelayState, ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule,
-    ParseAsType, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayParametrization,
-    RetryPolicy, RouteConstruction, RouteParametrization, ScheduledDomain, SchemaField, SchemaName,
-    WasmStateReset, WasmStateResetReason, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
+    CreateSchema, EmitterBody, EmitterEntity, ErrorArms, FlushPolicy, MaterializedRelayState,
+    ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, ParseAsType, ProcessorInputs,
+    ProcessorOutput, ProcessorOutputs, RelayParametrization, RetryPolicy, RouteConstruction,
+    RouteParametrization, ScheduledDomain, SchemaField, SchemaName, WasmStateReset,
+    WasmStateResetReason, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
 };
 use nervix_primitives::{
     sync::{mpsc, watch},
@@ -79,6 +79,7 @@ fn deduplicating_revision(domain: &DomainName) -> Arc<ExecutionRevision> {
                 mode: AckMode::Attached,
                 filter_where: None,
                 materialized_state: Vec::new(),
+                error_arms: nervix_models::ErrorArms::NONE,
             })),
         ],
         Vec::new(),
@@ -539,7 +540,7 @@ fn wasm_reset_nodes(processor: &ModelName) -> Vec<NodeSchedule> {
                     max_memory_bytes: nonzero!(67_108_864u64),
                     max_table_elements: 4_096,
                 },
-                global_error_policy: nervix_models::GeneralErrorPolicy::Log,
+                error_arms: nervix_models::ErrorArms::NONE,
                 rejected_state_policy: Default::default(),
                 mode: AckMode::Attached,
                 filter_where: None,
@@ -790,7 +791,6 @@ fn emitting_nodes() -> Vec<NodeSchedule> {
             batch: None,
             flush_policy: FlushPolicy::Immediate,
             error_arms: nervix_models::ErrorArms::NONE,
-            general_error_policy: GeneralErrorPolicy::Log,
             mode: AckMode::Attached,
             construction: RouteConstruction::default(),
             materialized_state: Vec::new(),
@@ -991,6 +991,7 @@ fn reingesting_nodes() -> Vec<NodeSchedule> {
             mode: AckMode::Attached,
             materialized_state: Vec::new(),
             filter_where: None,
+            error_arms: nervix_models::ErrorArms::NONE,
         },
     )));
     nodes

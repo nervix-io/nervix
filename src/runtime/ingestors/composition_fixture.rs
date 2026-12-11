@@ -293,7 +293,7 @@ impl ComposingNode {
                             },
                         ),
                         timestamp_source: None,
-                        general_error_policy: GeneralErrorPolicy::Log,
+                        error_arms: nervix_models::ErrorArms::NONE,
                         filter_where: None,
                     }),
                 ],
@@ -455,6 +455,10 @@ impl ComposingNode {
         let ingestor = self.ingestor();
         let host = RuntimeIngestorHost::new(RuntimeIngestorHostSpec {
             kind: P::Connector::KIND,
+            routing: self
+                .runtime
+                .domain_routing(&self.domain)
+                .assured("the fixture publishes its domain's routing when it installs the domain"),
             handles: self
                 .runtime
                 .ingest_task_handles(&self.domain, &ingestor.name, ingestor.unit)
@@ -492,7 +496,6 @@ impl ComposingNode {
                 retry,
                 nervix_connector::RetryBackoffSettings::default(),
             ),
-            general_error_policy: GeneralErrorPolicy::Log,
             rate_limit: None,
             connector_host,
         });

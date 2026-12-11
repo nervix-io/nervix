@@ -386,7 +386,9 @@ parametrization. Routes can be added, removed, and moved in order. They edit inh
 ordered output assignments and function invocations, an optional `WHERE` expression, branch key
 assignments, an explicit flush policy, and the route's error arms, each with its class, an optional
 `WHERE` expression, ordered actions and `RETHROW`. An arm's `SEND TO` selects an unparametrized
-relay and its own field assignments. The node-wide general error policy is also required. The draft
+relay and its own field assignments. The error-arms section of a route has two buttons, **Before
+the routes** and **This route**, that choose which list it edits: the ingestor's own arms, which
+handle what fails before any route, or the arms of that route. The draft
 retains incomplete values and shows the canonical Plexus preview only when every required choice and
 expression is valid. It submits through the usual durable command path, including attached
 transactions and reconnect recovery.
@@ -399,7 +401,9 @@ Both forms keep input predicates, optional collection bounds, materialized depen
 output routes in visible order. A materialized dependency resolves against the incoming branch and
 requires `REQUIRED SKIP`, `REQUIRED WAIT`, or `DEFAULT` with ordered assignments. Each transforming
 route has ordered inheritance, output assignments, and invocations, an optional predicate, an
-explicit flush policy, and the route's error arms. Server-backed choices restrict
+explicit flush policy, and the route's error arms. As in the ingestor form, **Before the routes**
+and **This route** choose whether the error-arms section edits the processor's own arms or the
+route's; every processor form except a generator's offers both. Server-backed choices restrict
 output and error relays to the required parametrization and offer only materialized relays for
 state. A changed domain or dependent reference keeps the draft visible and requires the affected
 choice to be selected again. The preview and durable submission use the completed semantic Model;
@@ -477,12 +481,12 @@ positive whole number of fuel units, `MAX MEMORY` a positive byte size such as `
 required. `ON REJECTED STATE` starts at `PRESERVE`, and the form states the consequence of each
 choice: `PRESERVE` keeps a snapshot the recreated guest refused and reports the refusal until an
 operator acts, while `RESET` replaces that branch's state lifetime once through the coordinated
-reset, starting it from the guest's initial state. `ON GLOBAL ERROR` requires `LOG` or `IGNORE`.
-The guest owns when its routes emit, so a route declares no flush policy; its set-only
-construction inserts the guest's output fields, one aligned to each field of the route's relay,
-and, when parametrized, the branch key's fields. The guest module is compiled when the processor is
-created, so a missing or invalid module, or a route that reads the live input, is reported inline
-while the draft stays editable. [Generator](processors.md#generator),
+reset, starting it from the guest's initial state. Guest failures go to the processor's own arms,
+which **Before the routes** edits. The guest owns when its routes emit, so a route declares no flush
+policy; its set-only construction inserts the guest's output fields, one aligned to each field of
+the route's relay, and, when parametrized, the branch key's fields. The guest module is compiled
+when the processor is created, so a missing or invalid module, or a route that reads the live input,
+is reported inline while the draft stays editable. [Generator](processors.md#generator),
 [Inferencer](processors.md#inferencer) and [WASM processor](processors.md#wasm-processor) describe
 the cadence, tensor, state and guest semantics.
 
@@ -500,7 +504,7 @@ Payload controls choose a compatible encoding codec, direct ordered `VALUES` map
 client output, or HTTP `WITHOUT BODY`, as the entity permits. An HTTP emitter's method, path and
 declared headers, each a literal or a client secret, and other emitters' supported header
 invocations remain editable independently of the body. Ordered construction,
-materialized dependencies, flush, error arms and the general error policy use the same semantic
+materialized dependencies, flush and error arms use the same semantic
 Models as the REPL. Materialized-state and error-relay choices must fit every input's
 parametrization. Changing a domain or prerequisite selection invalidates dependent references while
 retaining the draft. The canonical preview and submission use the existing command path, including

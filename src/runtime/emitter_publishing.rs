@@ -1689,7 +1689,7 @@ pub(super) async fn route_row_error(
                     domain: &context.domain,
                     node_kind: ModelKind::Emitter,
                     node: &ModelName::from(&context.emitter),
-                    arms: Some(ErrorArmsSite::Emitter),
+                    arms: Some(ErrorArmsSite::Node),
                     message: RelayMessage { key, record, acks },
                     error,
                     partial_output,

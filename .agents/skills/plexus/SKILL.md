@@ -735,10 +735,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   on in ingest groups while the rest of it is read, it unfolds into any number of messages, and a
   failure ends it there, keeping the messages before it. A payload stays the unit of ingestor
   acknowledgement. `ON EMITTING` must yield exactly one value per record.
-- A payload its codec refuses is consumed, never redelivered: the ingestor's `ON GENERAL ERROR LOG`
-  reports it as a decode rejection, `IGNORE` only counts it, and an acknowledged ingestor commits past
-  it. Read `Ingestors` → `When The Codec Refuses A Payload` before relying on a broker's
-  redelivery or dead-lettering for malformed payloads.
+- A payload its codec refuses is consumed, never redelivered, whatever the ingestor's own error arms
+  do: they keep only what they send, and an acknowledged ingestor commits past it once that is
+  accepted. To keep the bytes, write an ingestor arm before the first `TO`, such as
+  `ON CODEC ERROR SEND TO undecodable SET body = error.payload`, into an optional `SENSITIVE`
+  `BYTES` field; never read `input` in an arm whose class covers `CODEC`. Read `Ingestors` →
+  `Errors Before The Routes` before relying on a broker's redelivery or dead-lettering for malformed
+  payloads.
 - Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
   charges relay memory for what it holds, waiting when there is no room.
   Before relying on a `MODE NO ACK` ingestor to keep its payloads while every permit is held, read
@@ -1021,8 +1024,8 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   [RabbitMQ publishing contract](../../../docs/src/emitters.md#unroutable-messages-and-publishing-outcomes).
 - Treat every route as a newly constructed output. Add `INHERIT` only where that node permits it,
   and initialize every required output field on set-only routes.
-- Write the route's error arms for the failures the user wants handled, most specific first. Add the
-  required general/global policy for the chosen node.
+- Write the route's error arms for the failures the user wants handled, most specific first, and the
+  node's own arms, before its first `TO`, for failures before any route.
 - Add `COLLECT FOR <duration> [MAX BATCH SIZE <bytes>]` after a relay input list only when the node
   should assemble input batches before execution. Omission means no additional input collection.
   The policy is per source relay and branch; correlators configure each side
@@ -1067,7 +1070,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   Use the stored kind in every emitter ALTER head. `SET TO` requires that entity's complete body,
   including its payload selection; changing the connector or entity requires drop and create. Change
   one part in place with `SET <locator>`, `SET|DROP <option>`, `SET MODE`, `SET|DROP <envelope
-  clause>`, the construction operations and `SET GENERAL ERROR`; see `Emitters` → `Altering
+  clause>`, the construction operations and the error arm changes; see `Emitters` → `Altering
   emitters`.
   External table and collection names retain case. Keep client/schema/codec references as identifiers.
 - Put an explicit processor or emitter `ATTACHED | DETACHED` mode after the complete inputs and
@@ -1120,13 +1123,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   [Guest Memory On A Node](../../../docs/src/wasm-processor-guests.md#guest-memory-on-a-node).
   If you are checking a guest module for upload, use the required exports listed in
   [WASM Processor Guests](../../../docs/src/wasm-processor-guests.md#contract-summary).
-- Write the optional `ON REJECTED STATE PRESERVE|RESET` between the last `TO` clause and
-  `ON GLOBAL ERROR`. It answers only a guest's own verdict on the snapshot it was handed, and it
-  defaults to `PRESERVE`. Offer `RESET` only when the user accepts losing that branch's computation
-  state, and say that it replaces the lifetime once rather than retrying. Never present it as a
-  recovery for a compile, initialization, fuel, memory, storage, replication, or authority failure;
-  the policy discards state for none of those under either value. Only an owner loss whose forced
-  recovery cannot prepare the new owner recreates guest state without the guest's verdict.
+- Write the optional `ON REJECTED STATE PRESERVE|RESET` after the last `TO` clause. It answers only
+  a guest's own verdict on the snapshot it was handed, and it defaults to `PRESERVE`. Offer `RESET`
+  only when the user accepts losing that branch's computation state, and say that it replaces the
+  lifetime once rather than retrying. Never present it as a recovery for a compile, initialization,
+  fuel, memory, storage, replication, or authority failure; the policy discards state for none of
+  those under either value. Only an owner loss whose forced recovery cannot prepare the new owner
+  recreates guest state without the guest's verdict.
 - To intentionally replace an existing WASM processor's guest state, use
   `RESET WASM PROCESSOR <processor> STATE FOR UNPARAMETRIZED|ALL BRANCHES|BRANCH KEY { <field> = <literal>, ... };`.
   It acts on the session's active domain, so `USE` that domain first.
@@ -1145,7 +1148,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
   `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
-  `FLUSH`, or an emitter's, with the class always written: `ANY`, `REJECTED`, `FAILED` or one error
+  `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
+  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
+  admission, WASM guest failures); a generator has no list of its own. The two lists are
+  independent: what a route's arms rethrow or miss never reaches the node's arms. Always write the
+  class: `ANY`, `REJECTED`, `FAILED` or one error
   class. The first arm whose class covers the error and whose `WHERE` holds runs, so put a narrower
   arm above a wider one; an arm that can never run is refused. A route needs no arm: what none
   handles is reported and not acknowledged. `DROP` and a completed `SEND TO` acknowledge the row,
@@ -1153,11 +1160,14 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   every required field of the error relay's schema in each `SEND TO ... SET`, because an arm that
   leaves one unset is refused; an optional field left unset is null. Change
   single arms by the number `DESCRIBE` shows, with `ALTER ROUTE TO <relay> ADD <arm> AT <n>`, `DROP
-  ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>`. See [Message
+  ON ERROR <n>` or `REPLACE ON ERROR <n> <arm>` for a route, and the same operations written
+  directly for the node's own list; window processors, correlators, inferencers and WASM processors
+  accept only these in their `ALTER`. See [Message
   errors](../../../docs/src/processors.md#message-errors).
 - On a flush-based route, treat an error arm's `SEND TO` as a separately buffered error output
-  governed by that route's same interval and maximum batch-size boundaries. General/global errors
-  are node-wide and do not inherit route-local `FLUSH`.
+  governed by that route's same interval and maximum batch-size boundaries. What a node's own arms
+  send is delivered at once, under no route's `FLUSH`. A failure that names no row reaches no arm
+  and is always reported.
 - Declare the error relay with the input route's exact parametrizer, or unparametrized for an
   unparametrized input. See `Runtime Nodes` for the branch and error-record contract.
 - Write an emitter's error arms against the emitter's input: every row error, a destination's or

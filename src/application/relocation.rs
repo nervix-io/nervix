@@ -855,6 +855,7 @@ mod tests {
                 mode: Default::default(),
                 filter_where: None,
                 materialized_state: Vec::new(),
+                error_arms: nervix_models::ErrorArms::NONE,
             }),
             SchemaFingerprint::from_digest([1; 32]),
         )

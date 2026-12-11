@@ -52,8 +52,7 @@ Feature: RabbitMQ TLS resource mounts
         INHERIT ALL
         PARAMETRIZED BY by_rabbit_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         CREATE SUBSCRIPTION notifications_subscription TO notifications;
         START;
       """
@@ -106,8 +105,7 @@ Feature: RabbitMQ TLS resource mounts
       TO notifications
       INHERIT ALL
       UNPARAMETRIZED
-      FLUSH IMMEDIATE
-      ON GENERAL ERROR LOG;
+      FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" DESCRIBE INGESTOR "rabbit_refused" on the leader node contains
