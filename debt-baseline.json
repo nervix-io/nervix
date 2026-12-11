@@ -52,10 +52,10 @@
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::active",
     "nervix_server::runtime::branch_runtime::BranchDispatchLanes::queued",
     "nervix_server::runtime::branch_runtime::IngestorRouteTask::pending",
+    "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
+    "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys",
-    "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys",
     "nervix_server::runtime::branch_runtime::{impl#6}::new::instances",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterBranchRetirements::branches",
     "nervix_server::runtime::emitter_task::branch_retention::EmitterSourceBranches::units",
@@ -101,7 +101,7 @@
     "nervix_server::runtime::partition_holdings::HoldingsTracker::misplaced",
     "nervix_server::runtime::partition_holdings::UnitHoldings::misplaced",
     "nervix_server::runtime::partition_holdings::{impl#5}::retain::gone",
-    "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances",
+    "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::groups",
     "nervix_server::runtime::processor_output::pending_output_batches_by_key::positions",
     "nervix_server::runtime::processor_state_inspection::ProcessorStateSelection::partition_exclusions",
@@ -162,8 +162,11 @@
     "nervix_server::metrics::MetricSeries::branch_instance_references": "nervix_server::metrics::MetricSeries::branch_references",
     "nervix_server::runtime::branch_runtime::evict_branch_instance_instances_to_capacity::evicted_keys": "nervix_server::runtime::branch_runtime::evict_branches_to_capacity::evicted_keys",
     "nervix_server::runtime::branch_runtime::expire_branch_instance_instances::expired_keys": "nervix_server::runtime::branch_runtime::expire_branches::expired_keys",
+    "nervix_server::runtime::branch_runtime::{impl#4}::flush_all::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_all::keys",
+    "nervix_server::runtime::branch_runtime::{impl#4}::flush_due::keys": "nervix_server::runtime::branch_runtime::entrypoint::{impl#0}::flush_due::keys",
     "nervix_server::runtime::materialized_state::ReplicatedMaterializedRelayState::entries": "nervix_server::runtime::materialized_state::MaterializedPublications::entries",
     "nervix_server::runtime::materialized_state::{impl#2}::restored::entries": "nervix_server::runtime::materialized_state::{impl#3}::install_restored::entries",
-    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#4}::restored_branches::instances"
+    "nervix_server::runtime::materialized_state::{impl#3}::restored_branch_instances::instances": "nervix_server::runtime::materialized_state::{impl#4}::restored_branches::instances",
+    "nervix_server::runtime::processor_branch_task::run_processor_node_runtime::instances": "nervix_server::runtime::processor_branch_task::node_runtime::run_processor_node_runtime::instances"
   }
 }
