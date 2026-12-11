@@ -1025,7 +1025,11 @@ fn spawn_epoch_driver(engine: Engine, interval: Duration) -> std::io::Result<Std
                     let remaining = interval
                         .checked_sub(started.elapsed())
                         .unwrap_or(Duration::ZERO);
-                    nervix_primitives::unmodeled::thread::park_timeout(remaining);
+                    nervix_primitives::declare_timer!(
+                        deadline,
+                        "Epoch thread that gives guest calls their preemption quantum",
+                        nervix_primitives::unmodeled::thread::park_timeout(remaining)
+                    );
                     let Some(driver) = weak_driver.upgrade() else {
                         break 'epochs;
                     };

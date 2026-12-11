@@ -50,7 +50,7 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         }
         let retry_pause = async {
             if retry {
-                sleep(service.cluster_parameters().licensing_request_timeout()).await;
+                nervix_primitives::expect_lint!(nervix::undeclared_timer, "Retry of a licensing stop that did not complete. https://app.clickup.com/t/86bd9guqk", sleep(service.cluster_parameters().licensing_request_timeout())).await;
             } else {
                 std::future::pending::<()>().await;
             }

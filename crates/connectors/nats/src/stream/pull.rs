@@ -343,7 +343,11 @@ impl NatsStreamPull {
                 return Ok(IngestorBatch::Interrupted { gathered });
             }
             let next = cancellation
-                .unless_cancelled(timeout_at(deadline, self.next_receipt()))
+                .unless_cancelled(nervix_primitives::declare_timer!(
+                    cadence,
+                    "Batch gather window",
+                    timeout_at(deadline, self.next_receipt())
+                ))
                 .await;
             let Some(received) = next else {
                 return Ok(IngestorBatch::Interrupted { gathered });
@@ -399,10 +403,13 @@ impl NatsStreamPull {
             ),
             PullState::Batch { .. } | PullState::Checking => return Ok(()),
         };
-        self.consumer
-            .request_batch(request, self.inbox.clone())
-            .await
-            .map_err(|source| Report::new(source).change_context(NatsStreamIngestorError::Pull))?;
+        nervix_primitives::declare_timer!(
+            outside,
+            "JetStream holds its pull server-side until it fills or the request expires",
+            self.consumer.request_batch(request, self.inbox.clone())
+        )
+        .await
+        .map_err(|source| Report::new(source).change_context(NatsStreamIngestorError::Pull))?;
         self.state = next;
         Ok(())
     }
@@ -609,7 +616,13 @@ impl NatsStreamPull {
         let Some(deadline) = deadline else {
             return release.await;
         };
-        match timeout(deadline.bound(), release).await {
+        match nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout(deadline.bound(), release)
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => {
                 let elapsed = deadline.elapsed("releasing the NATS JetStream pull");

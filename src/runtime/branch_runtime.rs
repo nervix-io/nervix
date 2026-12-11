@@ -2377,7 +2377,7 @@ impl BranchExecutionRuntime {
                             break;
                         }
                     }
-                    _ = sleep(maintenance_sleep), if !ownership_frozen => {}
+                    _ = nervix_primitives::declare_timer!(deadline, "Wakes when the entry-point supervisor must scan for expired branches or save its next lifecycle snapshot", sleep(maintenance_sleep)), if !ownership_frozen => {}
                 }
             }
 

@@ -153,7 +153,7 @@ impl InterconnectRelayPayloadLane {
                 let ended = async {
                     nervix_primitives::select! {
                         () = admission.cancelled() => {}
-                        () = nervix_primitives::time::sleep(bound) => {}
+                        () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", nervix_primitives::time::sleep(bound)) => {}
                     }
                 };
                 let published = trace_relay_admission_step(

@@ -198,6 +198,60 @@ fn fixed_contract_diagnostics_keep_cardinality_and_primary_lines() {
 }
 
 #[test]
+fn undeclared_timer_reports_the_resolved_operation_once() {
+    let fixture = Case::new("timer_wait_unmarked");
+    fixture.refused("nervix::undeclared_timer");
+    assert_eq!(
+        fixture.snippets("nervix::undeclared_timer"),
+        [
+            "nervix_lint_fixtures::time::sleep",
+            "nervix_lint_fixtures::time::sleep",
+            "pause",
+            "pause",
+            "pause",
+            "timers::exported_sleep",
+            "timers::exported_sleep",
+        ]
+    );
+}
+
+#[test]
+fn timer_kinds_and_caller_contracts_are_narrow() {
+    Case::new("timer_wait_allowed").allowed();
+    Case::new("timer_wait_browser_allowed").allowed();
+    Case::new("timer_wait_metadata_allowed").allowed();
+    assert_eq!(
+        Case::new("timer_wait_metadata_unmarked").snippets("nervix::undeclared_timer"),
+        ["callee::delay"]
+    );
+    assert_eq!(
+        Case::new("timer_wait_browser_unmarked").snippets("nervix::undeclared_timer"),
+        ["set_timeout_with_str_and_timeout_and_unused_0"]
+    );
+    let invalid = Case::new("timer_wait_invalid");
+    invalid.refused("nervix::invalid_contract");
+    let diagnostics = invalid.diagnostics("nervix::invalid_contract");
+    for message in [
+        "timer requires one kind and a nonempty reason",
+        "timer belongs on one operation or its binding",
+        "duplicate timer source contract",
+        "a source lint level cannot downgrade an undeclared timer",
+    ] {
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic["message"]
+                    .as_str()
+                    .is_some_and(|actual| actual.contains(message))
+            }),
+            "{message}: {}",
+            invalid.stderr()
+        );
+    }
+    Case::new("timer_wait_wide").refused("covers 2 distinct operations");
+    Case::new("timer_wait_unused").refused("expectation is unfulfilled");
+}
+
+#[test]
 fn duration_ratios_are_diagnosed_once_at_their_outermost_operation() {
     assert_eq!(
         Case::new("tunables_ratio_rejected").snippets("nervix::hidden_tunable"),

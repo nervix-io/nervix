@@ -106,7 +106,14 @@ pub(in crate::application) async fn run(service: SessionServiceImpl, shutdown: C
         };
         let timer = async {
             match delay {
-                Some(delay) => sleep(delay).await,
+                Some(delay) => {
+                    nervix_primitives::expect_lint!(
+                        nervix::undeclared_timer,
+                        "Checks a refused licensing-time proposal again while waiting for the next licensing deadline. https://app.clickup.com/t/86bd9guqk",
+                        sleep(delay)
+                    )
+                    .await
+                }
                 None => std::future::pending().await,
             }
         };

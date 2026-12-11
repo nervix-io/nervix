@@ -97,7 +97,15 @@ pub(super) async fn run_request_progress(shared: Arc<SessionShared>) {
         }
         let next_due = async {
             match due.next {
-                Some(next) => sleep_until(next).await,
+                Some(next) => {
+                    nervix_primitives::declare_timer!(
+                        silence,
+                        "Progress heartbeat each request asked for; waits and registrations are \
+                         already events",
+                        sleep_until(next)
+                    )
+                    .await
+                }
                 None => std::future::pending::<()>().await,
             }
         };

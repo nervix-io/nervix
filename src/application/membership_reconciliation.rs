@@ -50,7 +50,11 @@ pub(super) fn spawn(arguments: MembershipReconciliation) -> JoinHandle<()> {
     } = arguments;
     task::spawn(async move {
         if membership_reconcile_shutdown
-            .run_until_cancelled(sleep(startup_delay))
+            .run_until_cancelled(nervix_primitives::expect_lint!(
+                nervix::undeclared_timer,
+                "Delays the first pass by one gossip interval. https://app.clickup.com/t/86bd9guqu",
+                sleep(startup_delay)
+            ))
             .await
             .is_none()
         {
@@ -122,7 +126,7 @@ pub(super) fn spawn(arguments: MembershipReconciliation) -> JoinHandle<()> {
                 .await;
             nervix_primitives::select! {
                 _ = membership_reconcile_shutdown.cancelled() => break,
-                _ = sleep(membership_interval) => {}
+                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Membership pass re-reads gossip, Raft and consensus state every second on every node. https://app.clickup.com/t/86bd9guqu", sleep(membership_interval)) => {}
             }
         }
     })

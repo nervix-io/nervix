@@ -611,7 +611,11 @@ impl Runtime {
                                     () = shutdown.cancelled() => {},
                                 }
                             },
-                            nervix_primitives::time::sleep_until(deadline),
+                            nervix_primitives::declare_timer!(
+                                deadline,
+                                "Bounds the wait by the operation's deadline",
+                                nervix_primitives::time::sleep_until(deadline)
+                            ),
                             self.dispatch_acknowledged_endpoint_binding(
                                 binding,
                                 payload,

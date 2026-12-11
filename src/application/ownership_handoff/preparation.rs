@@ -84,9 +84,13 @@ impl SessionServiceImpl {
         for moved in moves {
             let frozen_sources = &frozen_sources;
             captures.push(async move {
-                let capture = nervix_primitives::time::timeout_at(
-                    scope.preparation_deadline,
-                    self.capture_planned_ownership_input(scope, moved, frozen_sources),
+                let capture = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout_at(
+                        scope.preparation_deadline,
+                        self.capture_planned_ownership_input(scope, moved, frozen_sources),
+                    )
                 )
                 .await;
                 PlannedMoveCapture { moved, capture }
@@ -133,9 +137,17 @@ impl SessionServiceImpl {
         for CapturedPlannedMove { moved, input } in captured {
             let request = scope.preparation_request(moved, input);
             preparing.push(async move {
-                let preparation = nervix_primitives::time::timeout_at(
-                    scope.preparation_deadline,
-                    self.prepare_planned_ownership_input(moved, scope.node_incarnations, request),
+                let preparation = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout_at(
+                        scope.preparation_deadline,
+                        self.prepare_planned_ownership_input(
+                            moved,
+                            scope.node_incarnations,
+                            request
+                        ),
+                    )
                 )
                 .await;
                 PlannedMovePreparation { moved, preparation }
@@ -202,14 +214,18 @@ impl SessionServiceImpl {
         let mut captures = FuturesUnordered::new();
         for (key, source) in &sources {
             captures.push(async move {
-                let capture = nervix_primitives::time::timeout_at(
-                    scope.preparation_deadline,
-                    self.capture_ownership_handoff_state(
-                        scope,
-                        source,
-                        scope.incarnation(&source.former_owner),
-                        nervix_interconnect::OwnershipHandoffSelection::Unit,
-                    ),
+                let capture = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout_at(
+                        scope.preparation_deadline,
+                        self.capture_ownership_handoff_state(
+                            scope,
+                            source,
+                            scope.incarnation(&source.former_owner),
+                            nervix_interconnect::OwnershipHandoffSelection::Unit,
+                        ),
+                    )
                 )
                 .await;
                 FrozenSourceCapture {

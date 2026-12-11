@@ -111,7 +111,9 @@ impl Client {
             })?;
         let archive = UploadArchive::build(directory.as_ref()).await?;
         let mut admission_possible = false;
-        let result =
+        let result = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
             nervix_primitives::time::timeout(self.inner.connector.retry_timeout(), async {
                 // How many calls the upload opened, the one under way included.
                 let mut calls = NonZeroU32::MIN;
@@ -140,9 +142,13 @@ impl Client {
                         start,
                         archive: reader,
                     };
-                    let sent = nervix_primitives::time::timeout(
-                        self.inner.connector.request_timeout(),
-                        stream.send(&self.inner.connector, on_progress.clone()),
+                    let sent = nervix_primitives::declare_timer!(
+                        deadline,
+                        "Bounds the wait by the operation's deadline",
+                        nervix_primitives::time::timeout(
+                            self.inner.connector.request_timeout(),
+                            stream.send(&self.inner.connector, on_progress.clone()),
+                        )
                     )
                     .await;
                     let sent = sent.unwrap_or_else(|_| {
@@ -234,7 +240,8 @@ impl Client {
                 });
                 Ok(exhausted)
             })
-            .await;
+        )
+        .await;
         match result {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(report))
