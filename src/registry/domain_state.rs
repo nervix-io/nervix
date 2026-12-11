@@ -1688,16 +1688,12 @@ impl DomainState {
                             SensitivityCompatibility::AllowSensitiveProducer,
                         )?;
                     }
-                    add_error_arm_edges(
-                        domain,
-                        identifier,
-                        models,
-                        &indices,
-                        &mut graph,
-                        source,
-                        &emitter.error_arms,
-                    )?;
                 }
+            }
+            if let Some(arms) = model.node_error_arms() {
+                add_error_arm_edges(
+                    domain, identifier, models, &indices, &mut graph, source, arms,
+                )?;
             }
             validate_model_error_arms(domain, identifier, models, model)?;
         }

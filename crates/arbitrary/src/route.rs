@@ -1,12 +1,12 @@
 //! What processors share: their inputs, routes, route construction, materialized state, branch
-//! declarations, flush cadences and general error policies.
+//! declarations and flush cadences.
 
 use std::num::NonZeroUsize;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, AssignmentTargetScope, Expression, FieldName,
-    FlushPolicy, GeneralErrorPolicy, Inheritance, InheritedField, InputCollectPolicy, Invocation,
+    FlushPolicy, Inheritance, InheritedField, InputCollectPolicy, Invocation,
     MaterializedStateDependency, MaterializedStatePolicy, NodeParametrization, ProcessorInputWhere,
     ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction,
     RouteParametrization,
@@ -243,12 +243,6 @@ impl Arbitrary<'_> {
                 max_batch_size: self.byte_size(),
             }
         }
-    }
-
-    /// What a node does with a failure outside any one message.
-    pub fn general_error_policy(&mut self) -> GeneralErrorPolicy {
-        self.entropy
-            .pick([GeneralErrorPolicy::Ignore, GeneralErrorPolicy::Log])
     }
 
     /// A node-wide parametrization: a named parametrizer, or none.

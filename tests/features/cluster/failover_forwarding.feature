@@ -39,7 +39,7 @@ Feature: A relay owner fails over while another node forwards to it
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
@@ -111,7 +111,7 @@ Feature: A relay owner fails over while another node forwards to it
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
@@ -186,7 +186,7 @@ Feature: A relay owner fails over while another node forwards to it
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
@@ -275,7 +275,7 @@ Feature: A relay owner fails over while another node forwards to it
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING wire_record_codec
         TO wire_records INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       RELOCATE RELAY wire_records ONTO NODE {{owner}} IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;

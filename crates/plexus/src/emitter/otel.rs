@@ -297,7 +297,7 @@ mod tests {
                 format!(
                     "CREATE OTEL {entity} EMITTER telemetry FROM events TO collector {metric} \
                      MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {batch} \
-                     FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                     FLUSH IMMEDIATE;"
                 )
             };
             let error = parse_create_emitter(&statement(""))
@@ -360,7 +360,7 @@ mod tests {
                 "CREATE OTEL {signal} EMITTER outgoing FROM events TO collector {metric} MODE ACK \
                  RETRY POLICY BACKOFF 1s MAX 30s VALUES {{ {} }} ATTRIBUTES {{'nested' = [true, \
                  false]}} RESOURCE {{'service.name' = 'nervix'}} SCOPE 'nervix' VERSION '1' BATCH \
-                 MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;",
+                 MAX MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;",
                 values.join(", ")
             );
             let emitter = parse_create_emitter(&text)
@@ -387,7 +387,7 @@ mod tests {
         format!(
             "CREATE OTEL {entity} EMITTER telemetry FROM telemetry_relay TO otel_main {option} \
              MODE ACK RETRY POLICY BACKOFF 250ms MAX 30s VALUES {{{values}}} {tail} BATCH MAX \
-             MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+             MESSAGES 100 MAX SIZE 1MiB FLUSH IMMEDIATE;"
         )
     }
 
@@ -488,7 +488,7 @@ mod tests {
             parse_create_emitter(
                 "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK \
                  RETRY POLICY BACKOFF 250ms MAX 30s BATCH MAX MESSAGES 100 MAX SIZE 1MiB FLUSH \
-                 IMMEDIATE ON GENERAL ERROR LOG;"
+                 IMMEDIATE;"
             )
             .is_err()
         );
@@ -514,7 +514,7 @@ mod tests {
                 "CREATE OTEL LOGS EMITTER telemetry FROM telemetry_relay TO otel_main  MODE ACK \
                  RETRY POLICY BACKOFF 250ms MAX 30s VALUES {'time' = input.event_ts, 'body' = \
                  input.message} ENCODE USING telemetry_codec BATCH MAX MESSAGES 100 MAX SIZE 1MiB \
-                 FLUSH IMMEDIATE ON GENERAL ERROR LOG;"
+                 FLUSH IMMEDIATE;"
             )
             .is_err()
         );

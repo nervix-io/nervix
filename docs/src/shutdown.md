@@ -1079,9 +1079,10 @@ Ingestors without an acknowledged mode lose a record admitted but not yet emitte
 it or the process is forced to end. Endpoints never redeliver input themselves: an
 application handles a refusal, interrupted reply or broken transport and decides whether to retry.
 
-A general failure handled by `ON GENERAL ERROR IGNORE` acknowledges the record, while
-`ON GENERAL ERROR LOG` negatively acknowledges it. During a save that choice decides whether an
-acknowledged ingestor redelivers the record after the restart.
+A record whose error an ingestor's error arm handles and ends normally is acknowledged, while a
+record whose error the arms rethrow or do not handle is negatively acknowledged; a payload its codec
+or its `RATE LIMIT` refused is consumed whatever the arms do. During a save those arms decide
+whether an acknowledged ingestor redelivers the record after the restart.
 
 ### Emitters
 

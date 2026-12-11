@@ -18,7 +18,7 @@ Feature: Endpoint request outcomes
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured FROM intake MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -108,10 +108,10 @@ Feature: Endpoint request outcomes
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR held FROM intake MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP ENDPOINT INGESTOR open FROM intake MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "open" as "ready: true"
@@ -174,10 +174,10 @@ Feature: Endpoint request outcomes
       CREATE HTTP ENDPOINT INGESTOR acknowledged
         FROM intake MODE ACK MAX 1 ACK TIMEOUT 30s
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events SET value = 100 / message.value UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE CLIENT CONSUMER EMITTER output FROM events TO SCHEMA event
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL BATCH MAX MESSAGES 1 MAX SIZE 1MiB FLUSH IMMEDIATE;
       START;
       """
     Then within "30s" node "node-1" eventually reports describe ingestor "acknowledged" as "ready: true"
@@ -273,7 +273,7 @@ Feature: Endpoint request outcomes
       CREATE HTTP ENDPOINT intake ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR measured FROM intake <mode>
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
@@ -323,7 +323,7 @@ Feature: Endpoint request outcomes
       CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/frames';
       CREATE WEBSOCKETS ENDPOINT INGESTOR measured FROM intake MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
-        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """

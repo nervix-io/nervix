@@ -108,8 +108,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE left_notifications
@@ -166,8 +165,7 @@ Feature: Generator node
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
         TIMESTAMP NOW
         TO readings INHERIT ALL PARAMETRIZED BY tenants
-          SET tenant = message.tenant FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE GENERATOR synth USING MATERIALIZED STATE readings EACH 250ms
         PARAMETRIZED BY tenants TO generated_readings
           SET tenant = branch.tenant, amount = relay_state.readings.amount FLUSH IMMEDIATE;
@@ -177,7 +175,7 @@ Feature: Generator node
       CREATE HTTP REQUEST EMITTER published FROM generated_readings ATTACHED
         TO api METHOD 'POST' PATH '/generated'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING reading_codec
-        INHERIT ALL FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION generated TO generated_readings;
       START;
       RELOCATE GENERATOR synth ONTO NODE node-1 IGNORE PREFERENCES;
@@ -260,8 +258,7 @@ Feature: Generator node
       CREATE HTTP ENDPOINT INGESTOR notification_ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec TIMESTAMP NOW
         TO notifications INHERIT ALL PARAMETRIZED BY tenant_branch
-          SET tenant = message.tenant FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          SET tenant = message.tenant FLUSH IMMEDIATE;
       CREATE GENERATOR synth USING MATERIALIZED STATE notifications EACH 100ms
         PARAMETRIZED BY tenant_branch
         TO generated_notifications
@@ -367,8 +364,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY generator_tenant_branch
           SET tenant = message.tenant
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
 
       CREATE GENERATOR project_generator_metrics
         USING MATERIALIZED STATE generator_metrics
@@ -445,8 +441,7 @@ Feature: Generator node
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -518,8 +513,7 @@ Feature: Generator node
         TO notifications
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -612,8 +606,7 @@ Feature: Generator node
           INHERIT ALL
           PARAMETRIZED BY tenant_branch
           SET tenant = message.tenant
-          FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+          FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE GENERATOR synth_notifications
         USING MATERIALIZED STATE notifications
@@ -695,8 +688,7 @@ Feature: Generator node
         TO generator_source_values
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR project_generator_state
         USING MATERIALIZED STATE generator_source_values
         EACH 100ms
@@ -773,8 +765,7 @@ Feature: Generator node
         TO generator_error_sources
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE GENERATOR failing_generator
         USING MATERIALIZED STATE generator_error_sources
         EACH 100ms

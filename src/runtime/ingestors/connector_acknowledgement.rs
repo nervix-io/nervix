@@ -3,8 +3,9 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** The confirmed roots of one ingestor batch's payloads, including the at-once resolved
-//!   root of a payload the host consumed, waiting on them together, deciding the batch's outcome,
+//! - **Owns.** The confirmed roots of one ingestor batch's payloads and the shares each payload's
+//!   runs of messages take of its root, including the at-once resolved root of a payload the host
+//!   consumed, waiting on them together, deciding the batch's outcome,
 //!   and holding the batch's work outstanding for drains and ownership handoffs from the moment its
 //!   last root resolves until the ingestor loop drops the acknowledgement.
 //! - **Depends on.** The ACK tree's confirmed roots, the ingestor contract's batch acknowledgement
@@ -25,11 +26,12 @@ use super::*;
 /// waits on.
 ///
 /// A dispatched payload's root resolves once the graph has acknowledged every message the payload
-/// produced. A payload the host consumed without dispatching it, one its codec refused, has nothing
-/// left to wait for, so its root resolves at once. It still takes a confirmed root, because the
-/// payload's position is settled on the transport together with the batch's: a drain or an
-/// ownership handoff has to wait for that settlement before another owner may read the payload's
-/// position again, exactly as it waits for a dispatched payload's.
+/// produced. A payload the host consumes without dispatching it, one its codec or its `RATE LIMIT`
+/// refused, resolves its root once the ingestor's own error arms are done with it and what they
+/// sent was accepted. It still takes a confirmed root, because the payload's position is settled
+/// on the transport together with the batch's: a drain or an ownership handoff has to wait for
+/// that settlement before another owner may read the payload's position again, exactly as it
+/// waits for a dispatched payload's.
 pub(super) struct BatchRoots<'t> {
     trackers: &'t IngestorAckRootTrackers,
     completions: Vec<AckCompletion>,
@@ -51,7 +53,7 @@ impl<'t> BatchRoots<'t> {
         root
     }
 
-    /// Resolves the root of a payload the host consumed without dispatching it.
+    /// Resolves the root of a payload that ended without a message to wait for.
     pub(super) fn consumed(&mut self) {
         let (root, completion) = self.trackers.confirmed_root();
         root.ack_success();
@@ -179,5 +181,73 @@ impl IngestorBatchAcknowledgementServices for RuntimeBatchAcknowledgement {
             sleep(delay).await;
         }
         IngestorAcknowledgementOutcome::Acknowledged
+    }
+}
+
+/// The acknowledgement of an acknowledged batch's payloads while their runs of messages are
+/// accepted.
+pub(super) struct AcknowledgedPayloads<'t> {
+    roots: BatchRoots<'t>,
+    /// The root of each payload some of whose messages were accepted, by its place in the batch.
+    payloads: Vec<Option<PayloadRoot>>,
+    /// The roots of payloads that ended, whose own share resolves once the group that holds the
+    /// payload's last run was dispatched.
+    after_flush: Vec<AckSet>,
+}
+
+impl<'t> AcknowledgedPayloads<'t> {
+    pub(super) fn new(trackers: &'t IngestorAckRootTrackers, payloads: usize) -> Self {
+        let mut roots = Vec::with_capacity(payloads);
+        roots.resize_with(payloads, || None);
+        Self {
+            roots: BatchRoots::new(trackers, payloads),
+            payloads: roots,
+            after_flush: Vec::new(),
+        }
+    }
+
+    /// The ACK set the next run of the payload at `payload` takes, opening the payload's root with
+    /// its first run.
+    pub(super) fn run(&mut self, payload: usize, without_route_senders: bool) -> AckSet {
+        let roots = &mut self.roots;
+        let root = self
+            .payloads
+            .get_mut(payload)
+            .verified("a batch decodes only its own payloads")
+            .get_or_insert_with(|| PayloadRoot::new(roots.dispatched()));
+        root.next_run(without_route_senders)
+    }
+
+    /// The ACK set of what the ingestor's own arms send of the payload at `payload`, which its codec
+    /// refused: a share of the payload's root, opening the root when no message of the payload was
+    /// accepted, so the root resolves only once what the arms send was accepted.
+    pub(super) fn refusal(&mut self, payload: usize) -> AckSet {
+        self.run(payload, false)
+    }
+
+    /// The payload at `payload` was read to its end or failed. One without any message accepted
+    /// resolves its root at once.
+    pub(super) fn ended(&mut self, payload: usize) {
+        let root = self
+            .payloads
+            .get_mut(payload)
+            .verified("a batch decodes only its own payloads")
+            .take();
+        match root {
+            Some(root) => self.after_flush.push(root.into_root()),
+            None => self.roots.consumed(),
+        }
+    }
+
+    /// The group that holds every run accepted so far was dispatched, so the payloads that ended
+    /// resolve their own share.
+    pub(super) fn flushed(&mut self) {
+        for root in self.after_flush.drain(..) {
+            root.ack_success();
+        }
+    }
+
+    pub(super) fn into_roots(self) -> BatchRoots<'t> {
+        self.roots
     }
 }

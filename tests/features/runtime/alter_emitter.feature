@@ -25,7 +25,7 @@ Feature: Altering emitters
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH EACH 30s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 30s MAX BATCH SIZE 1MiB;
 
       ALTER ZEROMQ PUSH EMITTER event_emitter
         SET TO emitter_b MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec,
@@ -43,8 +43,7 @@ Feature: Altering emitters
           MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s
           ENCODE USING event_codec
         INHERIT ALL
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       """
 
     Examples:
@@ -73,7 +72,7 @@ Feature: Altering emitters
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
@@ -81,7 +80,7 @@ Feature: Altering emitters
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH EACH 30s MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 30s MAX BATCH SIZE 1MiB;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-alter-emitter-flush.example.com" path "/events"
@@ -127,7 +126,7 @@ Feature: Altering emitters
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR ingestor FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
-        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE HTTP CLIENT api CONFIG {
         'endpoint' = '{{http_receiver.api}}', 'timeout_ms' = 600000
       };
@@ -135,7 +134,7 @@ Feature: Altering emitters
         TO api METHOD 'POST' PATH '/events'
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING event_codec
         INHERIT ALL
-        FLUSH EACH 1h MAX BATCH SIZE 1MiB ON GENERAL ERROR LOG;
+        FLUSH EACH 1h MAX BATCH SIZE 1MiB;
       START;
       """
     Then within "30s" DESCRIBE EMITTER "published" on the leader node contains
@@ -213,7 +212,7 @@ Feature: Altering emitters
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
@@ -226,7 +225,7 @@ Feature: Altering emitters
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-alter-emitter-swap.example.com" path "/events"
@@ -282,8 +281,7 @@ Feature: Altering emitters
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO outgoing INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        TO replacement INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO replacement INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE ZEROMQ CLIENT emitter_a CONFIG {
         'addr' = '{{zeromq_emit_addr}}',
         'bind' = 'false',
@@ -296,7 +294,7 @@ Feature: Altering emitters
       };
       CREATE ZEROMQ PUSH EMITTER event_emitter FROM outgoing
         TO emitter_a MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING event_codec INHERIT ALL
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     When http payload is posted to node "node-1" with host "http-{{test_id}}-alter-emitter-swap.example.com" path "/events"

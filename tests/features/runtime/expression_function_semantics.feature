@@ -39,8 +39,7 @@ Feature: Expression function semantics
         TO greetings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION normalize_greetings
         FROM greetings
         UNPARAMETRIZED
@@ -111,8 +110,7 @@ Feature: Expression function semantics
         TO measurements
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION compare_measurements
         FROM measurements
         UNPARAMETRIZED
@@ -197,8 +195,7 @@ Feature: Expression function semantics
         TO notes
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION match_notes
         FROM notes
         UNPARAMETRIZED
@@ -297,8 +294,7 @@ Feature: Expression function semantics
         TO growths
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION grow
         FROM growths
         UNPARAMETRIZED
@@ -376,8 +372,7 @@ Feature: Expression function semantics
         TO readings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION total_readings
         FROM readings
         UNPARAMETRIZED
@@ -456,8 +451,7 @@ Feature: Expression function semantics
         TO sizings
           INHERIT ALL
           UNPARAMETRIZED
-          FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+          FLUSH IMMEDIATE;
       CREATE JUNCTION size_texts
         FROM sizings
         UNPARAMETRIZED

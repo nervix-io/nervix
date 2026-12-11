@@ -117,7 +117,6 @@ pub(super) struct BranchRuntime {
     pub(super) domain_clock: DomainClock,
     pub(super) owner: NodeUnitRef,
     pub(super) root_relay: RelayName,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, ConcreteRelayRuntime>,
     pub(super) materialized_states: HashMap<RelayName, MaterializedRelayStateOriginator>,
     pub(super) relay_state_epoch: Option<u64>,
@@ -924,10 +923,9 @@ impl BranchRuntime {
         if self.dispatch_stream(&root_relay, &batch).await.is_err() {
             let error = Report::new(RouteOutputError::Forward { relay: root_relay });
             if self.owner.node.kind == ModelKind::Ingestor {
-                self.runtime.handle_general_error_for_acks(
+                self.runtime.handle_batch_failure_for_acks(
                     &self.domain,
                     &self.owner.node,
-                    &self.general_error_policy,
                     batch.acks.iter(),
                     // The entrypoint's own route machinery failed, as a processor's internal error.
                     MessageErrorClass::INTERNAL,
@@ -938,7 +936,6 @@ impl BranchRuntime {
                     &self.domain,
                     self.owner.node.kind,
                     &self.owner.node.identifier,
-                    &self.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -1015,7 +1012,6 @@ impl BranchRuntime {
                     &self.domain,
                     processor.kind,
                     &processor.processor,
-                    &processor.general_error_policy,
                     batch.acks.iter(),
                     &error.change_context(RelayProcessorError::ExecutionTime),
                 );
@@ -1625,10 +1621,10 @@ impl BranchExecutionRuntime {
         }
     }
 
-    /// Routes one dispatch failure through the entrypoint's own error policy.
+    /// Reports one dispatch failure, which names no row.
     ///
-    /// Ingestors own a general error policy for their own intake, while every other branch
-    /// entrypoint reports through the internal processor policy.
+    /// An ingestor reports it as a batch failure of its own intake, while every other branch
+    /// entrypoint reports it as an internal processor error.
     fn report_dispatch_error<'a, C: error_stack::Context>(
         runtime_handle: &Runtime,
         domain: &DomainName,
@@ -1638,10 +1634,9 @@ impl BranchExecutionRuntime {
         error: &Report<C>,
     ) {
         if template.owner.node.kind == ModelKind::Ingestor {
-            runtime_handle.handle_general_error_for_acks(
+            runtime_handle.handle_batch_failure_for_acks(
                 domain,
                 &NodeRef::new(template.owner.node.kind, ingestor),
-                &template.general_error_policy,
                 acks,
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -1652,7 +1647,6 @@ impl BranchExecutionRuntime {
                 domain,
                 template.owner.node.kind,
                 ingestor,
-                &template.general_error_policy,
                 acks,
                 error,
             );
@@ -1676,7 +1670,6 @@ impl BranchExecutionRuntime {
                     domain,
                     template.owner.node.kind,
                     ingestor,
-                    &template.general_error_policy,
                     completion.acks.iter(),
                     &Report::new(error).change_context(BranchEntrypointError::DispatchTask {
                         branch: BranchScope::from(&completion.key),
@@ -2675,7 +2668,6 @@ pub(super) async fn flush_branch_junction(
         branch,
         node_kind,
         processor,
-        general_error_policy,
         output_routes,
         materialized_values,
         execution_now,
@@ -2686,7 +2678,6 @@ pub(super) async fn flush_branch_junction(
             node_kind,
             entity_kind: ModelKind::Junction,
             processor,
-            general_error_policy,
             materialized_state: ProcessorMaterializedState::Admitted(materialized_values),
             execution_now,
         },

@@ -11,9 +11,7 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{
-    EmitterBatchLegality, EmitterPublishingModeKind, GeneralErrorPolicy, LostInFlightAction,
-};
+use nervix_models::{EmitterBatchLegality, EmitterPublishingModeKind, LostInFlightAction};
 
 use super::{
     CreateSignals, RequestSender,
@@ -135,10 +133,6 @@ pub(super) fn EmitterPolicyEditor(
             <EmitterText label="Maximum flushed batch size" class_name="create-emitter-flush-size" signals=signals read=|draft| match &draft.flush { FlushDraft::Each { max_batch_size, .. } => max_batch_size.clone(), _ => String::new() } write=|draft, value| { if let FlushDraft::Each { max_batch_size, .. } = &mut draft.flush { *max_batch_size = value; } } />
         </Show>
         <ErrorArmsEditor owner=ErrorArmsOwner::Emitter signals=signals request_tx=request_tx session_generation=session_generation />
-        <fieldset class="create-field create-emitter-general-error"><legend>"ON GENERAL ERROR"</legend>
-            <button type="button" data-error="ignore" class:active=move || signals.emitter.get().general_error == Some(GeneralErrorPolicy::Ignore) disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.general_error = Some(GeneralErrorPolicy::Ignore)); signals.edit(); }>"IGNORE"</button>
-            <button type="button" data-error="log" class:active=move || signals.emitter.get().general_error == Some(GeneralErrorPolicy::Log) disabled=pending on:click=move |_| { signals.emitter.update(|draft| draft.general_error = Some(GeneralErrorPolicy::Log)); signals.edit(); }>"LOG"</button>
-        </fieldset>
     }
     .into_any()
 }

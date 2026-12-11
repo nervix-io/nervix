@@ -247,14 +247,14 @@ jobs:
         with:
           label: validate
 
-      # The 32 GB runner cannot hold several server Clippy configurations at once. Keep the same
-      # validation recipes, but compile one recipe and one Cargo build job at a time.
+      # Memory limits this job, not CPUs: each recipe's Cargo already uses every CPU, so a recipe
+      # per CPU adds no speed, and on a run that compiled the server cold it overlapped enough
+      # Clippy compilations to pass the runner's 32 GB. Four recipes run at a time.
       - name: Validate
         run: |
           just toolchains-install
-          just validate-ci 1 "${SHARD}"
+          just validate-ci 4 "${SHARD}"
         env:
-          CARGO_BUILD_JOBS: "1"
           GH_TOKEN: ${{ github.token }}
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
 

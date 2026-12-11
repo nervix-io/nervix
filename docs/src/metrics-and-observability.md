@@ -120,9 +120,9 @@ families for ingestors and emitters. Nervix also records these raw metric famili
 - `nervix_branch_evictions_total`: total branches evicted on the physical node, split by
   `reason="lru"` or `reason="ttl"`
 - `nervix_message_errors_total{domain,node_kind,node,class,operation}`: total message errors each
-  graph node handled, every record offered to a route's error arms and every payload an ingestor's
-  codec, connector or `RATE LIMIT` rejected, whatever was done with them. A failure
-  that ends a node's work without a record, which only `ON GENERAL ERROR` reports, is not counted
+  graph node handled, every record offered to a route's or a node's own error arms and every
+  payload an ingestor's codec, connector or `RATE LIMIT` rejected, whatever was done with them. A
+  batch failure, which ends a node's work without a record and is always reported, is not counted
   here. `class` is one of the eleven [error
   classes](./errors-and-diagnostics.md#the-message-error-record) (`codec`, `validation`,
   `evaluation`, `limit`, `destination_limit`, `refused`, `unavailable`, `throttled`, `timeout`,
@@ -877,7 +877,7 @@ decode rejection is also available separately as a diagnostic.
 | `nervix_ingestor_quiesce_dropped_total` | Counter | Payloads discarded by `DROP`, buffer overflow, memory-pressure zero capacity or an interrupting termination. |
 | `nervix_ingestor_quiesce_rejected_total` | Counter | Endpoint requests or connections quiesce refused, once per request for each refusing ingestor. |
 | `nervix_ingestor_transport_redeliveries_total` | Counter | Pending settlement positions discarded after a RabbitMQ, SQS or MQTT ingestor reconnects because its broker will redeliver the unconfirmed positions. |
-| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each reported under `ON GENERAL ERROR`. |
+| `nervix_ingestor_decode_rejections_total` | Counter | Payloads consumed after the codec refused them, and messages of a paced poll its connector could not decode, each offered to the ingestor's own error arms. |
 | `nervix_ingestor_oversized_payloads_total` | Counter | Payloads dropped because they exceeded the entity's message-size bound, such as a Syslog UDP datagram above `max_message_size`. |
 
 These three additional counters are available in `/metrics`:
@@ -944,7 +944,7 @@ whose ingestor writes no `RATE LIMIT` has none of them.
 | --- | --- | --- |
 | `nervix_ingestor_rate_limit_held_total` | Counter | Every time the unit held its source back because its allowance had no room: before a read, or for a payload already read whose measured cost did not fit yet. A hold counts as it starts, so a long one is visible while it lasts. |
 | `nervix_ingestor_rate_limit_hold_seconds_total` | Counter | The seconds those holds lasted on the node's physical clock, added as each ends, a hold that a quiesce change or a stop ended included. |
-| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each reported with operation `rate_limit` under the ingestor's `ON GENERAL ERROR` policy. |
+| `nervix_ingestor_rate_limit_rejected_total` | Counter | Payloads consumed because they cost more than a clause's `BURST`, each offered with operation `rate_limit` to the ingestor's own error arms. |
 | `nervix_ingestor_rate_limit_program_rejections_total` | Counter | Payloads consumed because a clause's measure failed on them, reported the same way. |
 
 `DESCRIBE INGESTOR` writes each of the unit's clauses as a `rate limit:` line after its `mode:`

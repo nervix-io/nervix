@@ -43,8 +43,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -111,8 +110,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -173,8 +171,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -256,8 +253,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -337,8 +333,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -403,8 +398,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -471,8 +465,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -539,8 +532,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -606,8 +598,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;
@@ -672,8 +663,7 @@ Feature: Websocket signaling protocols
         TO notifications
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
 
       CREATE SUBSCRIPTION notifications_subscription TO notifications;
       START;

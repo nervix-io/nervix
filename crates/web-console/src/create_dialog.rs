@@ -1894,12 +1894,15 @@ impl CreateSignals {
                     return Err("Select a domain before choosing an output field");
                 };
                 let draft = self.ingestor.get_untracked();
-                let Some(route) = draft.active_route() else {
-                    return Err("Add a route before choosing an output field");
-                };
                 let relay = if control == ChoiceControl::IngestErrorField {
-                    route.error_arms.current_relay()
+                    let Some(arms) = draft.edited_error_arms() else {
+                        return Err("Add a route before choosing an output field");
+                    };
+                    arms.current_relay()
                 } else {
+                    let Some(route) = draft.active_route() else {
+                        return Err("Add a route before choosing an output field");
+                    };
                     route.current_relay()
                 };
                 let Some(relay) = relay else {
@@ -2491,10 +2494,13 @@ fn open_form_controls(signals: CreateSignals, kind: CreateKind) -> Vec<ChoiceCon
                     controls.push(ChoiceControl::IngestBranchField);
                 }
                 controls.push(ChoiceControl::IngestOutputField);
-                if route.error_arms.active_record().is_some() {
-                    controls.push(ChoiceControl::IngestErrorRelay);
-                    controls.push(ChoiceControl::IngestErrorField);
-                }
+            }
+            if draft
+                .edited_error_arms()
+                .is_some_and(|arms| arms.active_record().is_some())
+            {
+                controls.push(ChoiceControl::IngestErrorRelay);
+                controls.push(ChoiceControl::IngestErrorField);
             }
             controls
         }

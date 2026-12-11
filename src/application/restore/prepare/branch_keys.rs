@@ -679,7 +679,7 @@ mod tests {
                     PARAMETRIZED BY by_tenant_shard SET tenant = message.tenant, shard = \
                     message.shard FLUSH IMMEDIATE TO regions INHERIT ALL PARAMETRIZED BY \
                     by_region SET region = message.tenant FLUSH IMMEDIATE TO audit INHERIT ALL \
-                    UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;\n";
+                    UNPARAMETRIZED FLUSH IMMEDIATE;\n";
         let schedule = schedule(
             text,
             &[

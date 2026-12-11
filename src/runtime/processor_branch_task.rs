@@ -604,7 +604,6 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                 domain,
                 template.owner.node.kind,
                 &template.owner.node.identifier,
-                &template.general_error_policy,
                 batch.acks.iter(),
                 &error.change_context(ProcessorBranchTaskError::AcceptedInputClock {
                     branch: BranchScope::from(&key),
@@ -639,7 +638,6 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                             domain,
                             template.owner.node.kind,
                             &template.owner.node.identifier,
-                            &template.general_error_policy,
                             batch.acks.iter(),
                             &Report::new(ProcessorBranchTaskError::OwnerDecision {
                                 branch: BranchScope::from(&key),
@@ -693,7 +691,6 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                                 domain,
                                 template.owner.node.kind,
                                 &template.owner.node.identifier,
-                                &template.general_error_policy,
                                 batch.acks.iter(),
                                 &error.change_context(ProcessorBranchTaskError::OwnerDecision {
                                     branch: BranchScope::from(&key),
@@ -941,7 +938,6 @@ impl FirstBatch {
                     domain,
                     template.owner.node.kind,
                     &template.owner.node.identifier,
-                    &template.general_error_policy,
                     batch.acks.iter(),
                     &error,
                 );
@@ -1044,7 +1040,6 @@ async fn deliver_processor_node_input(
             domain,
             template.owner.node.kind,
             &template.owner.node.identifier,
-            &template.general_error_policy,
             input.batch.acks.iter(),
             &Report::new(ProcessorBranchTaskError::Unavailable {
                 branch: BranchScope::from(&key),

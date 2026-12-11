@@ -32,8 +32,7 @@ Feature: Reorderer
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY input.sequence
@@ -115,8 +114,7 @@ Feature: Reorderer
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY lower(trim(input.category)), abs(input.priority)
@@ -163,33 +161,6 @@ Feature: Reorderer
       | cluster_size | replica_count |
       | 1            | 0             |
       | 3            | 1             |
-
-  Scenario: Reorderer rejects global error policy
-    Given a 1 node nervix cluster is started
-    And the leader node is configured with these Plexus commands
-      """
-      CREATE UNPACED DOMAIN {{domain}};
-      """
-    When these Plexus commands fail with "found GENERAL"
-      """
-      CREATE SCHEMA notification (
-        tenant STRING,
-        sequence I64
-      );
-        CREATE IF NOT EXISTS SCHEMA tenant_branch ( tenant STRING );
-        CREATE IF NOT EXISTS PARAMETRIZER by_order_notifications SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
-        CREATE RELAY incoming_notifications SCHEMA notification PARAMETRIZED BY by_order_notifications;
-        CREATE RELAY ordered_notifications SCHEMA notification PARAMETRIZED BY by_order_notifications;
-        CREATE REORDERER order_notifications
-        FROM incoming_notifications
-        BY input.sequence
-        MAX TIME 10s
-        PARAMETRIZED BY by_order_notifications
-        TO ordered_notifications
-        INHERIT ALL
-        FLUSH EACH 2s MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
-      """
 
   Scenario Outline: Reorderer routes read defaulted materialized state
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -238,8 +209,7 @@ Feature: Reorderer
         INHERIT ALL
         PARAMETRIZED BY by_reorder_default
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
         CREATE REORDERER order_notifications
         FROM incoming_notifications
         BY input.sequence
@@ -303,8 +273,7 @@ Feature: Reorderer
         INHERIT ALL
         PARAMETRIZED BY by_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REORDERER order_events
         FROM incoming_events
         BY input.sequence / input.step

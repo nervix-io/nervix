@@ -12,7 +12,7 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, FieldPath, GeneralErrorPolicy, InferencerExecutionMode,
+    CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
     InferencerTensorDeclaration, InferencerTensorMapping, MessageErrorClass, MessageErrorOperation,
     ModelKind, ModelName, NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName,
     ResourceName, RouteConstruction, Timestamp,
@@ -229,7 +229,6 @@ pub(super) struct BranchTemplate {
     pub(super) parametrizer: Option<ParametrizerName>,
     pub(super) branch_ttl: Option<Duration>,
     pub(super) branch_max_branches: Option<NonZeroUsize>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) relays: HashMap<RelayName, RelayProcessorRelayTemplate>,
     pub(super) processors: HashMap<ModelName, RelayProcessorTemplate>,
     pub(super) wasm_state_reset: Option<nervix_models::WasmStateReset>,
@@ -256,7 +255,6 @@ pub(super) struct RelayProcessorTemplate {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collect_policies: HashMap<RelayName, RuntimeInputCollectPolicy>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -356,7 +354,6 @@ pub(super) struct RelayProcessorNode {
     pub(super) processor: ModelName,
     pub(super) input_relays: Vec<RelayName>,
     pub(super) input_collectors: HashMap<RelayName, RuntimeInputCollector>,
-    pub(super) general_error_policy: GeneralErrorPolicy,
     pub(super) from_where: HashMap<RelayName, nervix_models::Expression>,
     pub(super) compiled_from_where: HashMap<RelayName, CompiledProgramWithMaterializedInterest>,
     pub(super) filter_where: Option<nervix_models::Expression>,
@@ -1275,7 +1272,6 @@ pub(super) struct WindowBounds {
 pub(super) struct WindowFlushContext<'a> {
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) materialized_state: &'a [nervix_models::MaterializedStateDependency],
@@ -1287,7 +1283,6 @@ pub(super) struct JunctionFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     /// Resolved when the junction admitted this batch; a junction flushes within the same
     /// execution, so its routes read that snapshot rather than resolving again.
@@ -1299,7 +1294,6 @@ pub(super) struct WasmFlushContext<'a> {
     pub(super) branch: &'a mut BranchRuntime,
     pub(super) node_kind: ModelKind,
     pub(super) processor: &'a ModelName,
-    pub(super) general_error_policy: &'a GeneralErrorPolicy,
     pub(super) input_relays: &'a [RelayName],
     pub(super) output_routes: &'a mut RelayProcessorOutputsNode,
     pub(super) resource: &'a ResourceName,

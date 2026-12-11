@@ -76,6 +76,119 @@ struct DirectModelPlan {
     schedule_inputs: DomainSchedulePlanningSnapshot,
 }
 
+/// An `ALTER` that changes one Model and nothing else: the Model, the kind its answer names it by,
+/// and the registry mutation that applies it.
+struct ModelAlteration {
+    model: ModelName,
+    kind: &'static str,
+    mutation: RegistryMutation<RequestedResourceVersion>,
+}
+
+impl ModelAlteration {
+    /// The alteration `statement` makes, or the statement itself when it is no such `ALTER`.
+    fn of(statement: Statement) -> Result<Self, Statement> {
+        let alteration = match statement {
+            Statement::AlterSchema(alter) => Self {
+                model: ModelName::from(&alter.schema),
+                kind: "schema",
+                mutation: RegistryMutation::AlterSchema(alter),
+            },
+            Statement::AlterWireJsonSchema(alter) => Self {
+                model: ModelName::from(&alter.schema),
+                kind: "JSON wire schema",
+                mutation: RegistryMutation::AlterWireJsonSchema(alter),
+            },
+            Statement::AlterWireCborSchema(alter) => Self {
+                model: ModelName::from(&alter.schema),
+                kind: "CBOR wire schema",
+                mutation: RegistryMutation::AlterWireCborSchema(alter),
+            },
+            Statement::AlterWireAvroSchema(alter) => Self {
+                model: ModelName::from(&alter.schema),
+                kind: "AVRO wire schema",
+                mutation: RegistryMutation::AlterWireAvroSchema(alter),
+            },
+            Statement::AlterRelay(alter) => Self {
+                model: ModelName::from(&alter.relay),
+                kind: "relay",
+                mutation: RegistryMutation::AlterRelay(alter),
+            },
+            Statement::AlterParametrizer(alter) => Self {
+                model: ModelName::from(&alter.parametrizer),
+                kind: "parametrizer",
+                mutation: RegistryMutation::AlterParametrizer(alter),
+            },
+            Statement::AlterJunction(alter) => Self {
+                model: ModelName::from(&alter.junction),
+                kind: "junction",
+                mutation: RegistryMutation::AlterJunction(alter),
+            },
+            Statement::AlterDeduplicator(alter) => Self {
+                model: ModelName::from(&alter.deduplicator),
+                kind: "deduplicator",
+                mutation: RegistryMutation::AlterDeduplicator(alter),
+            },
+            Statement::AlterReorderer(alter) => Self {
+                model: ModelName::from(&alter.reorderer),
+                kind: "reorderer",
+                mutation: RegistryMutation::AlterReorderer(alter),
+            },
+            Statement::AlterWindowProcessor(alter) => Self {
+                model: ModelName::from(&alter.window_processor),
+                kind: "window processor",
+                mutation: RegistryMutation::AlterWindowProcessor(alter),
+            },
+            Statement::AlterCorrelator(alter) => Self {
+                model: ModelName::from(&alter.correlator),
+                kind: "correlator",
+                mutation: RegistryMutation::AlterCorrelator(alter),
+            },
+            Statement::AlterInferencer(alter) => Self {
+                model: ModelName::from(&alter.inferencer),
+                kind: "inferencer",
+                mutation: RegistryMutation::AlterInferencer(alter),
+            },
+            Statement::AlterWasmProcessor(alter) => Self {
+                model: ModelName::from(&alter.wasm_processor),
+                kind: "WASM processor",
+                mutation: RegistryMutation::AlterWasmProcessor(alter),
+            },
+            Statement::AlterEmitter(alter) => Self {
+                model: ModelName::from(&alter.emitter),
+                kind: "emitter",
+                mutation: RegistryMutation::AlterEmitter(alter),
+            },
+            Statement::AlterIngestor(alter) => Self {
+                model: ModelName::from(&alter.ingestor),
+                kind: "ingestor",
+                mutation: RegistryMutation::AlterIngestor(alter),
+            },
+            Statement::AlterReingestor(alter) => Self {
+                model: ModelName::from(&alter.reingestor),
+                kind: "reingestor",
+                mutation: RegistryMutation::AlterReingestor(alter),
+            },
+            Statement::AlterClient(alter) => Self {
+                model: ModelName::from(&alter.client),
+                kind: "client",
+                mutation: RegistryMutation::AlterClient(alter),
+            },
+            Statement::AlterGenerator(alter) => Self {
+                model: ModelName::from(&alter.generator),
+                kind: "generator",
+                mutation: RegistryMutation::AlterGenerator(alter),
+            },
+            Statement::AlterPlacement(alter) => Self {
+                model: ModelName::from(&alter.placement),
+                kind: "placement",
+                mutation: RegistryMutation::AlterPlacement(alter),
+            },
+            other => return Err(other),
+        };
+        Ok(alteration)
+    }
+}
+
 /// One statement of a model-mutation batch that reached the registry: which statement it was,
 /// the model it changed, and the message its own result reports.
 struct AppliedModelMutation {
@@ -522,6 +635,29 @@ impl SessionServiceImpl {
         let mut applied = Vec::<AppliedModelMutation>::new();
 
         for (index, statement) in statements.into_iter().enumerate() {
+            let statement = match ModelAlteration::of(statement) {
+                Ok(alteration) => {
+                    let ModelAlteration {
+                        model,
+                        kind,
+                        mutation,
+                    } = alteration;
+                    let message = format!(
+                        "altered {kind} '{}' in domain '{}'",
+                        model.as_str(),
+                        domain.as_str()
+                    );
+                    applied.push(AppliedModelMutation {
+                        index,
+                        model,
+                        message: message.into(),
+                        dropped: None,
+                    });
+                    mutations.push(mutation);
+                    continue;
+                }
+                Err(statement) => statement,
+            };
             match statement {
                 Statement::MutateEntityLabels(nervix_models::MutateEntityLabels {
                     entity: nervix_models::EntityLabelTarget::Model(entity),
@@ -584,230 +720,6 @@ impl SessionServiceImpl {
                         dropped: None,
                     });
                     mutations.push(RegistryMutation::Create(model));
-                }
-                Statement::AlterSchema(alter) => {
-                    let model_id = alter.schema.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered schema '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterSchema(alter));
-                }
-                Statement::AlterWireJsonSchema(alter) => {
-                    let model_id = alter.schema.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered JSON wire schema '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterWireJsonSchema(alter));
-                }
-                Statement::AlterWireCborSchema(alter) => {
-                    let model_id = alter.schema.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered CBOR wire schema '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterWireCborSchema(alter));
-                }
-                Statement::AlterWireAvroSchema(alter) => {
-                    let model_id = alter.schema.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered AVRO wire schema '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterWireAvroSchema(alter));
-                }
-                Statement::AlterRelay(alter) => {
-                    let model_id = alter.relay.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered relay '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterRelay(alter));
-                }
-                Statement::AlterParametrizer(alter) => {
-                    let model_id = alter.parametrizer.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered parametrizer '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterParametrizer(alter));
-                }
-                Statement::AlterJunction(alter) => {
-                    let model_id = alter.junction.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered junction '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterJunction(alter));
-                }
-                Statement::AlterDeduplicator(alter) => {
-                    let model_id = alter.deduplicator.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered deduplicator '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterDeduplicator(alter));
-                }
-                Statement::AlterReorderer(alter) => {
-                    let model_id = alter.reorderer.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered reorderer '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterReorderer(alter));
-                }
-                Statement::AlterEmitter(alter) => {
-                    let model_id = alter.emitter.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered emitter '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterEmitter(alter));
-                }
-                Statement::AlterIngestor(alter) => {
-                    let model_id = alter.ingestor.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered ingestor '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterIngestor(alter));
-                }
-                Statement::AlterReingestor(alter) => {
-                    let model_id = alter.reingestor.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered reingestor '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterReingestor(alter));
-                }
-                Statement::AlterClient(alter) => {
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&alter.client),
-                        message: format!(
-                            "altered client '{}' in domain '{}'",
-                            alter.client.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterClient(alter));
-                }
-                Statement::AlterGenerator(alter) => {
-                    let model_id = alter.generator.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered generator '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str()
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterGenerator(alter));
-                }
-                Statement::AlterPlacement(alter) => {
-                    let model_id = alter.placement.clone();
-                    applied.push(AppliedModelMutation {
-                        index,
-                        model: ModelName::from(&model_id),
-                        message: format!(
-                            "altered placement '{}' in domain '{}'",
-                            model_id.as_str(),
-                            domain.as_str(),
-                        )
-                        .into(),
-                        dropped: None,
-                    });
-                    mutations.push(RegistryMutation::AlterPlacement(alter));
                 }
                 Statement::Drop(drop) => {
                     let model_id = drop.name.clone();
@@ -2417,6 +2329,10 @@ impl SessionServiceImpl {
             | Statement::AlterJunction(_)
             | Statement::AlterDeduplicator(_)
             | Statement::AlterReorderer(_)
+            | Statement::AlterWindowProcessor(_)
+            | Statement::AlterCorrelator(_)
+            | Statement::AlterInferencer(_)
+            | Statement::AlterWasmProcessor(_)
             | Statement::AlterEmitter(_)
             | Statement::AlterIngestor(_)
             | Statement::AlterReingestor(_)

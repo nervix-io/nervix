@@ -38,17 +38,16 @@ fn refuse_accepted_batches_for_stop(batches: impl IntoIterator<Item = RelayRecor
 }
 
 impl IngestorRouteTask {
-    /// Routes a failure of the route this task buffers through the entrypoint's own error policy.
-    pub(super) fn handle_general_error<C: error_stack::Context>(
+    /// Reports a failure of the route this task buffers, which names no row, and refuses `acks`.
+    pub(super) fn handle_batch_failure<C: error_stack::Context>(
         &self,
         acks: &[AckSet],
         error: &Report<C>,
     ) {
         if self.template.branch.owner.node.kind == ModelKind::Ingestor {
-            self.runtime_handle.handle_general_error_for_acks(
+            self.runtime_handle.handle_batch_failure_for_acks(
                 &self.domain,
                 &NodeRef::new(self.template.branch.owner.node.kind, &self.ingestor),
-                &self.template.branch.general_error_policy,
                 acks.iter(),
                 // The entrypoint's own route machinery failed, as a processor's internal error.
                 MessageErrorClass::INTERNAL,
@@ -60,7 +59,6 @@ impl IngestorRouteTask {
                     &self.domain,
                     self.template.branch.owner.node.kind,
                     &self.ingestor,
-                    &self.template.branch.general_error_policy,
                     acks.iter(),
                     error,
                 );
@@ -81,7 +79,7 @@ impl IngestorRouteTask {
         {
             Ok(branches) => branches,
             Err(failure) => {
-                self.handle_general_error(
+                self.handle_batch_failure(
                     &failure.preserved,
                     &failure
                         .error
@@ -95,7 +93,7 @@ impl IngestorRouteTask {
             nervix_primitives::task::consume_budget().await;
             match branch {
                 Ok(batch) => prepared.push(batch),
-                Err(failure) => self.handle_general_error(
+                Err(failure) => self.handle_batch_failure(
                     &failure.preserved,
                     &failure
                         .error
@@ -119,7 +117,7 @@ impl IngestorRouteTask {
         let batch = match RelayRecordBatch::concat(pending.batches) {
             Ok(batch) => batch,
             Err(error) => {
-                self.handle_general_error(
+                self.handle_batch_failure(
                     &acks,
                     &error.change_context(RouteOutputError::Concatenate {
                         relay: self.template.branch.root_relay.clone(),
@@ -130,7 +128,7 @@ impl IngestorRouteTask {
         };
         if let Err(error) = self.branch_sender.send(batch).await {
             let batch = error.0;
-            self.handle_general_error(
+            self.handle_batch_failure(
                 &batch.acks,
                 &Report::new(RouteOutputError::Forward {
                     relay: self.template.branch.root_relay.clone(),
@@ -156,7 +154,7 @@ impl IngestorRouteTask {
                 let accepted_at = match domain_clock.snapshot() {
                     Ok(snapshot) => snapshot.now(),
                     Err(error) => {
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &batch.acks,
                             &error.change_context(BranchEntrypointError::AcceptedInputClock),
                         );
@@ -245,7 +243,7 @@ impl IngestorRouteTask {
                             let (first, remainder) = match split_first_record_for_place(&batch) {
                                 Ok(parts) => parts,
                                 Err(error) => {
-                                    self.handle_general_error(
+                                    self.handle_batch_failure(
                                         &batch.acks,
                                         &error.change_context(
                                             BranchEntrypointError::PrepareBranchBatch,
@@ -324,7 +322,7 @@ impl IngestorRouteTask {
                                 match RelayRecordBatch::concat(vec![first, remainder]) {
                                     Ok(batch) => batch,
                                     Err(error) => {
-                                        self.handle_general_error(
+                                        self.handle_batch_failure(
                                             &acks,
                                             &error.change_context(
                                                 BranchEntrypointError::PrepareBranchBatch,
@@ -363,7 +361,7 @@ impl IngestorRouteTask {
             let snapshot = match domain_clock.snapshot() {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
-                    self.handle_general_error(
+                    self.handle_batch_failure(
                         &batch.acks,
                         &error.change_context(RouteOutputError::BufferClock),
                     );
@@ -374,7 +372,7 @@ impl IngestorRouteTask {
             if let Err(error) =
                 flush_timer.arm_flush(self.template.flush_policy, domain_clock, &snapshot)
             {
-                self.handle_general_error(
+                self.handle_batch_failure(
                     &batch.acks,
                     &error.change_context(RouteOutputError::StartFlushDeadline {
                         relay: self.template.branch.root_relay.clone(),
@@ -634,7 +632,7 @@ impl IngestorRouteTask {
                 {
                     if let Err(error) = result {
                         let acks = self.pending_acks();
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &acks,
                             &error.change_context(RouteOutputError::WaitFlushDeadline),
                         );
@@ -644,7 +642,7 @@ impl IngestorRouteTask {
                     if let Err(error) = self.flush_due(&domain_clock).await {
                         let acks = self.pending_acks();
                         let relay = self.template.branch.root_relay.clone();
-                        self.handle_general_error(
+                        self.handle_batch_failure(
                             &acks,
                             &error.change_context(RouteOutputError::InspectFlushDeadline { relay }),
                         );

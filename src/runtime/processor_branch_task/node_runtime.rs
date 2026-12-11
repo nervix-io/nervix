@@ -640,7 +640,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     &domain,
                     template.owner.node.kind,
                     &processor,
-                    &template.general_error_policy,
                     [&failure.acks],
                     &failure.error,
                 );
@@ -678,7 +677,6 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         &domain,
                         template.owner.node.kind,
                         &processor,
-                        &template.general_error_policy,
                         batch.acks.iter(),
                         &Report::new(ProcessorBranchTaskError::RestorePending),
                     );

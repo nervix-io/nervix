@@ -20,7 +20,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
@@ -83,7 +83,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing SET seq = input.seq, label = 'old'
         FLUSH IMMEDIATE;
@@ -143,7 +143,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL UNPARAMETRIZED
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming UNPARAMETRIZED
         TO outgoing INHERIT ALL FLUSH EACH 30s MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION outgoing_subscription TO outgoing;
@@ -197,7 +197,7 @@ Feature: Dynamically applying junction ALTER operations
         FROM event_ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING input_event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_event_source SET tenant = message.tenant
-        FLUSH IMMEDIATE ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE JUNCTION route_events FROM incoming PARAMETRIZED BY by_event_source
         TO outgoing SET tenant = input.tenant, seq = input.seq, label = 'before'
         FLUSH IMMEDIATE;

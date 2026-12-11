@@ -2635,6 +2635,7 @@ fn deduplicator_node(identifier: &ModelName, fingerprint: SchemaFingerprint) -> 
             mode: nervix_models::AckMode::Attached,
             filter_where: None,
             materialized_state: Vec::new(),
+            error_arms: nervix_models::ErrorArms::NONE,
         }),
         fingerprint,
     )
@@ -2665,7 +2666,7 @@ fn wasm_processor_node() -> NodeSchedule {
                 max_memory_bytes: nonzero!(67_108_864u64),
                 max_table_elements: 4_096,
             },
-            global_error_policy: nervix_models::GeneralErrorPolicy::Log,
+            error_arms: nervix_models::ErrorArms::NONE,
             rejected_state_policy: Default::default(),
             mode: nervix_models::AckMode::Attached,
             filter_where: None,

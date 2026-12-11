@@ -24,7 +24,7 @@ use nervix_models::{
 use crate::{
     lexer::{Identifier, Token},
     parser_support::{
-        LexedInput, ParseError, ParseFromSourceError, ack_mode, embedded_expression,
+        LexedInput, ParseError, ParseFromSourceError, ack_mode, embedded_expression, error_arms,
         filter_where_clause, flushed_processor_outputs, from_relay_clauses, if_not_exists_clause,
         inferencer_name, into_parse_error, kw, kw_phrase2, lex_input,
         materialized_state_dependencies, node_parametrization, resource_ref,
@@ -195,7 +195,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
             .then(node_parametrization())
             .then(materialized_state_dependencies())
             .boxed()
-            .then(flushed_processor_outputs())
+            .then(error_arms().then(flushed_processor_outputs()))
             .map(|value| {
                 let (
                     (
@@ -217,7 +217,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
                         ),
                         materialized_state,
                     ),
-                    processor_outputs,
+                    (error_arms, processor_outputs),
                 ) = value;
                 let ((((if_not_exists, name), from_input), mode), filter_where) = base;
                 CreateStatement::new(
@@ -237,6 +237,7 @@ pub fn create_inferencer_parser<'src>() -> impl Parser<
                         mode: mode.unwrap_or_default(),
                         filter_where,
                         materialized_state,
+                        error_arms,
                     },
                     if_not_exists,
                 )
@@ -275,6 +276,49 @@ pub fn parse_create_inferencer(
 
 pub fn suggest_create_inferencer(input: &str, cursor: usize) -> Vec<String> {
     suggest_from!(input, cursor, create_inferencer_parser())
+}
+
+/// `ALTER INFERENCER <name> <operation>, …`, which changes the processor's own error arms and the arms
+/// of its routes, and nothing else.
+pub fn alter_inferencer_parser<'src>()
+-> impl Parser<'src, &'src [Token], nervix_models::AlterInferencer, extra::Err<ParseError<'src>>> + Clone
+{
+    kw(Identifier::Alter)
+        .ignore_then(kw(Identifier::Inferencer))
+        .ignore_then(crate::parser_support::inferencer_ref())
+        .then(crate::parser_support::alter_error_arms_operations())
+        .then_ignore(crate::parser_support::tok(Token::Semicolon).or_not())
+        .map(|(inferencer, operations)| nervix_models::AlterInferencer {
+            inferencer,
+            operations,
+        })
+        .boxed()
+}
+
+pub fn parse_alter_inferencer(
+    input: &str,
+) -> error_stack::Result<nervix_models::AlterInferencer, ParseFromSourceError> {
+    let LexedInput {
+        source,
+        spanned_tokens,
+        tokens,
+    } = lex_input(input)?;
+    let out = alter_inferencer_parser().then_ignore(end()).parse(&tokens);
+    if out.has_errors() {
+        return Err(into_parse_error(
+            source,
+            &spanned_tokens,
+            input.len(),
+            out.into_errors(),
+        ));
+    }
+    Ok(out
+        .into_output()
+        .verified("has_errors returned false above, so this parse produced output"))
+}
+
+pub fn suggest_alter_inferencer(input: &str, cursor: usize) -> Vec<String> {
+    suggest_from!(input, cursor, alter_inferencer_parser())
 }
 
 #[cfg(test)]

@@ -146,8 +146,7 @@ Feature: Vhost persistence
         TO events
         INHERIT ALL
         UNPARAMETRIZED
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       START;
       """
     Then the HTTPS listener of every node for host "rotate-{{test_id}}.example.com" presents the certificate from resource directory "tls_v1"

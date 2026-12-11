@@ -31,8 +31,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -88,8 +87,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -139,8 +137,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -186,8 +183,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -239,8 +235,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -255,6 +250,48 @@ Feature: HTTP poll answers read value by value
       (input value 2)
       """
     And the relay subscription does not receive a payload within "3s"
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The value that does not fit the schema arrives after a pause; the ingestor's own arm keeps
+  # exactly its bytes, without the space before it.
+  @http_poll_streaming
+  Scenario Outline: An ingestor's own arm keeps the bytes of the value that ended an answer read as it arrives on <cluster_size> nodes
+    Given HTTP receiver "api" is running
+    And HTTP receiver "api" answers with
+      """
+      respond 200; part {"tenant":"acme","user_id":1}\n; pause 300ms; part  {"tenant":"acme","user_id":"three"}\n{"tenant":"globex","user_id":4}\n
+      """
+    And HTTP receiver "api" answers unscripted requests with "respond 204"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus statements
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA tenant_event ( tenant STRING, user_id I64 );
+      CREATE SCHEMA undecodable_value ( body BYTES OPTIONAL );
+      CREATE JAQ JSON CODEC tenant_event_codec
+        TO SCHEMA tenant_event
+        WITH JAQ TRANSFORMATIONS ON INGESTION '.';
+      CREATE RELAY tenant_events SCHEMA tenant_event UNPARAMETRIZED;
+      CREATE RELAY undecodable SCHEMA undecodable_value UNPARAMETRIZED;
+      CREATE HTTP CLIENT feed CONFIG {
+        'endpoint' = '{{http_receiver.api}}/feed', 'timeout_ms' = 5000
+      } INGESTOR { 'idle_timeout_ms' = 5000 };
+      CREATE HTTP REQUEST INGESTOR feed_reader FROM feed METHOD 'GET' EVERY 1h
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
+        ON CODEC ERROR SEND TO undecodable SET body = leak_sensitive(error.payload)
+        TO tenant_events INHERIT ALL UNPARAMETRIZED
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
+      CREATE SUBSCRIPTION undecodable_subscription TO undecodable;
+      START;
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "body":"eyJ0ZW5hbnQiOiJhY21lIiwidXNlcl9pZCI6InRocmVlIn0="
+      """
 
     Examples:
       | cluster_size |
@@ -288,8 +325,7 @@ Feature: HTTP poll answers read value by value
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -350,8 +386,7 @@ Feature: HTTP poll answers read value by value
         DECODE USING tenant_event_codec
         TO tenant_events INHERIT ALL
         PARAMETRIZED BY by_tenant SET tenant = message.tenant
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
       CREATE SUBSCRIPTION tenant_events_subscription TO tenant_events;
       START;
       """
@@ -405,8 +440,7 @@ Feature: HTTP poll answers read value by value
       """
       CREATE HTTP REQUEST INGESTOR without_idle FROM silent_limit METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
-        TO tenant_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO tenant_events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -416,8 +450,7 @@ Feature: HTTP poll answers read value by value
       """
       CREATE HTTP REQUEST INGESTOR sized_reader FROM feed METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_codec
-        TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then the last command error contains
       """
@@ -427,8 +460,7 @@ Feature: HTTP poll answers read value by value
       """
       CREATE HTTP REQUEST INGESTOR whole_reader FROM silent_limit METHOD 'GET' EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING tenant_event_whole_codec
-        TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO sized_events INHERIT ALL SET size = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       """
     Then within "10s" DESCRIBE INGESTOR "whole_reader" on the leader node contains
       """

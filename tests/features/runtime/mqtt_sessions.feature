@@ -245,8 +245,7 @@ Feature: MQTT sessions belong to their declared ingestor
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION session_output TO output;
       """
     And MQTT QoS 1 message is published to topic "session_{{test_id}}"
@@ -327,8 +326,7 @@ Feature: MQTT sessions belong to their declared ingestor
       CREATE HTTP ENDPOINT ingress ON edge PATH '/items';
       CREATE HTTP ENDPOINT INGESTOR posted FROM ingress MODE NO ACK
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING item_codec
-        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        TO output INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION session_output TO output;
       """
     Then within "60s" every instance of MQTT ingestor "events" is ready

@@ -31,8 +31,7 @@ Feature: Runtime persistence
         INHERIT ALL
         PARAMETRIZED BY by_http_notifications
         SET user_id = message.user_id
-        FLUSH EACH 100ms MAX BATCH SIZE 1MiB
-        ON GENERAL ERROR LOG;
+        FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
         START;
       """
     When the cluster is restarted
@@ -96,8 +95,7 @@ Feature: Runtime persistence
         INHERIT ALL
         PARAMETRIZED BY by_restart_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR sensor_partition
         FROM readings
         FILTER WHERE input.value > 10
@@ -172,8 +170,7 @@ Feature: Runtime persistence
         INHERIT ALL
         PARAMETRIZED BY by_flushed_tenant
         SET tenant = message.tenant
-        FLUSH IMMEDIATE
-        ON GENERAL ERROR LOG;
+        FLUSH IMMEDIATE;
       CREATE REINGESTOR sensor_partition
         FROM readings
         FILTER WHERE input.value > 10
