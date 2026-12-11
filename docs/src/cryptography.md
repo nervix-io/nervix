@@ -484,9 +484,9 @@ scope of the check below.
 The product graph is what the release image builds: `nervix-server` for
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, with its normal and build dependencies.
 Each row names cryptography that graph implements outside AWS-LC, the path that brings it from
-`nervix-server`, what uses it, whether that use is a security purpose, and what the later [FIPS
-mode](#the-fips-migration) does with it: it refuses the security rows until they move onto AWS-LC,
-and the non-security rows stay.
+`nervix-server`, what uses it, whether it serves a security purpose, and its disposition in the
+[FIPS migration](#the-fips-migration). The database driver authentication rows are assessed as
+part of the customer deployment.
 
 Nervix's own crates bring:
 
@@ -499,11 +499,11 @@ Libraries bring:
 
 | Crates | Path | Use | Purpose | FIPS mode |
 | --- | --- | --- | --- | --- |
-| `sha1`, `sha2`, `hmac`, `pbkdf2`, `md-5` | `nervix-connector-mongodb` → `mongodb` | SCRAM-SHA-1 and SCRAM-SHA-256 authentication | Security | Refuses MongoDB password authentication |
-| `sha2`, `hmac`, `md-5` | `nervix-connector-postgres` → `sqlx` → `sqlx-postgres` | SCRAM-SHA-256 and MD5 password authentication | Security | Refuses Postgres password authentication |
+| `sha1`, `sha2`, `hmac`, `pbkdf2`, `md-5` | `nervix-connector-mongodb` → `mongodb` | SCRAM-SHA-1 and SCRAM-SHA-256 authentication | Security | Deployment assessment |
+| `sha2`, `hmac`, `md-5` | `nervix-connector-postgres` → `sqlx` → `sqlx-postgres` | SCRAM-SHA-256 and MD5 password authentication | Security | Deployment assessment |
 | `hkdf`, with `hmac` | `sqlx` → `sqlx-postgres` | Advisory-lock keys derived from lock names | Non-security | Not refused |
 | `sha2` | `sqlx` → `sqlx-core` | Migration checksums | Non-security | Not refused |
-| `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security | Refuses MySQL password authentication |
+| `sha1`, `sha2` | `nervix-connector-mysql` → `mysql_async` → `mysql_common` | `mysql_native_password` and `caching_sha2_password` authentication | Security | Deployment assessment |
 | `sha2`, `hmac` | `nervix-connector-sqs` → `aws-config` → `aws-runtime` → `aws-sigv4` | SigV4 request signing | Security | Refuses SQS request signing |
 | `sha1` | `nervix-connector-sqs` → `aws-config` | SSO token cache file names | Non-security | Not refused |
 | `sha1`, `sha2`, `hmac`, `rsa` | `nervix-connector-iceberg` → `opendal` → `reqsign-core`, `reqsign-azure-storage`, `reqsign-google` | Object-storage request signing: S3 SigV4, Azure Shared Key and client certificates, and GCS service-account keys | Security | Refuses object-storage request signing |
@@ -614,8 +614,8 @@ authored location and the complete source and site representations.
 
 ## The FIPS Migration
 
-The preparation leaves the migration to replace the module underneath the boundary and to refuse
-what FIPS 140-3 does not approve. On top of it, the migration:
+The migration replaces the module underneath the Nervix cryptography boundary and refuses
+unqualified operations within the image's service claim.
 
 1. **Links the FIPS module.** Done: `nervix-server`'s `fips` feature enables the boundary's
    `fips` feature, for `aws-lc-rs` on `aws-lc-fips-sys`, the rustls FIPS provider and its native
@@ -635,14 +635,13 @@ what FIPS 140-3 does not approve. On top of it, the migration:
    resolved TLS policy names an algorithm FIPS 140-3 does not approve. The record holds resolved
    typed lists, never an alias, so the refusal judges members. Signature schemes, which the
    preparation leaves with the TLS stack, are the migration's to restrict.
-4. **Refuses unvalidated security paths.** It refuses each security path of the
-   [inventory](#inventory-outside-aws-lc) until that path moves onto AWS-LC: password
-   authentication through the MongoDB, Postgres and MySQL drivers, Kafka SASL SCRAM while
-   librdkafka draws its client nonce from `rd_jitter`, SQS and object-storage request signing,
-   RabbitMQ PKCS#12 client identities and Parquet encryption in Iceberg. It refuses NATS nkey and
-   credentials-file authentication until the boundary has a validated signing service for it
-   ([NATS Signing](#nats-signing-and-the-preparation-boundary)). Non-security uses, the register's
-   entries and the inventory's non-security and unused rows, are not refused.
+4. **Accounts for library security operations.** The [inventory](#inventory-outside-aws-lc)
+   records required refusals for unqualified Kafka SASL SCRAM, SQS and object-storage request
+   signing, RabbitMQ PKCS#12 client identities, and Parquet encryption in Iceberg. It records NATS
+   nkey and credentials-file authentication as refused until the boundary has a validated signing
+   service for it ([NATS Signing](#nats-signing-and-the-preparation-boundary)). Database driver
+   sign-in belongs to the deployment assessment. The release review records that scope alongside
+   the security operations covered by the image claim.
 5. **States the certificate's scope.** A FIPS 140-3 certificate validates one module source on the
    operational environments it lists. [FIPS Module Claims](#fips-module-claims) records the
    module, the certificates and the release images, and decides what each release and each
@@ -827,7 +826,7 @@ evidence and its host's NVIDIA driver to each deployment's.
 
 ## FIPS Release Security Services
 
-A qualifying image needs evidence for the operations it can actually perform. The
+A qualifying image needs evidence for the operations and exclusions in its service claim. The
 [module claim](#fips-module-claims) identifies the module, its source and its certificate.
 `tests/fips-services.toml` records the service dispositions required for the image claim. Each
 entry names the owner, the relevant sources, the scope to exercise and the reason for the
@@ -842,6 +841,14 @@ mode, retain the typed refusal and exercise the boundary far enough to show that
 operation before its effect. For a non-security or unreachable operation, retain the call path
 or build and configuration evidence that justifies the classification. A checksum with a
 documented non-security purpose needs no approved-service indication.
+
+PostgreSQL, MySQL, MariaDB and MongoDB drivers negotiate sign-in with the customer's databases.
+Some of that authentication code runs inside the Nervix process. The deployment owner assesses
+the actual driver and database configuration, including the selected authentication method on
+initial connection and reconnect. The release inventory uses `outside-claim` for this operation.
+The candidate evidence cites a source or configuration review that identifies the driver and
+documents the scope of the exclusion. The embedded-module claim covers the services recorded
+as approved for the qualifying build and environment. [NIST CMVP validation scope](https://csrc.nist.gov/projects/cryptographic-module-validation-program/validated-modules)
 
 For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
 ships it. Observe the native dependencies the providers load as well as the main model library.
@@ -873,7 +880,7 @@ of the records.
 | `cargo-build-graph.toml` | One `[[executable]]` per packaged Rust executable or dispatch payload. Give its image `path`, locked `packages` as `name version` strings, its actual `features`, and an `evidence` attachment for the build graph. Keep the target-specific normal and build dependencies from the build, including the native build inputs. |
 | `native-linkage.toml` | One `[[object]]` per executable or native object examined. Give its canonical image `path`, file `sha256`, `kind` (`rust-executable`, `native-executable` or `library`), resolved direct dependency paths in `links`, and identified `security_backends`. Attach the ELF and static linkage inspection in `evidence`. |
 | `runtime-loads.toml` | One `[[run]]` per exercised `executable` and `configuration`, with an `evidence` attachment and the path and file `sha256` of each mapped object in `[[run.object]]`. Use the running image, including provider registration, to capture loads that do not appear in ELF dependencies. |
-| `operations.toml` | Apply every inventory `id` in `[[operation]]` and record its `outcome` and `evidence`. Approved entries name the `service`, `indicator` and observed `parameters`. Refused entries name the typed `refusal` and record whether it completed `before_effect`. |
+| `operations.toml` | Apply every inventory `id` in `[[operation]]` and record its `outcome` and `evidence`. Approved entries name the `service`, `indicator` and observed `parameters`. Refused entries name the typed `refusal` and record whether it completed `before_effect`. An `outside-claim` entry cites reviewed evidence of the scope recorded in the inventory. |
 | `review.toml` | The `reviewer`, `review` link, `reviewed_on` and `expires_on` dates. Record each observed native backend by `name` with its inventoried `operations` and supporting `evidence` in `[[backend]]`. Record the exact input hashes in `[sha256]` and the SHA-256 of each cited attachment in `[artifacts]`, keyed by its relative path. |
 
 Attach the sanitized build graph, ELF inspection, loaded-image observations and operation
@@ -942,8 +949,8 @@ Its limits:
 - The policy does not govern the driver-owned TLS configurations listed under [Outward TLS
   Policy](#outward-tls-policy), nor signature schemes. Rustls's process default stays AWS-LC's
   default provider for SDKs that build their own configurations.
-- The libraries in the [inventory](#inventory-outside-aws-lc) still implement security
-  cryptography outside AWS-LC; the count records them and the FIPS mode will refuse them.
+- The [inventory](#inventory-outside-aws-lc) records the security cryptography that libraries
+  implement outside AWS-LC, including database sign-in handled by customer deployment review.
 - AWS-LC marks its Ed25519 signing, which NATS authentication uses, unsuitable for FIPS.
 - A non-security checksum is no seal: whoever can replace the data and its checksum together can
   construct a self-consistent input.

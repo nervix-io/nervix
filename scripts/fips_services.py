@@ -26,7 +26,7 @@ REPORTS = {
     "loads": "runtime-loads.toml",
     "operations": "operations.toml",
 }
-OUTCOMES = ("approved", "refused", "non-security", "unreachable")
+OUTCOMES = ("approved", "refused", "non-security", "unreachable", "outside-claim")
 TYPED_REFUSAL = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)+")
 
 

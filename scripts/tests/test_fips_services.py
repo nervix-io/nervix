@@ -61,6 +61,14 @@ owner = "Driver"
 sources = ["Cargo.lock"]
 scope = "An unused installed engine service."
 reason = "There is no route from this configuration to the service."
+
+[[operation]]
+id = "database-sign-in"
+outcome = "outside-claim"
+owner = "Customer deployment"
+sources = ["Cargo.lock"]
+scope = "Database drivers negotiating sign-in with the deployment's database."
+reason = "The deployment assesses the configured authentication method."
 """
 
 OPERATIONS = """
@@ -88,6 +96,11 @@ evidence = "source-review.txt#archive"
 id = "unused-native"
 outcome = "unreachable"
 evidence = "source-review.txt#engine"
+
+[[operation]]
+id = "database-sign-in"
+outcome = "outside-claim"
+evidence = "source-review.txt#database-sign-in"
 """
 
 
@@ -256,6 +269,25 @@ evidence = "artifacts/readelf.txt#crypto-symbols"
 
     def test_all_exact_candidates_qualify_and_non_security_hash_needs_no_indicator(self) -> None:
         self.assertEqual(self.run_release(), (0, {target: [] for target in TARGETS}, ""))
+
+    def test_outside_claim_operation_requires_an_observation(self) -> None:
+        observation = (
+            '\n[[operation]]\nid = "database-sign-in"\n'
+            'outcome = "outside-claim"\nevidence = "source-review.txt#database-sign-in"\n'
+        )
+        self.modify_report("operations", observation, "")
+        self.assert_refusal("database-sign-in: no evidence for the required outside-claim outcome")
+
+    def test_outside_claim_observation_cannot_record_a_service_indicator(self) -> None:
+        evidence = 'evidence = "source-review.txt#database-sign-in"'
+        self.modify_report("operations", evidence, evidence + '\nindicator = "approved"')
+        self.assert_refusal("has unknown keys: indicator")
+
+    def test_outside_claim_cannot_replace_evidence_of_an_approved_service(self) -> None:
+        self.modify_report(
+            "operations", 'id = "login"\noutcome = "approved"', 'id = "login"\noutcome = "outside-claim"',
+        )
+        self.assert_refusal("login: expected approved, observed outside-claim")
 
     def test_the_review_recipe_prints_the_exact_candidate_fingerprints(self) -> None:
         output = io.StringIO()

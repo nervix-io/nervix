@@ -75,6 +75,11 @@ It prints `{"mode":"fips","version":"AWS-LC FIPS 4.2.0","approved_mode":true}` a
 module fails a check. A FIPS server verifies its module the same way in its [startup
 preflight](node-settings.md#the-startup-preflight) and refuses to start when a check fails.
 
+For PostgreSQL, MySQL, MariaDB and MongoDB connections, assess the sign-in method used by the
+driver and database as part of your deployment's compliance review. The image's embedded-module
+claim covers the approved services and environments recorded in its release evidence.
+[FIPS Release Security Services](cryptography.md#fips-release-security-services)
+
 ## Run Three Nodes With Docker
 
 Choose the image and initial password. The password environment variable is expanded by the shell

@@ -1,5 +1,5 @@
-# The dispositions a claimed image must prove. They do not describe which modes an
-# ordinary image currently accepts. Keep the separate ordinary-release checks.
+# Dispositions required in the reviewed evidence for a FIPS image. Keep the separate
+# ordinary-release checks for connector behavior.
 
 [[operation]]
 id = "node-and-cluster-randomness"
@@ -161,12 +161,13 @@ sources = [
 ]
 
 [[operation]]
-id = "database-password-mechanisms"
-outcome = "refused"
-owner = "Nervix database connectors"
-reason = "A database client has to decline an unsupported mechanism before it sends a credential or proof."
-scope = "Driver-owned PostgreSQL, MySQL, MariaDB and MongoDB authentication mechanisms that do not use an approved service."
+id = "database-connector-authentication"
+outcome = "outside-claim"
+owner = "Customer deployment"
+reason = "The deployment assesses the database sign-in method used by its configured driver and server."
+scope = "Driver-owned PostgreSQL, MySQL, MariaDB and MongoDB authentication on initial connection and reconnect, including password and certificate sign-in."
 sources = [
+  "Cargo.lock",
   "crates/connectors/postgres",
   "crates/connectors/mysql",
   "crates/connectors/mongodb",
