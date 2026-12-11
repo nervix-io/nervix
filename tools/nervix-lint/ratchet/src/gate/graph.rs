@@ -147,12 +147,13 @@ fn read_tree(root: &Path, build: Build) -> Result<String> {
 }
 
 /// Cargo's tree of one build, one `<depth><package>|<features>` line per package, so the gate reads
-/// the features Cargo resolved for each package beside its edges.
+/// the features Cargo resolved for each package beside its edges. The tree is uncolored whatever
+/// `CARGO_TERM_COLOR` asks, as CI's `always` would wrap a repeated package's ` (*)` in escapes.
 fn tree_command(root: &Path, build: Build) -> Command {
     let mut command = Command::new("cargo");
     command
         .current_dir(root)
-        .args(["tree", "--locked", "--manifest-path"])
+        .args(["tree", "--locked", "--color", "never", "--manifest-path"])
         .arg(root.join("Cargo.toml"))
         .args([
             "--package",
@@ -627,6 +628,7 @@ mod tests {
                     .any(|pair| pair == ["--manifest-path", "/workspace/Cargo.toml"])
             );
             assert!(args.windows(2).any(|pair| pair == ["--format", "{p}|{f}"]));
+            assert!(args.windows(2).any(|pair| pair == ["--color", "never"]));
             assert_eq!(
                 args.iter().filter(|arg| arg.as_str() == "--target").count(),
                 2
