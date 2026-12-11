@@ -130,7 +130,7 @@ Feature: Altering an ingestor or an emitter in place
       CREATE WIRE JSON SCHEMA order_event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC order_event_codec FROM WIRE SCHEMA order_event_wire TO SCHEMA order_event;
       CREATE RELAY orders SCHEMA order_event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR order_ingestor
         FROM nats_main SUBJECT 'orders.created' QUEUE GROUP 'workers' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING order_event_codec

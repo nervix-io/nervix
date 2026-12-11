@@ -277,7 +277,7 @@ Feature: JAQ emission
         ON GENERAL ERROR LOG;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
         CREATE NATS SUBJECT EMITTER nats_notifications FROM notifications TO nats_main SUBJECT 'notifications_out_{{test_id}}' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING notification_codec
         INHERIT ALL

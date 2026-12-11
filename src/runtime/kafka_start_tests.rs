@@ -351,7 +351,7 @@ async fn a_failed_swap_refuses_no_commit_of_a_unit_it_kept_running() {
     runtime.inner.ingestors.insert(
         unit_ref.clone(),
         IngestorRuntime {
-            shutdown,
+            shutdown: StdArc::new(shutdown),
             parametrized: Vec::new(),
             tasks: Vec::new(),
             domain_offsets: Some(kept.clone()),

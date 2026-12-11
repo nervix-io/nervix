@@ -11,7 +11,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_tls_scheme_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_tls_scheme_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT EMITTER events_out FROM events
         TO nats_main SUBJECT 'tls_refusal_{{test_id}}'
         MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ON LOST IN FLIGHT RESEND ENCODE USING event_codec
@@ -46,7 +46,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA tagged UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' } INGESTOR { 'max_pull_bytes' = 1048576 };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR stream_events
         FROM nats_main STREAM 'metadata_{{test_id}}' CONSUMER 'reader_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
@@ -84,7 +84,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA tagged UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR nats_events
         FROM nats_main SUBJECT 'metadata_{{test_id}}.*' QUEUE GROUP 'metadata_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
@@ -135,7 +135,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY requests SCHEMA event UNPARAMETRIZED;
       CREATE RELAY responses SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR request_in
         FROM nats_main SUBJECT 'request_in_{{test_id}}' QUEUE GROUP 'request_in_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec
@@ -200,7 +200,7 @@ Feature: NATS message metadata and publication envelopes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( seq integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}' };
+      CREATE NATS CLIENT nats_main CONFIG { 'addr' = '{{nats_addr}}', 'max_message_size' = 1048576 };
       CREATE NATS SUBJECT INGESTOR events_in
         FROM nats_main SUBJECT 'ordered_headers_in_{{test_id}}' QUEUE GROUP 'headers_{{test_id}}'
         INSTANCES 1 MODE NO ACK ON QUIESCE DROP DECODE USING event_codec

@@ -287,7 +287,7 @@ Feature: JAQ transformation
         CREATE RELAY notifications SCHEMA notification PARAMETRIZED BY by_nats_notifications;
         CREATE NATS CLIENT nats_main
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
         CREATE NATS SUBJECT INGESTOR nats_notifications
         FROM nats_main SUBJECT 'notifications_{{test_id}}' QUEUE GROUP 'nats_notifications_group_{{test_id}}' INSTANCES 1 MODE NO ACK

@@ -1316,7 +1316,7 @@ mod tests {
         let input = r#"
             CREATE NATS CLIENT nats_main
               CONFIG {
-                'addr' = 'nats://127.0.0.1:4222',
+                'addr' = 'nats://127.0.0.1:4222', 'max_message_size' = 1048576,
                 'name' = 'nervix-nats'
               };
         "#;

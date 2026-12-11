@@ -31,7 +31,7 @@ Feature: NATS client authentication and permissions
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE RELAY delivered SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT authenticated MOUNT nats_identity VERSION 1 CONFIG {
-        'addr' = '{{nats_<method>_addr}}', '<key>' = '<value>'
+        'addr' = '{{nats_<method>_addr}}', '<key>' = '<value>', 'max_message_size' = 1048576
       };
       CREATE NATS SUBJECT INGESTOR intake
         FROM authenticated SUBJECT 'auth_in_{{test_id}}' QUEUE GROUP 'input' INSTANCES 1
@@ -86,8 +86,8 @@ Feature: NATS client authentication and permissions
       CREATE WIRE JSON SCHEMA notification_wire MODE STRICT (user_id integer);
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
-      CREATE NATS CLIENT unauthenticated CONFIG { 'addr' = '{{nats_<method>_addr}}' };
-      CREATE NATS CLIENT unauthenticated_stream CONFIG { 'addr' = '{{nats_<method>_addr}}' } INGESTOR { 'max_pull_bytes' = 1048576 };
+      CREATE NATS CLIENT unauthenticated CONFIG { 'addr' = '{{nats_<method>_addr}}', 'max_message_size' = 1048576 };
+      CREATE NATS CLIENT unauthenticated_stream CONFIG { 'addr' = '{{nats_<method>_addr}}', 'max_message_size' = 1048576 } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS SUBJECT INGESTOR refused
         FROM unauthenticated SUBJECT 'auth_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
         MODE NO ACK ON QUIESCE DROP DECODE USING notification_codec
@@ -168,7 +168,7 @@ Feature: NATS client authentication and permissions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE NATS CLIENT restricted CONFIG {
-        'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_subjects_seed}}'
+        'addr' = '{{nats_permissions_addr}}', 'max_message_size' = 1048576, 'nkey_seed' = '{{nats_subjects_seed}}'
       };
       CREATE NATS SUBJECT INGESTOR refused_in
         FROM restricted SUBJECT 'refused.in_{{test_id}}' QUEUE GROUP 'refused' INSTANCES 1
@@ -223,7 +223,7 @@ Feature: NATS client authentication and permissions
       CREATE WIRE JSON CODEC notification_codec FROM WIRE SCHEMA notification_wire TO SCHEMA notification;
       CREATE RELAY notifications SCHEMA notification UNPARAMETRIZED;
       CREATE NATS CLIENT restricted CONFIG {
-        'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_lookups_seed}}'
+        'addr' = '{{nats_permissions_addr}}', 'max_message_size' = 1048576, 'nkey_seed' = '{{nats_lookups_seed}}'
       } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE NATS STREAM INGESTOR unlooked_in
         FROM restricted STREAM 'unlooked_{{test_id}}' CONSUMER 'nervix_{{test_id}}'
@@ -280,7 +280,7 @@ Feature: NATS client authentication and permissions
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING ingest_codec
         TO posted INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;
       CREATE NATS CLIENT restricted CONFIG {
-        'addr' = '{{nats_permissions_addr}}', 'nkey_seed' = '{{nats_subjects_seed}}'
+        'addr' = '{{nats_permissions_addr}}', 'max_message_size' = 1048576, 'nkey_seed' = '{{nats_subjects_seed}}'
       };
       CREATE NATS STREAM EMITTER refused_stream_out FROM posted
         TO restricted STREAM 'refused_{{test_id}}' SUBJECT 'refused.stream_{{test_id}}'
@@ -313,7 +313,7 @@ Feature: NATS client authentication and permissions
     When these Plexus commands fail
       """
       CREATE NATS CLIENT ambiguous CONFIG {
-        'addr' = 'nats://127.0.0.1:1', '<first>' = 'first', '<second>' = 'second'
+        'addr' = 'nats://127.0.0.1:1', 'max_message_size' = 1048576, '<first>' = 'first', '<second>' = 'second'
       };
       """
     Then the last command error contains

@@ -1070,6 +1070,7 @@ pub trait IngestorHostServices: crate::ConnectorEventProvider + Send + Sync + 's
 
 struct IngestorHostInner {
     services: Box<dyn IngestorHostServices>,
+    client_receive_stop: crate::ClientReceiveStop,
 }
 
 /// The services a host hands one ingestor connector instance, without exposing a runtime type.
@@ -1097,6 +1098,7 @@ impl IngestorHost {
         Self {
             inner: Arc::new(IngestorHostInner {
                 services: Box::new(services),
+                client_receive_stop: crate::ClientReceiveStop::default(),
             }),
         }
     }
@@ -1226,6 +1228,18 @@ impl IngestorHost {
     )]
     pub fn cancellation(&self) -> CancellationToken {
         self.inner.services.cancellation()
+    }
+
+    /// Ends this instance on a terminal client failure and reports why its transport stopped.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            cancellation,
+            reason = "a terminal client failure ends the instance at its host"
+        )
+    )]
+    pub fn client_receive_stop(&self) -> crate::ClientReceiveStop {
+        self.inner.client_receive_stop.clone()
     }
 
     /// The domain-owned offsets of this ingestor, which an entity that keeps its positions in its

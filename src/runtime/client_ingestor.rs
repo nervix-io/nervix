@@ -886,7 +886,7 @@ impl Runtime {
         self.inner.ingestors.insert(
             ingestor.runtime_key(),
             IngestorRuntime {
-                shutdown: shutdown_tx,
+                shutdown: StdArc::new(shutdown_tx),
                 parametrized: parametrized_runtime.runtimes,
                 tasks: vec![worker, watcher],
                 domain_offsets: None,

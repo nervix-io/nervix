@@ -1,0 +1,106 @@
+//! The terminal error from a client whose peer sends more than the client can receive.
+//!
+//! Layer: engines and infrastructure.
+//!
+//! - **Owns.** The client failure a connector reports across its host boundary.
+//! - **Depends on.** Wire sizes and error rendering.
+//! - **Must not know.** Drivers, record handling, or the runtime's teardown.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(engine, reason = "owns the failure at the connector client boundary")
+)]
+
+/// An incoming frame needs more bytes than Nervix configured its client to receive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "client receive limit exceeded: incoming frame requires {required} bytes, configured maximum \
+     is {maximum} bytes"
+)]
+pub struct ClientReceiveLimitExceeded {
+    /// Bytes required by the incoming frame, or its lower bound while reading its line.
+    pub required: u128,
+    pub maximum: usize,
+}
+
+/// The first terminal receive-limit failure of one connector instance.
+///
+/// A transport callback can retain this handle without owning its host. The host observes the
+/// report and ends the instance through its normal teardown.
+#[derive(Clone, Debug)]
+pub struct ClientReceiveStop {
+    failure: nervix_primitives::sync::watch::Sender<Option<ClientReceiveLimitExceeded>>,
+}
+
+impl Default for ClientReceiveStop {
+    fn default() -> Self {
+        let (failure, _) = nervix_primitives::sync::watch::channel(None);
+        Self { failure }
+    }
+}
+
+impl ClientReceiveStop {
+    /// Stores the first failure and wakes the task that owns the client.
+    pub fn stop(&self, failure: ClientReceiveLimitExceeded) {
+        self.failure.send_if_modified(|current| {
+            if current.is_some() {
+                return false;
+            }
+            *current = Some(failure);
+            true
+        });
+    }
+
+    /// The failure remains visible until the instance is replaced.
+    pub fn failure(&self) -> Option<ClientReceiveLimitExceeded> {
+        *self.failure.borrow()
+    }
+
+    /// Resolves when the driver reports a receive-limit failure.
+    pub async fn wait(&self) -> ClientReceiveLimitExceeded {
+        use meticulous::{OptionExt as _, ResultExt as _};
+
+        let mut failures = self.failure.subscribe();
+        let failure = failures
+            .wait_for(Option::is_some)
+            .await
+            .assured("this stop handle keeps the watch sender alive while its observer waits");
+        failure.assured("the observer waits until the failure is present")
+    }
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests {
+    use nervix_model_harness::shuttle::check_interleavings;
+
+    use super::{ClientReceiveLimitExceeded, ClientReceiveStop};
+
+    /// A late observer sees the first fault even when another driver callback reports at once.
+    #[test]
+    fn shuttle_client_receive_failure_wakes_its_observer_and_keeps_the_first_fault() {
+        check_interleavings(|| {
+            let stop = ClientReceiveStop::default();
+            let first = stop.clone();
+            let second = stop.clone();
+            let first_fault = ClientReceiveLimitExceeded {
+                required: 2048,
+                maximum: 1024,
+            };
+            let second_fault = ClientReceiveLimitExceeded {
+                required: 4096,
+                maximum: 1024,
+            };
+            let first_reporter = shuttle::thread::spawn(move || first.stop(first_fault));
+            let second_reporter = shuttle::thread::spawn(move || second.stop(second_fault));
+            let observed = shuttle::future::block_on(stop.wait());
+            first_reporter
+                .join()
+                .expect("the first driver callback finishes");
+            second_reporter
+                .join()
+                .expect("the second driver callback finishes");
+            assert!(observed == first_fault || observed == second_fault);
+            assert_eq!(stop.failure(), Some(observed));
+        });
+    }
+}

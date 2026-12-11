@@ -284,7 +284,7 @@ Feature: Ingestor instances are independent placement units
       CREATE RELAY events SCHEMA event PARAMETRIZED BY by_tenant;
       CREATE NATS CLIENT broker
         CONFIG {
-          'addr' = '{{nats_addr}}'
+          'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
         };
       CREATE NATS SUBJECT INGESTOR spread_ingestor
         FROM broker SUBJECT 'instance_input_{{test_id}}' QUEUE GROUP 'instance_group_{{test_id}}' INSTANCES 3

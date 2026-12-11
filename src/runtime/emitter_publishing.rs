@@ -1782,6 +1782,7 @@ mod tests {
                 .attach_printable("infrastructure retry exceeded drain deadline")));
         });
         let scheduled = ScheduledEmitterTask {
+            client_stop: nervix_connector::ClientReceiveStop::default(),
             commands,
             flush_policy: watch::channel(FlushPolicy::Immediate).0,
             stop_signal,

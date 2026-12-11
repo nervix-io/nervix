@@ -50,6 +50,7 @@ mod backoff_hint;
 mod client_config;
 mod client_deadline;
 mod client_places;
+mod client_stop;
 mod confirmation_window;
 mod connector_events;
 mod domain_offsets;
@@ -82,6 +83,7 @@ pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use client_places::{
     ClientCapacityWait, ClientPlaces, ClientPlacesUsed, measure_client_capacity_wait,
 };
+pub use client_stop::{ClientReceiveLimitExceeded, ClientReceiveStop};
 pub use confirmation_window::{
     BrokerAnswer, BrokerVerdict, ConfirmationGroup, ConfirmationGroupEnd, ConfirmationReply,
     ConfirmationWindow, ConfirmationWindowError, EmitterConfirmation,

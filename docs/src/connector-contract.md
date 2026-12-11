@@ -1741,6 +1741,14 @@ setup's too. Each but `Unavailable` makes the resume a misconfiguration. The NAT
 required `max_pull_bytes` goes in its `INGESTOR` block. If the consumer's `MaxRequestMaxBytes`
 is smaller, the connector reports both values and waits for a configuration that can run.
 
+The NATS connection reader uses the configured client's required `max_message_size` on every
+incoming protocol frame, including handshake traffic, server replies and subscription messages.
+The driver checks the complete frame size when it reads the size line. The same cap bounds an
+unfinished protocol line. It runs before any per-subscription delivery checks and cannot be
+increased by a server announcement. If the frame exceeds it, the connection closes and the
+driver signals a typed client failure with both sizes. The host ends the connector instance
+and leaves ordinary transport retries and record settlement to their own contracts.
+
 One request at a time asks within the host's delivery window, the consumer's `MaxRequestBatch`
 and `max_pull_bytes`. It waits without expiry or for the consumer's `MaxRequestExpires`. The
 inbox holds the requested deliveries and the completion notices from the current and preceding

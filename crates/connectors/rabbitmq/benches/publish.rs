@@ -153,6 +153,10 @@ impl EmitterTaskEnd for BenchmarkHost {
     fn cancellation(&self) -> CancellationToken {
         panic!("the RabbitMQ record publisher starts no work beside its publishes");
     }
+
+    fn client_receive_stop(&self) -> nervix_connector::ClientReceiveStop {
+        panic!("the RabbitMQ record publisher's benchmark receives no broker frames");
+    }
 }
 
 impl nervix_connector::ConnectorEventProvider for BenchmarkHost {}

@@ -997,7 +997,7 @@ Feature: Stalled peers
         FLUSH IMMEDIATE
         ON GENERAL ERROR LOG;
       CREATE NATS CLIENT nats_main CONFIG {
-        'addr' = '{{nats_controlled_addr}}',
+        'addr' = '{{nats_controlled_addr}}', 'max_message_size' = 1048576,
         'timeout_ms' = '1000'
       };
       CREATE NATS SUBJECT EMITTER nats_out FROM notifications
