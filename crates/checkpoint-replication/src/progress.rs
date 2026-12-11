@@ -59,7 +59,23 @@ trait RevisionLedger {
     type Replica;
 
     fn held(&self, replica: &Self::Replica) -> Option<u64>;
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each replica report looks up its revision in the caller-owned ledger"
+        )
+    )]
     fn held_mut(&mut self, replica: &Self::Replica) -> Option<&mut u64>;
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each first replica report inserts its revision into the caller-owned ledger"
+        )
+    )]
     fn insert_report(&mut self, replica: &Self::Replica, revision: u64);
 
     fn record(&mut self, replica: &Self::Replica, revision: u64) -> bool {
