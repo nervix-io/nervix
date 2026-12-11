@@ -732,6 +732,7 @@ capability = "MODE ACK PARALLEL"
 entity = "NATS STREAM INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "NATS STREAM ingestor delivers and acknowledges what its durable consumer holds under <delivery>" },
+  { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "A NATS STREAM ingestor skips one oversized message and reads the next one" },
 ]
 
 [[capability]]
@@ -740,6 +741,7 @@ entity = "NATS STREAM INGESTOR"
 scenarios = [
   { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "NATS STREAM ingestor delivers and acknowledges what its durable consumer holds under <delivery>" },
   { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "NATS STREAM ingestor negatively acknowledges a rejected delivery so its consumer delivers it again" },
+  { feature = "tests/features/runtime/nats_ingestion.feature", scenario = "A NATS STREAM ingestor skips one oversized message and reads the next one" },
 ]
 
 [[capability]]

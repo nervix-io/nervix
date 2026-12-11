@@ -678,7 +678,7 @@ dependencies = [
 [[package]]
 name = "async-nats"
 version = "0.49.1"
-source = "git+https://github.com/nervix-io/nats.rs.git?rev=572ef042d3afaeb2eff67896843599cd7ee5c6f7#572ef042d3afaeb2eff67896843599cd7ee5c6f7"
+source = "git+https://github.com/nervix-io/nats.rs.git?rev=3d010776b60461cd523444226ce91e5c32d1799e#3d010776b60461cd523444226ce91e5c32d1799e"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

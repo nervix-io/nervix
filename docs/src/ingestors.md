@@ -3139,9 +3139,9 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 | Position class | broker_redelivered |
 | Acknowledgement confirmation | answered |
 | External outcomes | `Authorization Violation`: misconfigured<br>`text containing Permissions Violation for Publish to`: misconfigured<br>`text containing Permissions Violation for Subscription to`: misconfigured<br>`10059`: misconfigured<br>`10014`: misconfigured |
-| Buffers | the connection's read buffer, grown to hold a whole message; only the server's max_payload bounds it: unbounded<br>deliveries a pull request brought ahead of the host, each at most the server's max_payload; the pull sets no byte limit: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it<br>the pull's inbox subscription, which holds every delivery one pull request may bring; a pull request asks for no more: set by ACK PARALLEL MAX, 1 under ACK SEQUENTIAL; when full, holds back what fills it |
-| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement or a negative acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
-| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>A driver subscription holds at most 2^61 - 1 messages on a 64-bit node, so a pull request asks for no more than that.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
+| Buffers | the shared connection read buffer; the driver discards an oversized JetStream body as it arrives while control responses use the connection's ordinary reader: unbounded<br>deliveries a pull request brought ahead of the host, including the original subject, acknowledgement subject, serialized headers and payload: set by max_pull_bytes; when full, holds back what fills it<br>the pull's inbox subscription, which holds one request's deliveries and two completion statuses: set by ACK PARALLEL MAX plus 2, 3 under ACK SEQUENTIAL; when full, holds back what fills it |
+| Network waits | name resolution: unbounded<br>connection: driver default, 5 s per address<br>the consumer lookup: driver default, 5 s request timeout<br>the answer to an acknowledgement, negative acknowledgement or terminal acknowledgement: driver default, 10 s request timeout<br>a pull request, and a silent connection: driver default, a ping every 60 s; the connection ends after 2 go unanswered<br>queueing the inbox drain on a live connection during release: `timeout_ms`; unbounded when omitted<br>taking deliveries until the driver closes the inbox during release: `timeout_ms`; unbounded when omitted<br>queueing negative acknowledgements on a live connection during release: `timeout_ms`; unbounded when omitted<br>flushing the negative acknowledgements to the socket during release: `timeout_ms`; unbounded when omitted |
+| Driver limits | A pull request asks for at most the consumer's MaxRequestBatch and waits at most its MaxRequestExpires, where its operator set them.<br>The consumer's MaxRequestMaxBytes must be at least max_pull_bytes when it is set.<br>The driver holds at most 2^61 - 1 messages on a 64-bit node, including two completion statuses, so a pull request asks for at most 2^61 - 3 deliveries.<br>The release waits share one timeout_ms if set. Loss of the original connection also ends the release. |
 | Stalled-peer checks | `STALLED PEER timeout_ms` |
 
 See the [NATS STREAM capability and mirror reference](connector-capabilities.md#nats-stream-ingest).
@@ -3152,9 +3152,19 @@ an operator: Nervix creates neither. `STREAM` and `CONSUMER` are string literals
 exactly as written within the [external name rules](#external-names). This entity runs one instance
 and accepts no `INSTANCES` clause.
 
+Set a positive `max_pull_bytes` in the client’s `INGESTOR` block. A STREAM ingestor requires
+this key. A SUBJECT ingestor refuses a client whose INGESTOR block contains it.
+
+```plexus
+CREATE NATS CLIENT orders_reader CONFIG { 'addr' = 'nats://nats.example.net:4222' }
+  INGESTOR { 'max_pull_bytes' = 65536 };
+```
+
 After connecting and before pulling messages, the instance looks up the named consumer on the
 configured stream. A pull consumer sends messages when the instance asks for them. It must use
-explicit acknowledgements so that the server tracks each message's confirmation.
+explicit acknowledgements so that the server tracks each message's confirmation. If the consumer
+sets a `MaxRequestMaxBytes` below the client's `max_pull_bytes`, Nervix reports a
+misconfiguration with both values.
 
 A missing stream (JetStream code `10059`) or consumer (`10014`) is reported by name, for example
 `misconfigured: NATS consumer 'nervix' does not exist`. If the server denies the lookup, Nervix
@@ -3170,9 +3180,11 @@ ends the instance's pull as misconfigured, after the deliveries it already recei
 
 The instance pulls its deliveries. One pull request at a time asks for as many deliveries as the
 delivery mode lets wait on their acknowledgement, one under `ACK SEQUENTIAL` and `MAX` under
-`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. The inbox
-the deliveries arrive on holds every delivery one pull request may bring, so the NATS client drops
-none of them before the ingestor reads them, however large `MAX` is. A pull
+`ACK PARALLEL`, and at most the consumer's `MaxRequestBatch` where its operator set one. A request
+also ends when it reaches `max_pull_bytes`. JetStream counts the original subject,
+acknowledgement subject, serialized headers and payload toward those bytes. This means a
+payload needs room for its addressing and headers as well. The inbox has room for all the
+deliveries from one request, alongside the server's completion status. A pull
 request waits without expiry, or for the consumer's `MaxRequestExpires` where its operator set one,
 after which the next request asks again. A delivery is acknowledged once every route and error
 delivery its records unfolded into has completed, and the acknowledgement is a request the server
@@ -3181,6 +3193,13 @@ record of it failed, is negatively acknowledged, so the consumer delivers it aga
 ingestor reads it again on its `RETRY POLICY`. Where the consumer's operator set a `MaxDeliver`, it
 bounds how often the consumer delivers a message, and JetStream stops delivering one that reached
 it.
+
+When JetStream says the next message would exceed the bytes remaining in a pull, Nervix asks
+for one message by itself. A message that fits the configured limit follows its normal route.
+For a message that exceeds the limit, the driver reads and discards the body in pieces. Nervix
+asks JetStream to stop delivering that message and counts it in
+`nervix_ingestor_oversized_payloads_total`. The ingestor's `ON GENERAL ERROR` policy handles
+the permanent error with the stream sequence, size and limit. The next message can then arrive.
 
 `SUSPEND` lets the instance's pull go: the instance unsubscribes the inbox its pull requests
 deliver to, so the consumer delivers nothing to it while it is suspended. What is published

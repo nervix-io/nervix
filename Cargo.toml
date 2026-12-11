@@ -962,7 +962,7 @@ openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac534
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be
 # parsed from an acknowledgement subject without constructing another client context.
 # The same maintained driver also exposes borrowed credentials for external nonce signers.
-async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "572ef042d3afaeb2eff67896843599cd7ee5c6f7" }
+async-nats = { git = "https://github.com/nervix-io/nats.rs.git", rev = "3d010776b60461cd523444226ce91e5c32d1799e" }
 # Chitchat 0.10.1 lists every run it knows in a digest and fits nothing but the delta after it into
 # one 65,507-byte message: a digest close to that size panics the gossip server task, and a larger
 # one makes a message too large to send. Pin the 0.10.1 fork whose digests leave out the oldest dead

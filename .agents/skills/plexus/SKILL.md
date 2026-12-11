@@ -72,9 +72,10 @@ before carrying an option from one direction to the other.
 For NATS consumption, choose `NATS SUBJECT INGESTOR` for a Core NATS queue subscription, which
 reads in `MODE NO ACK` with a required `QUEUE GROUP` and `INSTANCES` and never sees what is
 published while it is not subscribed, or `NATS STREAM INGESTOR` for a JetStream stream and durable
-pull consumer an operator provisioned, which acknowledges each delivery. Read
+pull consumer an operator provisioned, which acknowledges each delivery. Give the STREAM
+ingestor's client a positive `max_pull_bytes` in its `INGESTOR` block. Read
 [Ingestors → NATS](../../../docs/src/ingestors.md#nats) for the client's authentication and TLS
-keys, the consumer checks, redelivery and what a stream keeps.
+keys, the consumer checks, the pull byte limit, redelivery and what a stream keeps.
 For NATS publication, choose `NATS SUBJECT EMITTER` with `MODE NO ACK` and a required
 `ON LOST IN FLIGHT` action after its retry policy for Core NATS. Choose `RESEND`,
 `ASSUME DELIVERED` or `FAIL`. Choose `NATS STREAM EMITTER` with a provisioned `STREAM`, a literal

@@ -27,6 +27,7 @@ Feature: Typed ingestor metadata
       CREATE REDIS CLIENT redis_main POOL SIZE MIN 1 MAX 4 CONFIG { 'addr' = 'redis://127.0.0.1:6379', 'subscription_buffer_messages' = '1024', 'idle_timeout_ms' = '30000' };
       CREATE MQTT CLIENT mqtt_main CONFIG { 'addr' = 'mqtt://127.0.0.1:1883' };
       CREATE NATS CLIENT nats_main CONFIG { 'addr' = 'nats://127.0.0.1:4222' };
+      CREATE NATS CLIENT nats_main_stream CONFIG { 'addr' = 'nats://127.0.0.1:4222' } INGESTOR { 'max_pull_bytes' = 1048576 };
       CREATE PROMETHEUS CLIENT prom_main CONFIG { 'addr' = 'http://127.0.0.1:9090', 'timeout_ms' = 5000 };
       CREATE ZEROMQ CLIENT zmq_main CONFIG { 'addr' = 'tcp://127.0.0.1:5555', 'bind' = 'false', 'max_message_size' = '16777216' };
       CREATE SQS CLIENT sqs_main CONFIG { 'endpoint' = 'http://127.0.0.1:9324', 'region' = 'us-east-1', 'access_key_id' = 'scenario-key', 'secret_access_key' = 'scenario-secret' };
@@ -104,7 +105,7 @@ Feature: Typed ingestor metadata
     When these Plexus statements fail with "ingestor 'nats_stream_ingestor' in domain '{{domain}}' reads metadata.missing in its route to 'events', but NATS STREAM ingestors declare only metadata.subject, metadata.reply, metadata.stream, metadata.consumer, metadata.sequence, metadata.timestamp and metadata.delivered"
       """
       CREATE NATS STREAM INGESTOR nats_stream_ingestor
-        FROM nats_main STREAM 'Orders' CONSUMER 'Readers'
+        FROM nats_main_stream STREAM 'Orders' CONSUMER 'Readers'
         MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 1s MAX 30s
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET tag = metadata.missing UNPARAMETRIZED FLUSH IMMEDIATE ON GENERAL ERROR LOG;

@@ -231,6 +231,10 @@ impl DecodeRejections {
         }
     }
 
+    pub(super) fn policy(&self) -> &GeneralErrorPolicy {
+        &self.policy
+    }
+
     /// Consumes the payload `rejection` stands for: reports it under the policy of `ingestor`,
     /// counts it, and publishes it as the ingestor's last decode rejection on this node.
     pub(super) fn consume(
