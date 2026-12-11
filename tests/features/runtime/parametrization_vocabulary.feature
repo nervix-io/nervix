@@ -70,8 +70,7 @@ Feature: The parametrization vocabulary on one revision
         PARAMETRIZED BY by_tenant
         TO counted_events
         SET tenant = branch.tenant,
-            note = coalesce(note, 'even')
-        ON GLOBAL ERROR LOG;
+            note = coalesce(note, 'even');
       CREATE REINGESTOR rekey FROM unique_readings ATTACHED
         TO bucketed_readings INHERIT ALL
         PARAMETRIZED BY by_bucket SET bucket = 12 / message.sequence
@@ -443,8 +442,7 @@ Feature: The parametrization vocabulary on one revision
         TO counted_events
           SET tenant = branch.tenant,
               note = coalesce(note, 'even')
-        ON REJECTED STATE PRESERVE
-        ON GLOBAL ERROR LOG;
+        ON REJECTED STATE PRESERVE;
       """
     When these Plexus commands are executed on the leader node
       """
