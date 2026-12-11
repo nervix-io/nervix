@@ -953,7 +953,8 @@ Its limits:
   The FIPS images are candidates until release qualification. The release check reads recorded
   evidence: it does not inspect an image or a host itself.
 - The FIPS build compiles `aws-lc-sys` without linking it, since Cargo's features are additive. The
-  gate holds which crates could link it, and the image inspection shows that none does.
+  gate holds which crates could link it, and the image inspection shows that none does. A FIPS
+  image's SBOM still lists it, since `cargo auditable` records Cargo's resolved graph.
 - The image inspection reads each executable's symbols and dynamic section. It sees no library a
   process loads at run time, such as ONNX Runtime and its execution providers; [FIPS Release
   Security Services](#fips-release-security-services) records those loads.

@@ -152,7 +152,11 @@ five, the builder reads and publishes the shared remote cache; with none, kache 
 compilation but keeps its cache in the builder's local store alone, so a first build compiles
 everything; with only some of them, the build is refused. The recipes build and load a local image
 by default; the existing tag, platform, push, and BuildKit cache arguments are available for
-publishing builds.
+publishing builds. Every build on a builder shares its Cargo target directory, a BuildKit cache, and
+Cargo judges a crate fresh by its files' modification times. So before it compiles, each build makes
+every copied workspace file newer than any earlier build: Cargo reconsiders every workspace crate,
+kache answers those whose content did not change, and an image never carries code older than the
+revision it names.
 
 Every image builds on and runs Amazon Linux 2023, the operating system the FIPS certificate of the
 AWS-LC module names. The `builder` stage starts from Amazon Linux 2023's standard image and installs

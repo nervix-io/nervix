@@ -316,6 +316,12 @@ ARG NERVIX_LOCAL_BUILD
 # for the same reason.
 ARG NERVIX_CRYPTO_MODULE
 
+# Cargo judges a workspace crate fresh when its files are older than its last build in the target
+# cache, which every build on this builder shares. A file changed after an earlier build took its
+# context, but before that build compiled the file, is older than that build: Cargo would skip its
+# new content and the image would carry older code under this revision. The build therefore makes
+# every copied file newer than any earlier build first, and kache answers each crate whose content
+# did not change from its cache.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/app/target,sharing=locked \
@@ -366,6 +372,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     && echo "building on ${BUILDPLATFORM} for ${TARGETPLATFORM} (${RUST_TARGET})" \
     && echo "using LIBCLANG_PATH=${LIBCLANG_PATH}" \
     && echo "using cargo-sonic target CPUs: ${SONIC_TARGET_CPUS}" \
+    && find /app/Cargo.toml /app/Cargo.lock /app/benches /app/src /app/crates /app/examples /app/tests \
+      -type f -exec touch -c {} + \
     && python3 -m scripts.runner_diagnostics --label "${KACHE_MANIFEST_KEY}" --output /tmp/runner-diagnostics --storage-path /app/target \
     && rustup target add "${RUST_TARGET}" wasm32-unknown-unknown \
     && wasm_bindgen_bin="$(python3 scripts/wasm_bindgen.py install)" \
